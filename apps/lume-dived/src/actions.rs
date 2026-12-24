@@ -2397,12 +2397,12 @@ impl Written {
 
 /// Types into a focused field of `window` and reads it back, so a wrong text is never submitted. Gives what the field
 /// shows, with the text in it, or nothing when nobody can say. `wrote` tells whether any of it may have gone out.
-/// `sure`: that the keys go to `element`. Nothing is selected or replaced otherwise, for it may be the draft in another field.
+/// `holds`: nothing is selected or replaced unless it is `element` that holds the keyboard, for it may be the draft in another field.
 async fn type_into(
     shared: &Arc<Mutex<SharedState>>,
     window: &Pinned,
     element: &Element,
-    sure: bool,
+    holds: Holds,
     text: &str,
     enters: bool,
     wrote: &mut bool,
@@ -2426,9 +2426,12 @@ async fn type_into(
     let looks_so = !takes_one_line(element) && !empty && looks_like_one_line(element, before.as_deref(), enters || shared.lock().await.is_message());
     // The value of a cell is more than what one asks to be typed into it.
     let replace = takes_one_line(element) || looks_so && !client.in_a_table(element).await;
-    if replace && !empty && !sure {
-        return Err(FOCUS_UNKNOWN.into());
-    }
+    let replace = match holds {
+        Holds::Maybe if replace && !empty => return Err(FOCUS_UNKNOWN.into()),
+        // The text goes after what is there.
+        Holds::Still => replace && empty,
+        _ => replace,
+    };
     let first_there = before.clone();
     // Reading took a moment, in which the page may have moved the focus.
     if !client.wait_focused(element, Duration::ZERO).await {
@@ -2537,7 +2540,7 @@ async fn type_into(
             checked(None, why, retried, None);
             return Ok(None);
         }
-        if retried || !replace || !sure {
+        if retried || !replace || holds != Holds::This {
             let why = not_shown(&element.name, &shown);
             checked(Some(false), "differs", retried, Some(&why));
             return Err(why);
@@ -2709,6 +2712,16 @@ const CLICK_OPENED: &str = "the click was done, but another window came in front
 const ADDRESS_BAR_ONLY: &str = "the address bar only takes the address of a site, like mercadolivre.com.br, \
      and that text is not one. To search, use the search field of the site";
 
+/// How sure it is that a field holds the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    This,
+    /// A Tab before it did not move the keyboard.
+    Still,
+    /// Something beside it was clicked, and that may be a field that is not listed.
+    Maybe,
+}
+
 /// Where the keyboard is, as far as the app tells.
 enum Keyboard {
     Field(Element),
@@ -2720,7 +2733,7 @@ enum Keyboard {
     Untold,
     /// The app should know and did not answer.
     Unknown,
-    /// Another field was clicked, and the app goes on naming the one that had the keyboard before.
+    /// Another field was clicked, or a Tab was pressed, and the app goes on naming the one that had the keyboard before.
     Stale,
 }
 
@@ -2758,10 +2771,11 @@ fn is_no_place_for_text(element: &Element) -> bool {
     element.states >> STATE_FOCUSED & 1 == 1 && !element.is_editable()
 }
 
-/// A click right before a text or a key, when only the keyboard tells which field that one goes to.
+/// A click or a Tab right before a text or a key, when only the keyboard tells which field that one goes to.
 #[derive(Debug, Clone)]
 pub(crate) struct Clicked {
-    point: (f64, f64),
+    /// `None` for a Tab.
+    point: Option<(f64, f64)>,
     /// The field that had the keyboard then.
     had: Option<ObjRef>,
     window: String,
@@ -2775,22 +2789,64 @@ impl Clicked {
     async fn note(shared: &Arc<Mutex<SharedState>>, aimed: &Aimed) {
         let had = field_in_use(shared).await;
         let mut st = shared.lock().await;
-        st.clicked = Some(Self { point: aimed.point, had, window: aimed.window.id.clone(), at: Instant::now(), sent: st.sent() });
+        st.clicked = Some(Self { point: Some(aimed.point), had, window: aimed.window.id.clone(), at: Instant::now(), sent: st.sent() });
+    }
+
+    /// The field that a Tab leaves, as the app says now. A window that listed no field is not asked again.
+    async fn leaves(shared: &Arc<Mutex<SharedState>>) -> Option<ObjRef> {
+        let (client, wm) = {
+            let st = shared.lock().await;
+            (st.scene_client.clone(), st.wm_state.clone())
+        };
+        let scene = client.latest().await;
+        #[cfg(test)]
+        let scene = tests::described().or(scene);
+        if !scene?.elements.iter().any(Element::is_editable) {
+            return None;
+        }
+        read_scene(shared, &wm).await.focused_field().map(|field| field.obj.clone())
+    }
+
+    /// The same for a Tab, from the field `had`.
+    async fn note_tab(shared: &Arc<Mutex<SharedState>>, had: Option<ObjRef>, window: &Pinned) {
+        let mut st = shared.lock().await;
+        st.clicked = Some(Self { point: None, had, window: window.id.clone(), at: Instant::now(), sent: st.sent() });
     }
 
     /// The last click, while nothing else went out since: of the step before, or of the answer before this one.
     async fn last(shared: &Arc<Mutex<SharedState>>, window: Option<&str>) -> Option<Self> {
         const LASTS: Duration = Duration::from_secs(3);
         let st = shared.lock().await;
-        st.clicked.clone().filter(|click| click.sent == st.sent() && click.at.elapsed() < LASTS && window.is_none_or(|window| window == click.window))
+        st.clicked.clone().filter(|click| click.had.is_some() && click.sent == st.sent() && click.at.elapsed() < LASTS && window.is_none_or(|window| window == click.window))
     }
 
-    /// Waits until the app names another field than the one before, where another one is listed at the point. Whether it did.
+    /// Whether the app may still be about to give the keyboard to another field than `field`: it is where it was, and a Tab moves
+    /// it or another field is listed at the point.
+    fn is_early(&self, field: &Element, scene: &Scene) -> bool {
+        self.left(field) && self.point.is_none_or(|point| scene.field_at(point).is_some())
+    }
+
+    /// Whether nothing may go to `field`, which kept the keyboard all the while. A Tab stays in the text of an editor and where
+    /// there is one field alone; no secret goes after one that did not move.
+    async fn is_lost(&self, shared: &Arc<Mutex<SharedState>>, field: &Element, scene: &Scene) -> bool {
+        if self.point.is_some() {
+            return true;
+        }
+        let editor = field.states >> STATE_MULTI_LINE & 1 == 1 && field.page.is_none();
+        if !editor && scene.elements.iter().filter(|e| e.is_editable() && !e.menu).count() > 1 {
+            return true;
+        }
+        let st = shared.lock().await;
+        let window = st.wm_state.windows.iter().find(|w| w.id == self.window);
+        window.is_none_or(|w| risk::tells_of_a_password(&st.asked, &w.app_id, &w.title))
+    }
+
+    /// Waits until the app names another field than the one before. Whether it did, or has none to go to.
     async fn arrives(&self, shared: &Arc<Mutex<SharedState>>) -> bool {
         let deadline = Instant::now() + FOCUS_TIMEOUT;
         loop {
             let scene = read_scene(shared, &fresh_wm(shared).await).await;
-            if !scene.focused_field().is_some_and(|field| self.left(field) && scene.field_at(self.point).is_some()) {
+            if !scene.focused_field().is_some_and(|field| self.is_early(field, &scene)) {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -2806,18 +2862,18 @@ impl Clicked {
         st.clicked = Some(Self { at: Instant::now(), sent: st.sent(), ..self });
     }
 
-    /// Whether the keyboard is still where it was, in a field beside the click.
+    /// Whether the keyboard is still where it was, and that is not the field that was clicked.
     fn left(&self, field: &Element) -> bool {
-        self.had.as_ref() == Some(&field.obj) && !field.rect.contains(self.point.0, self.point.1)
+        self.had.as_ref() == Some(&field.obj) && self.point.is_none_or(|(x, y)| !field.rect.contains(x, y))
     }
 }
 
 /// Where the keyboard is, after giving a click or a key the time to move it: maybe to a text field, by the label of
 /// one or a point the visual specialist found.
 /// With the window that was in front then. When `want` is the only one it may be, others are given the time to
-/// make room for it. So is an app where another field was `clicked`: a slow one still names the one that had the keyboard before,
-/// and when it goes on doing so nobody knows where a key would go. Any third field that has it is the answer at once, as in a
-/// panel that the click opened.
+/// make room for it. So is an app where another field was `clicked`, or gets the keyboard by a Tab: a slow one still names the
+/// one that had it before, and when it goes on doing so nobody knows where a key would go. Any third field that has it is the
+/// answer at once, as in a panel that the click opened.
 async fn field_after_click(shared: &Arc<Mutex<SharedState>>, want: Option<&str>, clicked: Option<&Clicked>) -> (Option<Pinned>, Keyboard) {
     let deadline = Instant::now() + FOCUS_TIMEOUT;
     loop {
@@ -2835,11 +2891,12 @@ async fn field_after_click(shared: &Arc<Mutex<SharedState>>, want: Option<&str>,
             continue;
         }
         if let Some(field) = scene.focused_field().filter(|_| right(&window)) {
-            if !clicked.is_some_and(|clicked| clicked.left(field) && scene.field_at(clicked.point).is_some()) {
+            let Some(clicked) = clicked.filter(|clicked| clicked.is_early(field, &scene)) else {
                 return (window, Keyboard::Field(field.clone()));
-            }
+            };
             if Instant::now() >= deadline {
-                return (window, Keyboard::Stale);
+                let lost = clicked.is_lost(shared, field, &scene).await;
+                return (window, if lost { Keyboard::Stale } else { Keyboard::Field(field.clone()) });
             }
         } else if Instant::now() >= deadline {
             return (window, Keyboard::of(&scene));
@@ -2854,6 +2911,11 @@ async fn field_in_use(shared: &Arc<Mutex<SharedState>>) -> Option<ObjRef> {
     #[cfg(test)]
     let scene = tests::described().or(scene);
     scene.and_then(|scene| scene.focused_field().map(|field| field.obj.clone()))
+}
+
+/// Tab, and Shift+Tab: the keyboard goes to another field.
+fn moves_on(keys: &[String]) -> bool {
+    key_names(keys).is_some_and(|names| names.last().is_some_and(|key| key == "tab") && names[..names.len() - 1].iter().all(|key| key == "shift"))
 }
 
 /// Whether these keys select, erase or replace the text of whatever has the keyboard, and leave the keyboard there.
@@ -5083,11 +5145,14 @@ async fn run_step(
                     let scene = { shared.lock().await.scene_client.clone() }.latest().await;
                     #[cfg(test)]
                     let scene = tests::described().or(scene);
-                    // A click beside it that left the keyboard there may have been for a field that is not listed.
-                    let sure = !beside.is_some_and(|clicked| clicked.left(&element));
+                    let holds = match beside.filter(|clicked| clicked.left(&element)) {
+                        None => Holds::This,
+                        Some(clicked) if clicked.point.is_none() => Holds::Still,
+                        Some(_) => Holds::Maybe,
+                    };
                     let among = scene.filter(|scene| scene.window_id == window.id).and_then(|scene| scene.among(element.role, &element.name, element.rect.center()));
                     hand.saw.typed_in = Some((element.name.clone(), among));
-                    if !sure && !{ shared.lock().await.scene_client.clone() }.wait_focused(&element, Duration::ZERO).await {
+                    if holds != Holds::This && !{ shared.lock().await.scene_client.clone() }.wait_focused(&element, Duration::ZERO).await {
                         // It moved after all, and is not asked back.
                         return Err(FOCUS_UNKNOWN.into());
                     }
@@ -5117,7 +5182,7 @@ async fn run_step(
                             let scene = scene.filter(|scene| scene.window_id == window.id)?;
                             tokio::time::timeout(AT_MOST, client.about(&scene)).await.ok()
                         };
-                        let (shown, words, on) = tokio::join!(type_into(shared, &window, &element, sure, text, hand.enters, &mut hand.saw.wrote), words, on);
+                        let (shown, words, on) = tokio::join!(type_into(shared, &window, &element, holds, text, hand.enters, &mut hand.saw.wrote), words, on);
                         hand.saw.typed_on = on;
                         // Nobody asked for an Enter: that it was not pressed is no news.
                         let shown = shown.map_err(|err| if *submit { err } else { err.strip_suffix(NOT_PRESSED).map_or_else(|| err.clone(), String::from) }).map_err(said)?;
@@ -5220,13 +5285,17 @@ async fn run_step(
                     other => return Err(other.why_not(NO_FIELD_FOR_ENTER).into()),
                 };
             }
-            let clicked = if changes_text(keys) { Clicked::last(shared, Some(&window.id)).await } else { None };
+            let tabs = moves_on(keys);
+            let clicked = if tabs || changes_text(keys) { Clicked::last(shared, Some(&window.id)).await } else { None };
             if let Some(clicked) = &clicked
                 && !clicked.arrives(shared).await
+                && (!tabs || clicked.point.is_some())
             {
-                // It may be the draft in another field.
+                // It may be the draft in another field, and nobody knows where a Tab would go from.
                 return Err(left(FOCUS_UNKNOWN.into()));
             }
+            // What the app says now, or the field that it leaves would be taken for the one it goes to.
+            let had = if tabs { Clicked::leaves(shared).await } else { None };
             let task = task_gen(shared).await;
             let folder = if enters { crate::named::NewFolder::of(shared, task).await } else { None };
             if let Some(why) = folder.as_ref().and_then(crate::named::NewFolder::is_taken) {
@@ -5245,7 +5314,9 @@ async fn run_step(
                 meaning(meant, send(shared, &[key], &window)).await
             };
             sent.map_err(left)?;
-            if let Some(clicked) = clicked {
+            if tabs {
+                Clicked::note_tab(shared, had, &window).await;
+            } else if let Some(clicked) = clicked {
                 clicked.goes_on(shared).await;
             }
             let comes_by = asks_for_a_window(keys).then(|| Instant::now() + DIALOG_WITHIN);
@@ -6069,7 +6140,9 @@ pub(crate) mod tests {
             address: Address,
             widgets: Vec<Widget>,
             focus: Option<usize>,
-            /// For so long after a click the app still names the one that had the keyboard before.
+            /// A Tab leaves the keyboard where it is.
+            keeps_tab: bool,
+            /// For so long after a click or a Tab the app still names the one that had the keyboard before.
             late: Duration,
             /// Until when it does, and which one.
             stale: Option<(Instant, Option<usize>)>,
@@ -6140,6 +6213,7 @@ pub(crate) mod tests {
                     address: Address::Untold,
                     widgets,
                     focus,
+                    keeps_tab: false,
                     late: Duration::ZERO,
                     stale: None,
                     selected: false,
@@ -6257,6 +6331,11 @@ pub(crate) mod tests {
                         self.widgets[i].text.push('a');
                     }
                     ("ctrl+a", _) => self.selected = true,
+                    ("Tab", _) if self.keeps_tab => {}
+                    ("Tab", at) if !self.late.is_zero() => {
+                        self.stale = Some((Instant::now() + self.late, at));
+                        self.focus = Some(at.map_or(0, |i| (i + 1) % count));
+                    }
                     ("Tab", at) => self.focus = Some(at.map_or(0, |i| (i + 1) % count)),
                     (key, Some(i)) if !self.widgets[i].is_field() => {
                         self.acted.push(format!("{key} on {}", self.widgets[i].name));
@@ -8715,6 +8794,83 @@ pub(crate) mod tests {
             });
         }
 
+        fn types_in(field: &str, text: &str) -> Value {
+            json!({ "type": "type_text", "target": field, "text": text })
+        }
+
+        /// While a slow app still named the e-mail, the password went out for that one, past the rule that no password is typed.
+        #[test]
+        fn a_password_after_a_tab_is_judged_by_its_own_field() {
+            let mut desk = Desk::new(None, vec![widget("E-mail", ENTRY, ""), widget("Senha", PASSWORD, "")]);
+            desk.late = LATE;
+            on("a_password_after_a_tab_is_judged_by_its_own_field", desk, async |shared, desk| {
+                let steps = [types_in("E-mail", "ana@a.com"), key("Tab"), types("hunter2")];
+                // the second time the e-mail is there already, and the app never tells
+                for (late, focus, steps, why) in [(LATE, None, &steps[..], "typing a password"), (NEVER, Some(0), &steps[1..], FOCUS_UNKNOWN)] {
+                    {
+                        let mut desk = desk.lock().unwrap();
+                        (desk.late, desk.stale, desk.focus) = (late, None, focus);
+                    }
+                    later(&shared).await;
+                    shared.lock().await.turn_guard = TurnGuard::default();
+                    let report = run_at(&shared, steps).await;
+                    assert!(report.error.as_deref().is_some_and(|said| said.contains(why)), "{late:?}: {:?}", report.error);
+                    let desk = desk.lock().unwrap();
+                    assert!(!desk.sent.iter().any(|op| op["text"] == "hunter2"), "{late:?}: {:?}", desk.sent);
+                    assert_eq!((desk.widgets[0].text.as_str(), desk.widgets[1].text.as_str()), ("ana@a.com", ""), "{late:?}");
+                }
+            });
+        }
+
+        #[test]
+        fn the_same_text_goes_into_two_fields_with_a_tab_between() {
+            let mut desk = Desk::new(None, vec![widget("Endereço", ENTRY, ""), widget("Endereço de entrega", ENTRY, "antigo")]);
+            desk.late = LATE;
+            on("the_same_text_goes_into_two_fields_with_a_tab_between", desk, async |shared, desk| {
+                let steps = [types_in("Endereço", "Rua A, 10"), key("Tab"), types("Rua A, 10")];
+                assert_eq!(run_at(&shared, &steps).await.error, None);
+                let desk = desk.lock().unwrap();
+                assert_eq!((desk.widgets[0].text.as_str(), desk.widgets[1].text.as_str(), desk.texts()), ("Rua A, 10", "Rua A, 10", 2));
+            });
+        }
+
+        /// A Tab that stays where it is, and then a text.
+        async fn after_a_tab(shared: &Arc<Mutex<SharedState>>, desk: &Shared, shown: &str) {
+            let report = run_at(shared, &[key("Tab"), types("oi")]).await;
+            let desk = desk.lock().unwrap();
+            assert_eq!((report.error.as_deref(), desk.widgets[0].text.as_str(), selects(&desk)), (None, shown, 0));
+        }
+
+        #[test]
+        fn a_tab_in_an_editor_lets_the_text_go_on() {
+            let mut desk = Desk::new(Some(0), vec![Widget { one_line: false, ..widget("Documento", ENTRY, "um") }, widget("Localizar", ENTRY, "")]);
+            desk.keeps_tab = true;
+            on("a_tab_in_an_editor_lets_the_text_go_on", desk, async |shared, desk| after_a_tab(&shared, &desk, "umoi").await);
+        }
+
+        #[test]
+        fn a_tab_in_the_only_field_replaces_nothing_in_it() {
+            let mut desk = Desk::new(Some(0), vec![widget("Assunto", ENTRY, "velho")]);
+            desk.keeps_tab = true;
+            on("a_tab_in_the_only_field_replaces_nothing_in_it", desk, async |shared, desk| after_a_tab(&shared, &desk, "velhooi").await);
+        }
+
+        /// One of several, and it did not move: nobody knows which one is next.
+        #[test]
+        fn a_tab_that_stays_in_a_form_lets_nothing_go() {
+            let mut desk = Desk::new(Some(0), vec![widget("Nome", ENTRY, "Ana"), widget("Cidade", ENTRY, "")]);
+            desk.keeps_tab = true;
+            on("a_tab_that_stays_in_a_form_lets_nothing_go", desk, async |shared, desk| {
+                for next in [types("oi"), key("Return"), key("BackSpace")] {
+                    later(&shared).await;
+                    let report = run_at(&shared, &[key("Tab"), next.clone()]).await;
+                    assert_eq!(report.error.as_deref(), Some(FOCUS_UNKNOWN), "{next}");
+                    let desk = desk.lock().unwrap();
+                    assert_eq!((desk.widgets[0].text.as_str(), desk.texts(), desk.acted.len()), ("Ana", 0, 0), "{next}");
+                }
+            });
+        }
+
         /// The app never says that the keyboard went to the field that was clicked: no Enter goes out for the one before.
         #[test]
         fn an_enter_after_a_click_that_moved_nothing_stays_in() {
@@ -8736,14 +8892,14 @@ pub(crate) mod tests {
                 let scene = refresh_scene(&shared, "test").await;
                 let had = scene.focused_field().map(|field| field.obj.clone());
                 desk.lock().unwrap().focus = Some(2);
-                let clicked = Clicked { point: (150.0, 155.0), had, window: "1".into(), at: Instant::now(), sent: 0 };
+                let clicked = Clicked { point: Some((150.0, 155.0)), had, window: "1".into(), at: Instant::now(), sent: 0 };
                 let began = Instant::now();
                 let (_, keyboard) = field_after_click(&shared, Some("1"), Some(&clicked)).await;
                 assert!(matches!(keyboard, Keyboard::Field(field) if field.name == "Buscar aqui"));
                 assert!(began.elapsed() < FOCUS_TIMEOUT, "{:?}", began.elapsed());
                 // the one that was clicked, and any without a click, are the answer at once as well
                 desk.lock().unwrap().focus = Some(0);
-                for clicked in [None, Some(Clicked { point: (150.0, 115.0), ..clicked.clone() })] {
+                for clicked in [None, Some(Clicked { point: Some((150.0, 115.0)), ..clicked.clone() })] {
                     let began = Instant::now();
                     let (_, keyboard) = field_after_click(&shared, Some("1"), clicked.as_ref()).await;
                     assert!(matches!(keyboard, Keyboard::Field(field) if field.name == "Buscar") && began.elapsed() < FOCUS_TIMEOUT);

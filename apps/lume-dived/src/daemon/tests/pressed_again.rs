@@ -78,12 +78,15 @@ async fn follows(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) ->
     WORDS.set(Some(Box::new(|| vec![says("Loja", false)])));
     let log = Arc::clone(&seen);
     let (gone, back, slow) = (name.starts_with("gone"), name.starts_with("back"), name.contains("slow"));
+    // The page after a Tab is the one where the next field has the keyboard.
+    let tabs = name == "back-tab" || name == "back-keys";
     FIELD.set(Some(Box::new(move || Some(texts(&log).pop().filter(|_| !gone).unwrap_or_default()))));
     let log = Arc::clone(&seen);
     let turns = tokio::spawn(async move {
         let mut at = 0;
         loop {
-            let enters = log.lock().unwrap().iter().filter(|r| back && r["ops"].to_string().contains("Return")).count();
+            let turns = |r: &&Value| { let ops = r["ops"].to_string(); back && ops.contains("Return") || tabs && ops.contains("Tab") };
+            let enters = log.lock().unwrap().iter().filter(turns).count();
             let now = (presses(&log).len() + enters).min(pages.len() - 1);
             if now != at {
                 at = now;
@@ -361,7 +364,7 @@ async fn a_text_after_a_click_is_for_the_field_of_that_click() {
     let tab = json!({ "type": "key", "key": "Tab" });
     // asked for otherwise the second time, or the screen that is the same holds it back already
     let batches = [json!([target("Buscar"), tab, write(true)]), json!([point(220.0, 110.0), tab, write(true)])];
-    let pages = vec![page("entry", "text", &[]), page("text", "entry", &[]), page("entry", "text", &sent)];
+    let pages = vec![page("entry", "text", &[]), page("entry", "text", &[]), page("text", "entry", &[]), page("entry", "text", &sent)];
     let (seen, said, _) = follows("back-tab", "manda bom dia", pages, &batches).await;
     assert_eq!(texts(&seen).len(), 1, "{said}");
     // the text says itself where it goes, by its place
@@ -372,7 +375,7 @@ async fn a_text_after_a_click_is_for_the_field_of_that_click() {
     // a key after a key counts by the click: the focus that the plan was made with is no answer
     let form = |search, code, more: &[(&'static str, &'static str, f64, f64)]| ("Pagamento", [&[(search, "Buscar", 200.0, 100.0), (code, "CVV", 200.0, 200.0)][..], more].concat());
     let batches = [json!([target("CVV"), tab, enter]), json!([point(220.0, 210.0), tab, enter])];
-    let pages = vec![form("text", "entry", &[]), form("text", "entry", &[]), form("entry", "text", &sent)];
+    let pages = vec![form("text", "entry", &[]), form("text", "entry", &[]), form("entry", "text", &[]), form("entry", "text", &sent)];
     let (seen, said, _) = follows("back-keys", "paga com este cartão", pages, &batches).await;
     assert_eq!(seen.lock().unwrap().iter().filter(|r| r["ops"].to_string().contains("Return")).count(), 1, "{said}");
     // another field is still another one
