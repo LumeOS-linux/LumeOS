@@ -291,7 +291,7 @@ impl Talk {
             match said["type"].as_str() {
                 Some("stream_event") => {
                     if let Some(piece) = said["event"]["delta"]["text"].as_str().filter(|_| said["event"]["type"] == "content_block_delta") {
-                        trip.first_byte();
+                        trip.a_byte();
                         wrote = true;
                         let _ = out.send(Sign::Text(piece.into()));
                     } else if said["event"]["content_block"]["type"].as_str().is_some_and(|kind| kind.contains("thinking")) {
@@ -302,7 +302,7 @@ impl Talk {
                 }
                 // Whole, for one that does not send the parts.
                 Some("assistant") if !wrote => {
-                    trip.first_byte();
+                    trip.a_byte();
                     for text in said["message"]["content"].as_array().into_iter().flatten().filter_map(|part| part["text"].as_str()) {
                         let _ = out.send(Sign::Text(text.into()));
                     }
@@ -340,10 +340,12 @@ impl Trip {
         }
     }
 
-    fn first_byte(&mut self) {
+    /// A piece of the answer came: the first of them, and each time the last so far.
+    fn a_byte(&mut self) {
         if self.told["first_byte_ms"].is_null() {
             self.told["first_byte_ms"] = json!(self.asked.elapsed().as_millis() as u64);
         }
+        self.told["last_byte_ms"] = json!(self.asked.elapsed().as_millis() as u64);
     }
 }
 
