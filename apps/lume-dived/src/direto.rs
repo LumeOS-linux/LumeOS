@@ -25,6 +25,7 @@ use crate::daemon::{self, SharedState, refresh_windows};
 use crate::direct::{self, Allowed, Ended, Scale, aims, drag, open_eyed, send, send_to, windows_of};
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
+use crate::actions::Place;
 use crate::router::normalize_pt;
 use crate::scene::{Element, Scene};
 use crate::times::{self, Part, Spent};
@@ -38,6 +39,8 @@ const SHOWS: Duration = Duration::from_millis(250);
 const LOOKS: usize = 4;
 /// Reading the elements of the window holds the picture up no longer than this.
 const LISTS_IN: Duration = Duration::from_millis(900);
+/// A page comes to rest this long after the wheel turned.
+const ROLLS: Duration = Duration::from_millis(400);
 const MOST_LISTED: usize = 120;
 const NOT_HERE: &str = "Parei: esta máquina não está mais liberada para o Dive direto.";
 /// Of those that fit what the model looks for.
@@ -1076,7 +1079,23 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
     let item = async |item: i64| {
         let found = scene.and_then(|scene| Some((scene, named(scene).find(|e| i64::from(e.id) == item)?)));
         let (scene, element) = found.ok_or_else(|| format!("#{item} is not in the list of this turn"))?;
-        Box::pin(crate::actions::place_now(shared, scene, element)).await
+        let look = || Box::pin(crate::actions::place_now(shared, scene, element));
+        let at = match look().await? {
+            Place::At(at) => return Ok(at),
+            Place::Perhaps(at) => at,
+            Place::Under { at, .. } if element.page.is_some() => at,
+            Place::Under { what, .. } => return Err(format!("it is covered by {what:?}")),
+        };
+        // A bar or an advertisement that stays at the edge of the window is not in the middle of it.
+        let turn = { crate::actions::to_the_middle(&shared.lock().await.wm_state, at) };
+        if let Some((middle, by)) = turn {
+            send(shared, vec![DiveInputOp::PointerMoveAbs { x: middle.0, y: middle.1 }, DiveInputOp::PointerScroll { dx: 0.0, dy: by }], Some(middle)).await?;
+            tokio::time::sleep(ROLLS).await;
+        }
+        match look().await? {
+            Place::At(at) | Place::Perhaps(at) => Ok(at),
+            Place::Under { what, .. } => Err(format!("it is covered by {what:?}, also after the page was scrolled: close that first, or press the key that the page shows for it")),
+        }
     };
     match act {
         Act::Move { x, y } => hands.go(shared, place(*x, *y)?).await,

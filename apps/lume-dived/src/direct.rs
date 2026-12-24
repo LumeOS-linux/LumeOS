@@ -867,6 +867,7 @@ pub(crate) async fn drag(shared: &Arc<Mutex<SharedState>>, points: &[(f64, f64)]
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::actions::Place;
 
     thread_local! {
         /// A test stands in for the marked machine.
@@ -1045,15 +1046,49 @@ pub(crate) mod tests {
         let mut screen = crate::scene::Scene::empty(1, None, "");
         screen.elements.push(crate::scene::Element { id: 7, ..crate::scene::tests::element("Salvar", 100.0, 100.0, false) });
         crate::actions::tests::describe_screen(Some(screen));
-        crate::actions::tests::PLACE.set(Some((321.0, 432.0)));
+        crate::actions::tests::PLACES.set([Place::At((321.0, 432.0))].into());
         let (_cli, mind) = writes("lines-moved", &[&["press #7"], &["done \"Pronto.\""]], false);
         let (_shared, seen, task) = turn_of("lines-moved", "clica em Salvar", mind).await;
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
-        crate::actions::tests::PLACE.set(None);
+        crate::actions::tests::PLACES.take();
         crate::actions::tests::describe_screen(None);
         let sent = sent(&seen);
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!((sent[0]["x"].as_f64(), sent[0]["y"].as_f64()), (Some(321.0), Some(432.0)));
+    }
+
+    fn under() -> Place {
+        Place::Under { at: (300.0, 580.0), what: "Anúncio".into() }
+    }
+
+    /// An advertisement stands at the foot of the page, over the button. The page is scrolled, and then the button is clicked where it
+    /// is in the clear, or not at all.
+    #[tokio::test]
+    async fn by_lines_what_stands_over_a_button_gets_no_click() {
+        for (name, of_a_page, places, scrolls, clicks) in [
+            ("lines-under-ad", true, vec![under(), Place::At((300.0, 310.0))], 1, 1),
+            ("lines-perhaps-ad", true, vec![Place::Perhaps((300.0, 580.0)), Place::At((300.0, 310.0))], 1, 1),
+            ("lines-stays-under", true, vec![under()], 1, 0),
+            ("lines-under-window", false, vec![under()], 0, 0),
+        ] {
+            let mut screen = crate::scene::Scene::empty(1, None, "");
+            let button = crate::scene::tests::element("Tentar de novo", 280.0, 570.0, false);
+            let page = of_a_page.then_some(1.0);
+            screen.elements.push(crate::scene::Element { id: 7, page, ..button });
+            crate::actions::tests::describe_screen(Some(screen));
+            crate::actions::tests::PLACES.set(places.into());
+            let (_cli, mind) = writes(name, &[&["press #7"], &["say \"Fim.\""]], false);
+            let (_shared, seen, task) = turn_of(name, "tenta de novo", mind).await;
+            tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+            crate::actions::tests::PLACES.take();
+            crate::actions::tests::describe_screen(None);
+            let sent = sent(&seen);
+            let of = |kind: &str| sent.iter().filter(|op| op["type"] == kind).collect::<Vec<_>>();
+            assert_eq!((of("pointer_scroll").len(), of("pointer_click").len()), (scrolls, clicks), "{name}: {sent:?}");
+            // it comes up from the foot of a window of 600
+            assert!(of("pointer_scroll").iter().all(|op| op["dy"] == 280.0), "{name}: {sent:?}");
+            assert!(of("pointer_click").iter().all(|op| op["y"] == 310.0), "{name}: {sent:?}");
+        }
     }
 
     /// What is out of view gets a number once the model looks for it, and only then.
@@ -1069,12 +1104,12 @@ pub(crate) mod tests {
             let mut screen = crate::scene::Scene::empty(1, None, "");
             screen.elements.push(crate::scene::Element { id: 7, ..crate::scene::tests::element("Salvar", 100.0, 900.0, true) });
             crate::actions::tests::describe_screen(Some(screen));
-            crate::actions::tests::PLACE.set(Some((120.0, 110.0)).filter(|_| name != "lines-covered"));
+            crate::actions::tests::PLACES.set([if name == "lines-covered" { under() } else { Place::At((120.0, 110.0)) }].into());
             let (_cli, mind) = writes(name, &replies, false);
             let (shared, seen, task) = turn_of(name, "clica em Salvar", mind).await;
             let mut events = shared.lock().await.events_tx.subscribe();
             tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
-            crate::actions::tests::PLACE.set(None);
+            crate::actions::tests::PLACES.take();
             crate::actions::tests::describe_screen(None);
             assert_eq!(sent(&seen).len(), clicks, "{name}");
             let ends: Vec<bool> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| if let TurnFinished { ok, .. } = event { Some(ok) } else { None }).collect();
