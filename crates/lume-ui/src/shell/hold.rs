@@ -84,7 +84,8 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Hold<'_, M> {
         let state = tree.state.downcast_mut::<Held>();
         let mut event = event.clone();
         match (*state, &event) {
-            (Held::None, Event::Touch(touch::Event::FingerPressed { id, position })) if layout.bounds().contains(*position) => {
+            // One told of may never be heard to end: another begins again.
+            (Held::None | Held::Told(_), Event::Touch(touch::Event::FingerPressed { id, position })) if layout.bounds().contains(*position) => {
                 let when = Instant::now() + self.after;
                 *state = Held::Waits(*id, when);
                 shell.request_redraw_at(when);
