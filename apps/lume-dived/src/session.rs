@@ -130,14 +130,18 @@ pub(crate) fn neon_box() -> String {
     "/usr/bin/bwrap".into()
 }
 
-/// An account of Google. A test never asks the Keyper of the user.
+/// An account of Google. A test never asks the Keyper of the user, nor reads the login of somebody.
 pub(crate) async fn neon_login(spent: Option<&str>) -> Result<crate::neon::Login, String> {
-    let key = keyper_key().map_err(NoKey::error)?;
-    if cfg!(test) {
-        #[cfg(test)]
-        return Ok(crate::neon::Login::invented());
+    #[cfg(test)]
+    {
+        let _ = spent;
+        Ok(crate::neon::Login::invented())
     }
-    crate::neon::lease(crate::keyper::ADDRESS, &key, spent).await
+    #[cfg(not(test))]
+    {
+        let file = lume_dive_core::paths::config_path().with_file_name("dive-neon-login.json");
+        crate::neon::login(crate::keyper::ADDRESS, keyper_key().map_err(|why| why.error().to_string()), &file, spent).await
+    }
 }
 
 /// Whether somebody takes calls at the port of Keyper. A test never calls the one of the user.

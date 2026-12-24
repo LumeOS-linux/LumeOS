@@ -42,6 +42,8 @@ pub const USED_A_TOOL: &str = "Neon tried to use a tool, and was ended";
 pub const SHARING_OFF: &str = "Keyper does not lend accounts of Google now";
 pub const NO_ROOM: &str = "no account of Google has room now";
 pub const NO_LEASE: &str = "Keyper gave no account of Google";
+pub const NO_FILE: &str = "Keyper lends no account of Google, and there is no login in its place";
+pub const UNSAFE_FILE: &str = "the login of Google is not in a file that only the user can reach";
 pub const BAD_LOGIN: &str = "Google did not take the account";
 pub const BROKE: &str = "Neon ended before its answer";
 pub const TURNED_DOWN: &str = "Neon turned the question down";
@@ -49,7 +51,7 @@ pub const OTHER_MODEL: &str = "only models of Gemini run here";
 
 /// The same for the user. None of what the program wrote is repeated.
 pub fn in_words(error: &str) -> Option<&'static str> {
-    const SAID: [(&str, &str); 11] = [
+    const SAID: [(&str, &str); 13] = [
         (NOT_CHOSEN, "o Gemini Neon está desligado nos ajustes"),
         (NOT_HERE, "o Gemini Neon não ligou: por enquanto ele só roda numa máquina virtual de teste"),
         (NO_BOX, "o Gemini Neon não ligou: a caixa que o prende não subiu"),
@@ -57,6 +59,8 @@ pub fn in_words(error: &str) -> Option<&'static str> {
         (SHARING_OFF, "o Keyper está com o empréstimo de contas do Google desligado"),
         (NO_ROOM, "nenhuma conta do Google no Keyper tem cota agora. Tente mais tarde"),
         (NO_LEASE, "o Keyper não emprestou uma conta do Google"),
+        (NO_FILE, "o Keyper não emprestou uma conta do Google, e não há um login posto no lugar"),
+        (UNSAFE_FILE, "o login do Google não serve: o arquivo tem de ser só seu, com permissão 0600"),
         (BAD_LOGIN, "o Google recusou a conta emprestada pelo Keyper"),
         (BROKE, "o Gemini Neon parou antes de responder. Peça de novo"),
         (TURNED_DOWN, "o Gemini Neon não conseguiu responder"),
@@ -117,6 +121,43 @@ pub async fn lease(address: &str, key: &Key, spent: Option<&str>) -> Result<Logi
     }
     let word = |name: &str| lent["account"][name].as_str().filter(|text| !text.is_empty() && text.len() < 65_536).map(String::from);
     word("id").zip(word("tokenJson")).map(|(id, text)| Login { id, text }).ok_or_else(|| NO_LEASE.into())
+}
+
+/// The account of a login that was put here by hand.
+const BY_HAND: &str = "by hand";
+
+/// The login that was put in a file by hand: what `agy` writes in its own, as it is. The same rules as for the key of Keyper,
+/// and nothing of it is ever told.
+pub fn kept(path: &Path) -> Result<Login, String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let found = std::fs::symlink_metadata(path).map_err(|_| NO_FILE)?;
+    // Looked at before it is opened: a pipe would keep the Dive waiting.
+    if !found.is_file() {
+        return Err(UNSAFE_FILE.into());
+    }
+    let file = std::fs::File::open(path).map_err(|_| UNSAFE_FILE)?;
+    let open = file.metadata().map_err(|_| UNSAFE_FILE)?;
+    let same = (open.dev(), open.ino()) == (found.dev(), found.ino());
+    if !same || open.mode() & 0o7777 != 0o600 || open.uid() != crate::daemon::current_uid() {
+        return Err(UNSAFE_FILE.into());
+    }
+    let mut text = String::new();
+    file.take(65_536).read_to_string(&mut text).map_err(|_| BAD_LOGIN)?;
+    let sound = text.len() < 65_536 && serde_json::from_str::<serde_json::Map<String, Value>>(&text).is_ok_and(|login| !login.is_empty());
+    if sound { Ok(Login { id: BY_HAND.into(), text }) } else { Err(BAD_LOGIN.into()) }
+}
+
+/// An account that Keyper lends, and only when it lends none the one of the file. One without room is not that: then it does lend.
+pub async fn login(address: &str, key: Result<Key, String>, file: &Path, spent: Option<&str>) -> Result<Login, String> {
+    let lent = match key {
+        Ok(key) => lease(address, &key, spent.filter(|id| *id != BY_HAND)).await,
+        Err(_) => Err(NO_LEASE.into()),
+    };
+    match lent {
+        Err(err) if [SHARING_OFF, NO_LEASE].contains(&err.as_str()) => kept(file),
+        lent => lent,
+    }
 }
 
 /// The home of one box, in memory. It goes away with it.
@@ -415,7 +456,7 @@ impl Neon {
             Err(err) => {
                 drop(slot);
                 // Not where the next one would end the same way.
-                if ![NOT_HERE, NO_BOX, SHARING_OFF, NO_LEASE, BAD_LOGIN, NO_ROOM].contains(&err.as_str()) {
+                if ![NOT_HERE, NO_BOX, SHARING_OFF, NO_LEASE, NO_FILE, UNSAFE_FILE, BAD_LOGIN, NO_ROOM].contains(&err.as_str()) {
                     self.warm(config);
                 }
                 Err(err)
@@ -637,6 +678,72 @@ pub(crate) mod tests {
             assert_eq!(lent.map(|login| assert_eq!(login.text, LOGIN)), want.map_err(String::from));
         }
         assert!(lease("http://127.0.0.1:1", &key, None).await.is_err_and(|err| err == NO_LEASE));
+    }
+
+    #[test]
+    fn a_login_put_by_hand_is_taken_only_from_a_file_of_the_user_alone() {
+        let dir = std::env::temp_dir().join(format!("lume-dived-neon-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, link) = (dir.join("login"), dir.join("link"));
+        let text = format!("{{\"token\":\"{LOGIN}\"}}\n");
+        let said = |path: &Path| kept(path).map(|_| ()).unwrap_err();
+        let mode = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(said(&file), NO_FILE);
+        std::fs::write(&file, &text).unwrap();
+        for open in [0o644, 0o640, 0o660, 0o400, 0o700, 0o604] {
+            mode(open);
+            assert_eq!(said(&file), UNSAFE_FILE, "{open:o}");
+        }
+        mode(0o600);
+        let login = kept(&file).unwrap();
+        assert_eq!((login.text.as_str(), format!("{login:?}").as_str()), (text.as_str(), "Login"), "as it is, and never told");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!((said(&link).as_str(), said(&dir).as_str()), (UNSAFE_FILE, UNSAFE_FILE));
+        // The file of another user: nobody but the system can make one here.
+        assert_ne!(kept(Path::new("/etc/passwd")).map(|_| ()), Ok(()));
+        for bad in ["", "{}", "[1]", LOGIN] {
+            std::fs::write(&file, bad).unwrap();
+            assert_eq!(said(&file), BAD_LOGIN);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_file_is_only_for_when_keyper_lends_nothing() {
+        use tokio::io::AsyncReadExt;
+        let file = std::env::temp_dir().join(format!("lume-dived-neon-instead-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        std::fs::write(&file, format!("{{\"token\":\"{LOGIN}\"}}")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let key = || Ok(Key::invented("invented-key-0123456789"));
+        for (answer, want) in [
+            (r#"{"enabled":true,"account":{"id":"a","name":"n","tokenJson":"x"}}"#, Ok("a")),
+            (r#"{"enabled":true,"account":null}"#, Err(NO_ROOM)),
+            (r#"{"enabled":false}"#, Ok(BY_HAND)),
+        ] {
+            let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = format!("http://{}", port.local_addr().unwrap());
+            let serve = async {
+                let (mut call, _) = port.accept().await.unwrap();
+                let mut asked = String::new();
+                while !asked.contains("\"failed\"") || !asked.ends_with('}') {
+                    let mut some = [0; 4096];
+                    let n = call.read(&mut some).await.unwrap();
+                    assert!(n > 0, "{asked}");
+                    asked.push_str(&String::from_utf8_lossy(&some[..n]));
+                }
+                assert!(!asked.contains(BY_HAND), "Keyper does not know that one");
+                call.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len()).as_bytes()).await.unwrap();
+            };
+            let (got, ()) = tokio::join!(login(&address, key(), &file, Some(BY_HAND)), serve);
+            assert_eq!(got.map(|login| login.id), want.map(String::from).map_err(String::from));
+        }
+        let nobody = "http://127.0.0.1:1";
+        assert_eq!(login(nobody, key(), &file, None).await.unwrap().id, BY_HAND);
+        assert_eq!(login(nobody, Err(String::new()), &file, None).await.unwrap().id, BY_HAND);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(login(nobody, key(), &file, None).await.map(|_| ()), Err(NO_FILE.to_string()));
     }
 
     /// Run by hand where there is a `bwrap`: `--ignored`. What is inside looks for all that must not be there.
