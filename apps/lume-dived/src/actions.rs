@@ -8444,12 +8444,23 @@ pub(crate) mod tests {
             open.one_line = false;
             let desk = Desk::new(None, vec![widget("Nome", ENTRY, ""), open]);
             on("a_line_break_is_no_enter_and_a_tab_does_not_hide", desk, async |shared, desk| {
-                for (field, text) in [("Nome", "Ana\n"), ("Nome", "Ana\tRecife"), ("Observações", "a\tb")] {
-                    shared.lock().await.turn_guard = TurnGuard::default();
-                    let report = run(&shared, &[json!({ "type": "type_text", "target": field, "text": text })]).await;
-                    assert_eq!((report.error.as_deref(), typed(&report).len()), (Some(ONE_FIELD_PER_STEP), 0));
-                }
+                let types_in = |field: &str, text: &str| [json!({ "type": "type_text", "target": field, "text": text })];
+                shared.lock().await.turn_guard = TurnGuard::default();
+                let report = run(&shared, &types_in("Nome", "Ana\n")).await;
+                assert_eq!((report.error.as_deref(), typed(&report).len()), (Some(ONE_FIELD_PER_STEP), 0));
+                // one that did not come as a step is still turned down
+                let raw = DiveInputOp::TypeText { text: "Ana\tRecife".into() };
+                assert_eq!(dispatch_ops(&shared, &[raw]).await, Err(ONE_FIELD_PER_STEP.to_string()));
                 assert_eq!(desk.lock().unwrap().texts(), 0);
+                // in a step it is a space, in the field that was meant, and no key goes out for it
+                shared.lock().await.turn_guard = TurnGuard::default();
+                let report = run(&shared, &types_in("Nome", "Ana\tRecife")).await;
+                assert_eq!((report.error.as_deref(), typed(&report).as_slice()), (None, &[Known::Checked][..]));
+                {
+                    let desk = desk.lock().unwrap();
+                    assert_eq!((desk.widgets[0].text.as_str(), desk.widgets[1].text.as_str(), desk.focus), ("Ana Recife", "antes", Some(0)));
+                    assert!(!desk.sent.iter().any(|op| op.to_string().contains("Tab") || op["text"].as_str().is_some_and(|text| text.contains('\t'))));
+                }
                 shared.lock().await.turn_guard = TurnGuard::default();
                 let report = run(&shared, &[json!({ "type": "type_text", "target": "Observações", "text": "a\nb" })]).await;
                 assert_eq!((report.error.as_deref(), typed(&report).as_slice()), (None, &[Known::Checked][..]));
