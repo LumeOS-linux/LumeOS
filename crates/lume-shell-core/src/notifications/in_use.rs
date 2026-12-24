@@ -134,9 +134,7 @@ impl Device {
     }
 }
 
-/// What each is in use with. None of them: it was ended, so there is nothing to
-/// wait for; not there at all, it may be back in a moment.
-type Seen = BTreeMap<Kind, Vec<Device>>;
+pub type Seen = BTreeMap<Kind, Vec<Device>>;
 
 /// One in use, as it is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,7 +282,8 @@ impl Watch {
             let asked = kept.ending.is_some();
             // Out of reach is not turned off: that is known when it was done.
             // The window of a phone says «Reconnect» once its connection is gone.
-            let is_told = kind == Kind::Mirror || seen.contains_key(&kind);
+            // And one that was paused is not to be waited for.
+            let is_told = kind == Kind::Mirror || kept.devices.iter().all(|d| self.paused.iter().any(|p| p.id == d.id));
             let is_over = if asked { kept.done } else { is_told || now.duration_since(since) >= GONE };
             if !is_over {
                 continue;
@@ -299,12 +298,21 @@ impl Watch {
         ended
     }
 
-    /// What there is to say of the devices where it is paused now: of each,
-    /// once. Before the first [`Watch::see`] it is no news.
-    pub fn see_paused(&mut self, now: Vec<Device>) -> Vec<Notification> {
-        let news = now.iter().filter(|d| self.looked && !self.paused.iter().any(|p| p.id == d.id));
-        let said = news.cloned().map(paused).collect();
-        self.paused = now;
+    /// What there is to say of the devices where it is paused: of each, once,
+    /// until it is on or off again. One out of reach is as it was. Before the
+    /// first [`Watch::see`], which comes after this, it is no news.
+    pub fn see_paused(&mut self, now: Vec<Device>, over: &[String]) -> Vec<Notification> {
+        self.paused.retain(|p| !over.contains(&p.id));
+        let mut said = Vec::new();
+        for device in now {
+            if self.paused.iter().any(|p| p.id == device.id) {
+                continue;
+            }
+            self.paused.push(device.clone());
+            if self.looked {
+                said.push(paused(device));
+            }
+        }
         said
     }
 
@@ -361,15 +369,23 @@ pub fn folders(run: &Path) -> [PathBuf; 3] {
     ["lume-sidecar", "lume-mirror", "lume-universal"].map(|dir| run.join(dir))
 }
 
-/// What is in use, and the devices where Universal Control is paused.
-pub fn read(run: &Path) -> (Seen, Vec<Device>) {
+/// What the files tell.
+pub struct Found {
+    pub seen: Seen,
+    /// Where Universal Control is paused, and where it is not: on, or off.
+    pub paused: Vec<Device>,
+    pub over: Vec<String>,
+}
+
+pub fn read(run: &Path) -> Found {
+    use universal::UniState::{Active, Off};
     let config = universal::Config::read();
     let state = universal::State::load(&run.join("lume-universal/state.json")).ok().filter(universal::State::current).unwrap_or_default();
-    let all = [(Kind::Sidecar, sidecar(run)), (Kind::Mirror, mirror(run)), (Kind::Universal, linked(&state, &config))];
-    let paused = of(state.devices.iter().filter(|d| paused_there(d)), &config);
-    let is_ended = |kind: Kind| kind == Kind::Universal && !paused.is_empty();
-    let seen = all.into_iter().filter(|(kind, devices)| !devices.is_empty() || is_ended(*kind)).collect();
-    (seen, paused)
+    Found {
+        seen: Seen::from([(Kind::Sidecar, sidecar(run)), (Kind::Mirror, mirror(run)), (Kind::Universal, linked(&state, &config))]),
+        paused: of(state.devices.iter().filter(|d| paused_there(d)), &config),
+        over: state.devices.iter().filter(|d| matches!(d.state, Active | Off)).map(|d| d.serial.clone()).collect(),
+    }
 }
 
 /// `lume-sidecar`'s sessions (its `presence.rs`), one for each device.
@@ -400,7 +416,7 @@ fn sidecar(run: &Path) -> Vec<Device> {
     out
 }
 
-/// Turned off on the device itself, which turns it on again: `lumed` waits.
+/// Turned off on the device itself: `lumed` waits.
 fn paused_there(d: &universal::DevState) -> bool {
     d.state == universal::UniState::Idle && d.detail == universal::PAUSED_THERE
 }
@@ -676,10 +692,18 @@ mod tests {
         let (mut w, t) = (looked(), Instant::now());
         let s22 = [device("S22", Way::Wifi)];
         w.see(&seen(Kind::Universal, &s22), t);
-        assert!(w.see(&seen(Kind::Universal, &[]), t + after(1)).is_empty(), "nor is it to be turned on from here");
+        w.see_paused(s22.to_vec(), &[]);
+        assert!(w.see(&Seen::new(), t + after(1)).is_empty());
         assert!(w.shown().is_empty());
+        w.see_paused(Vec::new(), &["s22".into()]);
         w.see(&seen(Kind::Universal, &s22), t + after(30));
         assert!(w.shown()[0].quiet);
+        // It is no word on another one that is out of reach.
+        w.see_paused(vec![device("Tab", Way::Cable)], &[]);
+        w.see(&Seen::new(), t + after(31));
+        assert_eq!(w.shown().len(), 1);
+        w.see(&Seen::new(), t + after(39));
+        assert!(w.shown().is_empty());
         // And a phone that no longer shows here is that.
         w.see(&seen(Kind::Mirror, &s22), t + after(40));
         w.see(&Seen::new(), t + after(41));
@@ -692,15 +716,17 @@ mod tests {
     #[test]
     fn each_device_that_is_paused_is_told_of_once_and_can_be_turned_on() {
         let s22 = device("S22 Ultra", Way::Wifi);
-        assert!(Watch::default().see_paused(vec![s22.clone()]).is_empty(), "it was so when the bar started");
+        assert!(Watch::default().see_paused(vec![s22.clone()], &[]).is_empty(), "it was so when the bar started");
         let mut w = looked();
-        let said = w.see_paused(vec![s22.clone()]);
+        let said = w.see_paused(vec![s22.clone()], &[]);
         assert_eq!((said.len(), said[0].body.as_str()), (1, "Paused on S22 Ultra."));
         assert_eq!(said[0].button_actions(), [("turn-on", "Turn On")]);
         assert!(said[0].hint_bool("x-lume-quiet"));
-        assert!(w.see_paused(vec![s22.clone()]).is_empty());
-        w.see_paused(Vec::new());
-        assert_eq!(w.see_paused(vec![s22.clone()]).len(), 1);
+        // Out of reach and back, or `lumed` anew: said already.
+        assert!(w.see_paused(Vec::new(), &[]).is_empty());
+        assert!(w.see_paused(vec![s22.clone()], &[]).is_empty());
+        w.see_paused(Vec::new(), std::slice::from_ref(&s22.id));
+        assert_eq!(w.see_paused(vec![s22.clone()], &[]).len(), 1);
         let n = still_off(Own::Paused(s22));
         assert_eq!(n.body, "S22 Ultra did not answer. Turn it on there.");
         assert_eq!(n.button_actions(), [("turn-on", "Turn On")]);

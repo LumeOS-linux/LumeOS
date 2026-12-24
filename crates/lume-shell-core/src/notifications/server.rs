@@ -334,9 +334,9 @@ async fn in_use_loop(
     let mut say = Vec::new();
     let mut last = Vec::new();
     loop {
-        let (seen, paused) = in_use::read(&run);
+        let in_use::Found { seen, paused, over } = in_use::read(&run);
         // Before `see`: what is so when the bar starts is no news.
-        say.extend(watch.see_paused(paused));
+        say.extend(watch.see_paused(paused, &over));
         let ended = watch.see(&seen, std::time::Instant::now());
         say.extend(ended.iter().filter_map(in_use::Ended::notification));
         let shown = watch.shown();
