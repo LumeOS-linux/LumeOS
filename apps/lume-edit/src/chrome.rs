@@ -365,11 +365,11 @@ impl App {
             .into()
     }
 
-    pub(crate) fn footer(&self, look: &Look) -> Element<'_, Message> {
+    pub(crate) fn footer(&self, look: &Look, now: Instant) -> Element<'_, Message> {
         let doc = self.doc();
         let subtle = look.subtle;
         if let Some(p) = &look.nevoa {
-            return self.nevoa_footer(Element::new(Position { doc, color: subtle }), p);
+            return self.nevoa_footer(Element::new(Position { doc, color: subtle }), p, now);
         }
         let part = |label| Element::from(one_line(label, Style::Subheadline, false, subtle).width(Length::Shrink));
         let row = widget::row::with_children(vec![
@@ -506,11 +506,13 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Position<'_> {
     ) {
         use iced::advanced::text::{self as core, Renderer as _};
         let bounds = layout.bounds();
+        let Some(seen) = bounds.intersection(viewport) else { return };
         let (line, column) = self.doc.position();
         renderer.fill_text(
             core::Text {
                 content: format!("Ln {line}, Col {column}"),
-                bounds: bounds.size(),
+                // On one line however narrow it is: what is past its room is cut.
+                bounds: Size::new(bounds.width.max(1000.0), bounds.height),
                 size: iced::Pixels(Style::Subheadline.size()),
                 line_height: core::LineHeight::default(),
                 font: cosmic::font::default(),
@@ -522,7 +524,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Position<'_> {
             },
             iced::Point::new(bounds.x, bounds.center_y()),
             self.color,
-            *viewport,
+            seen,
         );
     }
 }
@@ -542,6 +544,12 @@ pub struct Slide {
 impl Slide {
     pub const fn at(value: f32) -> Slide {
         Slide { from: value, to: value, start: None }
+    }
+
+    /// On its way since `now`, whatever the animations are set to.
+    #[cfg(test)]
+    pub fn going(from: f32, to: f32, now: Instant) -> Slide {
+        Slide { from, to, start: Some(now) }
     }
 
     pub fn go(&mut self, to: f32, now: Instant) {

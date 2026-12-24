@@ -37,6 +37,8 @@ const MENU_GAP: f32 = 2.0;
 /// The room at the sides of the find bar and of a notice.
 const SIDE: f32 = 14.0;
 pub const FOOTER_H: f32 = 28.0;
+const FOOTER_X: f32 = 13.0;
+const FOOTER_GAP: f32 = 16.0;
 const TABS_H: f32 = 36.0;
 /// The find bar's first row to the page's top, a row to the next, the last one
 /// to the text.
@@ -98,6 +100,19 @@ impl Fit {
         let name = beside <= 0.0 && fits(more, 0.0) || beside > 0.0 && left - least >= SIDE_LEAST;
         Fit { edited, files: with_files, find: with_find, name, beside: most }
     }
+}
+
+/// How many of the footer's `labels` there is room for after the position. The
+/// last goes first, and whole; the position is there to the end.
+fn footer_fits(room: f32, position: f32, labels: [f32; 3]) -> usize {
+    let mut left = room - position;
+    labels
+        .iter()
+        .take_while(|wide| {
+            left -= FOOTER_GAP + **wide;
+            left >= 0.0
+        })
+        .count()
 }
 
 /// Whether the name and its folder are whole on the bar, one over the other: in
@@ -193,7 +208,7 @@ impl App {
     /// The window: its bar from side to side, under it the sidebar and the
     /// page, with `page`'s parts one under the other.
     pub(crate) fn nevoa_window<'a>(&'a self, page: Vec<Element<'a, Message>>, look: &Look, p: &Palette, now: Instant) -> Element<'a, Message> {
-        let fit = self.fit();
+        let fit = self.fit(now);
         let (beside, focused) = (self.sidebar.width(now).min(fit.beside), self.active_window());
         // With the frame that draws them, and before they are made.
         if let Some(id) = self.core.main_window_id() {
@@ -220,11 +235,11 @@ impl App {
     }
 
     /// What of the bar the window has room for.
-    fn fit(&self) -> Fit {
+    fn fit(&self, now: Instant) -> Fit {
         let doc = self.doc();
         let edited = if doc.dirty { text::width(EDITED, Style::Body.font(), Style::Body.size()) } else { 0.0 };
         let name = text::width(&doc.title, Style::Body.font_emphasized(), Style::Body.size());
-        Fit::new(if self.window_width > 0.0 { self.window_width } else { f32::INFINITY }, self.sidebar.wanted(), name, edited)
+        Fit::new(if self.window_width > 0.0 { self.window_width } else { f32::INFINITY }, self.sidebar.wanted(now), name, edited)
     }
 
     fn nevoa_bar(&self, p: &Palette, fit: Fit) -> Element<'_, Message> {
@@ -288,13 +303,22 @@ impl App {
         widget::column::with_children(vec![strip.into(), rule(p)]).into()
     }
 
-    pub(crate) fn nevoa_footer<'a>(&'a self, position: Element<'a, Message>, p: &Palette) -> Element<'a, Message> {
+    pub(crate) fn nevoa_footer<'a>(&'a self, position: Element<'a, Message>, p: &Palette, now: Instant) -> Element<'a, Message> {
         let doc = self.doc();
+        let labels = [doc.language.as_str(), "UTF-8", doc.line_ending];
+        let wide = |s: &str| text::width(s, Style::Subheadline.font(), Style::Subheadline.size());
+        // The position is written as the window is drawn: room for any there is.
+        let last = doc.tab.editor.lock().unwrap().with_buffer(|buffer| buffer.lines.len());
+        let beside = self.sidebar.wanted(now).min(self.fit(now).beside);
+        let room = if self.window_width > 0.0 { self.window_width - beside - 2.0 * FOOTER_X } else { f32::INFINITY };
+        let shown = footer_fits(room, wide(&format!("Ln {last}, Col 999")), labels.map(wide));
         let part = |label| Element::from(one_line(label, Style::Subheadline, false).class(ink(p.fg_subtle)));
-        let row = widget::row::with_children(vec![position, part(doc.language.as_str()), part("UTF-8"), part(doc.line_ending)])
-            .spacing(16)
+        let row = widget::row::with_capacity(4)
+            .push(position)
+            .extend(labels.into_iter().take(shown).map(part))
+            .spacing(FOOTER_GAP)
             .align_y(Alignment::Center);
-        let row = container(row).center_y(FOOTER_H - 1.0).padding([0.0, 13.0]);
+        let row = container(row).center_y(FOOTER_H - 1.0).padding([0.0, FOOTER_X]);
         widget::column::with_children(vec![rule(p), row.into()]).into()
     }
 
@@ -310,7 +334,7 @@ impl App {
         let height = tokens::now().stepper.height;
         let zoom = container(self.nevoa_zoom(&p)).padding([4.0, 5.0, 0.0, 5.0]);
         // What the bar has no room for is here.
-        let fit = self.fit();
+        let fit = self.fit(Instant::now());
         let mut lines = vec![menu::separator(), item("New Tab", "Ctrl+T", Message::NewTab), item("Open…", "Ctrl+O", Message::OpenDialog)];
         if !fit.files {
             lines.push(menu::item("Open Recent…", Message::FromMenu(Box::new(Message::Recent(recent::Message::Toggle)))).into());
@@ -585,6 +609,20 @@ mod tests {
 
     /// From wide to narrow each thing goes in its turn, and what the bar has is
     /// never wider than the page.
+    #[test]
+    fn what_has_no_room_leaves_the_footer_from_its_end() {
+        let labels = [60.0, 35.0, 12.0];
+        let whole = 90.0 + 60.0 + 35.0 + 12.0 + 3.0 * FOOTER_GAP;
+        assert_eq!(footer_fits(f32::INFINITY, 90.0, labels), 3);
+        assert_eq!(footer_fits(whole, 90.0, labels), 3);
+        assert_eq!(footer_fits(whole - 1.0, 90.0, labels), 2);
+        assert_eq!(footer_fits(whole - 12.0 - FOOTER_GAP - 1.0, 90.0, labels), 1);
+        assert_eq!(footer_fits(90.0 + FOOTER_GAP + 59.0, 90.0, labels), 0);
+        // A narrow last one is not let in where the one before it is not.
+        assert_eq!(footer_fits(90.0 + FOOTER_GAP + 20.0, 90.0, [60.0, 35.0, 2.0]), 0);
+        assert_eq!(footer_fits(0.0, 90.0, labels), 0);
+    }
+
     #[test]
     fn what_has_no_room_leaves_the_bar_in_its_turn() {
         if !tokens::now().nevoa() {

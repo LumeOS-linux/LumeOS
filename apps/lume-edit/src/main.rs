@@ -1022,6 +1022,7 @@ impl Application for App {
         core.window.content_container = false;
         // The header is ours (view), libcosmic's is off.
         core.window.show_headerbar = false;
+        lume_ui::shell::window::own_frame(&mut core.window);
         let mut config = editor_config(core.system_is_dark());
         let config_handler = menu::config_handler();
         let options = menu::load(config_handler.as_ref(), &mut config);
@@ -1236,7 +1237,7 @@ impl Application for App {
             self.find.view(&self.config, &look).map(Message::Find),
             banner,
             widget::container(text).width(Length::Fill).height(Length::Fill).into(),
-            self.footer(&look),
+            self.footer(&look, now),
         ];
         let (window, lights) = if let Some(p) = &look.nevoa {
             // The window's buttons are in the bar.
