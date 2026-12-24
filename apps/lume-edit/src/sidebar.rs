@@ -209,13 +209,19 @@ impl Sidebar {
         Task::none()
     }
 
-    pub fn view(&self, current: Option<&Path>, look: &Look, now: Instant) -> Element<'_, crate::Message> {
+    /// How wide it is to be: all of it, or none.
+    pub fn wanted(&self) -> f32 {
+        if self.open { WIDTH } else { 0.0 }
+    }
+
+    /// `most`: as much as there is for it, in the set `nevoa`.
+    pub fn view(&self, current: Option<&Path>, look: &Look, now: Instant, most: f32) -> Element<'_, crate::Message> {
         let width = self.width(now);
         if width <= 0.0 {
             return widget::Space::new().into();
         }
         if let Some(p) = &look.nevoa {
-            return self.nevoa(width, current, look, p);
+            return self.nevoa(width, current, look, p, most);
         }
         let mut rows: Vec<Element<'_, crate::Message>> = Vec::new();
         if let Some(root) = &self.root {
@@ -264,16 +270,16 @@ impl Sidebar {
     }
 
     /// In the set `nevoa` the first title is on the window's bar.
-    pub fn head(&self, focused: bool, p: &Palette) -> Element<'_, crate::Message> {
+    pub fn head(&self, focused: bool, p: &Palette, most: f32) -> Element<'_, crate::Message> {
         let p = lume_ui::sidebar::over_glass(p, lume_ui::sidebar::sheet(p, focused));
         let title = self.first().map(|title| nevoa::heading(title, &p));
         // As wide as it is when open: it slides with the list.
-        widget::container(widget::row::with_capacity(1).push_maybe(title)).padding([0.0, PAD + nevoa::TITLE_IN]).width(Length::Fixed(WIDTH)).into()
+        widget::container(widget::row::with_capacity(1).push_maybe(title)).padding([0.0, PAD + nevoa::TITLE_IN]).width(Length::Fixed(WIDTH.min(most))).into()
     }
 
     /// In the set `nevoa`, where the window's bar is over it, with its first
     /// title ([`Self::head`]).
-    fn nevoa(&self, width: f32, current: Option<&Path>, look: &Look, p: &Palette) -> Element<'_, crate::Message> {
+    fn nevoa(&self, width: f32, current: Option<&Path>, look: &Look, p: &Palette, most: f32) -> Element<'_, crate::Message> {
         let mut entries = Vec::new();
         if let Some(root) = &self.root {
             self.places(root, 0, current, &mut entries);
@@ -289,10 +295,10 @@ impl Sidebar {
         }
         let list = widget::container(nevoa::side_list(entries, look.focused, p))
             .padding([0.0, PAD, PAD, PAD])
-            .width(Length::Fixed(WIDTH));
+            .width(Length::Fixed(WIDTH.min(most)));
         let ground = lume_ui::sidebar::sheet(p, look.focused);
         widget::container(lume_ui::scroll::thin(list).height(Length::Fill))
-            .width(width)
+            .width(width.min(most))
             .height(Length::Fill)
             .clip(true)
             .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {

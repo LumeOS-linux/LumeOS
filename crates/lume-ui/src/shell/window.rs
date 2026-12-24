@@ -268,8 +268,11 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
             // As a menu's: when the button goes down, wherever it comes up.
             hold(widget::mouse_area(button).on_right_press(menu.clone()), menu.clone())
         });
-        items.push(widget::row::with_children(buttons.collect::<Vec<Element<'a, M>>>()).into());
-        let row = widget::row::with_children(items).spacing(t.gap).height(Length::Fill).align_y(Alignment::Center);
+        let buttons: Element<'a, M> = widget::row::with_children(buttons.collect::<Vec<Element<'a, M>>>()).into();
+        // All the rest is what fills, so it is they that are given their room first.
+        let rest = widget::row::with_children(items).spacing(t.gap).height(Length::Fill).align_y(Alignment::Center);
+        let rest = widget::container(rest).width(Length::Fill).height(Length::Fill).clip(true);
+        let row = widget::row::with_children(vec![rest.into(), buttons]).spacing(t.gap).height(Length::Fill).align_y(Alignment::Center);
         let row = widget::container(row).padding([0.0, t.pad_x]).width(Length::Fill);
         let first = widget::container(self.side.unwrap_or_else(|| widget::Space::new().into())).width(side).center_y(Length::Fill).clip(true);
         let row = widget::row::with_children(vec![first.into(), row.into()]);
@@ -754,9 +757,13 @@ mod tests {
 
     /// What a bar 900 wide says of each event, with the pointer where it is.
     fn says(bar: Bar<'static, Event>, events: &[(Point, cosmic::iced::Event)]) -> Vec<Vec<Event>> {
+        says_in(bar, 900.0, events)
+    }
+
+    fn says_in(bar: Bar<'static, Event>, width: f32, events: &[(Point, cosmic::iced::Event)]) -> Vec<Vec<Event>> {
         let new = <cosmic::Renderer as renderer::Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
-        let (mut bar, all) = (bar.view(), Size::new(900.0, 600.0));
+        let (mut bar, all) = (bar.view(), Size::new(width, 600.0));
         let mut tree = Tree::new(&bar);
         tree.diff(&mut bar);
         let node = bar.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, all));
@@ -840,6 +847,35 @@ mod tests {
         let left = |event| (zoom, cosmic::iced::Event::Mouse(event));
         let (press, release) = (mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left));
         assert_eq!(all(&[left(press), frame(600), left(release)]), maximize);
+    }
+
+    /// However much there is before them, and however narrow the window.
+    #[test]
+    fn the_window_s_buttons_are_never_cut() {
+        let set = tokens::now();
+        if !set.nevoa() {
+            return;
+        }
+        let _alone = sidebar::DECLARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = cosmic::iced::window::Id::unique();
+        let (t, p) = (&set.window, Palette::of(set, true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false));
+        let word = |said: &'static str| widget::container(widget::text(said)).width(300);
+        for beside in [0.0, 160.0] {
+            sidebar::declare(id, beside, true);
+            for width in [320.0, 360.0, 520.0, 900.0] {
+                let press = |from_the_end: f32| {
+                    let bar = super::bar(lights::State::default(), p, |e| e).start(word("start")).nav(word("nav")).title("A window").end(word("end"));
+                    let at = Point::new(width - t.pad_x - (from_the_end + 0.5) * t.button, t.bar_h / 2.0);
+                    let of = |event| (at, cosmic::iced::Event::Mouse(event));
+                    let (down, up) = (mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left));
+                    says_in(bar, width, &[of(down), of(up)]).concat()
+                };
+                for (from, light) in [(0.0, Light::Close), (1.0, Light::Zoom), (2.0, Light::Minimize)] {
+                    assert_eq!(press(from), [Event::Lights(lights::Event::Press(light))], "{light:?} in {width}, beside {beside}");
+                }
+            }
+        }
+        sidebar::declare_bar(id, true);
     }
 
     /// With a control there or with none, and with a sidebar or without one.
