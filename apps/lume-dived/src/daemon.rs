@@ -4600,6 +4600,11 @@ pub(crate) const NO_WORDS: &str = "algo não saiu como o esperado";
 /// A failure in the user's words. Only the beginning and the end of the error count, never a word
 /// inside: that may be the name of something on a page.
 pub(crate) fn in_plain_words(error: &str) -> &'static str {
+    // The second try of what failed: the user reads why the first one did.
+    let first = error.strip_prefix(crate::actions::FAILED_BEFORE).and_then(|rest| Some(rest.rsplit_once(crate::actions::ON_THE_SAME_SCREEN)?.0));
+    if let Some(words) = first.map(in_plain_words).filter(|words| *words != NO_WORDS) {
+        return words;
+    }
     let quoted = |middle: &str| error.starts_with('"') && error.contains(middle);
     if let Some(what) = error.strip_prefix(ONLY_THE_USER) {
         let known = LEFT_TO_THE_USER.iter().find(|(kind, _)| what.starts_with(kind));
@@ -18173,6 +18178,13 @@ sys.stdin.read()
             assert_ne!(in_plain_words(error), unknown, "{error}");
         }
         assert_eq!(in_plain_words("lume-comp input batch rejected: refused: session locked"), "a tela está bloqueada");
+        // a second try says why the first one failed, and a reason without words of its own says no more than before
+        let again = |why: &str| in_plain_words(&format!("{}{why}{}. Try a different way", crate::actions::FAILED_BEFORE, crate::actions::ON_THE_SAME_SCREEN)).to_string();
+        assert_eq!(again(confirm::PAGE_SILENT), "a página não disse de que site é");
+        assert_eq!(again("\"Salvar\" is covered by \"a) and the screen is the same\""), "outra coisa na tela cobre o alvo");
+        for unknown in ["something nobody thought of", "x"] {
+            assert_eq!(again(unknown), "o Dive já tinha tentado isso, sem sucesso");
+        }
         let refused = |why: &str| format!("{}. {why}", crate::actions::NO_PAGE);
         assert_eq!(not_done(&refused(crate::actions::NO_BUTTONS), Some("clicar num ponto da tela")), format!("O Dive não fez isto: clicar num ponto da tela. Não consigo ver os botões desta janela. {BY_HAND}"));
         assert_eq!(not_done(&refused(crate::actions::WAS_OPEN), Some("apertar uma tecla")), format!("O Dive não fez isto: apertar uma tecla. Não consigo ver os botões desta página, porque o navegador já estava aberto quando fui ligado. Encerre o navegador por completo e abra de novo. {BY_HAND}"));

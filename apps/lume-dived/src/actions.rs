@@ -116,6 +116,13 @@ enum Escape {
     Gone,
 }
 
+/// What stands around the reason of a try that failed, when the same one comes again.
+pub(crate) const FAILED_BEFORE: &str = "NOT done: this exact action failed a moment ago (";
+pub(crate) const ON_THE_SAME_SCREEN: &str = ") and the screen is the same";
+
+/// What lume-comp says of input for another window than the one it was pinned to.
+const OTHER_TARGET: &str = "target window mismatch";
+
 #[derive(Debug)]
 struct LastBatch {
     /// The steps by what they mean: element ids change with every scene.
@@ -124,7 +131,18 @@ struct LastBatch {
     screen: u64,
     /// All of it was clicks on what only opens, and it went on to another page of the same window.
     moved_on: bool,
+    /// Nothing of it went out, and that is known: what may have gone out counts as gone.
+    never_left: bool,
     error: Option<String>,
+}
+
+impl LastBatch {
+    /// Whether the same one may be judged again on the same screen: what stood in the way may be over by now. Not what the
+    /// user said, nor what lume-comp turned down for its window, which is no proof yet that nothing went out. An end comes
+    /// all the same, see [`MAX_FAILURES`].
+    fn may_be_judged_again(&self) -> bool {
+        self.never_left && self.error.as_deref().is_some_and(|error| !confirm::is_final(error) && !error.contains(OTHER_TARGET))
+    }
 }
 
 /// A name as the tree or a model gives it, without what it is.
@@ -201,7 +219,7 @@ impl TurnGuard {
 
     #[cfg(test)]
     pub(crate) fn fails(&mut self) {
-        self.record(LastBatch { intent: Vec::new(), screen: 0, moved_on: false, error: Some("failed".into()) });
+        self.record(LastBatch { intent: Vec::new(), screen: 0, moved_on: false, never_left: false, error: Some("failed".into()) });
     }
 
     /// What comes next is of the same answer of the model, or of a later one: no test goes by how fast it runs.
@@ -275,6 +293,7 @@ impl TurnGuard {
             && last.screen == screen
             // The screen it left behind is another page, whose "Next" was not pressed yet.
             && !last.moved_on
+            && !last.may_be_judged_again()
         {
             // Telling a failure apart matters: "already done" made the assistant announce a
             // search that never happened.
@@ -286,8 +305,7 @@ impl TurnGuard {
                 // An answer of the user is not something to try another way.
                 Some(error) if confirm::is_final(error) => error.to_string(),
                 Some(error) => format!(
-                    "NOT done: this exact action failed a moment ago ({error}) and the screen is the same. \
-                     Try a different way, or tell the user it did not work and why"
+                    "{FAILED_BEFORE}{error}{ON_THE_SAME_SCREEN}. Try a different way, or tell the user it did not work and why"
                 ),
             });
         }
@@ -1309,17 +1327,20 @@ pub(crate) const MENU_ELSEWHERE: &str = "no window has the keyboard, as while a 
      nothing was clicked. Tell the user: \"Não consigo escolher neste menu. Escolha você, e eu continuo.\"";
 
 pub async fn scene_for_lookup(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
+    match kept_scene(shared, wm).await {
+        Some(scene) => scene,
+        None => refresh_scene(shared, "lookup").await,
+    }
+}
+
+/// The last list of the window in front, while it is new enough to look something up in.
+async fn kept_scene(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Option<Arc<Scene>> {
     let (client, built_at) = {
         let st = shared.lock().await;
         (st.scene_client.clone(), st.scene_built_at)
     };
-    if let Some(scene) = client.latest().await
-        && built_at.is_some_and(|t| t.elapsed() < SCENE_FRESH)
-        && focused_window(wm).is_some_and(|w| scene.is_of(w))
-    {
-        return scene;
-    }
-    refresh_scene(shared, "lookup").await
+    let fresh = built_at.is_some_and(|t| t.elapsed() < SCENE_FRESH);
+    client.latest().await.filter(|scene| fresh && focused_window(wm).is_some_and(|w| scene.is_of(w)))
 }
 
 fn pinned(wm: &WmState, id: &str) -> Result<Pinned, String> {
@@ -1623,10 +1644,18 @@ async fn resolve_inner(
         }
     }
     if let Some(text) = &target.text {
-        let mut scene = scene_for_lookup(shared, wm).await;
+        let kept = kept_scene(shared, wm).await;
+        let was_kept = kept.is_some();
+        let mut scene = match kept {
+            Some(scene) => scene,
+            None => refresh_scene(shared, "lookup").await,
+        };
         if scene.menu_open() {
             // It may have closed since.
             scene = Box::pin(scene_now(shared)).await;
+        } else if was_kept && scene.find_by_name(text).is_none() {
+            // It may have come up since, and another look at the list costs far less than a picture and a model.
+            scene = refresh_scene(shared, "missing").await;
         }
         // What is behind an open menu may have the name of an entry, and takes no click while it is open.
         let in_menu = scene.menu_open() && scene.entries_called(text).next().is_some();
@@ -4481,6 +4510,7 @@ async fn steps_now(
             intent,
             screen: after.signature(),
             moved_on: only_opens && moved_on,
+            never_left: nothing,
             error: report.error.clone(),
         });
     }
@@ -5395,7 +5425,7 @@ pub(crate) mod tests {
         let mut guard = TurnGuard::default();
         assert!(guard.admit(&click, 1).is_ok());
         let ran = |error: Option<&str>| {
-            Some(LastBatch { intent: click.clone(), screen: 2, moved_on: false, error: error.map(String::from) })
+            Some(LastBatch { intent: click.clone(), screen: 2, moved_on: false, never_left: false, error: error.map(String::from) })
         };
         guard.last = ran(Some("covered by a dialog"));
         let refusal = guard.admit(&click, 2).unwrap_err();
@@ -5403,7 +5433,7 @@ pub(crate) mod tests {
         guard.last = ran(None);
         assert!(guard.admit(&click, 2).unwrap_err().contains("already done"));
         let scroll = vec!["scroll By { dx: 0.0, dy: 600.0 } Normal ".to_string()];
-        guard.last = Some(LastBatch { intent: scroll.clone(), screen: 2, moved_on: false, error: None });
+        guard.last = Some(LastBatch { intent: scroll.clone(), screen: 2, moved_on: false, never_left: false, error: None });
         assert!(guard.admit(&scroll, 2).is_ok());
         // "Next page" pressed again after the page really changed is legitimate.
         assert!(guard.admit(&click, 3).is_ok());
@@ -5411,16 +5441,46 @@ pub(crate) mod tests {
         // Three pages in a row, each with its own. What sends or buys is not pressed again for that.
         let step = "click Leftx1 Próximo".to_string();
         for moved_on in [true, false] {
-            guard.last = Some(LastBatch { intent: vec![step.clone()], screen: 2, moved_on, error: None });
+            guard.last = Some(LastBatch { intent: vec![step.clone()], screen: 2, moved_on, never_left: false, error: None });
             assert_eq!(guard.admit(&[step.clone()], 2).is_ok(), moved_on);
         }
+    }
+
+    #[test]
+    fn what_is_known_to_have_stayed_in_may_be_judged_again() {
+        let step = vec!["click Leftx1 button \"Enviar\"".to_string()];
+        let after = |never_left: bool, error: Option<&str>| {
+            let mut guard = TurnGuard::default();
+            guard.record(LastBatch { intent: step.clone(), screen: 2, moved_on: false, never_left, error: error.map(String::from) });
+            guard.admit(&step, 2)
+        };
+        // turned down by the Dive or by lume-comp before anything went out
+        for error in [confirm::PAGE_SILENT, PAGE_SILENT, TARGET_CHANGED, "lume-comp input batch rejected: refused: not now"] {
+            assert!(after(true, Some(error)).is_ok(), "{error}");
+            // the same words of a try that may have gone out
+            assert!(after(false, Some(error)).unwrap_err().starts_with(FAILED_BEFORE), "{error}");
+        }
+        // what the user said stands
+        for error in [confirm::SAID_NO, confirm::NO_ANSWER, confirm::NO_HUD, confirm::TAKEN_BACK] {
+            assert_eq!(after(true, Some(error)), Err(error.to_string()));
+        }
+        let mismatch = "lume-comp input batch rejected: refused: target window mismatch";
+        assert!(after(true, Some(mismatch)).unwrap_err().starts_with(FAILED_BEFORE), "no proof that nothing went out");
+        assert!(after(true, None).unwrap_err().starts_with("already done"), "it worked: there is nothing to try again");
+        // and there is an end
+        let mut guard = TurnGuard::default();
+        for _ in 0..MAX_FAILURES {
+            assert!(guard.admit(&step, 2).is_ok());
+            guard.record(LastBatch { intent: step.clone(), screen: 2, moved_on: false, never_left: true, error: Some(TARGET_CHANGED.into()) });
+        }
+        assert!(guard.admit(&step, 2).unwrap_err().starts_with("stopped: "));
     }
 
     #[test]
     fn a_text_that_is_gone_is_no_failed_try() {
         let step = vec!["type submit=true entry \"Mensagem\"".to_string()];
         let mut guard = TurnGuard::default();
-        guard.record(LastBatch { intent: step.clone(), screen: 2, moved_on: false, error: Some(format!("{GONE}is empty now{GONE_WHERE}")) });
+        guard.record(LastBatch { intent: step.clone(), screen: 2, moved_on: false, never_left: false, error: Some(format!("{GONE}is empty now{GONE_WHERE}")) });
         let refusal = guard.admit(&step, 2).unwrap_err();
         assert!(refusal.starts_with("already done") && refusal.contains(GONE_WHERE) && !refusal.contains("tell the user what was done"), "{refusal}");
     }
@@ -5507,7 +5567,7 @@ pub(crate) mod tests {
         for screen in 0..MAX_FAILURES as u64 {
             // another step works meanwhile, and the screen is another
             assert!(guard.admit(&["hover".to_string()], 10 + screen).is_ok());
-            guard.record(LastBatch { intent: vec!["hover".into()], screen: 10 + screen, moved_on: false, error: None });
+            guard.record(LastBatch { intent: vec!["hover".into()], screen: 10 + screen, moved_on: false, never_left: false, error: None });
             assert!(guard.admit(&click, 7).is_ok(), "the same one, on the same screen");
             guard.missed += 1;
         }
@@ -5748,6 +5808,16 @@ pub(crate) mod tests {
             Silent,
         }
 
+        /// What the compositor answers to a click or an Enter that went out.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Tells {
+            Done,
+            /// It failed, and it does not say how far it got.
+            Failed,
+            /// It never answers.
+            Nothing,
+        }
+
         struct Desk {
             tree: Tree,
             address: Address,
@@ -5763,6 +5833,8 @@ pub(crate) mod tests {
             hovered: fn(&mut Desk),
             /// Why the compositor turns a text down.
             refuses: Option<&'static str>,
+            /// What it says of a click or an Enter that it did carry out.
+            tells: Tells,
             /// How many times Ctrl gets lost, which makes an "a" of select-all.
             loses_ctrl: usize,
             front: &'static str,
@@ -5824,6 +5896,7 @@ pub(crate) mod tests {
                     reacts: |_| {},
                     hovered: |_| {},
                     refuses: None,
+                    tells: Tells::Done,
                     loses_ctrl: 0,
                     front: "1",
                     title: "Cadastro",
@@ -5968,8 +6041,12 @@ pub(crate) mod tests {
                                 Some("dive_acquire") => json!({ "ok": true, "lease_id": 1, "features": lume_wm::lume_comp::NEEDED }),
                                 Some("dive_input") => {
                                     let mut desk = desk.lock().unwrap();
-                                    req["ops"].as_array().unwrap().iter().for_each(|op| desk.take(op));
+                                    let ops = req["ops"].as_array().unwrap();
+                                    ops.iter().for_each(|op| desk.take(op));
+                                    let presses = ops.iter().any(|op| op["type"] == "pointer_click" || op["keys"] == json!(["Return"]));
                                     match desk.refuses {
+                                        None if presses && desk.tells == Tells::Nothing => continue,
+                                        None if presses && desk.tells == Tells::Failed => json!({ "ok": false, "error": "something went wrong" }),
                                         Some(why) => json!({ "ok": false, "error": why, "ops_done": 0, "typed": 0 }),
                                         None => json!({ "ok": true }),
                                     }
@@ -6274,7 +6351,8 @@ pub(crate) mod tests {
         }
 
         async fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {
-            let mut st = SharedState::new(DiveConfig::default(), tokio::sync::broadcast::channel(16).0);
+            // Turned on from the beginning: the switch that ends a request goes by what it begins with.
+            let mut st = SharedState::new(DiveConfig { enabled: true, ..DiveConfig::default() }, tokio::sync::broadcast::channel(16).0);
             st.comp = LumeCompBackend::with_socket(socket);
             st.scene_client = SceneClient::on_bus(&format!("unix:path={}", socket.with_file_name("bus").display())).await;
             st.status.mode = DiveMode::Act;
@@ -6559,6 +6637,19 @@ pub(crate) mod tests {
             let mut desk = Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Excluir arquivo", BUTTON, "")]);
             (desk.floats, desk.rows) = (true, vec![0, 5]);
             on("another_entry_on_top_in_a_menu_is_not_clicked", desk, async |shared, desk| {
+                // Where an entry is only a picture tells, and the one who looks at it finds the first row.
+                let found = json!({ "type": "result", "result": json!({ "found": true, "x": 150, "y": 115 }).to_string() });
+                let model = crate::model_cli::tests::FakeCli::saying("menu-aim", &format!("while read -r l; do cat <<'END'\n{found}\nEND\ndone"));
+                shared.lock().await.config.claude_bin = Some(model.bin.clone());
+                crate::capture::PICTURE.set(Some(CapturedFrame {
+                    mime_type: "image/jpeg".into(),
+                    base64: "x".into(),
+                    width: 800,
+                    height: 600,
+                    logical_width: 800,
+                    logical_height: 600,
+                    ..CapturedFrame::default()
+                }));
                 let click = || json!({ "type": "click", "target": "Próximo" });
                 assert_eq!(run(&shared, &[click()]).await.error, None, "it can be clicked there");
                 desk.lock().unwrap().acted.clear();
@@ -7641,7 +7732,7 @@ pub(crate) mod tests {
                 {
                     let desk = desk.lock().unwrap();
                     let last: Vec<String> = desk.sent[desk.sent.len() - 3..].iter().map(|op| format!("{op:?}")).collect();
-                    assert!(last[0].contains("ctrl") && last[1].contains("Escape") && last[2].contains("Delete"), "{last:?}");
+                    assert!(last[0].contains("Control_L") && last[1].contains("Escape") && last[2].contains("Delete"), "{last:?}");
                 }
                 assert!(refused(&[combo("ctrl+a"), text("oi")]).await.contains("did not ask to replace"));
                 // A word that the Dive selected goes when the user asked for that.
@@ -8443,12 +8534,23 @@ pub(crate) mod tests {
             open.one_line = false;
             let desk = Desk::new(None, vec![widget("Nome", ENTRY, ""), open]);
             on("a_line_break_is_no_enter_and_a_tab_does_not_hide", desk, async |shared, desk| {
-                for (field, text) in [("Nome", "Ana\n"), ("Nome", "Ana\tRecife"), ("Observações", "a\tb")] {
-                    shared.lock().await.turn_guard = TurnGuard::default();
-                    let report = run(&shared, &[json!({ "type": "type_text", "target": field, "text": text })]).await;
-                    assert_eq!((report.error.as_deref(), typed(&report).len()), (Some(ONE_FIELD_PER_STEP), 0));
-                }
+                let types_in = |field: &str, text: &str| [json!({ "type": "type_text", "target": field, "text": text })];
+                shared.lock().await.turn_guard = TurnGuard::default();
+                let report = run(&shared, &types_in("Nome", "Ana\n")).await;
+                assert_eq!((report.error.as_deref(), typed(&report).len()), (Some(ONE_FIELD_PER_STEP), 0));
+                // one that did not come as a step is still turned down
+                let raw = DiveInputOp::TypeText { text: "Ana\tRecife".into() };
+                assert_eq!(dispatch_ops(&shared, &[raw]).await, Err(ONE_FIELD_PER_STEP.to_string()));
                 assert_eq!(desk.lock().unwrap().texts(), 0);
+                // in a step it is a space, in the field that was meant, and no key goes out for it
+                shared.lock().await.turn_guard = TurnGuard::default();
+                let report = run(&shared, &types_in("Nome", "Ana\tRecife")).await;
+                assert_eq!((report.error.as_deref(), typed(&report).as_slice()), (None, &[Known::Checked][..]));
+                {
+                    let desk = desk.lock().unwrap();
+                    assert_eq!((desk.widgets[0].text.as_str(), desk.widgets[1].text.as_str(), desk.focus), ("Ana Recife", "antes", Some(0)));
+                    assert!(!desk.sent.iter().any(|op| op.to_string().contains("Tab") || op["text"].as_str().is_some_and(|text| text.contains('\t'))));
+                }
                 shared.lock().await.turn_guard = TurnGuard::default();
                 let report = run(&shared, &[json!({ "type": "type_text", "target": "Observações", "text": "a\nb" })]).await;
                 assert_eq!((report.error.as_deref(), typed(&report).as_slice()), (None, &[Known::Checked][..]));
@@ -8616,7 +8718,8 @@ pub(crate) mod tests {
                     st.last_press = None;
                     desk.lock().unwrap().acted.clear();
                 }
-                let (mut ends, mut hud) = (shared.lock().await.events_tx.subscribe(), hud(shared).await);
+                let mut ends = shared.lock().await.events_tx.subscribe();
+                let mut hud = hud(shared).await;
                 assert!(crate::daemon::start_prompt_turn(shared, prompt.into(), None, None).await.ok);
                 let socket = calls.join("dived.sock");
                 crate::daemon::tests::answers_the_model_at(&socket, shared).await;
@@ -9075,17 +9178,134 @@ pub(crate) mod tests {
                 });
             }
 
+            /// How it is now, side by side, in a conversation that is open: with an order that names nobody, "Enviar" goes out at
+            /// once and Enter asks first. Which of the two is right is for the user to say; this only holds what is so.
+            #[test]
+            fn an_order_that_names_nobody_goes_by_the_button_and_is_asked_about_for_enter() {
+                let field = Widget { one_line: false, ..widget("Mensagem", ENTRY, "") };
+                let desk = Desk { title: "Conversa", paged: true, address: Address::Told("https://chat.exemplo.com/ana"), ..Desk::new(Some(0), vec![field, widget("Enviar", BUTTON, "")]) };
+                on("asked::an_order_that_names_nobody_goes_by_the_button_and_is_asked_about_for_enter", desk, async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    let mut found = Vec::new();
+                    for asked in ["manda até já", "manda até já na conversa"] {
+                        for enters in [false, true] {
+                            new_request(&shared).await;
+                            later(&shared).await;
+                            shared.lock().await.asked = asked.into();
+                            {
+                                let mut desk = desk.lock().unwrap();
+                                desk.focus = Some(0);
+                                desk.widgets[0].text.clear();
+                                desk.acted.clear();
+                            }
+                            let steps = if enters { vec![sends("até já")] } else { vec![types("até já"), on_button("Enviar")] };
+                            let mut step = Box::pin(run(&shared, &steps));
+                            let (came, report) = tokio::select! {
+                                report = &mut step => (None, report),
+                                question = hud.recv() => {
+                                    let (question, answer) = question.unwrap();
+                                    tokio::time::sleep(Duration::from_millis(260)).await;
+                                    answer.send(false).unwrap();
+                                    (Some(question.line()), step.await)
+                                }
+                            };
+                            let went = desk.lock().unwrap().acted.len();
+                            println!("SIDE BY SIDE «{asked}» by {}: asked {came:?}, went {went}, error {:?}", if enters { "Enter" } else { "the button" }, report.error);
+                            found.push((asked, enters, came.is_some(), went));
+                        }
+                    }
+                    let as_now = [("manda até já", false, false, 1), ("manda até já", true, true, 0), ("manda até já na conversa", false, false, 1), ("manda até já na conversa", true, false, 1)];
+                    assert_eq!(found, as_now);
+                });
+            }
+
+            /// The quick model does the same step again on the same screen. It is judged again only when it is known that nothing
+            /// went out: turned down by lume-comp or by the Dive. What went out, or may have, is not pressed twice.
+            #[test]
+            fn a_quick_step_that_never_went_out_goes_once_the_way_is_free() {
+                let desk = Desk { paged: true, address: Address::Told("https://loja.exemplo.com/fotos"), ..Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Excluir", BUTTON, "")]) };
+                on("asked::a_quick_step_that_never_went_out_goes_once_the_way_is_free", desk, async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    let begins = async || {
+                        new_request(&shared).await;
+                        later(&shared).await;
+                        shared.lock().await.asked = "vê a página".into();
+                        desk.lock().unwrap().acted.clear();
+                    };
+                    for (why, again) in [("refused: not now", true), ("refused: target window mismatch", false)] {
+                        begins().await;
+                        desk.lock().unwrap().refuses = Some(why);
+                        assert!(clicks(&shared, "Próximo").await.error.unwrap().contains(why));
+                        desk.lock().unwrap().refuses = None;
+                        later(&shared).await;
+                        let error = clicks(&shared, "Próximo").await.error;
+                        assert_eq!((error.is_none(), desk.lock().unwrap().acted.len()), (again, usize::from(again)), "{why}: {error:?}");
+                    }
+
+                    // the page did not say in time which site it is, and says it now
+                    begins().await;
+                    desk.lock().unwrap().address = Address::Silent;
+                    assert_eq!(clicks(&shared, "Excluir").await.error.as_deref(), Some(confirm::PAGE_SILENT));
+                    desk.lock().unwrap().address = Address::Told("https://loja.exemplo.com/fotos");
+                    assert!(hud.none_came());
+                    let (report, asked) = tokio::join!(clicks(&shared, "Excluir"), user(&mut hud, vec![(false, nothing())]));
+                    assert_eq!((report.error.as_deref(), asked.len()), (Some(confirm::SAID_NO), 1), "the Dive turned it down");
+                    // the user said no, and nobody asks again
+                    assert_eq!(clicks(&shared, "Excluir").await.error.as_deref(), Some(confirm::SAID_NO));
+                    assert!(hud.none_came() && desk.lock().unwrap().acted.is_empty());
+
+                    for tells in [Tells::Failed, Tells::Nothing] {
+                        begins().await;
+                        desk.lock().unwrap().tells = tells;
+                        assert!(clicks(&shared, "Próximo").await.error.is_some(), "{tells:?}");
+                        desk.lock().unwrap().tells = Tells::Done;
+                        later(&shared).await;
+                        let error = clicks(&shared, "Próximo").await.error.unwrap_or_default();
+                        assert_eq!(desk.lock().unwrap().acted, ["clicked Próximo"], "{tells:?}: it may have gone out, and goes no second time: {error}");
+                        assert!(error.starts_with(FAILED_BEFORE), "{tells:?}: {error}");
+                    }
+                });
+            }
+
+            /// A message that was sent, or may have been, is neither typed nor sent a second time by the same step.
+            #[test]
+            fn a_message_that_may_have_gone_is_not_sent_again_by_a_quick_step() {
+                on("asked::a_message_that_may_have_gone_is_not_sent_again_by_a_quick_step", chat(0, ""), async |shared, desk| {
+                    for tells in [Tells::Done, Tells::Failed, Tells::Nothing] {
+                        new_request(&shared).await;
+                        later(&shared).await;
+                        shared.lock().await.asked = "manda oi no chat".into();
+                        {
+                            let mut desk = desk.lock().unwrap();
+                            (desk.tells, desk.focus) = (tells, Some(0));
+                            desk.widgets[0].text.clear();
+                            desk.sent.clear();
+                            desk.acted.clear();
+                        }
+                        let first = run(&shared, &[sends("oi")]).await.error;
+                        assert_eq!(first.is_none(), tells == Tells::Done, "{tells:?}: {first:?}");
+                        assert_eq!(desk.lock().unwrap().acted, ["sent oi"], "{tells:?}: {first:?}");
+                        desk.lock().unwrap().tells = Tells::Done;
+                        later(&shared).await;
+                        let again = run(&shared, &[sends("oi")]).await.error;
+                        let desk = desk.lock().unwrap();
+                        assert_eq!((again.is_some(), desk.texts(), desk.acted.len()), (true, 1, 1), "{tells:?}: {again:?}");
+                    }
+                });
+            }
+
             /// What lume-comp says that never went out spends nothing, and nobody reads that something was sent.
             #[test]
             fn what_never_went_out_spends_no_order() {
                 on("asked::what_never_went_out_spends_no_order", chat(1, "oi"), async |shared, desk| {
                     shared.lock().await.asked = "manda oi no chat".into();
                     desk.lock().unwrap().refuses = Some("refused: target window mismatch");
-                    assert!(clicks(&shared, "Enviar").await.error.is_some());
+                    let sends = [on_button("Enviar")];
+                    assert!(run_at(&shared, &sends).await.error.is_some());
                     assert!(desk.lock().unwrap().acted.is_empty() && shared.lock().await.turn_guard.told.is_empty());
                     desk.lock().unwrap().refuses = None;
                     later(&shared).await;
-                    assert_eq!(clicks(&shared, "Enviar").await.error, None);
+                    assert_eq!(run_at(&shared, &sends).await.error, None);
                     assert_eq!(desk.lock().unwrap().acted, ["clicked Enviar"]);
                 });
             }
