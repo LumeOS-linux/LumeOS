@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::in_use::{InUse, Kind, Now, Own};
+use super::in_use::{self, InUse, Kind, Now, Own};
 use super::{Command, Id, Notification, Popup, State, Urgency, activate};
 
 pub const HISTORY_CAP: usize = 50;
@@ -148,6 +148,10 @@ impl Model {
     pub fn notify(&mut self, mut n: Notification, replaces_id: u32, now: i64, muted: &[String], screen: &str) -> (u32, Vec<Effect>) {
         let mut fx = Vec::new();
         n.frozen = false;
+        // Nor is anybody else in a group of the shell's own.
+        if n.own.is_none() && in_use::is_own_key(&n.app.key) {
+            n.app.key.insert_str(0, "app:");
+        }
         // None but the shell writes over what is its own.
         let own = self.store.get(&(replaces_id as Id)).is_some_and(|old| old.own.is_some());
         if replaces_id != 0 && !own && self.live.contains_key(&replaces_id) {
@@ -835,12 +839,16 @@ mod tests {
         let (other, _) = m.notify(n("C", "c", ""), id as u32, 30, &[], "");
         assert_ne!(other as Id, id);
 
+        // Nor is one that takes the name of its group in it.
+        let (same, _) = post(&mut m, n(&m.state().list[0].app.key.clone(), "d", ""));
+        assert_eq!(m.state().groups().iter().find(|g| g.members.iter().any(|x| x.id == same as Id)).unwrap().members.len(), 1);
+
         // Its button is not told on the bus.
         assert_eq!(m.command(Command::InvokeAction(id, "turn-off".into()), 0), [Effect::Own(Own::InUse(Kind::Sidecar))]);
         assert_eq!(kinds(&m), [Kind::Sidecar], "until it is over");
         set(&mut m, &[], 40);
         let s = m.state();
-        assert_eq!((s.list.len(), s.count()), (1, 1), "and then nothing is left of it");
+        assert_eq!((s.list.len(), s.count()), (2, 2), "and then nothing is left of it");
         assert!(!m.is_live(id as u32));
 
         // One that was here a moment ago is in the list only.

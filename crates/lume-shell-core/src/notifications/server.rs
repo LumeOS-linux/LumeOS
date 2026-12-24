@@ -328,6 +328,7 @@ async fn in_use_loop(
         // It ends with `touched`, when this does.
         tokio::spawn(crate::file_watch::watch_dir_to_channel("in use", dir, touch.clone(), || ()));
     }
+    let (told, mut heard) = mpsc::unbounded_channel();
     let mut watch = in_use::Watch::default();
     let mut last = Vec::new();
     loop {
@@ -367,7 +368,8 @@ async fn in_use_loop(
                 Some(in_use::Own::InUse(kind)) => {
                     if let Some(devices) = watch.end(kind, std::time::Instant::now()) {
                         let run = run.clone();
-                        tokio::task::spawn_blocking(move || in_use::turn_off(&run, kind, &devices));
+                        let told = told.clone();
+                        tokio::task::spawn_blocking(move || told.send((kind, in_use::turn_off(&run, kind, &devices))));
                     }
                 }
                 Some(in_use::Own::TurnedOff(serials)) => {
@@ -375,6 +377,7 @@ async fn in_use_loop(
                 }
                 None => return,
             },
+            Some((kind, well)) = heard.recv() => watch.done(kind, well, std::time::Instant::now()),
             () = later => {}
         }
     }

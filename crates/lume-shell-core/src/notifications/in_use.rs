@@ -24,6 +24,8 @@ const GONE: Duration = Duration::from_secs(8);
 const BACK: Duration = Duration::from_secs(600);
 /// How long it has to be out of use after «Turn Off».
 const ENDS: Duration = Duration::from_secs(10);
+/// How long it says that it did not end.
+const STUCK: Duration = Duration::from_secs(60);
 /// How often who died is looked for, while something is in use: that is told
 /// by no file.
 const ALIVE: Duration = Duration::from_secs(3);
@@ -54,6 +56,11 @@ impl Kind {
             Kind::Universal => "in-use:universal",
         }
     }
+}
+
+/// Whether a group of the list is the shell's own.
+pub fn is_own_key(key: &str) -> bool {
+    key.starts_with("in-use:") || key.starts_with("turned-off:")
 }
 
 /// The key of the button that only says that it is being turned off.
@@ -202,12 +209,16 @@ struct Kept {
     gone: Option<Instant>,
     /// «Turn Off» was pressed at.
     ending: Option<Instant>,
-    /// It did nothing.
-    stuck: bool,
+    /// What was to end it did all it had to.
+    done: bool,
+    /// It did nothing: known since.
+    stuck: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
 pub struct Watch {
+    /// What was in use before we looked is no news.
+    looked: bool,
     kept: BTreeMap<Kind, Kept>,
     /// Those that ended by themselves, and when.
     left: BTreeMap<Kind, Instant>,
@@ -217,20 +228,22 @@ impl Watch {
     /// What is in use now, at `now`.
     pub fn see(&mut self, seen: &Seen, now: Instant) -> Vec<Ended> {
         let mut ended = Vec::new();
+        let is_first = !std::mem::replace(&mut self.looked, true);
         for kind in Kind::ALL {
             let here = seen.get(&kind).filter(|d| !d.is_empty());
             let Some(kept) = self.kept.get_mut(&kind) else {
                 if let Some(devices) = here {
-                    let quiet = self.left.remove(&kind).is_some_and(|at| now.duration_since(at) < BACK);
-                    self.kept.insert(kind, Kept { devices: devices.clone(), quiet, gone: None, ending: None, stuck: false });
+                    let quiet = self.left.remove(&kind).is_some_and(|at| now.duration_since(at) < BACK) || is_first;
+                    self.kept.insert(kind, Kept { devices: devices.clone(), quiet, gone: None, ending: None, done: false, stuck: None });
                 }
                 continue;
             };
+            kept.stuck.take_if(|at| now.duration_since(*at) >= STUCK);
+            if (here.is_some() || !kept.done) && kept.ending.take_if(|at| now.duration_since(*at) >= ENDS).is_some() {
+                kept.stuck = Some(now);
+            }
             if let Some(devices) = here {
                 kept.gone = None;
-                if kept.ending.take_if(|at| now.duration_since(*at) >= ENDS).is_some() {
-                    kept.stuck = true;
-                }
                 // Asked to end, they go one by one: all of them are what
                 // «Turn On» brings back.
                 if kept.ending.is_none() {
@@ -240,7 +253,9 @@ impl Watch {
             }
             let since = *kept.gone.get_or_insert(now);
             let asked = kept.ending.is_some();
-            if !asked && now.duration_since(since) < GONE {
+            // Out of reach is not turned off: that is known when it was done.
+            let is_over = if asked { kept.done } else { now.duration_since(since) >= GONE };
+            if !is_over {
                 continue;
             }
             let Some(kept) = self.kept.remove(&kind) else { continue };
@@ -256,8 +271,18 @@ impl Watch {
     /// «Turn Off»: what is to be told to end. Once.
     pub fn end(&mut self, kind: Kind, now: Instant) -> Option<Vec<Device>> {
         let kept = self.kept.get_mut(&kind).filter(|k| k.ending.is_none())?;
-        (kept.ending, kept.stuck) = (Some(now), false);
+        (kept.ending, kept.done, kept.stuck) = (Some(now), false, None);
         Some(kept.devices.clone())
+    }
+
+    /// What came of [`turn_off`].
+    pub fn done(&mut self, kind: Kind, well: bool, now: Instant) {
+        let Some(kept) = self.kept.get_mut(&kind).filter(|k| k.ending.is_some()) else { return };
+        if well {
+            kept.done = true;
+        } else {
+            (kept.ending, kept.stuck) = (None, Some(now));
+        }
     }
 
     pub fn shown(&self) -> Vec<InUse> {
@@ -266,10 +291,10 @@ impl Watch {
             .map(|(kind, k)| {
                 // Only this one comes back by itself: the others ended.
                 let away = *kind == Kind::Universal && k.gone.is_some();
-                let now = match (k.ending, away, k.stuck) {
+                let now = match (k.ending, k.stuck, away) {
                     (Some(_), ..) => Now::Ending,
-                    (_, true, _) => Now::Away,
-                    (.., true) => Now::Stuck,
+                    (_, Some(_), _) => Now::Stuck,
+                    (.., true) => Now::Away,
                     _ => Now::On,
                 };
                 InUse { kind: *kind, devices: k.devices.clone(), quiet: k.quiet, now }
@@ -279,8 +304,9 @@ impl Watch {
 
     /// When to look again though no file changed; None: not at all.
     pub fn next(&self, now: Instant) -> Option<Instant> {
-        let of = |k: &Kept| [Some(now + ALIVE), k.gone.map(|at| at + GONE), k.ending.map(|at| at + ENDS)].into_iter().flatten().min();
-        self.kept.values().filter_map(of).min()
+        let of = |k: &Kept| [k.gone.map(|at| at + GONE), k.ending.map(|at| at + ENDS), k.stuck.map(|at| at + STUCK)];
+        let first = self.kept.values().flat_map(of).flatten().filter(|at| *at > now).min();
+        (!self.kept.is_empty()).then(|| first.map_or(now + ALIVE, |at| at.min(now + ALIVE)))
     }
 }
 
@@ -379,11 +405,12 @@ fn alive(pid: u32) -> bool {
 // ===== turning it off, and on =====
 
 /// Asks `kind` to end for `devices`: whether it did is told by its file.
-/// Blocks: not on the thread of the interface.
-pub fn turn_off(run: &Path, kind: Kind, devices: &[Device]) {
+/// `false`: not all of them could be asked. Blocks: not on the thread of the
+/// interface.
+pub fn turn_off(run: &Path, kind: Kind, devices: &[Device]) -> bool {
     let done = match kind {
-        Kind::Sidecar => devices.iter().try_for_each(|d| stop_sidecar(run, &d.id)),
-        Kind::Mirror => devices.iter().try_for_each(|d| close_mirror(run, &d.id)),
+        Kind::Sidecar => each(devices, |d| stop_sidecar(run, &d.id)),
+        Kind::Mirror => each(devices, |d| close_mirror(run, &d.id)),
         Kind::Universal => {
             let ids: Vec<String> = devices.iter().map(|d| d.id.clone()).collect();
             set_linked(&universal::default_path(), &ids, false)
@@ -391,7 +418,14 @@ pub fn turn_off(run: &Path, kind: Kind, devices: &[Device]) {
     };
     if let Err(e) = done {
         log::warn!("turning off {}: {e}", kind.name());
+        return false;
     }
+    true
+}
+
+/// All of them, whatever becomes of one; the last error there was.
+fn each(devices: &[Device], ask: impl Fn(&Device) -> io::Result<()>) -> io::Result<()> {
+    devices.iter().map(ask).filter(Result::is_err).last().unwrap_or(Ok(()))
 }
 
 /// Universal Control again for the devices it was turned off for.
@@ -446,8 +480,10 @@ fn close_mirror(run: &Path, id: &str) -> io::Result<()> {
     let windows = lume_comp::snapshot_blocking().map(|state| state.windows).unwrap_or_default();
     let mut closed = false;
     for window in windows.into_iter().filter(|w| w.pid == pid) {
-        lume_comp::send_action_blocking(WmAction::CloseWindow { id: window.id })?;
-        closed = true;
+        match lume_comp::send_action_blocking(WmAction::CloseWindow { id: window.id }) {
+            Ok(()) => closed = true,
+            Err(e) => log::warn!("closing Phone Mirroring: {e}"),
+        }
     }
     if !closed && held(&run.join(format!("lume-mirror/{pid}.lock"))) {
         // SAFETY: plain kill(2), on the process that holds the lock.
@@ -472,9 +508,54 @@ mod tests {
         Duration::from_secs(secs)
     }
 
+    /// One that found nothing in use when it started.
+    fn looked() -> Watch {
+        let mut w = Watch::default();
+        w.see(&Seen::new(), Instant::now());
+        w
+    }
+
+    #[test]
+    fn what_was_in_use_when_the_bar_starts_is_no_news() {
+        let (mut w, t) = (Watch::default(), Instant::now());
+        w.see(&seen(Kind::Sidecar, &[device("Tab S7", Way::Cable)]), t);
+        assert!(w.shown()[0].quiet);
+    }
+
+    /// Out of reach when it is pressed: off only once that is written.
+    #[test]
+    fn it_is_not_said_to_be_off_before_it_was_turned_off() {
+        let (mut w, t) = (looked(), Instant::now());
+        w.see(&seen(Kind::Universal, &[device("S22", Way::Wifi)]), t);
+        w.see(&Seen::new(), t + after(1));
+        w.end(Kind::Universal, t + after(2));
+        assert!(w.see(&Seen::new(), t + after(3)).is_empty());
+        assert_eq!(w.shown()[0].now, Now::Ending);
+        w.done(Kind::Universal, false, t + after(3));
+        assert!(w.see(&Seen::new(), t + after(3)).is_empty());
+        assert_eq!(w.shown()[0].now, Now::Stuck);
+        w.end(Kind::Universal, t + after(4));
+        w.done(Kind::Universal, true, t + after(4));
+        assert_eq!(w.see(&Seen::new(), t + after(4)).len(), 1);
+        assert!(w.shown().is_empty());
+    }
+
+    #[test]
+    fn one_that_cannot_be_asked_keeps_nobody_from_it() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let all = [device("A", Way::Wifi), device("B", Way::Wifi)];
+        let done = each(&all, |d| {
+            asked.borrow_mut().push(d.id.clone());
+            if d.id == "a" { Err(io::Error::other("no")) } else { Ok(()) }
+        });
+        assert!(done.is_err());
+        assert_eq!(*asked.borrow(), ["a", "b"]);
+        assert!(each(&all, |_| Ok(())).is_ok());
+    }
+
     #[test]
     fn a_wifi_that_falls_and_comes_back_says_nothing() {
-        let (mut w, t) = (Watch::default(), Instant::now());
+        let (mut w, t) = (looked(), Instant::now());
         let s22 = [device("S22 Ultra", Way::Wifi)];
         assert_eq!(w.next(t), None, "nothing in use: no timer");
         assert!(w.see(&seen(Kind::Universal, &s22), t).is_empty());
@@ -503,7 +584,7 @@ mod tests {
 
     #[test]
     fn turned_off_it_goes_at_once_or_says_that_it_did_not() {
-        let (mut w, t) = (Watch::default(), Instant::now());
+        let (mut w, t) = (looked(), Instant::now());
         let tab = [device("Tab S7", Way::Cable)];
         w.see(&seen(Kind::Sidecar, &tab), t);
         assert_eq!(w.end(Kind::Mirror, t), None, "not in use");
@@ -511,6 +592,7 @@ mod tests {
         assert_eq!(w.end(Kind::Sidecar, t), None, "asked already");
         let n = w.shown()[0].notification();
         assert_eq!(n.button_actions(), [(WAITS, "Turning Off…")]);
+        w.done(Kind::Sidecar, true, t + after(1));
         let ended = w.see(&Seen::new(), t + after(1));
         assert_eq!(ended, [Ended(Kind::Sidecar, tab.to_vec())]);
         assert!(w.shown().is_empty() && ended[0].notification().is_none());
@@ -524,17 +606,22 @@ mod tests {
         let n = w.shown()[0].notification();
         assert_eq!((n.summary.as_str(), n.body.as_str()), ("Couldn’t turn off Sidecar", "It did not answer. Turn it off on Tab S7."));
         assert_eq!(n.button_actions(), [("turn-off", "Turn Off")]);
-        assert!(w.see(&seen(Kind::Sidecar, &tab), t + after(31)).is_empty());
         assert!(w.end(Kind::Sidecar, t + after(31)).is_some());
+        w.done(Kind::Sidecar, false, t + after(32));
+        w.see(&seen(Kind::Sidecar, &tab), t + after(33));
+        assert_eq!(w.shown()[0].now, Now::Stuck);
+        w.see(&seen(Kind::Sidecar, &tab), t + after(92));
+        assert_eq!(w.shown()[0].now, Now::On, "where and how is what it says again");
     }
 
     #[test]
     fn two_that_go_one_by_one_are_both_turned_on_again() {
-        let (mut w, t) = (Watch::default(), Instant::now());
+        let (mut w, t) = (looked(), Instant::now());
         let both = [device("S22", Way::Wifi), device("Tab", Way::Cable)];
         w.see(&seen(Kind::Universal, &both), t);
         w.end(Kind::Universal, t);
         assert!(w.see(&seen(Kind::Universal, &both[1..]), t + after(1)).is_empty());
+        w.done(Kind::Universal, true, t + after(2));
         let ended = w.see(&Seen::new(), t + after(2));
         let n = ended[0].notification().unwrap();
         assert_eq!(n.own, Some(Own::TurnedOff(vec!["s22".into(), "tab".into()])));
