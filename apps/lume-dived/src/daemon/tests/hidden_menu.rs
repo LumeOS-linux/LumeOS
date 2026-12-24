@@ -161,6 +161,7 @@ async fn what_comes_after_an_escape_waits_until_the_menu_is_gone() {
     let escape = || press(&["Escape"]);
     let hover = || vec![DiveInputOp::PointerMoveAbs { x: 9.0, y: 9.0 }];
     let text = || vec![DiveInputOp::TypeText { text: "oi".into() }];
+    let beside = || vec![DiveInputOp::PointerClick { x: Some(140.0), y: Some(100.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
     // Each input looks before the controls are taken, for what is under it, and right before it goes out; a mere move has nothing under
     // it, and looks twice. While the menu is there the first look is repeated.
     let first = |of: fn() -> Option<WmState>, then: Vec<Option<WmState>>| [vec![of(), of(), of()], then].concat();
@@ -181,8 +182,8 @@ async fn what_comes_after_an_escape_waits_until_the_menu_is_gone() {
         // the text has nowhere to go until the window has the keyboard back
         ("between", first(open, vec![open(), Some(between()), none()]), vec![escape(), text()], 3 + 2 + 3),
         ("escape-again", vec![open()], vec![escape(), escape()], 3 + 3),
-        // once it is gone, the menu that a click opens is another one
-        ("another-menu", first(open, vec![none(), none(), none(), open()]), vec![escape(), a_click(), a_click()], 3 + 3 + 3),
+        // once it is gone, the menu that a click opens is another one; the next click is beside it, or both would be a double click
+        ("another-menu", first(open, vec![none(), none(), none(), open()]), vec![escape(), a_click(), beside()], 3 + 3 + 3),
     ] {
         let (sock, seen) = fake_comp_showing(&format!("escape-{name}"), "ok", screens);
         let shared = acting(&sock);
