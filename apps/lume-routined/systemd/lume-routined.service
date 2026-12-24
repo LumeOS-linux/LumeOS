@@ -11,6 +11,8 @@ ExecStart=%h/.local/bin/lume-routined
 ExecStopPost=-%h/.local/bin/lume-routined pay
 Restart=on-failure
 RestartSec=2
+# Stuck: killed, and paid by the line above, before a logout waits long.
+TimeoutStopSec=20
 
 [Install]
 WantedBy=graphical-session.target

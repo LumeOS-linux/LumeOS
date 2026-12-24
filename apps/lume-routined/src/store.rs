@@ -36,6 +36,7 @@ pub struct Paths {
     pub history: PathBuf,
     pub state: PathBuf,
     pub socket: PathBuf,
+    pub lock: PathBuf,
 }
 
 impl Paths {
@@ -49,6 +50,7 @@ impl Paths {
             history: state.join("history.jsonl"),
             state: run.join("lume-routines/pc.json"),
             socket: run.join("lume-routined.sock"),
+            lock: run.join("lume-routined.lock"),
         }
     }
 
@@ -60,12 +62,36 @@ impl Paths {
             history: dir.join("state/lumeos/routines/history.jsonl"),
             state: dir.join("run/lume-routines/pc.json"),
             socket: dir.join("run/lume-routined.sock"),
+            lock: dir.join("run/lume-routined.lock"),
         }
     }
 }
 
+/// Makes `dir` (0700) and what is missing above it, each synced into the one above:
+/// a debt in a folder that a power cut forgets is a debt lost.
 pub fn make_dir(dir: &Path) -> io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let above = dir.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(above) = above {
+        make_dir(above)?;
+    }
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    above.map_or(Ok(()), |a| File::open(a)?.sync_all())
+}
+
+/// Only one pays and changes at a time: held while the file is open, and gone with the
+/// process, killed or not. None: another has it.
+pub fn alone(lock: &Path) -> io::Result<Option<File>> {
+    use std::os::fd::AsRawFd;
+    make_dir(lock.parent().ok_or_else(|| io::Error::other("no folder"))?)?;
+    let f = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(lock)?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(f));
+    }
+    let e = io::Error::last_os_error();
+    if e.kind() == io::ErrorKind::WouldBlock { Ok(None) } else { Err(e) }
 }
 
 /// Writes `bytes` whole: a temporary file, synced, renamed over, and the folder synced.
@@ -106,18 +132,15 @@ pub fn load_routines(path: &Path) -> Option<Routines> {
 
 /// `owed.json`. One that cannot be read is kept aside as `owed.json.bad`, never lost.
 pub fn load_owed(path: &Path) -> Owed {
-    match fs::read(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Owed { v: 1, owed: Vec::new() },
-        Err(e) => {
-            log::error!("{}: {e}", path.display());
-            Owed { v: 1, owed: Vec::new() }
-        }
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            log::error!("{}: {e}; kept as owed.json.bad", path.display());
-            let _ = fs::rename(path, path.with_extension("json.bad"));
-            Owed { v: 1, owed: Vec::new() }
-        }),
-    }
+    let read = match fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Owed { v: 1, owed: Vec::new() },
+        read => read.and_then(|bytes| Ok(serde_json::from_slice(&bytes)?)),
+    };
+    read.unwrap_or_else(|e| {
+        log::error!("{}: {e}; kept as owed.json.bad", path.display());
+        let _ = fs::rename(path, path.with_extension("json.bad"));
+        Owed { v: 1, owed: Vec::new() }
+    })
 }
 
 /// Drops the history older than [`KEEP`].
@@ -193,6 +216,18 @@ mod tests {
         fs::write(&p.owed, b"garbage").unwrap();
         assert!(load_owed(&p.owed).owed.is_empty());
         assert!(p.owed.with_extension("json.bad").exists(), "kept aside");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn one_at_a_time_and_the_next_once_it_is_gone() {
+        let d = dir("lock");
+        let p = Paths::under(&d);
+        let first = alone(&p.lock).unwrap();
+        assert!(first.is_some());
+        assert!(alone(&p.lock).unwrap().is_none(), "another pays nothing meanwhile");
+        drop(first);
+        assert!(alone(&p.lock).unwrap().is_some());
         let _ = fs::remove_dir_all(&d);
     }
 

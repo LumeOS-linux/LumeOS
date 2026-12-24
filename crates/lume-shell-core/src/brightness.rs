@@ -226,6 +226,18 @@ impl Writes {
 static BACKLIGHT_WRITES: Mutex<Writes> = Mutex::new(Writes::new());
 static DDC_WRITES: Mutex<Writes> = Mutex::new(Writes::new());
 
+/// One write, waited for. True when it was done.
+async fn send(bus: Option<u32>, vcp: u8, pct: i32) -> bool {
+    match bus {
+        None => run("brightnessctl", &["set", &format!("{pct}%"), "-q"]).await,
+        Some(bus) => {
+            let (vcp, pct, bus) = (vcp.to_string(), pct.to_string(), bus.to_string());
+            run("ddcutil", &["setvcp", &vcp, &pct, "--bus", &bus, "--noverify"]).await
+        }
+    }
+    .is_some()
+}
+
 /// Queues a write (0 to 1). On its own task: it ends even if the caller's
 /// is dropped.
 fn write(bus: Option<u32>, vcp: u8, v: f32) {
@@ -242,13 +254,7 @@ fn write(bus: Option<u32>, vcp: u8, v: f32) {
     tokio::spawn(async move {
         loop {
             let Some((bus, vcp, pct)) = lock().next() else { return };
-            let _ = match bus {
-                None => run("brightnessctl", &["set", &format!("{pct}%"), "-q"]).await,
-                Some(bus) => {
-                    let (vcp, pct, bus) = (vcp.to_string(), pct.to_string(), bus.to_string());
-                    run("ddcutil", &["setvcp", &vcp, &pct, "--bus", &bus, "--noverify"]).await
-                }
-            };
+            send(bus, vcp, pct).await;
         }
     });
 }
@@ -257,6 +263,22 @@ fn write(bus: Option<u32>, vcp: u8, v: f32) {
 /// [`Writes`].
 pub async fn set(output: &Output, v: f32) {
     write(output.bus, VCP_BRIGHTNESS, v);
+}
+
+/// [`set`], but it comes back once it is done, with the level that is there (a backlight of
+/// few steps lands near it); None when it could not be set. Not for a drag.
+pub async fn set_now(output: &Output, v: f32) -> Option<f32> {
+    if crate::observer::on() {
+        return None;
+    }
+    let v = v.clamp(0.0, 1.0);
+    let done = send(output.bus, VCP_BRIGHTNESS, (v * 100.0).round() as i32).await;
+    // After it: a read of before it is old now.
+    outputs_cache().invalidate();
+    if !done {
+        return None;
+    }
+    if output.bus.is_none() { internal().map(|o| o.value) } else { Some(v) }
 }
 
 /// Sets a monitor's contrast (0 to 1), where it has one.
