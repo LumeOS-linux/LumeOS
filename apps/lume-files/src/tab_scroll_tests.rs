@@ -1224,6 +1224,8 @@ fn a_search_says_where_with_no_room_for_the_column() {
     tab.append_search_items(scan_gen, items, viewprefs::Columns::default());
     let was = (lume_ui::text::scale(), cosmic::font::text_scale());
     let (mut under, mut column) = (0, 0);
+    // How far the words are from the middle of their row, on one line and on two.
+    let mut off: [Vec<f32>; 2] = Default::default();
     for size in [12.5_f32, 18.0, 24.0] {
         // Both, as `lume_ui::settings` does: a name is of libcosmic's body.
         lume_ui::text::set_scale(size / 13.0);
@@ -1257,10 +1259,17 @@ fn a_search_says_where_with_no_room_for_the_column() {
                 last = Some(name.y);
             }
             assert!(size > 13.0 || titled, "{what}: there is room for the column");
+            let (tab, name, folder) = (sim.app.tab(), at("Item 0000.txt")[0], at("Plans 0")[0]);
+            let rows = view::rows(tab, &layout, sim.app.content_w());
+            let middle = view::rows_inset(tab.view, sim.app.header_h()) + (rows.top(0) + rows.top(1)) / 2.0;
+            let end = if titled { name } else { folder };
+            off[usize::from(!titled)].push((name.y + end.y + end.height) / 2.0 - middle);
             if titled { column += 1 } else { under += 1 }
         }
     }
     assert!(under > 0 && column > 0, "{under} under, {column} beside");
+    let one = off[0][0];
+    assert!(off.iter().flatten().all(|off| (off - one).abs() < 2.0), "they are not in the middle: {off:?}");
     lume_ui::text::set_scale(was.0);
     cosmic::font::set_text_scale(was.1);
 }

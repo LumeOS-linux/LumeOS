@@ -1201,8 +1201,11 @@ fn list<'a>(
         let row = widget::row::with_capacity(10)
             .push(if tree { after_prefix(tree_prefix(tab, item, tree_indent(tab.item_depth(i), indent_most), true), icon) } else { icon })
             .push(name);
+        // In the middle of the plate, which is taller than two lines are.
+        let tall = if folder_under_name(tab, layout) { Length::Fill } else { Length::Shrink };
         let row = push_column_cells(row, tab, item, i, cols, place, true)
             .push(star_cell(item, starred, is_trash))
+            .height(tall)
             .align_y(Alignment::Center);
         let button = widget::button::custom(row)
             .width(Length::Fill)
