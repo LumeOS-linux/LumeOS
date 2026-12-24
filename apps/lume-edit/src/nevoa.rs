@@ -496,7 +496,8 @@ pub fn recent_list<'a>(search: widget::TextInput<'a, Message>, entries: Vec<&'a 
 mod tests {
     use super::*;
 
-    /// One too long is cut, 12 px from what is after it.
+    /// One too long is cut, 12 px from what is after it: its room ends there.
+    /// The word itself may end sooner, by what of a letter does not fit.
     #[test]
     fn a_long_name_ends_before_the_tools() {
         if !tokens::now().nevoa() {
@@ -506,15 +507,22 @@ mod tests {
         let id = cosmic::iced::window::Id::unique();
         let _alone = DECLARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         lume_ui::sidebar::declare_bar(id, true);
-        let name = "a very long name of a document ".repeat(12);
-        let bar = window::bar(lume_ui::lights::State::default(), p, |_| ());
-        let toggle = widget::Space::new().width(30).height(30);
-        let bar = named(bar, widget::Space::new().into(), toggle.into(), one_line(name.as_str(), Style::Body, true).into());
-        let bar = bar.end(text::text("End", Style::Body));
-        let words = window::words(bar.view(), cosmic::iced::Size::new(700.0, 600.0));
-        let at = |what: &str| words.iter().find(|(said, _)| said == what).unwrap_or_else(|| panic!("{what} in {words:?}")).1;
-        let (name, end) = (at(&name), at("End"));
-        assert!((name.x + name.width - (end.x - 12.0)).abs() < 1.0, "{name:?} {end:?}");
+        let long = "a very long name of a document ".repeat(12);
+        let ends = |name: Element<'static, ()>, what: &str| {
+            let bar = window::bar(lume_ui::lights::State::default(), p, |_| ());
+            let toggle = widget::Space::new().width(30).height(30);
+            let bar = named(bar, widget::Space::new().into(), toggle.into(), name).end(text::text("End", Style::Body));
+            let words = window::words(bar.view(), cosmic::iced::Size::new(700.0, 600.0));
+            let at = |what: &str| words.iter().find(|(said, _)| said == what).unwrap_or_else(|| panic!("{what} in {words:?}")).1;
+            at("End").x - (at(what).x + at(what).width)
+        };
+        // At the very end of the room there is.
+        let last = container(text::text("N", Style::Body)).align_right(Length::Fill);
+        let last = ends(last.into(), "N");
+        assert!((last - 12.0).abs() < 0.01, "{last}");
+        let cut = ends(one_line(long.clone(), Style::Body, true).into(), &long);
+        // Rounded, and short of it by less than a letter.
+        assert!((11.9..20.0).contains(&cut), "{cut}");
     }
 
     /// Held by each test that declares a sidebar.
