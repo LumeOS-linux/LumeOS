@@ -132,6 +132,8 @@ impl Device {
     }
 }
 
+/// What each is in use with. None of them: it was ended, so there is nothing to
+/// wait for; not there at all, it may be back in a moment.
 type Seen = BTreeMap<Kind, Vec<Device>>;
 
 /// One in use, as it is shown.
@@ -254,7 +256,7 @@ impl Watch {
             let since = *kept.gone.get_or_insert(now);
             let asked = kept.ending.is_some();
             // Out of reach is not turned off: that is known when it was done.
-            let is_over = if asked { kept.done } else { now.duration_since(since) >= GONE };
+            let is_over = if asked { kept.done } else { seen.contains_key(&kind) || now.duration_since(since) >= GONE };
             if !is_over {
                 continue;
             }
@@ -324,7 +326,9 @@ pub fn folders(run: &Path) -> [PathBuf; 3] {
 pub fn read(run: &Path) -> Seen {
     let config = universal::Config::read();
     let state = universal::State::load(&run.join("lume-universal/state.json")).ok().filter(universal::State::current).unwrap_or_default();
-    Seen::from([(Kind::Sidecar, sidecar(run)), (Kind::Mirror, mirror(run)), (Kind::Universal, linked(&state, &config))])
+    let all = [(Kind::Sidecar, sidecar(run)), (Kind::Mirror, mirror(run)), (Kind::Universal, linked(&state, &config))];
+    let is_ended = |kind: Kind| kind == Kind::Universal && state.devices.iter().any(paused_there);
+    all.into_iter().filter(|(kind, devices)| !devices.is_empty() || is_ended(*kind)).collect()
 }
 
 /// `lume-sidecar`'s sessions (its `presence.rs`), one for each device.
@@ -353,6 +357,11 @@ fn sidecar(run: &Path) -> Vec<Device> {
         }
     }
     out
+}
+
+/// Turned off on the device itself, which turns it on again: `lumed` waits.
+fn paused_there(d: &universal::DevState) -> bool {
+    d.state == universal::UniState::Idle && d.detail == universal::PAUSED_THERE
 }
 
 /// The devices the pointer crosses to now, by the names they have in Settings.
@@ -618,6 +627,21 @@ mod tests {
         assert_eq!(w.shown()[0].now, Now::Stuck);
         w.see(&seen(Kind::Sidecar, &tab), t + after(92));
         assert_eq!(w.shown()[0].now, Now::On, "where and how is what it says again");
+    }
+
+    /// Turned off on the phone, it is no Wi-Fi that fell.
+    #[test]
+    fn one_that_was_ended_there_goes_at_once() {
+        let (mut w, t) = (looked(), Instant::now());
+        let s22 = [device("S22", Way::Wifi)];
+        w.see(&seen(Kind::Universal, &s22), t);
+        assert!(w.see(&seen(Kind::Universal, &[]), t + after(1)).is_empty(), "nor is it to be turned on from here");
+        assert!(w.shown().is_empty());
+        w.see(&seen(Kind::Universal, &s22), t + after(30));
+        assert!(w.shown()[0].quiet);
+        let state = |state: &str, detail: &str| -> universal::DevState { serde_json::from_str(&format!(r#"{{"serial":"A","state":"{state}","detail":"{detail}"}}"#)).unwrap() };
+        assert!(paused_there(&state("idle", "paused on the device")));
+        assert!(!paused_there(&state("idle", "not reachable")) && !paused_there(&state("off", "")));
     }
 
     #[test]
