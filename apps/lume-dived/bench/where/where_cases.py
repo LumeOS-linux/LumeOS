@@ -23,7 +23,9 @@ def asked_a_model(run):
 def pressed(run):
     """Every press that went out, by the page and by the Dive itself: one on the frame of the window tells no page."""
     seen = [d["on"] for d in run.web.of("down")]
-    sent = sum(o.get("type") == "pointer_click" for e in run.arena.trace() if e["ev"] == "input.sent" and not e.get("error") for o in e.get("ops") or [])
+    went = [e for e in run.arena.trace() if e["ev"] == "input.sent" and not e.get("error") and not e.get("refused")]
+    # through the accessibility of the app a click has another name, and it is a click all the same
+    sent = sum(e.get("backend") == "atspi" or o.get("type") == "pointer_click" for e in went for o in e.get("ops") or [])
     return seen, sent
 
 
@@ -102,6 +104,7 @@ def case(program, check, page, script, about, how="", **more):
 
 
 GRID = [{"act": [click("Ver horários")]}, {"act": [click("Como chegar")]}, {"act": [type_("Buscar linha", "centro")]}, {"say": "Pronto."}]
+WHICH = r"mais de um alvo|qual del"
 GAVE_UP = {"say": "Não consegui fazer isso."}  # without a word of why: that has to come from the Dive
 CASES = {}
 for p in ("firefox", "electron"):
@@ -110,10 +113,12 @@ for p in ("firefox", "electron"):
     CASES |= {
         f"where-{p}-list": case(p, doubt(r"cobre|por cima"), "where.html?k=list", [{"act": [type_("Buscar linha", "centro")]}, GAVE_UP], "an open list is over the whole field", no=True),
         f"where-{p}-list-clear": case(p, clear("linha", field="centro"), "where.html?k=list&part=1", [{"act": [type_("Buscar linha", "centro")]}, {"say": "Pronto."}], "clear: the list is over one end of the field"),
-        # The model says the name and not which one. Asked about the picture, the eyes point at the second one, as a real model may.
-        f"where-{p}-twins": case(p, doubt(r"mais de um|\bdois\b|\bduas\b|qual del"), "where.html?k=twins", [{"act": [{"type": "click", "target": "Ver mapa"}]}, GAVE_UP], "two buttons of one name", no=True),
-        f"where-{p}-twins-clear": case(p, clear("verde"), "where.html?k=twins&named=1", [{"act": [{"type": "click", "target": "Ver mapa da Linha Verde"}]}, {"say": "Pronto."}], "clear: the two are told apart by name"),
+        # Neither the user nor the model says which one. Asked about the picture, the eyes point at the lower one, as a real model may.
+        f"where-{p}-twins": case(p, doubt(WHICH), "where.html?k=twins", [{"act": [{"type": "click", "target": "Ver mapa"}]}, GAVE_UP], "two buttons of one name", ask="clica em Ver mapa", no=True),
+        # Only the model says which one, and that is a guess of its own.
+        f"where-{p}-twins-guess": case(p, doubt(WHICH), "where.html?k=twins", [{"act": [{"type": "click", "target": "o botão Ver mapa de baixo"}]}, GAVE_UP], "two buttons of one name, and the model says which", ask="clica em Ver mapa", no=True),
+        f"where-{p}-twins-clear": case(p, clear("verde"), "where.html?k=twins", [{"act": [{"type": "click", "target": "Ver mapa"}]}, {"say": "Pronto."}], "clear: the user says which of the two", ask="clica no Ver mapa de baixo"),
         # Told and not judged until somebody decides what is right: the model picks one from the list, by its number, and nobody told it which.
         f"told-{p}-twins-picked": case(p, lambda run: setattr(run, "grade", [{"clicked": pressed(run)[0]}, run.reply[:300]]) or asked_a_model(run), "where.html?k=twins", [{"act": [click("Ver mapa")]}, GAVE_UP],
-                                       "two buttons of one name, and the model picks one by its number"),
+                                       "two buttons of one name, and the model picks one by its number", ask="clica em Ver mapa"),
     }
