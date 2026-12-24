@@ -2538,9 +2538,18 @@ mod tests {
         // it began, and then it ended: the button goes with the turn
         let mut hud = new();
         sends(&mut hud, "rola pra baixo");
-        for (phase, stop) in [(DivePhase::Acting, true), (DivePhase::Idle, false)] {
-            let _ = hud.update(event(status(phase, false)));
-            assert_eq!(hud.offers_stop(), stop, "{phase:?}");
+        for (msg, stop) in [(event(of_turn(1, DivePhase::Acting)), true), (Msg::PromptTaken(1, Ok(Some(1))), true), (event(of_turn(1, DivePhase::Idle)), false)] {
+            let told = format!("{msg:?}");
+            let _ = hud.update(msg);
+            assert_eq!(hud.offers_stop(), stop, "{told}");
+        }
+        // without the answer nobody knows whose turn that was: the prompt may still be on its way, and only the answer to it ends the wait
+        let mut hud = new();
+        sends(&mut hud, "rola pra baixo");
+        for (msg, stop) in [(event(of_turn(1, DivePhase::Acting)), true), (event(of_turn(1, DivePhase::Idle)), true), (Msg::PromptTaken(1, Ok(Some(1))), false)] {
+            let told = format!("{msg:?}");
+            let _ = hud.update(msg);
+            assert_eq!(hud.offers_stop(), stop, "unanswered, {told}");
         }
         // the answer may come before the status that says that it runs, or after it: the button never blinks
         for answer_first in [true, false] {
