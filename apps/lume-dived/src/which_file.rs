@@ -209,7 +209,11 @@ impl Stray {
             !(LIGHT.contains(&word) || KINDS.contains(&word) || ALSO_KINDS.contains(&word) || OTHERS.contains(&word) || word.chars().all(|c| c.is_ascii_digit()))
         };
         let is_it = Name::of(&self.words.join(" ")).is_some_and(|said| said.is(&name));
-        is_it || changed && (self.words.is_empty() || self.words.iter().filter(tells).any(|word| name.words.contains(word)))
+        // "Lista de tarefas" is no list of "compras", and "compras" is.
+        let is_a_kind = |word: &&String| OTHER_TEXTS.contains(&word.as_str()) || OF_MANY.contains(&word.as_str());
+        let (kinds, own): (Vec<&String>, Vec<&String>) = self.words.iter().filter(tells).partition(is_a_kind);
+        let has = |word: &&String| name.words.contains(*word);
+        is_it || changed && (self.words.is_empty() || if own.is_empty() { kinds.iter().any(has) } else { own.iter().all(has) })
     }
 
     pub(crate) fn has_words(&self) -> bool {
@@ -284,14 +288,15 @@ const OTHERS: [&str; 28] = [
     "right", "esquerda", "left", "primeiro", "segundo", "terceiro", "ultimo",
 ];
 /// What a text has, or is made to be, besides [`PIECES`] and [`OF_THE_PROGRAM`]: who goes there, or looks for it, stays in the file in front.
-const PLACES: [&str; 77] = [
+const PLACES: [&str; 66] = [
     "fim", "final", "end", "comeco", "inicio", "start", "beginning", "topo", "top", "meio", "middle", "rodape", "cabecalho", "header", "conteudo",
     "content", "corpo", "body", "letra", "letras", "letter", "caractere", "cursor", "selecao", "selection", "secao", "section", "capitulo", "chapter",
     "item", "parte", "part", "resto", "rest", "linhas", "lines", "paragrafos", "paragraphs", "frases", "ponto", "virgula", "baixo", "cima", "embaixo",
-    "abaixo", "acima", "negrito", "italico", "sublinhado", "maiusculas", "maiuscula", "minusculas", "minuscula", "ordem", "ingles", "portugues",
-    "espanhol", "frances", "italiano", "alemao", "english", "alteracoes", "alteracao", "mudancas", "mudanca", "trabalho", "progresso", "changes",
-    "work", "botao", "button", "icone", "icon", "erro", "erros", "error", "errors",
+    "abaixo", "acima", "negrito", "italico", "sublinhado", "maiusculas", "maiuscula", "minusculas", "minuscula", "alteracoes", "alteracao",
+    "mudancas", "mudanca", "changes", "botao", "button", "icone", "icon", "erro", "erros", "error", "errors",
 ];
+/// The same, of who saves, corrects, translates or puts something. Who goes there goes to another text: "o trabalho de português".
+const WORKS: [&str; 11] = ["trabalho", "work", "progresso", "ordem", "ingles", "portugues", "espanhol", "frances", "italiano", "alemao", "english"];
 /// These are of the program in [`OF_THE_PROGRAM`], and what is there is not the text in front.
 const BEYOND: [&str; 12] = [
     "pasta", "folder", "site", "link", "navegador", "browser", "calculadora", "arquivos", "app", "aplicativo", "programa", "program",
@@ -325,6 +330,8 @@ const OTHER_TEXTS: [&str; 29] = [
     "receitas", "curriculo", "curriculos", "planilha", "diario", "agenda", "orcamento", "orcamentos", "proposta", "propostas", "minutes", "list",
     "report", "letter", "contract", "recipe",
 ];
+/// The same, in the names of files: with another word beside it, it does not tell which one.
+const OF_MANY: [&str; 3] = ["notas", "trabalho", "work"];
 /// Words that many names have, and that tell none from another.
 const LIGHT: [&str; 22] = [
     "ontem", "hoje", "amanha", "semana", "mes", "ano", "velho", "velha", "velhos", "velhas", "antigo", "antiga", "antigos", "antigas", "yesterday",
@@ -518,7 +525,7 @@ fn unknown_verb(words: &[Token], said: Range<usize>) -> Option<usize> {
     let next = words.get(first + 1).filter(|_| first + 1 < said.end);
     let after_a_noun = first > said.start && (words[first - 1].is(&ARTICLES) || words[first - 1].is(&AT) || words[first - 1].is(&FROM) || words[first - 1].is(&TO));
     let is_led = next.is_some_and(|next| next.is(&ARTICLES) || next.is(&AT) || next.is(&TO));
-    let known = is_of_the_text(&words[first]) || words[first].is(&KINDS) || words[first].is(&ALSO_KINDS) || words[first].is(&OTHERS);
+    let known = is_of_the_text(&words[first]) || words[first].is(&WORKS) || words[first].is(&KINDS) || words[first].is(&ALSO_KINDS) || words[first].is(&OTHERS);
     (!(words[first].quoted || after_a_noun || next.is_some_and(|next| next.is(&["de", "of"])) || known && !is_led)).then_some(first)
 }
 
@@ -528,8 +535,9 @@ fn goes_by_a_verb(words: &[Token], said: Range<usize>) -> bool {
 }
 
 /// What is left of `said` without what only leads there, and nothing where all of it is of the text in front or of the program: "o
-/// começo", and not "o começo da lista de compras". `opens`: a text or a file is another one then. `goes`: so is "a outra".
-fn left_of(words: &[Token], said: Range<usize>, opens: bool, goes: bool) -> Option<Vec<String>> {
+/// começo", and not "o começo da lista de compras". `opens`: a text or a file is another one then. `goes`: so is "a outra". `works`:
+/// the words of [`WORKS`] are of the text in front.
+fn left_of(words: &[Token], said: Range<usize>, opens: bool, goes: bool, works: bool) -> Option<Vec<String>> {
     let mut left: Vec<String> = Vec::new();
     let (mut known, mut untold, mut leads) = (false, false, false);
     for n in said {
@@ -546,7 +554,7 @@ fn left_of(words: &[Token], said: Range<usize>, opens: bool, goes: bool) -> Opti
         } else if word.is(&OTHERS) || word.is(&THAT) {
             untold |= !known && (goes && word.is(&OTHERS) || opens && word.is(&THAT));
             continue;
-        } else if is_of_the_text(word) {
+        } else if is_of_the_text(word) || works && word.is(&WORKS) {
             known = true;
         } else if is_small(word) {
             continue;
@@ -572,12 +580,12 @@ fn stray_in(words: &[Token], said: Range<usize>, verb: Option<Verb>, in_text: bo
     let fixes = |at: usize| {
         let before = |n: usize| (at + 1..n).rev().find(|n| !words[*n].is(&ARTICLES)).map(|n| &words[n]);
         let other = (at + 1..to).find(|n| words[*n].is(&OTHER_TEXTS) && !before(*n).is_some_and(|word| word.is(&["em", "in", "into", "como", "as"])))?;
-        let left = if is_this(at + 1..to) { None } else { left_of(words, at + 1..to, false, false).or_else(|| Some(vec![words[other].text.clone()])) };
+        let left = if is_this(at + 1..to) { None } else { left_of(words, at + 1..to, false, false, true).or_else(|| Some(vec![words[other].text.clone()])) };
         stray(at, left, false)
     };
     let Some(verb) = verb else {
         let Some(at) = unknown_verb(words, said.clone()) else {
-            return stray(from, left_of(words, said, false, false), !in_text).map(|stray| Stray { soft: in_text, ..stray });
+            return stray(from, left_of(words, said, false, false, in_text), !in_text).map(|stray| Stray { soft: in_text, ..stray });
         };
         if words[at].is(&MAKES) {
             return None;
@@ -587,7 +595,7 @@ fn stray_in(words: &[Token], said: Range<usize>, verb: Option<Verb>, in_text: bo
         }
         let goes = goes_by_a_verb(words, said) || words[at].is(&HANDS);
         let alone = !words[at].is(&HANDS) && !is_of_the_text(&words[at]) && words[at + 1..to].iter().all(is_small);
-        let left = left_of(words, at + 1..to, true, goes);
+        let left = left_of(words, at + 1..to, true, goes, false);
         // "Compras, apaga tudo", and "formata o arquivo e salva" is of the one in front.
         let untold = left.as_ref().is_some_and(Vec::is_empty);
         let alone = left.is_none() && alone;
@@ -595,29 +603,35 @@ fn stray_in(words: &[Token], said: Range<usize>, verb: Option<Verb>, in_text: bo
         return stray(from, left, goes).map(|stray| Stray { soft: alone || !goes && (in_text || untold), ..stray });
     };
     match verb {
-        Verb::Open => stray(from, left_of(words, from + 1..to, true, true), true),
-        Verb::Go | Verb::Back => stray(from, left_of(words, from + 1..to, false, true), true),
+        Verb::Open => stray(from, left_of(words, from + 1..to, true, true, false), true),
+        Verb::Go | Verb::Back => stray(from, left_of(words, from + 1..to, false, true, false), true),
         // "Põe na lista de compras" and "muda para a lista de compras" say nothing that is put or changed.
-        Verb::Write if words[from].is(&PUTS) && next.is_some_and(|next| next.is(&AT)) => stray(from, left_of(words, from + 1..to, false, false), true),
-        Verb::Change if next.is_some_and(|next| next.is(&["para", "pra", "pro", "to"])) => stray(from, left_of(words, from + 1..to, false, true), true),
-        Verb::Rewrite if words[from].is(&["edita", "edite", "editar", "edit"]) && !is_this(from + 1..to) => stray(from, left_of(words, from + 1..to, false, false), false),
+        Verb::Write if words[from].is(&PUTS) && next.is_some_and(|next| next.is(&AT)) => stray(from, left_of(words, from + 1..to, false, false, true), true),
+        Verb::Change if next.is_some_and(|next| next.is(&["para", "pra", "pro", "to"])) => stray(from, left_of(words, from + 1..to, false, true, false), true),
+        // "Apaga tudo pra mim na lista de compras". It says where, and that is asked before all of a text goes, and not a piece of it.
+        Verb::Erase | Verb::Change if !is_this(from + 1..to) => {
+            let to = (from + 1..to).find(|n| verb == Verb::Change && words[*n].is(&["por", "pelo", "pela", "with", "by"])).unwrap_or(to);
+            let place = (from + 1..to).find(|n| words[*n].is(&AT) || words[*n].is(&FROM))?;
+            stray(from, left_of(words, place..to, false, false, false), false).map(|stray| Stray { soft: true, ..stray })
+        }
+        Verb::Rewrite if words[from].is(&["edita", "edite", "editar", "edit"]) && !is_this(from + 1..to) => stray(from, left_of(words, from + 1..to, false, false, false), false),
         Verb::Rewrite => fixes(from),
         Verb::Look => {
             let picks = words[from].text.starts_with("sele");
             if next.is_some_and(|next| next.quoted) {
                 return None;
             }
-            let left = left_of(words, from + 1..to, !picks, false)?;
+            let left = left_of(words, from + 1..to, !picks, false, false)?;
             // "Procura erro" is most likely about a word of the text.
             let bare = left.len() == 1 && next.is_some_and(|next| next.text == left[0]);
             Some(Stray { at: from, words: left, goes: !bare && !picks, soft: bare, looks: true })
         }
-        Verb::Copy if !is_this(from + 1..to) => stray(from, left_of(words, from + 1..to, false, false), false).map(|stray| Stray { soft: true, ..stray }),
+        Verb::Copy if !is_this(from + 1..to) => stray(from, left_of(words, from + 1..to, false, false, true), false).map(|stray| Stray { soft: true, ..stray }),
         // "Salva a lista de compras", and not what comes after it: "como X", "na pasta", "sem perguntar".
         Verb::Save | Verb::Close if !is_this(from + 1..to) => {
             let ends = |word: &Token| word.is(&AT) || word.is(&TO) || word.is(&["como", "com", "with", "que", "that"]) || word.is(&["as"]) && words[from].is(&["save"]);
             let to = (from + 1..to).find(|n| ends(&words[*n])).unwrap_or(to);
-            stray(from, left_of(words, from + 1..to, false, false), false)
+            stray(from, left_of(words, from + 1..to, false, false, true), false)
         }
         _ => None,
     }
