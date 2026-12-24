@@ -52,6 +52,8 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyAgreement;
@@ -90,6 +92,7 @@ import javax.net.ssl.SSLSocketFactory;
  *            13 PING   nothing for {@link #SILENCE_MS} ends us
  *            14 AGAIN  the video from its beginning: the decoder there is a new one
  *            15 FINE   longest(u16): the longest side of the picture from here on
+ *            16 PANEL  on(u8): off darkens the phone's own screen while it is seen here ({@link Panel})
  * Points are fractions of the screen, 65535 its far edge.
  */
 public final class MirrorServer {
@@ -102,6 +105,7 @@ public final class MirrorServer {
     private static final int STATUS_LOCKED = 1;
     private static final int STATUS_SIZE = 2;
     private static final int STATUS_CODEC = 3;
+    private static final int STATUS_PANEL = 4;
 
     /** How long the PC may take to connect. */
     private static final long CONNECT_MS = 15_000;
@@ -145,6 +149,10 @@ public final class MirrorServer {
     private static Integer sRotationBefore;
 
     public static void main(String[] args) {
+        if (args.length == 1 && args[0].equals(Panel.GUARD)) {
+            Panel.guard();
+            return;
+        }
         String pcKey = null;
         String relayUrl = null;
         String relaySession = null;
@@ -210,6 +218,7 @@ public final class MirrorServer {
     /** The only way out: whoever comes first lets go of what is down, and ends the process. */
     private static synchronized void quit(int status) {
         Held.letGo();
+        Panel.end();
         restoreRotation();
         // Not left to the threads: one may wait for a socket nobody will write to anymore.
         System.out.flush();
@@ -565,6 +574,224 @@ public final class MirrorServer {
         return false;
     }
 
+    // -------------------------------------------------------------------------
+    // The phone's own screen
+    // -------------------------------------------------------------------------
+
+    /**
+     * Dark while the PC shows it: only the panel, the phone is awake and takes what the PC says.
+     *
+     * It is never left dark. Another process of ours, the guard, waits for the end of this one,
+     * whatever ends it, and lights it again; without a guard it is not darkened at all. Who presses
+     * the phone's button has it back, and it is not taken again. {@link #look} and {@link #rest}
+     * are for the thread of the video.
+     */
+    private static final class Panel {
+        static final String GUARD = "guard";
+        /** The phone counts the time since it was last used: not longer than its shortest. */
+        private static final long USED_MS = 5_000;
+
+        /** Not `synchronized`: {@link #end} waits for nobody who may be stuck. */
+        private static final ReentrantLock lock = new ReentrantLock();
+        private static boolean wantsDark;
+        private static boolean isDark;
+        /** It was lit by hand, or cannot be darkened: not until the PC asks for it anew. */
+        private static boolean isGivenUp;
+        private static boolean isOver;
+        private static volatile int told = -1;
+        private static long used;
+        private static volatile Process guard;
+        private static volatile Guard state = Guard.NONE;
+
+        private enum Guard { NONE, COMING, THERE, FAILED }
+
+        static void want(boolean on) {
+            lock.lock();
+            try {
+                if (!on && !wantsDark) {
+                    isGivenUp = false;
+                    // Said again, if it is so again.
+                    told = -1;
+                }
+                wantsDark = !on;
+                if (wantsDark) callGuard();
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        /** To be called all the time while the phone is seen over there. */
+        static void look(VideoOut out) throws Exception {
+            lock.lock();
+            try {
+                if (isOver) return;
+                if (isDark && !ask(sPowerManager, "isInteractive", true)) giveUp();
+                if (isDark && state != Guard.THERE) light();
+                if (wantsDark && !isDark) {
+                    if (state == Guard.THERE) {
+                        isDark = power(false);
+                        if (!isDark) giveUp();
+                    } else if (state == Guard.FAILED) {
+                        state = Guard.NONE;
+                        giveUp();
+                    } else {
+                        callGuard();
+                    }
+                } else if (!wantsDark && isDark) {
+                    light();
+                }
+                long now = SystemClock.uptimeMillis();
+                if (isDark && now - used >= USED_MS) {
+                    used = now;
+                    stayAwake(now);
+                }
+            } finally {
+                lock.unlock();
+            }
+            tell(out);
+        }
+
+        /** Lit, until {@link #look} is called again. */
+        static void rest(VideoOut out, boolean isLocked) throws Exception {
+            lock.lock();
+            try {
+                // We keep it awake: only its button puts it to sleep, and locks it.
+                if (isDark && isLocked) {
+                    giveUp();
+                } else if (isDark) {
+                    light();
+                }
+            } finally {
+                lock.unlock();
+            }
+            tell(out);
+        }
+
+        /** Whoever has it in hand wants it, or it cannot be done. */
+        private static void giveUp() {
+            isGivenUp = true;
+            wantsDark = false;
+            light();
+            if (!ask(sPowerManager, "isInteractive", true)) pressKey(KeyEvent.KEYCODE_WAKEUP);
+        }
+
+        static void end() {
+            boolean isOurs = false;
+            try {
+                isOurs = lock.tryLock(500, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                // Then without it.
+            }
+            isOver = true;
+            if (isDark) light();
+            // With somebody in the middle of it, the guard has the last word.
+            if (!isOurs || guard == null) return;
+            try {
+                // It need not do it again: another one of us may have darkened it by then.
+                guard.getOutputStream().write('q');
+                guard.getOutputStream().flush();
+            } catch (IOException gone) {
+                // Then it does.
+            }
+        }
+
+        /** Without the lock: the PC may read nothing anymore. */
+        private static void tell(VideoOut out) throws Exception {
+            int now = isDark ? 1 : isGivenUp ? 2 : 0;
+            if (told == now) return;
+            told = now;
+            out.sendStatus(STATUS_PANEL, now);
+        }
+
+        private static void light() {
+            isDark = false;
+            power(true);
+        }
+
+        private static void stayAwake(long now) {
+            // Nothing is touched: no lights change (1).
+            if (!callFirst(sPowerManager, "userActivity", new Object[][] { { 0, now, 0, 1 }, { now, 0, 1 } })) {
+                System.err.println("lume-mirror-server: this Android cannot be kept awake");
+            }
+        }
+
+        /** On a thread of its own, which the picture does not wait for. */
+        private static void callGuard() {
+            if (state != Guard.NONE) return;
+            state = Guard.COMING;
+            Thread it = new Thread(() -> {
+                try {
+                    ProcessBuilder how = new ProcessBuilder("app_process", "/", MirrorServer.class.getName(), GUARD);
+                    how.redirectError(ProcessBuilder.Redirect.appendTo(new java.io.File("/dev/null")));
+                    guard = how.start();
+                    // It says so once it can do it.
+                    if (guard.getInputStream().read() != 'r') throw new IOException("it ended");
+                    state = Guard.THERE;
+                    guard.waitFor();
+                    state = Guard.NONE;
+                } catch (IOException | InterruptedException e) {
+                    System.err.println("lume-mirror-server: no guard for the panel: " + e);
+                    state = Guard.FAILED;
+                }
+            }, "guard");
+            it.setDaemon(true);
+            it.start();
+        }
+
+        /** What the guard does: nothing, until the one that started it is gone. */
+        static void guard() {
+            try {
+                initSystemServices();
+                System.out.write('r');
+                System.out.flush();
+                if (System.in.read() == 'q') System.exit(0);
+            } catch (Throwable t) {
+                System.exit(1);
+            }
+            power(true);
+            System.exit(0);
+        }
+
+        /**
+         * The panel's, not the phone's. Not by Android 15's own `requestDisplayPower`, which does not
+         * do what it says (scrcpy's issue 5530).
+         */
+        private static boolean power(boolean on) {
+            try {
+                Class<?> surfaces = Class.forName("android.view.SurfaceControl");
+                Class<?> displays = displays(surfaces);
+                long[] ids = (long[]) displays.getMethod("getPhysicalDisplayIds").invoke(null);
+                Method token = displays.getMethod("getPhysicalDisplayToken", long.class);
+                Method mode = surfaces.getMethod("setDisplayPowerMode", IBinder.class, int.class);
+                if (ids == null || ids.length == 0) return false;
+                for (long id : ids) mode.invoke(null, token.invoke(null, id), on ? 2 : 0);
+                return true;
+            } catch (Throwable t) {
+                System.err.println("lume-mirror-server: the panel cannot be turned " + (on ? "on: " : "off: ") + t);
+                return false;
+            }
+        }
+
+        /** Who knows the panels: from Android 14 on a class of the system's server. */
+        private static Class<?> displays(Class<?> surfaces) throws Exception {
+            try {
+                surfaces.getMethod("getPhysicalDisplayIds");
+                return surfaces;
+            } catch (NoSuchMethodException moved) {
+                Method make = Class.forName("com.android.internal.os.ClassLoaderFactory").getDeclaredMethod(
+                        "createClassLoader", String.class, String.class, String.class, ClassLoader.class,
+                        int.class, boolean.class, String.class);
+                ClassLoader server = (ClassLoader) make.invoke(null, System.getenv("SYSTEMSERVERCLASSPATH"),
+                        null, null, ClassLoader.getSystemClassLoader(), 0, true, null);
+                Class<?> displays = server.loadClass("com.android.server.display.DisplayControl");
+                Method load = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
+                load.setAccessible(true);
+                load.invoke(Runtime.getRuntime(), displays, "android_servers");
+                return displays;
+            }
+        }
+    }
+
     private static boolean freezeRotation(int rotation) {
         return callFirst(sWindowManager, "freezeDisplayRotation", new Object[][] {
                 { 0, rotation, "lume-mirror" }, { 0, rotation } })
@@ -654,6 +881,8 @@ public final class MirrorServer {
             }
         }
         while (true) {
+            // Nobody sees it there: the phone is as it always is.
+            Panel.rest(out, false);
             // It has nothing to do with whether the PC looks: it goes on when it does again.
             if (!awaitWanted()) return;
             wake();
@@ -672,6 +901,8 @@ public final class MirrorServer {
                         if (!askForLess(e)) throw e;
                     }
                 } else {
+                    // It is unlocked there, by who has it in hand.
+                    Panel.rest(out, true);
                     synchronized (sLock) {
                         if (sRunning && sStreaming) sLock.wait(LOOK_MS);
                     }
@@ -763,6 +994,7 @@ public final class MirrorServer {
 
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             long looked = SystemClock.elapsedRealtime();
+            boolean seen = false;
             while (wanted() && !isAgain()) {
                 int index = codec.dequeueOutputBuffer(info, 50_000L);
                 if (index >= 0) {
@@ -780,6 +1012,7 @@ public final class MirrorServer {
                             }
                             long before = System.nanoTime();
                             out.send(flags, data);
+                            seen |= (flags & FLAG_KEYFRAME) != 0;
                             bitrate.wrote(codec, (System.nanoTime() - before) / 1_000_000L);
                         }
                     } finally {
@@ -791,6 +1024,8 @@ public final class MirrorServer {
                     looked = now;
                     int[] next = display();
                     if (next[0] != display[0] || next[1] != display[1] || isLocked()) return;
+                    // Not before there is a picture of it over there.
+                    if (seen) Panel.look(out);
                 }
             }
         } finally {
@@ -893,6 +1128,9 @@ public final class MirrorServer {
                     }
                     case 12:
                         rotate();
+                        break;
+                    case 16:
+                        Panel.want(msg.get() != 0);
                         break;
                     case 15: {
                         int longest = msg.getShort() & 0xffff;

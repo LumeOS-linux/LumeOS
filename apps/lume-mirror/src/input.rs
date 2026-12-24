@@ -31,6 +31,8 @@ pub enum Message {
     },
     /// The longest side of the picture, in pixels, from here on.
     Fine(u32),
+    /// The phone's own panel, lit or dark. Dark, it is awake as ever.
+    Panel(bool),
     /// The last one: what was said before it is sent, and nothing after.
     Bye,
 }
@@ -56,6 +58,7 @@ impl Message {
                 [&[3][..], &point(*at), &x.to_be_bytes(), &y.to_be_bytes()].concat()
             }
             Message::Stream(on) => vec![11, u8::from(*on)],
+            Message::Panel(on) => vec![16, u8::from(*on)],
             Message::Rotate => vec![12],
             // It says nothing new to the phone.
             Message::Ping | Message::Bye => vec![13],

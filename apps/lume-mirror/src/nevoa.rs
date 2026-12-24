@@ -142,7 +142,12 @@ pub fn bar_surface(width: f32) -> (Size, Rectangle) {
 
 /// The window's two on the left, the phone's keys on the right. The buttons
 /// know by themselves when the pointer is on them.
-pub fn bar<'a, M: Clone + 'static>(look: &Palette, live: bool, on: impl Fn(Tool) -> M + Copy + 'a) -> Element<'a, M> {
+pub fn bar<'a, M: Clone + 'static>(
+    look: &Palette,
+    live: bool,
+    dark: bool,
+    on: impl Fn(Tool) -> M + Copy + 'a,
+) -> Element<'a, M> {
     // On the popups' material, where there is one.
     let p = if look.popup_opacity.is_some() { look.popup_look(look.popup_tone()) } else { *look };
     let capsule = |keys: Vec<Element<'a, M>>, p: Palette| -> Element<'a, M> {
@@ -171,6 +176,7 @@ pub fn bar<'a, M: Clone + 'static>(look: &Palette, live: bool, on: impl Fn(Tool)
     ];
     if live {
         let phone = |bytes, name, tool| key(bytes, name, square, own, &inked, on(tool));
+        let (screen, does) = view::panel(dark);
         // See-through, as a menu's: a card's is opaque, and over what is behind the glass it is
         // lost or stands out.
         let rule = inked.control.line;
@@ -187,6 +193,7 @@ pub fn bar<'a, M: Clone + 'static>(look: &Palette, live: bool, on: impl Fn(Tool)
                 phone(view::icon!("recents"), "Recent Apps", Tool::Recents),
                 container(rule).padding([0.0, RULE_GAP]).into(),
                 phone(view::icon!("rotate"), "Rotate", Tool::Rotate),
+                phone(screen, does, Tool::Panel),
             ],
             p,
         ));
@@ -278,7 +285,7 @@ mod tests {
         }
     }
 
-    /// Each of the six would be one, as any button is.
+    /// Each of the seven would be one, as any button is.
     #[test]
     fn tab_has_nowhere_to_stop_on_the_capsules() {
         if !on() {
@@ -286,7 +293,7 @@ mod tests {
         }
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
-        let mut all: Element<'static, Tool> = bar(&Palette::new(true, Color::WHITE, 1.0), true, |tool| tool);
+        let mut all: Element<'static, Tool> = bar(&Palette::new(true, Color::WHITE, 1.0), true, true, |tool| tool);
         let mut tree = Tree::new(&all);
         tree.diff(&mut all);
         let node = all.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, bar_surface(374.0).0));
@@ -337,7 +344,7 @@ mod tests {
     fn the_capsules_of_the_narrowest_phone_do_not_meet() {
         let t = tokens::now();
         let window = 2.0 * t.window.button + 2.0 * PAD;
-        let phone = 4.0 * t.control.height + RULE.width + 2.0 * RULE_GAP + 2.0 * PAD;
+        let phone = 5.0 * t.control.height + RULE.width + 2.0 * RULE_GAP + 2.0 * PAD;
         assert!(window + phone < view::BAR_MIN_W, "{window} + {phone}");
     }
 }

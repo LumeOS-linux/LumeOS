@@ -15,11 +15,15 @@
 //!   here, and the size is there again the next time.
 //! - Hidden (minimized, on another workspace), the phone stops sending and the
 //!   decoder goes; still hidden half a minute later, so does the connection.
+//!   So it is when this computer is locked ([`desk`]).
+//! - The phone's own panel is dark while its screen shows here, unless who has
+//!   it in hand, or a button of the capsules, lights it: then it stays so.
 //!
 //! `lume-mirror [device]` (a device of Lume Connect), or `--serial <serial>`
 //! for one of adb. A second one for the same phone brings the first forward.
 
 mod decoder;
+mod desk;
 mod input;
 mod link;
 mod nevoa;
@@ -55,7 +59,7 @@ use lume_ui::palette::Palette;
 use lume_ui::sidebar;
 
 use input::Message as Told;
-use link::{Codec, Quality};
+use link::{Codec, Panel, Quality};
 use phone::{Pick, There, Trouble, Wanted};
 use screen::Screen;
 use session::Session;
@@ -228,6 +232,8 @@ enum Message {
     Leave(u64),
     Focus(window::Id, bool),
     Hidden(window::Id, bool),
+    /// This computer is locked, or no longer.
+    Locked(bool),
     /// Whether the window is as large as asked, by now.
     Fit(u64),
     /// It has been hidden for long, unless it was seen since.
@@ -266,6 +272,9 @@ struct App {
     /// The size it was made where there was not the room for more of `wish`: it has it once it is moved.
     cramped: Option<f32>,
     focused: bool,
+    /// The window cannot be seen: the compositor says so, or the lock is over it.
+    suspended: bool,
+    locked: bool,
     hidden: bool,
     hides: u64,
     /// It was live when the connection was let go: it is to be again.
@@ -276,6 +285,8 @@ struct App {
     lights: lume_ui::lights::State,
     over: Option<u8>,
     keys_down: HashSet<i32>,
+    /// The phone's own panel is to be off, as long as this window lives.
+    dark: bool,
     /// Those there are to choose from.
     others: Vec<There>,
     /// The phone was picked before.
@@ -308,7 +319,12 @@ impl App {
             mbps: self.options.mbps,
         };
         let (say, hear) = mpsc::unbounded();
-        self.session = Some(Session::start(self.options.wanted.clone(), how, quality, screen, say));
+        let session = Session::start(self.options.wanted.clone(), how, quality, screen, say);
+        // The first thing it hears: it does so once its picture is here.
+        if self.dark {
+            session.tell(Told::Panel(false));
+        }
+        self.session = Some(session);
         self.connecting_since = Instant::now();
         let events = hear.map(move |e| cosmic::Action::App(Message::Session(number, e)));
         Task::batch([self.go(Phase::Notice(Notice::Connecting)), Task::stream(events)])
@@ -544,7 +560,8 @@ impl App {
         later(BAR_LINGERS, Message::Leave(leaves))
     }
 
-    fn hide(&mut self, hidden: bool) -> Task<Message> {
+    fn hide(&mut self) -> Task<Message> {
+        let hidden = self.suspended || self.locked;
         if self.hidden == hidden {
             return Task::none();
         }
@@ -582,6 +599,13 @@ impl App {
             session::Event::Showing => {
                 let sizes = self.sizes;
                 Task::batch([self.go(Phase::Live), later(SETTLES, Message::Fit(sizes))])
+            }
+            session::Event::Panel(panel) => {
+                log::info!("the phone's panel: {panel:?}");
+                if panel == Panel::Kept {
+                    self.dark = false;
+                }
+                Task::none()
             }
             session::Event::Ended(trouble) => {
                 if let Trouble::Failed(why) = &trouble {
@@ -661,6 +685,11 @@ impl App {
             }
             Tool::Rotate => {
                 self.tell(Told::Rotate);
+                return Task::none();
+            }
+            Tool::Panel => {
+                self.dark = !self.dark;
+                self.tell(Told::Panel(!self.dark));
                 return Task::none();
             }
             Tool::Back => input::BACK,
@@ -745,6 +774,8 @@ impl cosmic::Application for App {
             cramped: None,
             options,
             focused: true,
+            suspended: false,
+            locked: false,
             hidden: false,
             hides: 0,
             resume: false,
@@ -754,6 +785,7 @@ impl cosmic::Application for App {
             lights: lume_ui::lights::State::default(),
             over: None,
             keys_down: HashSet::new(),
+            dark: true,
         };
         let title = app.retitle();
         (app, title)
@@ -850,7 +882,14 @@ impl cosmic::Application for App {
                     self.let_go();
                 }
             }
-            Message::Hidden(_, hidden) => return self.hide(hidden),
+            Message::Hidden(_, suspended) => {
+                self.suspended = suspended;
+                return self.hide();
+            }
+            Message::Locked(locked) => {
+                self.locked = locked;
+                return self.hide();
+            }
             Message::StillHidden(hides) => {
                 if hides == self.hides && self.session.is_some() {
                     log::info!("hidden for long: the connection goes");
@@ -927,7 +966,7 @@ impl cosmic::Application for App {
         if self.bar.is_some_and(|bar| bar != id) {
             return widget::Space::new().into();
         }
-        view::bar(&self.look, self.lights, self.over, self.phase == Phase::Live, Message::Tool)
+        view::bar(&self.look, self.lights, self.over, self.phase == Phase::Live, self.dark, Message::Tool)
     }
 
     fn style(&self) -> Option<cosmic::iced::theme::Style> {
@@ -944,7 +983,7 @@ impl cosmic::Application for App {
 
     fn subscription(&self) -> Subscription<Message> {
         let connecting = self.phase == Phase::Notice(Notice::Connecting) && !self.hidden;
-        let mut all = vec![lume_ui::theme::subscription().map(|look| Message::Look(Box::new(look))), event::listen_with(heard)];
+        let mut all = vec![lume_ui::theme::subscription().map(|look| Message::Look(Box::new(look))), event::listen_with(heard), Subscription::run(desk::locked).map(Message::Locked)];
         if self.before.is_some() || connecting {
             all.push(lume_ui::anim::frames().map(|_| Message::Frame));
         }
@@ -1129,6 +1168,35 @@ mod tests {
             app.zoom = less;
             let _ = app.update(Message::Room(Some(at(1700.0, 1200.0))));
             assert_eq!(app.zoom, less);
+        }
+    }
+
+    #[test]
+    fn a_phone_s_panel_that_was_lit_by_hand_is_not_darkened_again() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        assert!(app.dark);
+        for (panel, dark) in [(Panel::Lit, true), (Panel::Dark, true), (Panel::Kept, false), (Panel::Lit, false)] {
+            let _ = app.update(Message::Session(app.number, session::Event::Panel(panel)));
+            assert_eq!(app.dark, dark, "{panel:?}");
+        }
+        // But by the button.
+        let _ = app.update(Message::Tool(Tool::Panel));
+        assert!(app.dark);
+    }
+
+    #[test]
+    fn nobody_sees_it_behind_the_lock_of_this_computer() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        let id = window::Id::unique();
+        app.core.set_main_window_id(Some(id));
+        for (message, hidden) in [
+            (Message::Locked(true), true),
+            (Message::Hidden(id, true), true),
+            (Message::Locked(false), true),
+            (Message::Hidden(id, false), false),
+        ] {
+            let _ = app.update(message);
+            assert_eq!(app.hidden, hidden);
         }
     }
 
