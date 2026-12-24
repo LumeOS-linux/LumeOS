@@ -38,8 +38,6 @@ const SHOWS: Duration = Duration::from_millis(250);
 const LOOKS: usize = 4;
 /// Reading the elements of the window holds the picture up no longer than this.
 const LISTS_IN: Duration = Duration::from_millis(900);
-/// An app takes no longer than this to say where one of them is now, also when it has to scroll to it.
-const PLACED_IN: Duration = Duration::from_secs(2);
 const MOST_LISTED: usize = 120;
 /// Of those that fit what the model looks for.
 const MOST_FOUND: usize = 20;
@@ -686,6 +684,8 @@ struct Round {
     first_act: Option<Duration>,
     /// The line that failed may have gone out all the same, whole or in part.
     in_doubt: bool,
+    /// It did not: it was turned down before anything was pressed.
+    untouched: bool,
 }
 
 impl Round {
@@ -1020,7 +1020,7 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
     match went {
         Ok(()) => this.ran.push(line.said),
         Err(why) => {
-            this.in_doubt = !surely_nothing(&why);
+            this.in_doubt = !this.untouched && !surely_nothing(&why);
             this.broken = Some(format!("{:?} failed: {why}", line.said));
         }
     }
@@ -1060,14 +1060,14 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
     let item = async |item: i64| {
         let found = scene.and_then(|scene| Some((scene, named(scene).find(|e| i64::from(e.id) == item)?)));
         let (scene, element) = found.ok_or_else(|| format!("#{item} is not in the list of this turn"))?;
-        let now = Box::pin(crate::actions::place_now(shared, scene, element));
-        tokio::time::timeout(PLACED_IN, now).await.unwrap_or_else(|_| Err("its app did not say in time where it is: use coordinates".into()))
+        Box::pin(crate::actions::place_now(shared, scene, element)).await
     };
     match act {
         Act::Move { x, y } => hands.go(shared, place(*x, *y)?).await,
         Act::Click { x, y, button, count } => hands.click(shared, place(*x, *y)?, mouse(*button), (*count).clamp(1, 3)).await,
         Act::PressItem { item: n } | Act::FocusItem { item: n } => {
-            let at = item(*n).await?;
+            // Whatever it says, nothing was pressed yet.
+            let at = item(*n).await.inspect_err(|_| this.untouched = true)?;
             hands.click(shared, at, DiveMouseButton::Left, 1).await
         }
         Act::Drag { x1, y1, x2, y2 } => hands.drag(shared, &[place(*x1, *y1)?, place(*x2, *y2)?]).await,
@@ -1081,7 +1081,8 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         }
         Act::Type { text, wpm } => Box::pin(direct::write(shared, text, *wpm)).await,
         Act::TypeItem { item: n, text, wpm } => {
-            let at = item(*n).await?;
+            // Whatever it says, nothing was pressed yet.
+            let at = item(*n).await.inspect_err(|_| this.untouched = true)?;
             hands.click(shared, at, DiveMouseButton::Left, 1).await?;
             tokio::time::sleep(Duration::from_millis(80)).await;
             Box::pin(direct::write(shared, text, *wpm)).await

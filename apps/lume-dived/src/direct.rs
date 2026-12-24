@@ -1062,12 +1062,14 @@ pub(crate) mod tests {
         use lume_dive_core::protocol::DaemonEvent::TurnFinished;
         for (name, replies, clicks, fine) in [
             ("lines-find", vec![&["find \"salvar\""][..], &["press #7"], &["done \"Pronto.\""]], 1, true),
+            // no place for it, and nothing goes out
+            ("lines-covered", vec![&["find \"salvar\""][..], &["press #7"], &["say \"Não achei.\""]], 0, false),
             ("lines-no-find", vec![&["press #7"][..], &["say \"Não achei.\""]], 0, false),
         ] {
             let mut screen = crate::scene::Scene::empty(1, None, "");
             screen.elements.push(crate::scene::Element { id: 7, ..crate::scene::tests::element("Salvar", 100.0, 900.0, true) });
             crate::actions::tests::describe_screen(Some(screen));
-            crate::actions::tests::PLACE.set(Some((120.0, 110.0)));
+            crate::actions::tests::PLACE.set(Some((120.0, 110.0)).filter(|_| name != "lines-covered"));
             let (_cli, mind) = writes(name, &replies, false);
             let (shared, seen, task) = turn_of(name, "clica em Salvar", mind).await;
             let mut events = shared.lock().await.events_tx.subscribe();
