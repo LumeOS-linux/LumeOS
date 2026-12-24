@@ -14,13 +14,14 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::capture::CapturedFrame;
 use crate::keyper::Key;
@@ -283,6 +284,48 @@ const TALK: [&str; 9] = [
     "session_info_update", "usage_update", "plan",
 ];
 
+/// An answer as it comes, for whoever acts on it. Once the question failed or was stopped nothing more comes out, what was already
+/// here included.
+pub struct Pieces {
+    comes: mpsc::UnboundedReceiver<String>,
+    dead: Arc<AtomicBool>,
+}
+
+/// The other end. Let go of before [`Out::ends`], it takes back what nobody has read.
+pub struct Out {
+    goes: mpsc::UnboundedSender<String>,
+    dead: Arc<AtomicBool>,
+    whole: bool,
+}
+
+pub fn pieces() -> (Out, Pieces) {
+    let (goes, comes) = mpsc::unbounded_channel();
+    let dead = Arc::new(AtomicBool::new(false));
+    (Out { goes, dead: Arc::clone(&dead), whole: false }, Pieces { comes, dead })
+}
+
+impl Pieces {
+    /// The next piece, or nothing when it is over. A line may be cut anywhere between two of them.
+    pub async fn next(&mut self) -> Option<String> {
+        let piece = self.comes.recv().await;
+        piece.filter(|_| !self.dead.load(Ordering::Acquire))
+    }
+}
+
+impl Out {
+    fn ends(mut self) {
+        self.whole = true;
+    }
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        if !self.whole {
+            self.dead.store(true, Ordering::Release);
+        }
+    }
+}
+
 struct Live {
     // Before its home, which goes away after it.
     child: Child,
@@ -361,28 +404,31 @@ impl Live {
         }
     }
 
-    async fn ask(&mut self, model: &'static str, frame: &CapturedFrame, text: &str, spent: &mut Spent) -> Result<String, String> {
+    async fn ask(&mut self, model: &'static str, frame: &CapturedFrame, text: &str, out: &Out, spent: &mut Spent) -> Result<(), String> {
         if self.session.as_ref().is_none_or(|(_, has)| *has != model) {
             self.open(model).await?;
         }
         // Asked once, it is never used again.
         let (id, _) = self.session.take().ok_or(BROKE)?;
         let prompt = json!([{ "type": "text", "text": text }, { "type": "image", "mimeType": frame.mime_type, "data": frame.base64 }]);
-        let mut answer = String::new();
+        let mut said = false;
         spent.sent();
         let mut hears = |params: &Value| {
             let update = &params["update"];
             if params["sessionId"] == id.as_str() && update["sessionUpdate"] == "agent_message_chunk" {
-                answer.push_str(update["content"]["text"].as_str().unwrap_or_default());
+                let piece = update["content"]["text"].as_str().unwrap_or_default();
+                said |= !piece.trim().is_empty();
+                // Whoever acts may have heard enough.
+                let _ = out.goes.send(piece.into());
             }
         };
         let ends = self.call("session/prompt", json!({ "sessionId": id, "prompt": prompt }), &mut hears).await?;
         spent.read(&json!({ "type": "result" }));
         self.home.renew();
-        if ends["stopReason"] != "end_turn" || answer.trim().is_empty() {
+        if ends["stopReason"] != "end_turn" || !said {
             return Err(TURNED_DOWN.into());
         }
-        Ok(answer)
+        Ok(())
     }
 }
 
@@ -485,13 +531,37 @@ impl Neon {
         story
     }
 
-    /// Asks about one picture. A stop, an error or a tool ends the process, and another one starts.
-    pub(crate) async fn ask(&self, config: &DiveConfig, long: bool, frame: &CapturedFrame, prompt: &str, mut cancel: watch::Receiver<bool>, spent: &mut Spent) -> Result<String, String> {
+    /// Asks about one picture for a whole answer, with what was said before.
+    pub(crate) async fn ask(&self, config: &DiveConfig, long: bool, frame: &CapturedFrame, prompt: &str, cancel: watch::Receiver<bool>, spent: &mut Spent) -> Result<String, String> {
         const RULE: &str = "You have no tool here: reply with the JSON object alone.\n";
+        may_run(config, if long { LONG } else { FAST })?;
+        let (out, mut comes) = pieces();
+        self.stream(config, long, &format!("{RULE}{}", self.story()), prompt, frame, out, cancel, spent).await?;
+        let mut answer = String::new();
+        while let Some(piece) = comes.next().await {
+            answer.push_str(&piece);
+        }
+        Ok(answer)
+    }
+
+    /// Asks about one picture, and hands the answer on as it comes. `rules` and `request` are all that the model is told. A stop, an
+    /// error or a tool ends the process, takes back what `out` still has, and another process starts.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn stream(
+        &self,
+        config: &DiveConfig,
+        long: bool,
+        rules: &str,
+        request: &str,
+        frame: &CapturedFrame,
+        out: Out,
+        mut cancel: watch::Receiver<bool>,
+        spent: &mut Spent,
+    ) -> Result<(), String> {
         let model = if long { LONG } else { FAST };
         may_run(config, model)?;
         let bin = crate::model_cli::neon_bin(config);
-        let text = format!("{RULE}{}{prompt}", self.story());
+        let text = format!("{rules}{request}");
         let mut slot = Arc::clone(&self.slot).lock_owned().await;
         let work = async {
             let mut live = match slot.take().filter(|live| live.bin == bin) {
@@ -502,11 +572,11 @@ impl Neon {
                 }
             };
             let account = live.account.clone();
-            let answer = tokio::time::timeout(ANSWERS_IN, live.ask(model, frame, &text, spent)).await.unwrap_or_else(|_| Err(crate::engine::NO_ANSWER.into()));
+            let answer = tokio::time::timeout(ANSWERS_IN, live.ask(model, frame, &text, &out, spent)).await.unwrap_or_else(|_| Err(crate::engine::NO_ANSWER.into()));
             if answer.as_ref().is_err_and(|err| err == NO_ROOM) {
                 self.past().spent = Some(account);
             }
-            answer.map(|answer| (answer, live))
+            answer.map(|()| live)
         };
         let stopped = async {
             if cancel.wait_for(|stop| *stop).await.is_err() {
@@ -519,16 +589,18 @@ impl Neon {
             done = work => done,
         };
         match done {
-            Ok((answer, mut live)) => {
+            Ok(mut live) => {
+                out.ends();
                 // The next session is opened now, so that the next question does not wait for it.
                 let switch = self.switch.clone();
                 tokio::spawn(async move {
                     let opens = async { tokio::time::timeout(BOOTS_IN, live.open(model)).await.is_ok_and(|opened| opened.is_ok()).then_some(live) };
                     *slot = switch.while_on(opens).await.flatten();
                 });
-                Ok(answer)
+                Ok(())
             }
             Err(err) => {
+                drop(out);
                 drop(slot);
                 // Not where the next one would end the same way.
                 if ![NOT_HERE, NO_BOX, SHARING_OFF, NO_LEASE, NO_FILE, UNSAFE_FILE, IN_USE, BAD_LOGIN, NO_ROOM].contains(&err.as_str()) {
@@ -715,6 +787,59 @@ pub(crate) mod tests {
         assert_eq!(agy.count("session/prompt"), 1, "it was asked");
         assert!(agy.ended(1).await, "nothing is left of the one that was asked");
         neon.rest().await;
+    }
+
+    async fn streams(neon: &Neon, config: &DiveConfig, cancel: watch::Receiver<bool>) -> (Result<(), String>, Pieces) {
+        let (out, comes) = pieces();
+        (neon.stream(config, false, "RULES\n", "pedido", &frame(), out, cancel, &mut Spent::default()).await, comes)
+    }
+
+    #[tokio::test]
+    async fn an_answer_comes_in_pieces_while_it_is_written() {
+        let says = |text: &str| format!(r#"echo '{{"method":"session/update","params":{{"sessionId":"'$s'","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{text}"}}}}}}}}'"#);
+        let ends = r#"echo '{"id":'$id',"result":{"stopReason":"end_turn"}}'"#;
+        let agy = FakeAgy::new("pieces", &format!("{}\nsleep 1\n{}\n{ends}", says("click 5"), says("00 250\\n")));
+        let neon = Neon::new(Switch::new(true));
+        let (_going, cancel) = watch::channel(false);
+        let (out, mut comes) = pieces();
+        let (frame, mut spent) = (frame(), Spent::default());
+        let (done, first) = tokio::join!(neon.stream(&agy.config, false, "RULES\n", "pedido", &frame, out, cancel, &mut spent), async {
+            let first = comes.next().await;
+            (first, std::time::Instant::now())
+        });
+        assert_eq!((done, first.0.as_deref()), (Ok(()), Some("click 5")));
+        assert!(first.1.elapsed() > Duration::from_millis(500), "it did not wait for the end");
+        assert_eq!((comes.next().await.as_deref(), comes.next().await), (Some("00 250\n"), None));
+        let sent = agy.heard().into_iter().find(|line| line.contains("session/prompt")).unwrap();
+        assert!(sent.contains(r#""text":"RULES\npedido""#), "it is told nothing else: {sent}");
+        neon.rest().await;
+    }
+
+    #[tokio::test]
+    async fn after_a_tool_or_a_stop_no_piece_comes_out_not_even_one_that_waits() {
+        let tool = r#"echo '{"method":"session/update","params":{"sessionId":"'$s'","update":{"sessionUpdate":"tool_call"}}}'"#;
+        let agy = FakeAgy::new("pieces-tool", &SAYS.replacen("\n", &format!("\n{tool}\n"), 1));
+        let neon = Neon::new(Switch::new(true));
+        let (_going, cancel) = watch::channel(false);
+        let (done, mut comes) = streams(&neon, &agy.config, cancel).await;
+        assert_eq!((done, comes.next().await), (Err(USED_A_TOOL.to_string()), None));
+        neon.rest().await;
+
+        let agy = FakeAgy::new("pieces-stop", &SAYS.replacen('\n', "\nsleep 30\n", 1));
+        let neon = Neon::new(Switch::new(true));
+        let (stop, cancel) = watch::channel(false);
+        let ((done, mut comes), ()) = tokio::join!(streams(&neon, &agy.config, cancel), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            stop.send(true).unwrap();
+        });
+        assert_eq!((done, comes.next().await), (Err("Cancelled by user.".to_string()), None));
+        assert!(agy.ended(1).await);
+        neon.rest().await;
+        // Whoever asks may be let go of too.
+        let (out, mut comes) = pieces();
+        out.goes.send("click 1 1\n".into()).unwrap();
+        drop(out);
+        assert_eq!(comes.next().await, None);
     }
 
     #[tokio::test]
