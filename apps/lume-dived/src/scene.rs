@@ -101,6 +101,10 @@ const NOTICE_ROLES: &[u32] = &[2, 16, 54, 101, 102];
 /// Icon, image, label, table cell, tooltip, paragraph, heading, section, static: what a page says and nobody
 /// can click.
 const WORD_ROLES: &[u32] = &[26, 27, 29, 56, 64, 73, 83, 85, 116];
+/// Names told of in a list, when there are more things of that name than it shows.
+const MORE_OF_A_NAME: usize = 8;
+/// The name of a field that has none.
+pub(crate) const UNNAMED_FIELD: &str = "(campo sem nome)";
 /// More than these at once is another page, and nobody reads them one by one.
 const MAX_NEW_WORDS: usize = 40;
 /// Menu and popup menu.
@@ -726,6 +730,19 @@ impl Scene {
             }
             out.push('\n');
         }
+        // Who picks "a mais barata" out of a list has to know that there are more than it shows.
+        let is_listed = |i: usize, e: &Element| !e.offscreen && i < MAX_LISTED;
+        let mut more: Vec<(&str, usize)> = Vec::new();
+        for e in self.elements.iter().enumerate().filter(|(i, e)| is_listed(*i, e)).map(|(_, e)| e) {
+            if more.iter().all(|(name, _)| *name != e.name) {
+                more.push((&e.name, self.elements.iter().enumerate().filter(|(i, other)| !is_listed(*i, other) && other.name == e.name).count()));
+            }
+        }
+        more.retain(|(name, count)| *count > 0 && *name != UNNAMED_FIELD);
+        if !more.is_empty() {
+            let names: Vec<String> = more.iter().take(MORE_OF_A_NAME).map(|(name, count)| format!("{name:?} (+{count})")).collect();
+            out.push_str(&format!("Há mais com o mesmo nome fora da área visível: {}. Se escolher um depende de comparar todos, role até vê-los ou pergunte antes.\n", names.join(", ")));
+        }
         if unlisted > 0 {
             out.push_str(&format!(
                 "(+{unlisted} não listados, a maioria fora da área visível: use `target` com o nome, o Dive rola até ele)\n"
@@ -752,6 +769,27 @@ fn names(elements: &[&Element], with_ids: bool) -> String {
 
 fn normalize(s: &str) -> String {
     s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What is written in a part of a window, see [`SceneClient::words_of_their_own`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Part {
+    pub words: Vec<String>,
+    /// Those of it that are titles.
+    pub heads: Vec<String>,
+}
+
+impl Part {
+    /// How it is told to the user: its title, or else how its text begins.
+    pub fn called(&self) -> Option<String> {
+        const LONG: usize = 60;
+        let mut words = self.words.clone();
+        words.dedup();
+        let said = self.heads.first().cloned().unwrap_or_else(|| words.join(" "));
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cut: String = said.chars().take(LONG).collect();
+        (!cut.is_empty()).then(|| if cut.len() < said.len() { format!("{}…", cut.trim_end()) } else { cut })
+    }
 }
 
 /// What stands around an element, see [`SceneClient::text_around`].
@@ -1347,6 +1385,39 @@ impl SceneClient {
     pub async fn text_around(&self, element: &Element) -> Option<Surroundings> {
         let conn = self.connection().await.ok()?;
         tokio::time::timeout(AROUND_TIMEOUT, text_around(&conn, &element.obj)).await.ok().flatten()
+    }
+
+    /// What each of these is in, from the inside out, up to the window. `None` when that of one of them is not told.
+    pub(crate) async fn boxes_of(&self, scene: &Scene, all: &[Element]) -> Option<Vec<Vec<ObjRef>>> {
+        let conn = self.connection().await.ok()?;
+        let frame = scene.frame.as_ref()?;
+        let looks = join_all(all.iter().map(|element| boxes_above(&conn, &element.obj, frame)));
+        tokio::time::timeout(AROUND_TIMEOUT, looks).await.ok()?.into_iter().collect()
+    }
+
+    /// What is written in the part of the window that each of `all` has for itself, by their [`boxes_of`](Self::boxes_of):
+    /// the largest one with none of the others in it. `None` for one that has no such part, or that did not tell.
+    pub(crate) async fn words_of_their_own(&self, all: &[Element], boxes: &[Vec<ObjRef>]) -> Vec<Option<Part>> {
+        let Ok(conn) = self.connection().await else { return vec![None; all.len()] };
+        let own = |i: usize| {
+            let others = |obj: &ObjRef| boxes.iter().enumerate().any(|(other, above)| other != i && above.contains(obj));
+            boxes[i].iter().take_while(|obj| !others(obj)).last().cloned()
+        };
+        let conn = &conn;
+        let words = all.iter().enumerate().map(|(i, element)| {
+            let own = own(i);
+            async move {
+                let own = own?;
+                let (role, name) = tokio::join!(read_role(conn, &own), property(conn, &own, "Name"));
+                let (words, mut heads) = texts_below(conn, vec![own], &element.obj).await;
+                // What a dialog is called is its title.
+                if role.is_some_and(|role| BOXES_AROUND.contains(&role)) {
+                    heads.extend(name.filter(|name| !name.trim().is_empty()));
+                }
+                Some(Part { words, heads })
+            }
+        });
+        tokio::time::timeout(AROUND_TIMEOUT, join_all(words)).await.unwrap_or_else(|_| vec![None; all.len()])
     }
 
     /// Whether an element is part of a page. The list of a scene may have missed the page it is in, some
@@ -2090,6 +2161,21 @@ async fn attributes(conn: &zbus::Connection, obj: &ObjRef) -> Option<HashMap<Str
     call(conn, obj, ACCESSIBLE, "GetAttributes", &()).await?.body().deserialize().ok()
 }
 
+/// What an object is in, from the inside out, without the `frame` itself. `None` when that is not told all the way up.
+async fn boxes_above(conn: &zbus::Connection, element: &ObjRef, frame: &ObjRef) -> Option<Vec<ObjRef>> {
+    let mut above = Vec::new();
+    let mut below = element.clone();
+    while above.len() < 60 {
+        let up = parent(conn, &below).await?;
+        if up == *frame {
+            return Some(above);
+        }
+        above.push(up.clone());
+        below = up;
+    }
+    None
+}
+
 async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surroundings> {
     // Neighbours of an element inside a page that has no boxes, before and after it.
     const BEFORE: usize = 6;
@@ -2457,7 +2543,7 @@ async fn read_element(
             if !editable {
                 return None;
             }
-            name = "(campo sem nome)".into();
+            name = UNNAMED_FIELD.into();
         }
         let rect = mapping.to_global(area, page.unwrap_or(1.0));
         let (cx, cy) = rect.center();
@@ -2958,6 +3044,16 @@ pub(crate) mod tests {
         ] {
             assert_eq!(scene.entries_called(said).map(|e| e.name.as_str()).collect::<Vec<_>>(), found, "{said}");
         }
+    }
+
+    #[test]
+    fn the_list_tells_of_more_with_the_same_name_out_of_view() {
+        let mut scene = Scene::empty(1, None, "");
+        scene.elements = vec![element("Comprar", 0.0, 0.0, false), element("Comprar", 0.0, 50.0, false), element("Voltar", 0.0, 90.0, false), element("Comprar", 0.0, 900.0, true), element("Ajuda", 0.0, 950.0, true)];
+        let list = scene.to_prompt();
+        assert!(list.contains("Há mais com o mesmo nome fora da área visível: \"Comprar\" (+1)."), "{list}");
+        scene.elements.remove(3);
+        assert!(!scene.to_prompt().contains("mesmo nome"), "one out of view with a name of its own is no news");
     }
 
     #[test]

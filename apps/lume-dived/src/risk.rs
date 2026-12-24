@@ -2052,6 +2052,11 @@ pub fn judge(press: Press, target: Option<&Target>, around: &Around) -> Verdict 
     }
 }
 
+/// Whether a press of something with this name is for the user to decide, whoever asked for it.
+pub fn is_for_the_user(name: &str, role: &str) -> bool {
+    needs(Press::Click, Some(&Target { name, role, ..Target::default() }), &Around::default()) != Verdict::Free
+}
+
 /// Whether it is only free because the user asked for this very act, which counts once.
 pub fn is_agreed(press: Press, target: Option<&Target>, around: &Around) -> bool {
     let Verdict::Ask(kind) = needs(press, target, around) else { return false };

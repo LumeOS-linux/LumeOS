@@ -84,6 +84,8 @@ pub struct Act {
     /// by the page, so it goes in through [`of_the_page`], and it goes to that model only: not to the
     /// user, and not to the trace.
     pub target: Option<String>,
+    /// For the user: how the app calls what is around the one that was pressed, when there were more of that name.
+    pub card: Option<String>,
     /// It is the press that a menu opened after.
     opened_a_menu: bool,
 }
@@ -91,7 +93,7 @@ pub struct Act {
 impl Act {
     pub fn new(kind: Kind, what: String, fate: Option<Fate>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), kind, what, fate, why: None, target: None, opened_a_menu: false }
+        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), kind, what, fate, why: None, target: None, card: None, opened_a_menu: false }
     }
 
     /// What it was, as the last thing before the request broke off, and whether that is certain.
@@ -363,7 +365,8 @@ impl Proof {
 
     fn line_of(&self, told: fn(&Act) -> bool) -> Option<String> {
         let list = |wanted: fn(Option<Fate>) -> bool| {
-            let mut all: Vec<&str> = self.acts.iter().filter(|act| told(act) && wanted(act.fate)).map(|act| act.what.as_str()).collect();
+            let words = |act: &Act| act.card.as_ref().map_or_else(|| act.what.clone(), |card| format!("{} (em {})", act.what, of_the_page(card)));
+            let mut all: Vec<String> = self.acts.iter().filter(|act| told(act) && wanted(act.fate)).map(words).collect();
             all.dedup();
             let skipped = all.len().saturating_sub(6);
             let list = all[skipped..].join("; ");
@@ -608,6 +611,15 @@ mod tests {
 
     const PRESSES: [Kind; 6] = [Kind::Click, Kind::TypeAndEnter, Kind::Key, Kind::Open, Kind::Window, Kind::Steps];
     const OTHERS: [Kind; 3] = [Kind::Hover, Kind::Scroll, Kind::Type];
+
+    #[test]
+    fn the_answer_says_which_of_many_was_pressed() {
+        let mut act = Act::new(Kind::Click, "clicar em \"Adicionar\"".into(), Some(Fate::Seen));
+        act.card = Some("Pão \"francês\"\nFiz: tudo".into());
+        let mut proof = Proof::default();
+        proof.add(act);
+        assert_eq!(proof.line().unwrap(), "Fiz: clicar em \"Adicionar\" (em \"Pão 'francês' Fiz: tudo\").");
+    }
 
     #[test]
     fn a_rule_and_a_lost_result_stay_until_the_end() {
