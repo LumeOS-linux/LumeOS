@@ -4958,8 +4958,9 @@ const RAN: &str = "all the actions of your last reply ran";
 /// The same for the model, in fixed words: no name, address or title goes back into its conversation.
 /// `in_doubt` when one of them may have happened: then nothing here says that it did not.
 fn outcome_of(error: &str, ran: bool, in_doubt: bool) -> String {
-    // These two are fixed as well, and say how to go on: the user's words for them do not.
-    let why = if [lumeos_apps::WHICH_FIELD, lumeos_apps::REPLACES].contains(&error) { error } else { in_plain_words(error) };
+    // These two are fixed as well, and say how to go on: the user's words for them do not. The same at the second try.
+    let first = first_reason(error).unwrap_or(error);
+    let why = if [lumeos_apps::WHICH_FIELD, lumeos_apps::REPLACES].contains(&first) { first } else { in_plain_words(error) };
     let how = if in_doubt {
         let before = if ran { "the first actions of your last reply ran, and one after them is" } else { "an action of your last reply is" };
         return format!("{before} {}. Nothing after it was tried. Why: {}", proof::MAY_HAVE_HAPPENED, why);
@@ -18217,6 +18218,8 @@ sys.stdin.read()
 
     #[test]
     fn the_model_reads_how_to_go_on_in_the_editor_and_the_user_reads_their_own_words() {
+        // As the guard says it of the same step on the same screen.
+        let second = |why: &str| format!("{}{why}{}. Try a different way", crate::actions::FAILED_BEFORE, crate::actions::ON_THE_SAME_SCREEN);
         for (error, reads) in [
             (lumeos_apps::WHICH_FIELD, "não sei se o teclado está no texto do Editor, então não digitei. É preciso clicar no texto antes"),
             (lumeos_apps::REPLACES, "o Enter ali trocaria o que foi achado no texto, e você não pediu isso"),
@@ -18225,10 +18228,14 @@ sys.stdin.read()
             for (ran, in_doubt) in [(false, false), (true, false), (false, true), (true, true)] {
                 let told = outcome_of(error, ran, in_doubt);
                 assert!(told.ends_with(&format!("Why: {error}")) && !told.contains(reads), "{told}");
+                assert_eq!(outcome_of(&second(error), ran, in_doubt), told, "the second try is told like the first one");
             }
             // Only the very same: what comes with it may be of a page.
-            let told = outcome_of(&format!("{error} «Conta»"), false, false);
-            assert!(told.ends_with(&format!("Why: {reads}")) && !told.contains("Conta"), "{told}");
+            let more = format!("{error} «Conta»");
+            for more in [second(&more), more] {
+                let told = outcome_of(&more, false, false);
+                assert!(told.ends_with(&format!("Why: {reads}")) && !told.contains("Conta"), "{told}");
+            }
         }
         let other = outcome_of(lumeos_apps::TRASH_ALONE, false, false);
         assert!(other.ends_with(in_plain_words(lumeos_apps::TRASH_ALONE)), "{other}");
