@@ -4462,6 +4462,9 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (lumeos_apps::OWN_LOCK, "o Dive não muda as próprias configurações nem o que o mantém desligado"),
     (lumeos_apps::TOO_LONG, "nas Settings eu pergunto antes de escrever, e esse texto é comprido demais para mostrar inteiro"),
     (lumeos_apps::KEEPS_THE_TEXT, "não seleciono o texto inteiro do editor sem você pedir para trocar, apagar ou copiar tudo"),
+    // By how it begins: it is on two lines there, and a test reads only the first.
+    ("refused: after that click nobody knows whether the keyboard", "não sei se o teclado está no texto do Editor, então não digitei. É preciso clicar no texto antes"),
+    ("refused: Enter there would replace", "o Enter ali trocaria o que foi achado no texto, e você não pediu isso"),
     (lumeos_apps::TRASH_ALONE, "a foto só é apagada num passo sozinho, e nada foi enviado"),
     (lumeos_apps::WALLPAPER, "o Dive não usa o menu do Viewer. Abra o menu ⋯ e clique em Set as Wallpaper"),
     (lumeos_apps::NO_MENU, "o Dive não usa os menus do Viewer"),

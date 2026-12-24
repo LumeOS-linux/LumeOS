@@ -1342,7 +1342,11 @@ mod tests {
     #[test]
     fn the_editor_does_not_write_after_a_press_of_the_same_batch() {
         let on = |ops: &[DiveInputOp]| judge(App::Editor, "notas.txt", "salva", ops);
-        for ops in [vec![press(LEFT, 1), text("x")], vec![keys("ctrl+Tab"), text("x")], vec![keys("ctrl+Page_Down"), keys("ctrl+s")], vec![keys("ctrl+o"), text("x")]] {
+        // Told of a place that is neither the text nor a field, nobody knows where that would be written.
+        let clicks = [press(LEFT, 1), text("x")];
+        assert_eq!(on(&clicks), Say::Never(WHICH_FIELD));
+        assert_eq!(super::judge(App::Editor, "notas.txt", "salva", "o texto", &Typed::default(), &clicks), Say::Other);
+        for ops in [vec![keys("ctrl+Tab"), text("x")], vec![keys("ctrl+Page_Down"), keys("ctrl+s")], vec![keys("ctrl+o"), text("x")]] {
             assert_eq!(on(&ops), Say::Other, "{ops:?}");
         }
         assert_eq!(on(&[keys("ctrl+End"), text("x"), keys("ctrl+s")]), Say::Go);
