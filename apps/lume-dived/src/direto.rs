@@ -71,7 +71,9 @@ const ASKS_AGAIN: &str = "A IA não respondeu, tentando de novo";
 /// The whole conversation goes along with each question, so after this many pictures another process goes on.
 const PICTURES: u32 = 12;
 /// Lines of before that another process is told of.
-const REMEMBERS: usize = 60;
+const REMEMBERS: usize = 40;
+/// The longest line of what is remembered, in letters.
+const LONGEST_LINE: usize = 160;
 /// Between two moves with a button held, in places of the screen, and the time to the next two.
 const STRIDE: f64 = 16.0;
 const FRAME: Duration = Duration::from_millis(12);
@@ -657,6 +659,25 @@ enum Undone {
     Insists,
 }
 
+fn in_short(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(LONGEST_LINE).collect()
+}
+
+/// A line for the record. Of a text only how long it is.
+fn without_its_text(act: &Act, said: &str) -> String {
+    match act {
+        Act::Type { text, .. } => format!("type ({} characters)", text.chars().count()),
+        Act::TypeItem { item, text, .. } => format!("type #{item} ({} characters)", text.chars().count()),
+        _ => said.into(),
+    }
+}
+
+/// What came of the last reply, for the record.
+fn came_of_it(changed: bool, wm: &lume_wm::WmState) -> String {
+    let front = daemon::in_front(wm).map(|w| format!("; in front now: {} {:?}", w.app_id, w.title)).unwrap_or_default();
+    in_short(&if changed { format!("-> the screen changed{front}") } else { "-> the screen did not change".into() })
+}
+
 /// How many replies in a row brought nothing: none of their lines went out, or the picture is the same after them.
 #[derive(Default)]
 struct Stands {
@@ -698,6 +719,8 @@ struct Round {
     let_go: Option<String>,
     said: Option<String>,
     notes: Vec<String>,
+    /// Each line that was tried, for the record.
+    tried: Vec<String>,
     /// A line of it ran that changes something to see: no wait, no hold and no move of the pointer.
     shows: bool,
     done: Option<String>,
@@ -715,14 +738,13 @@ impl Round {
         self.done.is_some() && self.broken.is_none() && self.ran.len() == self.of_the_system.len()
     }
 
-    /// Into the record that another process of the model begins with: what it was at, what ran, what did not and why, and what it
-    /// wanted to remember.
+    /// Into the record that another process of the model begins with: what it was at, each line with what came of it, and what it
+    /// wanted to remember. Never a text that was typed, and never more than the last lines that it begins with.
     fn is_written(&self, record: &mut Vec<String>) {
-        let clip = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect::<String>();
-        record.extend(self.said.iter().map(|said| format!("[{}]", clip(said))));
-        record.extend(self.ran.iter().cloned());
-        record.extend(self.broken.iter().map(|why| format!("NOT DONE: {}", clip(why))));
-        record.extend(self.notes.iter().map(|note| format!("YOUR NOTE: {}", clip(note))));
+        let said = self.said.iter().map(|said| format!("[{said}]"));
+        let notes = self.notes.iter().map(|note| format!("YOUR NOTE: {note}"));
+        record.extend(said.chain(self.tried.iter().cloned()).chain(notes).map(|line| in_short(&line)));
+        record.drain(..record.len().saturating_sub(REMEMBERS));
     }
 
     /// For the next question.
@@ -787,6 +809,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         hands.volta.sees(&shared.lock().await.wm_state, look.scene.clone());
         let is_new = seen.as_ref().is_none_or(|seen| seen.base64 != look.frame.base64);
 
+        if let (Some(before), false) = (&seen, history.is_empty()) {
+            history.push(came_of_it(before.base64 != look.frame.base64, &shared.lock().await.wm_state));
+        }
         if let Some(line) = stands.sees(seen.as_ref().map(|_| is_new)) {
             trace::emit("direct.stands", json!({ "round": round }));
             told.push_str(line);
@@ -817,7 +842,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 String::new()
             } else {
                 // A conversation that got long begins anew, with this instead of its pictures.
-                format!("What was tried for this task so far, the latest last. What ran is not to be repeated, and what failed needs another way:\n{}\n", history[history.len().saturating_sub(REMEMBERS)..].join("\n"))
+                format!("What was tried for this task so far, the latest last. What ran is not to be repeated, and what failed needs another way:\n{}\n", history.join("\n"))
             };
             format!("{picture}Windows:\n{}{}{earlier}{before}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale))
         };
@@ -1010,6 +1035,9 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
                 this.skipped += 1;
             } else {
                 this.broken = Some(format!("the line {:?} could not be read: {}", bad.said, bad.why));
+                // It may be one with a text.
+                let first = bad.said.split_whitespace().next().unwrap_or_default().chars().take(12).collect::<String>();
+                this.tried.push(format!("NOT DONE: a line with {first:?} could not be read: {}", bad.why));
             }
             return;
         }
@@ -1061,11 +1089,13 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
     match went {
         Ok(()) => {
             this.shows |= !matches!(line.act, Act::Wait { .. } | Act::Move { .. } | Act::Hold { .. } | Act::HoldMouse { .. } | Act::Release { .. } | Act::Sys { .. });
+            this.tried.push(without_its_text(&line.act, &line.said));
             this.ran.push(line.said);
         }
         Err(why) => {
             this.in_doubt = !surely_nothing(&why);
             this.broken = Some(format!("{:?} failed: {why}", line.said));
+            this.tried.push(format!("NOT DONE: {}, because {why}", without_its_text(&line.act, &line.said)));
         }
     }
 }
@@ -1286,11 +1316,18 @@ mod tests {
     fn a_conversation_that_begins_anew_hears_what_failed_and_what_was_noted() {
         let text = |text: &str| Some(text.to_string());
         let mut record = Vec::new();
-        let round = Round { said: text("Abrindo o menu"), ran: vec!["press ctrl+k".into()], broken: text("\"click 10 10\" failed:\n  não foi feito"), notes: vec!["o menu é o ícone azul".into()], ..Round::default() };
+        let round = Round { said: text("Abrindo o menu"), tried: vec!["press ctrl+k".into(), "NOT DONE: click 10 10, because\n  não foi feito".into()], notes: vec!["o menu é o ícone azul".into()], ..Round::default() };
         round.is_written(&mut record);
-        assert_eq!(record, ["[Abrindo o menu]", "press ctrl+k", "NOT DONE: \"click 10 10\" failed: não foi feito", "YOUR NOTE: o menu é o ícone azul"]);
+        assert_eq!(record, ["[Abrindo o menu]", "press ctrl+k", "NOT DONE: click 10 10, because não foi feito", "YOUR NOTE: o menu é o ícone azul"]);
         Round { notes: vec!["á".repeat(9000)], ..Round::default() }.is_written(&mut record);
-        assert!(record[4].chars().count() < 330);
+        assert!(record[4].chars().count() == LONGEST_LINE);
+        for n in 0..100 {
+            Round { tried: vec![format!("press {n}")], ..Round::default() }.is_written(&mut record);
+        }
+        assert!(record.len() == REMEMBERS && record.last().unwrap() == "press 99");
+        let typed = [Act::Type { text: "abacate".into(), wpm: None }, Act::TypeItem { item: 3, text: "abacate".into(), wpm: None }].map(|act| without_its_text(&act, "type \"abacate\""));
+        assert_eq!(typed, ["type (7 characters)", "type #3 (7 characters)"]);
+        assert_eq!(came_of_it(false, &lume_wm::WmState::default()), "-> the screen did not change");
     }
 
     #[test]
