@@ -169,6 +169,9 @@ pub enum Msg {
     Undo,
     UndoGone(u64),
     Enabled(String, bool),
+    /// On again a device where it was paused; and what went wrong, by its name.
+    Resume(String, String),
+    Resumed(String, Result<(), String>),
     /// How a paired device (its pairing id) comes in as a Sidecar display.
     Transport(String, Transport),
     /// The scene's width, when the tray's rows (so its height) change with it.
@@ -226,7 +229,12 @@ impl Tile {
     }
 
     fn paused(&self) -> bool {
-        self.state == Some(UniState::PausedSidecar) || !self.enabled
+        self.state == Some(UniState::PausedSidecar) || !self.enabled || self.paused_there()
+    }
+
+    /// Turned off on the device itself.
+    fn paused_there(&self) -> bool {
+        self.enabled && self.state == Some(UniState::Idle) && self.detail == uni::PAUSED_THERE
     }
 
     fn status(&self) -> Status {
@@ -282,13 +290,9 @@ impl Tile {
                 Tone::Subtle,
             );
         }
-        if self.state == Some(UniState::Idle) && self.detail == uni::PAUSED_THERE {
+        if self.paused_there() {
             return s(
-                tr(
-                    "Pausado no aparelho: religue por lá",
-                    "Paused on the device: turn it on there",
-                )
-                .into(),
+                tr("Pausado no aparelho", "Paused on the device").into(),
                 tr("Pausado no aparelho", "Paused on the device"),
                 Glyph::Pause,
                 Tone::Warn,
@@ -1253,6 +1257,26 @@ impl Devices {
                     self.undo = None;
                 }
             }
+            Msg::Resume(serial, name) => {
+                self.note = None;
+                return Task::future(async move {
+                    let done = tokio::task::spawn_blocking(move || uni::resume(&serial))
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+                    Msg::Resumed(name, done.map_err(|e| e.to_string()))
+                });
+            }
+            Msg::Resumed(name, done) => {
+                self.read_state();
+                if let Err(e) = done {
+                    log::warn!("turning on Universal Control: {e}");
+                    let why = tr(
+                        "não respondeu. Religue no aparelho.",
+                        "did not answer. Turn it on there.",
+                    );
+                    self.note = Some((true, format!("{name} {why}")));
+                }
+            }
             Msg::Enabled(serial, on) => {
                 let mut next = self.cfg.clone();
                 if let Some(d) = next.devices.iter_mut().find(|d| d.serial == serial) {
@@ -1358,9 +1382,16 @@ impl Devices {
                 );
                 right.push(chip.into());
                 if let Some(serial) = t.serial.clone() {
+                    let (paused, name) = (t.paused_there(), t.name.clone());
                     right.push(switch(
-                        t.enabled,
-                        move |on| Msg::Enabled(serial.clone(), on),
+                        t.enabled && !paused,
+                        move |on| {
+                            if on && paused {
+                                Msg::Resume(serial.clone(), name.clone())
+                            } else {
+                                Msg::Enabled(serial.clone(), on)
+                            }
+                        },
                         look,
                     ));
                 }
