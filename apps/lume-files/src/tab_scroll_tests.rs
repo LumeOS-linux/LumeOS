@@ -1353,6 +1353,37 @@ fn a_dragged_column_leaves_the_others_and_the_names() {
     assert!(dragged > 0 && back > 0, "{dragged} dragged, and in {back} there was room for another");
 }
 
+/// The title in the bar is all of it, or no less than three of its letters.
+#[test]
+fn a_title_of_two_letters_is_none() {
+    if !look::nevoa() || !crate::test_home::alone("tab_scroll_tests::a_title_of_two_letters_is_none") {
+        return;
+    }
+    let mut sim = sim(View::List);
+    let was = lume_ui::text::scale();
+    let width = |title: &str| view::label_w(title, lume_ui::text::Style::Title3, true);
+    let mut gone = Vec::new();
+    for size in [12.5_f32, 18.0, 24.0] {
+        lume_ui::text::set_scale(size / 13.0);
+        for title in ["Many", "A folder of a name so long that it does not fit in the bar with the rest"] {
+            sim.app.tab_mut().title = title.into();
+            for w in (520..=1400).step_by(20).map(|w| w as f32) {
+                sim.app.window_w = w;
+                let (said, fit) = (sim.app.bar_title(), sim.app.bar_fit());
+                let room = sim.app.bar_room() - fit.tools(sim.app.search_w());
+                let three: String = title.chars().take(3).chain(['…']).collect();
+                let reads = width(title) <= room || width(&three) <= room;
+                assert_eq!(said, if reads { title } else { "" }, "{size}, {title}, {w}: room for {room}");
+                if !reads {
+                    gone.push((size, title.len(), w));
+                }
+            }
+        }
+    }
+    assert!(gone.contains(&(18.0, 4, 520.0)) && !gone.iter().any(|&(size, len, _)| size < 13.0 && len == 4), "{gone:?}");
+    lume_ui::text::set_scale(was);
+}
+
 /// The search that is not open says «Search» or is just its button, never a
 /// word that is cut, with any letters.
 #[test]
