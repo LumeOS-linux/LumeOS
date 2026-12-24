@@ -229,6 +229,8 @@ pub(crate) struct SharedState {
     deeds: crate::doing::Deeds,
     /// The last requests, for a model that begins with nothing.
     pub(crate) before: crate::before::Before,
+    /// How this one goes about it, when it is of the direct Dive.
+    pub(crate) way: crate::before::Way,
     /// The last batch ended with a text that its field gave away: one more look follows the answer.
     pub(crate) given: Option<crate::actions::GivenAway>,
     pub(crate) agent_guard: TurnGuard,
@@ -253,7 +255,7 @@ pub(crate) struct SharedState {
     /// The last turn that had a lease: it gets no other.
     leased_turn: Option<u64>,
     /// The last turn that the direct Dive took: see `direct.rs`.
-    direct: Option<u64>,
+    pub(crate) direct: Option<u64>,
     /// lume-comp is not telling the daemon anything: Esc twice would not be heard. So from the start of
     /// the daemon, and whenever the connection is lost, until the first word on the next one.
     pub(crate) deaf: bool,
@@ -446,6 +448,7 @@ impl SharedState {
             unsettled: None,
             deeds: crate::doing::Deeds::default(),
             before: crate::before::Before::default(),
+            way: crate::before::Way::default(),
             given: None,
             agent_guard: TurnGuard::for_agent(),
             confirm: crate::confirm::Desk::default(),
@@ -4113,7 +4116,9 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     let blind = if stopped.is_none() { crate::a11y::tell_blind(&mut st.a11y_blind, front.as_deref()) } else { None };
     let blind = blind.map(|line| if summary.is_empty() { line } else { format!("{summary}\n{line}") });
     let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(went.as_deref()).or(stopped).or(blind.as_deref()).unwrap_or(summary));
-    let (asked, did) = (st.asked.clone(), st.proof.line().unwrap_or_default());
+    let way = std::mem::take(&mut st.way);
+    let did = if st.direct == Some(turn) { way.line(in_front(&st.wm_state).map(|w| (w.app_id.as_str(), w.title.as_str()))) } else { st.proof.line().unwrap_or_default() };
+    let asked = st.asked.clone();
     st.before.keep(&asked, &did, summary);
     st.halt_motion();
     // For whoever looks for what went wrong: what the user read, by the rule of every text of the trace.
@@ -4292,6 +4297,7 @@ pub(crate) async fn start_prompt_turn(
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.proof = Proof::from(st.sent());
         st.deeds = crate::doing::Deeds::default();
+        st.way = crate::before::Way::default();
         st.given = None;
         st.ran_once.clear();
         st.sends = asks_for_a_deed(&prompt);
@@ -9332,7 +9338,7 @@ pub(crate) mod tests {
     /// The sockets of compositors whose screen is locked: no turn begins there.
     static LOCKED_SCREENS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-    fn after_inputs(socket: &Path, count: usize, state: WmState) {
+    pub(crate) fn after_inputs(socket: &Path, count: usize, state: WmState) {
         TURNS.lock().unwrap().push((socket.to_path_buf(), count, state));
     }
 

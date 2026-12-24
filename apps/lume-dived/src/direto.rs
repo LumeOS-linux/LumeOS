@@ -6,6 +6,7 @@
 //! The rules for the model and the way of a line are after Freefall (`src/freefall/brain/prompt.py`), and the size of the picture
 //! after `computer-use-best-practices/computer_use/image.py` of Anthropic's quickstarts. Both are MIT: their notices are in `apps/lume-dived/THIRD_PARTY.md`.
 
+use std::collections::HashSet;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,6 +29,7 @@ use crate::model_cli::{Reach, claude, claude_bin};
 use crate::router::normalize_pt;
 use crate::scene::Scene;
 use crate::times::{self, Part, Spent};
+use crate::volta::{Did, Volta};
 use crate::{doing, keyper, refusal, sistema, trace};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
@@ -39,6 +41,9 @@ const LOOKS: usize = 4;
 /// Reading the elements of the window holds the picture up no longer than this.
 const LISTS_IN: Duration = Duration::from_millis(900);
 const MOST_LISTED: usize = 120;
+/// How long a window that listed something before is asked again when it lists nothing, and the least time that the last ask gets.
+const LISTS_LATE: Duration = Duration::from_millis(300);
+const LAST_ASK: Duration = Duration::from_millis(100);
 const LONGEST_WAIT: u64 = 10_000;
 /// What a line holds down is let go when no other line came for this long.
 const HOLDS: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(6) };
@@ -160,6 +165,7 @@ How to work:
 - One type line takes at most {most} characters. Write a longer text as several type lines in a row.
 - The dark floating pill with a line of text is your own status line: leave it alone.
 - The task may be in any language. Follow it as meant, but always write the command words above in English exactly as listed. say and done text is in the user's language.
+- {again}
 - Do not stop before the whole task is done: go through each part of it in your mind, and when something is to be done several times, count the items on the screen against what was asked.
 - done does not count when the line before it was refused or failed: do what that line was for, in another way, and look at the result first.
 - Except after system commands alone, write done "summary" only in a reply of its own, when the last screenshot shows the whole task complete: one short sentence of the outcome. If the task cannot be done, or you need the user, use only say "..." and stop.
@@ -178,7 +184,8 @@ Drawing (a picture, a diagram, a scheme; a drawing is judged by its looks, so he
 - In a diagram arrows go from the middle of a side to the middle of a side, straight or with right angles, and cross no box and no text.
 "##,
         sistema::ATOS.iter().map(|(line, does)| format!("{line}  ({does})")).collect::<Vec<_>>().join("\n"),
-        most = lume_dive_lines::commands::MAX_TYPE_CHARS
+        most = lume_dive_lines::commands::MAX_TYPE_CHARS,
+        again = crate::before::AGAIN
     )
 }
 
@@ -414,6 +421,8 @@ struct Hands {
     since: Option<Instant>,
     /// Over all that is held. Dropped with this, as a stop does, it closes the connection.
     leash: Option<Leash>,
+    /// The clicks that led somewhere wrong.
+    volta: Volta,
 }
 
 impl Hands {
@@ -535,6 +544,8 @@ impl Hands {
     }
 
     async fn click(&mut self, shared: &Arc<Mutex<SharedState>>, at: (f64, f64), button: DiveMouseButton, count: u8) -> Result<(), String> {
+        refresh_windows(shared).await;
+        self.volta.click(&shared.lock().await.wm_state, at, button)?;
         send(shared, vec![DiveInputOp::PointerClick { x: Some(at.0), y: Some(at.1), button, count }], Some(at)).await?;
         self.at = Some(at);
         Ok(())
@@ -606,6 +617,33 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
         let scene = tokio::time::timeout(LISTS_IN, crate::actions::refresh_scene(shared, "claude_fast")).await.ok();
         return Ok(Look { frame, scene, windows: windows_of(&wm) });
     }
+}
+
+/// What the window in front lists, asked again for a moment when it lists nothing and its app did list something in this request: a
+/// page that is changing has another title for the app than for lume-comp, and then it is not found. An app that never listed
+/// anything costs no wait, and one that lists nothing any more, as a game, costs it once. `had` are the apps that did.
+pub(crate) async fn list_again(shared: &Arc<Mutex<SharedState>>, had: &mut HashSet<String>, scene: Arc<Scene>) -> Arc<Scene> {
+    let (began, mut scene, mut tries) = (Instant::now(), scene, 0);
+    let why = if scene.no_tree { "no window with this title" } else { "nothing listed" };
+    while scene.elements.is_empty() && !scene.loading && had.contains(&scene.app_id) && began.elapsed() < LISTS_LATE {
+        tokio::time::sleep(LISTS_LATE / 8).await;
+        tries += 1;
+        // With the windows of then: the title may have come meanwhile.
+        let left = LISTS_LATE.saturating_sub(began.elapsed()).max(LAST_ASK);
+        match tokio::time::timeout(left, crate::actions::refresh_scene(shared, "list_again")).await {
+            Ok(now) => scene = now,
+            Err(_) => break,
+        }
+    }
+    if tries > 0 {
+        trace::emit("scene.again", json!({ "app": scene.app_id, "why": why, "tries": tries, "ms": began.elapsed().as_millis() as u64, "elements": scene.elements.len() }));
+    }
+    if !scene.elements.is_empty() {
+        had.insert(scene.app_id.clone());
+    } else if tries > 0 {
+        had.remove(&scene.app_id);
+    }
+    scene
 }
 
 /// The elements that a line may name by a number: those of which the place is known.
@@ -725,6 +763,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let (mut history, mut told): (Vec<String>, String) = (Vec::new(), String::new());
     let (mut empty, mut failures) = (0, 0);
     let mut undone: Option<Undone> = None;
+    let mut listed_before = HashSet::new();
+    let earlier = shared.lock().await.before.tells();
     let mut strokes = Strokes::default();
     // Replies that repaired something since the last look at a drawing. `None`: there was no such look yet.
     let mut repairs: Option<usize> = None;
@@ -746,12 +786,16 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             seen = None;
         }
         let looked = Instant::now();
-        let look = match look(shared, seen.as_ref()).await {
+        let mut look = match look(shared, seen.as_ref()).await {
             Ok(look) => look,
             Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
         };
+        if let Some(scene) = look.scene.take() {
+            look.scene = Some(list_again(shared, &mut listed_before, scene).await);
+        }
         let picture_ms = looked.elapsed().as_millis() as u64;
         let scale = Scale::of(&look.frame);
+        hands.volta.sees(&shared.lock().await.wm_state, look.scene.clone());
         let is_new = seen.as_ref().is_none_or(|seen| seen.base64 != look.frame.base64);
 
         doing::waits(shared, doing::FOR_THE_MODEL).await;
@@ -774,12 +818,13 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             } else {
                 format!("IMAGE={width}x{height} as before: the screen did not change since the last picture.\n")
             };
+            let earlier = if fresh { earlier.as_str() } else { "" };
             let before = if !fresh || history.is_empty() {
                 String::new()
             } else {
                 format!("Commands of this task that ran already, the latest last:\n{}\n", history[history.len().saturating_sub(REMEMBERS)..].join("\n"))
             };
-            format!("{picture}Windows:\n{}{}{before}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale))
+            format!("{picture}Windows:\n{}{}{earlier}{before}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale))
         };
         let mut again = false;
         let last_look = repairs.is_none() && strokes.draw(request);
@@ -1076,6 +1121,16 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         let found = scene.into_iter().flat_map(listed).find(|e| i64::from(e.id) == item);
         found.map(|e| e.rect.center()).ok_or_else(|| format!("#{item} is not in the list of this turn"))
     };
+    // A click is told by itself, in `Hands::click`.
+    hands.volta.does(match act {
+        Act::Press { keys } => Did::keys(keys),
+        Act::Type { text, .. } | Act::TypeItem { text, .. } => Did::text(text),
+        Act::Scroll { .. } => Did::Scroll,
+        Act::Drag { .. } | Act::Path { .. } | Act::HoldMouse { .. } => Did::Work,
+        Act::Sys { name, .. } => Did::system(name),
+        Act::Open { .. } => Did::Leads,
+        _ => Did::Nothing,
+    });
     match act {
         Act::Move { x, y } => hands.go(shared, place(*x, *y)?).await,
         Act::Click { x, y, button, count } => hands.click(shared, place(*x, *y)?, mouse(*button), (*count).clamp(1, 3)).await,
