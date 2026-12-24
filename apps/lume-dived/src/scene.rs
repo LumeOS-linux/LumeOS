@@ -750,6 +750,27 @@ fn normalize(s: &str) -> String {
     s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What is written in a part of a window, see [`SceneClient::words_of_their_own`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Part {
+    pub words: Vec<String>,
+    /// Those of it that are titles.
+    pub heads: Vec<String>,
+}
+
+impl Part {
+    /// How it is told to the user: its title, or else how its text begins.
+    pub fn called(&self) -> Option<String> {
+        const LONG: usize = 60;
+        let mut words = self.words.clone();
+        words.dedup();
+        let said = self.heads.first().cloned().unwrap_or_else(|| words.join(" "));
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cut: String = said.chars().take(LONG).collect();
+        (!cut.is_empty()).then(|| if cut.len() < said.len() { format!("{}…", cut.trim_end()) } else { cut })
+    }
+}
+
 /// What stands around an element, see [`SceneClient::text_around`].
 #[derive(Default)]
 pub struct Surroundings {
@@ -1355,7 +1376,7 @@ impl SceneClient {
 
     /// What is written in the part of the window that each of `all` has for itself, by their [`boxes_of`](Self::boxes_of):
     /// the largest one with none of the others in it. `None` for one that has no such part, or that did not tell.
-    pub(crate) async fn words_of_their_own(&self, all: &[Element], boxes: &[Vec<ObjRef>]) -> Vec<Option<Vec<String>>> {
+    pub(crate) async fn words_of_their_own(&self, all: &[Element], boxes: &[Vec<ObjRef>]) -> Vec<Option<Part>> {
         let Ok(conn) = self.connection().await else { return vec![None; all.len()] };
         let own = |i: usize| {
             let others = |obj: &ObjRef| boxes.iter().enumerate().any(|(other, above)| other != i && above.contains(obj));
@@ -1364,7 +1385,16 @@ impl SceneClient {
         let conn = &conn;
         let words = all.iter().enumerate().map(|(i, element)| {
             let own = own(i);
-            async move { Some(texts_below(conn, vec![own?], &element.obj).await.0) }
+            async move {
+                let own = own?;
+                let (role, name) = tokio::join!(read_role(conn, &own), property(conn, &own, "Name"));
+                let (words, mut heads) = texts_below(conn, vec![own], &element.obj).await;
+                // What a dialog is called is its title.
+                if role.is_some_and(|role| BOXES_AROUND.contains(&role)) {
+                    heads.extend(name.filter(|name| !name.trim().is_empty()));
+                }
+                Some(Part { words, heads })
+            }
         });
         tokio::time::timeout(AROUND_TIMEOUT, join_all(words)).await.unwrap_or_else(|_| vec![None; all.len()])
     }

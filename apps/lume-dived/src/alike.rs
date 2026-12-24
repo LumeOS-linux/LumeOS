@@ -5,8 +5,9 @@
 //! Where the words do not tell for sure, the answer is a question. What this does not know is a limit that is told in
 //! the report of it, and never a click.
 
-use crate::risk::plain;
-use crate::scene::{Element, ObjRef, Rect, Scene, SceneClient, UNNAMED_FIELD};
+use crate::actions::Presses;
+use crate::risk::{self, plain};
+use crate::scene::{Element, ObjRef, Part, Rect, Scene, SceneClient, UNNAMED_FIELD};
 
 /// How it begins is what the user reads by, see `IN_PLAIN_WORDS`.
 pub(crate) const TWO_TARGETS: &str = "more than one thing on this window has that name, and the request does not say which, so nothing \
@@ -22,13 +23,40 @@ pub(crate) struct Request {
     pub answers: Vec<String>,
 }
 
-/// Which ones the user means.
+/// What the words of the user come to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Told {
+    /// The screen shows that it is one of these.
     These(Vec<usize>),
+    /// The user described it in a way that no list shows, "a mais barata": one of these, by the choice of the model.
+    Described(Vec<usize>),
     /// By a colour or a size, which only a picture shows.
     BySight,
     Unsaid,
+}
+
+/// What becomes of a click on one of several things with the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Next {
+    Press,
+    /// The eyes look first, by the words of the user.
+    Look,
+    /// The user says yes to this one.
+    AskYes,
+    AskWhich,
+}
+
+/// The rule for all of them, and the only place where it stands. `at`: what the click would be on, all that may be there.
+/// `looked`: the eyes were asked with the words of the user. `undone`: what the click does can be taken back.
+fn next(told: &Told, at: &[usize], looked: bool, undone: bool) -> Next {
+    let within = |meant: &[usize]| !at.is_empty() && at.iter().all(|i| meant.contains(i));
+    match told {
+        Told::These(meant) if within(meant) => Next::Press,
+        Told::Described(meant) if within(meant) && at.len() == 1 => if undone { Next::Press } else { Next::AskYes },
+        Told::BySight if !looked => Next::Look,
+        Told::BySight if !at.is_empty() => Next::Press,
+        _ => Next::AskWhich,
+    }
 }
 
 /// All that has one name, at least two.
@@ -36,6 +64,10 @@ pub(crate) enum Told {
 pub(crate) struct Alike {
     pub all: Vec<Element>,
     pub told: Told,
+    /// What a click on them does can be taken back.
+    undone: bool,
+    /// What is around each of them, when the user told by that which one it is.
+    parts: Vec<Option<Part>>,
     /// The row of a list, and the link of the same name in it, which is the one in `all`.
     rows: Vec<(ObjRef, ObjRef)>,
 }
@@ -53,24 +85,25 @@ impl Alike {
         }
     }
 
-    /// Whether what is at a point is what the user means. `seen`: a picture was looked at with their words.
-    pub fn allows(&self, (x, y): (f64, f64), under: Option<&Element>, seen: bool) -> bool {
-        let known = under.and_then(|under| {
-            let obj = self.rows.iter().find(|(row, _)| *row == under.obj).map_or(&under.obj, |(_, link)| link);
-            self.all.iter().position(|e| e.obj == *obj)
-        });
-        let at: Vec<usize> = match (known, under) {
-            (Some(known), _) => vec![known],
+    /// What the user is told of the one that was clicked, by the words around it. As the app has them, and not the model.
+    pub fn called(&self, under: &Element) -> Option<String> {
+        self.parts.get(self.index(under)?)?.as_ref()?.called()
+    }
+
+    fn index(&self, under: &Element) -> Option<usize> {
+        let obj = self.rows.iter().find(|(row, _)| *row == under.obj).map_or(&under.obj, |(_, link)| link);
+        self.all.iter().position(|e| e.obj == *obj)
+    }
+
+    /// What becomes of a click at this point, where the app has `under`.
+    pub fn next(&self, (x, y): (f64, f64), under: Option<&Element>, looked: bool) -> Next {
+        let at: Vec<usize> = match under {
+            Some(under) if self.index(under).is_some() => self.index(under).into_iter().collect(),
+            Some(under) if plain(&under.name) != plain(self.name()) => Vec::new(),
             // The app gave it another number since, or nobody tells what is there.
-            (None, under) if under.is_none_or(|under| plain(&under.name) == plain(self.name())) => (0..self.all.len()).filter(|&i| self.all[i].rect.contains(x, y)).collect(),
-            _ => return false,
+            _ => (0..self.all.len()).filter(|&i| self.all[i].rect.contains(x, y)).collect(),
         };
-        !at.is_empty()
-            && match &self.told {
-                Told::These(meant) => at.iter().all(|i| meant.contains(i)),
-                Told::BySight => seen,
-                Told::Unsaid => false,
-            }
+        next(&self.told, &at, looked, self.undone)
     }
 }
 
@@ -127,42 +160,96 @@ pub(crate) async fn of(client: &SceneClient, request: &Request, scene: &Scene, n
         }
     }
     let answers = request.answers.iter().any(|asked| plain(asked) == name);
-    let said = said_of(&request.asked, &name, answers, all.iter().all(|e| e.role == "link"));
+    let mut said = said_of(&request.asked, &name, answers, all.iter().all(|e| e.role == "link"));
+    for said in &mut said {
+        // "Paga a fatura da Vivo", and each button says "Pagar fatura".
+        if let Said::Thing(Thing { words, .. }) | Said::All(words) = said {
+            words.retain(|word| !name.split_whitespace().any(|named| akin(named, word)));
+        }
+    }
+    let shown = all.iter().filter(|e| !e.offscreen).count();
     let parts = match &boxes {
-        Some(boxes) if said.iter().any(Said::needs_words) => client.words_of_their_own(&all, boxes).await,
+        Some(boxes) if said.iter().any(|said| said.needs_words(shown)) => client.words_of_their_own(&all, boxes).await,
         _ => vec![None; all.len()],
     };
-    let told = told(&said, &all.iter().map(|e| (e.rect, !e.offscreen)).collect::<Vec<_>>(), &parts);
-    Some(Alike { all, told, rows })
+    let undone = all.iter().all(can_be_undone);
+    let mut told = told(&said, &spoken(&request.asked, &name), &all.iter().map(|e| (e.rect, !e.offscreen)).collect::<Vec<_>>(), &parts, undone);
+    if matches!(told, Told::Described(_)) {
+        // "O do aviso", and the notice is somewhere else on the window: it is none of these.
+        let others = plain(&scene.elements.iter().filter(|e| !e.offscreen && plain(&e.name) != name).map(|e| e.name.as_str()).collect::<Vec<_>>().join(" "));
+        let here = |word: &str| parts.iter().flatten().any(|part| contains(&plain(&part.words.join(" ")), word));
+        let elsewhere = |word: &String| !has(GENERIC, word) && contains(&others, word) && !here(word);
+        if said.iter().any(|said| matches!(said, Said::Thing(thing) if thing.words.iter().any(elsewhere))) {
+            told = Told::Unsaid;
+        }
+    }
+    Some(Alike { all, told, undone, parts, rows })
+}
+
+/// Whether what a click on it does can be taken back, as far as its name tells: one that nobody knows cannot. What the
+/// question of `confirm.rs` is for never can, but for the bin, which gives back what is put there.
+fn can_be_undone(e: &Element) -> bool {
+    const BIN: &[&str] = &["mover para a lixeira", "mover para lixeira", "mandar para a lixeira", "enviar para a lixeira", "move to trash", "move to bin"];
+    const BEGINS: &[&str] = &["abrir", "ver", "mostrar", "marcar", "desmarcar", "selecionar", "adicionar", "arquivar", "mover", "favoritar", "open", "view", "show", "mark", "select", "add", "archive", "move"];
+    let name = plain(&e.name);
+    let name = name.trim();
+    e.is_editable()
+        || BIN.contains(&name)
+        || !risk::is_for_the_user(name, e.role) && (Presses::of(e.role, name) != Presses::Once || BEGINS.iter().any(|begins| name.strip_prefix(begins).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))))
 }
 
 /// What the words of the user come to, for things with these places and these words around them.
-fn told(said: &[Said], all: &[(Rect, bool)], parts: &[Option<Vec<String>>]) -> Told {
-    let mut meant: Vec<usize> = Vec::new();
-    for said in said.iter().filter(|one| said.len() == 1 || **one != Said::Nothing) {
-        meant.extend(match said {
-            Said::Nothing => {
-                // The user sees one of them, and knows nothing of the others.
-                let shown: Vec<usize> = (0..all.len()).filter(|&i| all[i].1).collect();
-                if shown.len() == 1 { shown } else { Vec::new() }
-            }
-            Said::Unclear => return Told::Unsaid,
-            Said::Place(place) => place.of(all).into_iter().collect(),
-            Said::Sight(word) => match with_words(std::slice::from_ref(word), parts).as_deref() {
-                Some([one]) => vec![*one],
-                _ => return Told::BySight,
-            },
-            Said::Around(words) => with_words(words, parts).filter(|with| with.len() == 1).unwrap_or_default(),
-            Said::All(words) if words.is_empty() => (0..all.len()).collect(),
-            Said::All(words) if words.iter().all(|word| GENERIC.contains(&word.as_str())) && with_words(words, parts).is_none_or(|with| with.is_empty()) => (0..all.len()).collect(),
-            Said::All(words) => with_words(words, parts).unwrap_or_default(),
-            Said::Both if all.len() == 2 => vec![0, 1],
-            Said::Both => Vec::new(),
-        });
+fn told(said: &[Said], spoken: &[String], all: &[(Rect, bool)], parts: &[Option<Part>], undone: bool) -> Told {
+    use Told::These;
+    let every = || (0..all.len()).collect::<Vec<_>>();
+    let one = |said: &Said| match said {
+        Said::Nothing => match (0..all.len()).filter(|&i| all[i].1).collect::<Vec<_>>()[..] {
+            // The user sees one of them, and knows nothing of the others. But what they speak of may be out there.
+            [seen] if !belongs_elsewhere(spoken, parts, seen) => Told::These(vec![seen]),
+            _ => Told::Unsaid,
+        },
+        Said::Unclear => Told::Unsaid,
+        Said::Place(place) => place.of(all).map_or(Told::Unsaid, |i| Told::These(vec![i])),
+        Said::Sight(word) => match with_words(&Thing { words: vec![word.clone()], ..Thing::default() }, parts, true) {
+            These(one) => These(one),
+            _ => Told::BySight,
+        },
+        Said::Thing(thing) => with_words(thing, parts, undone),
+        Said::Both if all.len() == 2 => Told::These(every()),
+        Said::Both => Told::Unsaid,
+        Said::All(words) => match having(words, parts) {
+            _ if words.iter().all(|word| has(GENERIC, word)) => Told::These(every()),
+            Some((with, absent)) if absent.is_empty() && !with.is_empty() => Told::These(with),
+            _ => Told::Unsaid,
+        },
+    };
+    match said {
+        [said] => one(said),
+        // "O café e o leite": what is not there is in none of them.
+        several => {
+            let mut meant: Vec<usize> = several.iter().filter_map(|said| if let These(meant) = one(said) { Some(meant) } else { None }).flatten().collect();
+            meant.sort_unstable();
+            meant.dedup();
+            if meant.is_empty() { Told::Unsaid } else { These(meant) }
+        }
     }
-    meant.sort_unstable();
-    meant.dedup();
-    if meant.is_empty() { Told::Unsaid } else { Told::These(meant) }
+}
+
+/// Whether something that the user spoke of is around another one, and not around `seen`.
+fn belongs_elsewhere(spoken: &[String], parts: &[Option<Part>], seen: usize) -> bool {
+    let is_in = |i: usize, word: &str| parts[i].as_ref().is_some_and(|part| contains(&plain(&part.words.join(" ")), word));
+    spoken.iter().filter(|word| word.chars().count() > 3 && !has(GENERIC, word)).any(|word| !is_in(seen, word) && (0..parts.len()).any(|i| is_in(i, word)))
+}
+
+/// Something that the user called by its name, "o café", or described.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Thing {
+    /// What is said of it, the thing itself first.
+    words: Vec<String>,
+    /// "O do banco": what it belongs to, which may not be written there.
+    of: bool,
+    /// "O mais barato". Of that, only `words` can be seen.
+    most: bool,
 }
 
 /// What tells one thing from another of the same name, in the words of the user.
@@ -170,22 +257,22 @@ fn told(said: &[Said], all: &[(Rect, bool)], parts: &[Option<Vec<String>>]) -> T
 enum Said {
     /// The name, or nothing of it, and no word more.
     Nothing,
-    /// Something that is not understood, or that takes back.
+    /// Something that is not understood.
     Unclear,
     Place(Place),
     Sight(String),
-    /// What is written in the part of the window that it is in.
-    Around(Vec<String>),
+    Thing(Thing),
     /// All of them, or all with these words.
     All(Vec<String>),
     Both,
 }
 
 impl Said {
-    fn needs_words(&self) -> bool {
+    fn needs_words(&self, shown: usize) -> bool {
         match self {
-            Self::Around(_) | Self::Sight(_) => true,
+            Self::Thing(_) | Self::Sight(_) => true,
             Self::All(words) => !words.is_empty(),
+            Self::Nothing => shown == 1,
             _ => false,
         }
     }
@@ -277,7 +364,7 @@ impl Place {
     }
 }
 
-const ARTICLES: &[&str] = &["o", "a", "os", "as", "no", "na", "nos", "nas", "ao", "aos", "um", "uma", "pelo", "pela", "the"];
+const ARTICLES: &[&str] = &["o", "a", "os", "as", "no", "na", "nos", "nas", "ao", "aos", "um", "uma", "pelo", "pela", "the", "esse", "essa", "este", "esta", "aquele", "aquela", "this", "that"];
 /// What it is, which says nothing of which one.
 const KINDS: &[&str] = &["botao", "botoes", "link", "links", "campo", "campos", "aba", "opcao", "icone", "caixa", "button", "buttons", "field", "tab", "option", "icon", "box", "one", "ones"];
 /// The same for what it belongs to, unless it is written there.
@@ -289,6 +376,7 @@ const LINKS: &[&str] = &[
     "o", "a", "os", "as", "de", "da", "do", "das", "dos", "no", "na", "nos", "nas", "em", "ao", "aos", "um", "uma", "que", "esta", "fica", "aparece", "la", "ali", "mais", "bem", "dentro", "com", "para", "pra", "the",
     "on", "at", "in", "of", "from", "that", "this", "is", "inside", "to", "with", "for", "esse", "essa", "este", "aquele", "aquela",
 ];
+const BELONGS: &[&str] = &["de", "da", "do", "das", "dos", "que", "of", "from"];
 /// Of the whole window, or of nothing on it.
 const TELLS_NOTHING: &[&str] = &[
     "janela", "tela", "pagina", "site", "app", "aplicativo", "programa", "navegador", "firefox", "chrome", "window", "screen", "page", "browser", "dialogo", "dialog", "parte", "lado", "secao", "quadro", "area", "favor",
@@ -297,226 +385,277 @@ const TELLS_NOTHING: &[&str] = &[
 const WHOLE: &[&str] = &["janela", "tela", "pagina", "lista", "window", "screen", "page", "list"];
 /// What comes after one of these is not about the target.
 const ENDS_IT: &[&str] = &["escreve", "escreva", "digita", "digite", "coloca", "coloque", "poe", "write", "type"];
-/// Another one than the one that is named, or less than all.
+/// Another one than the one that is named, or less than all. What the user means then is not worked out here: they are asked.
 const TAKES_BACK: &[&str] = &["nao", "nem", "not", "don", "dont", "menos", "exceto", "fora", "except", "but", "mas", "ou", "or", "outro", "outra", "outros", "outras", "other", "others"];
-const ALL: &[&str] = &["todos", "todas", "tudo", "cada", "all", "each", "every"];
+const ALL: &[&str] = &["todos", "todas", "tudo", "all", "every"];
 const BOTH: &[&str] = &["dois", "duas", "ambos", "ambas", "both", "two"];
 const SIGHTS: &[&str] = &[
     "verde", "azul", "vermelho", "vermelha", "amarelo", "amarela", "laranja", "roxo", "roxa", "rosa", "preto", "preta", "branco", "branca", "cinza", "maior", "menor", "grande", "pequeno", "pequena", "green",
     "blue", "red", "yellow", "orange", "purple", "pink", "black", "white", "gray", "grey", "bigger", "biggest", "smaller", "smallest", "big", "small",
 ];
-/// What a request begins with before its verb.
-const FILLERS: &[&str] = &["por", "favor", "quero", "queria", "preciso", "pode", "poderia", "voce", "eu", "me", "agora", "entao", "ai", "please", "can", "could", "you", "i", "want", "now"];
+/// What a request or an answer begins with, before what it says.
+const FILLERS: &[&str] = &["por", "favor", "quero", "queria", "preciso", "pode", "poderia", "ser", "voce", "eu", "me", "agora", "entao", "ai", "sim", "isso", "ok", "please", "can", "could", "you", "i", "want", "now", "yes"];
 /// Verbs that go with anything that can be clicked.
 const PRESSES: &[&str] = &[
-    "clica", "clique", "clicar", "aperta", "aperte", "apertar", "toca", "toque", "tocar", "seleciona", "selecione", "selecionar", "escolhe", "escolha", "escolher", "click", "press", "tap", "select", "choose", "pick", "vai",
+    "clica", "clique", "clicar", "aperta", "aperte", "apertar", "toca", "toque", "tocar", "seleciona", "selecione", "selecionar", "escolhe", "escolha", "escolher", "da", "click", "press", "tap", "select", "choose", "pick",
 ];
 /// And with a link.
 const OPENS: &[&str] = &["abre", "abra", "abrir", "ve", "veja", "ver", "mostra", "mostre", "entra", "entre", "acessa", "open", "show", "see"];
+/// Words that go together and say nothing of which one.
+const IDIOMS: &[&[&str]] = &[&["de", "novo"], &["outra", "vez"], &["por", "favor"], &["mais", "uma", "vez"]];
 
 /// In place of the name.
 const IT: &str = "@";
+/// Where a sentence, or a part of one, ends.
+const STOP: &str = ",";
 
 fn has(words: &[&str], word: &str) -> bool {
     words.contains(&word)
 }
 
-/// `asked`, a list of words for each thing that it asks for, with [`IT`] for the name.
-fn clauses(asked: &str, name: &str) -> Vec<Vec<String>> {
-    let mut parts: Vec<String> = Vec::new();
+/// The words of a request, with [`IT`] for the name and [`STOP`] between its parts.
+fn words_of(asked: &str, name: &str) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
     for part in asked.split([',', ';', '.', '!', '?', ':', '\n']).map(plain) {
-        let mut words = part.split_whitespace();
-        let (Some(first), second) = (words.next(), words.next()) else { continue };
-        // "Próximo, o de baixo", and "na janela de impressão, clica em Próximo".
-        let goes_on = has(ARTICLES, first) && second.is_some_and(|word| matches!(word, "de" | "da" | "do" | "que") || Place::named(word).is_some());
-        match parts.last_mut() {
-            Some(last) if goes_on || last.split_whitespace().next().is_some_and(|word| matches!(word, "no" | "na" | "em" | "in" | "on")) => {
-                last.push(' ');
-                last.push_str(part.trim_start());
-            }
-            _ => parts.push(part),
-        }
-    }
-    let mut all = Vec::new();
-    for part in parts {
         let part = part.replace(name, &format!(" {IT} "));
         let words: Vec<&str> = part.split_whitespace().collect();
-        let mut clause: Vec<String> = Vec::new();
-        for (i, word) in words.iter().enumerate() {
-            let next = words.get(i + 1).copied().unwrap_or_default();
-            let ends = match *word {
-                "e" | "and" | "then" => true,
-                // "Depois do aviso" is a place.
-                "depois" | "antes" | "after" | "before" => !matches!(next, "de" | "do" | "da" | "dos" | "das" | "of" | "the" | "que" | IT),
-                _ => false,
-            };
-            if ends {
-                all.push(std::mem::take(&mut clause));
-            } else if matches!(*word, "vezes" | "times") && clause.last().is_some_and(|last| has(BOTH, last) || last.chars().all(|c| c.is_ascii_digit())) {
-                // A double click.
-                clause.pop();
-            } else {
-                clause.push((*word).to_string());
+        let mut i = 0;
+        while let Some(word) = words.get(i) {
+            if let Some(idiom) = IDIOMS.iter().find(|idiom| words[i..].starts_with(idiom)) {
+                i += idiom.len();
+                continue;
             }
+            // A double click.
+            if matches!(*word, "vezes" | "cliques" | "times" | "clicks") && all.last().is_some_and(|last| has(BOTH, last) || last.chars().all(|c| c.is_ascii_digit())) {
+                all.pop();
+            } else {
+                all.push((*word).to_string());
+            }
+            i += 1;
         }
-        all.push(clause);
+        all.push(STOP.into());
+    }
+    all
+}
+
+/// All that is said and may be a thing.
+fn spoken(asked: &str, name: &str) -> Vec<String> {
+    telling(&words_of(asked, name).iter().map(String::as_str).filter(|word| *word != STOP).collect::<Vec<_>>())
+}
+
+fn telling(words: &[&str]) -> Vec<String> {
+    words.iter().filter(|word| **word != IT && !has(LINKS, word) && !has(KINDS, word) && !has(TELLS_NOTHING, word)).map(|word| word.to_string()).collect()
+}
+
+/// One thing that is asked for: its verb, or nothing, and its words. The first word that is no verb has [`IT`] before it
+/// when the name is not said.
+type Clause = Vec<String>;
+
+fn clauses(words: &[String]) -> Vec<Clause> {
+    let mut all: Vec<Clause> = vec![Vec::new()];
+    for (i, word) in words.iter().enumerate() {
+        let next = words.get(i + 1).map_or("", String::as_str);
+        let ends = match word.as_str() {
+            STOP | "e" | "and" | "then" => true,
+            // "Depois do aviso" is a place.
+            "depois" | "antes" | "after" | "before" => !matches!(next, "de" | "do" | "da" | "dos" | "das" | "of" | "the" | "que" | IT),
+            _ => false,
+        };
+        // "Na janela de impressão, clica em Próximo" is one.
+        let goes_with_the_next = word == STOP && all.last().is_some_and(|clause| clause.first().is_some_and(|word| matches!(word.as_str(), "no" | "na" | "em" | "in" | "on")) && !clause.iter().any(|word| word == IT)) && !has(ARTICLES, next);
+        match all.last_mut() {
+            Some(clause) if !ends && !(clause.is_empty() && has(FILLERS, word)) => clause.push(word.clone()),
+            _ if ends && !goes_with_the_next => all.push(Vec::new()),
+            _ => {}
+        }
     }
     all.retain(|clause| !clause.is_empty());
     all
 }
 
+/// Whether a part goes on with the one before it: "o leite", after "adiciona o café".
+fn goes_on(clause: &[String]) -> bool {
+    clause.len() == 1 || has(ARTICLES, &clause[0]) || has(BELONGS, &clause[0]) || Place::named(&clause[0]).is_some()
+}
+
+fn verb_of(clause: &[String]) -> &str {
+    if goes_on(clause) && !is_verb_alone(clause) { "" } else { &clause[0] }
+}
+
+fn is_verb_alone(clause: &[String]) -> bool {
+    clause.len() == 1 && (has(PRESSES, &clause[0]) || has(OPENS, &clause[0]))
+}
+
+fn is_named(clause: &Clause) -> bool {
+    clause.iter().any(|word| word == IT)
+}
+
+/// Where the user corrects what they said, "o café, não, o leite", only the last of it counts.
+fn as_corrected(words: Vec<String>) -> Vec<String> {
+    const CORRECTS: &[&[&str]] = &[
+        &["nao", STOP], &["quer", "dizer"], &["ou", "melhor"], &["na", "verdade"], &["alias"], &["digo"], &["melhor"], &["perdao"], &["desculpa"], &["ops"], &["opa"], &["no", STOP], &["i", "mean"], &["sorry"],
+    ];
+    let starts = |i: usize| i == 0 || words[i - 1] == STOP;
+    let is_at = |i: usize| CORRECTS.iter().find(|mark| starts(i) && words[i..].iter().map(String::as_str).take(mark.len()).eq(mark.iter().copied()));
+    let Some((at, mark)) = (0..words.len()).rev().find_map(|i| is_at(i).map(|mark| (i, mark))) else { return words };
+    let (before, after) = (&words[..at], &words[at + mark.len()..]);
+    let after: Vec<String> = after.iter().skip_while(|word| *word == STOP).cloned().collect();
+    let (was, is) = (clauses(before), clauses(&after));
+    let Some(now) = is.first() else {
+        // They stopped in the middle of it.
+        return vec!["nao".into()];
+    };
+    if was.is_empty() || !goes_on(now) || is_verb_alone(now) {
+        return if was.is_empty() || is.iter().any(is_named) { after } else { vec!["nao".into()] };
+    }
+    // What was said of the one before goes with what is said now.
+    let about = if was.iter().any(is_named) { IT.to_string() } else { was.iter().rev().map(|clause| verb_of(clause)).find(|verb| !verb.is_empty()).unwrap_or_default().to_string() };
+    std::iter::once(about).filter(|word| !word.is_empty()).chain(after).collect()
+}
+
 /// What `asked` says of the ones with this `name`, which is as [`plain`] gives it: each of these is meant. `answers`: the
 /// Dive had asked which one of them. `links`: they are links.
 fn said_of(asked: &str, name: &str, answers: bool, links: bool) -> Vec<Said> {
-    let clauses = clauses(asked, name);
-    // "O leite", after "adiciona o café".
-    let goes_on = |clause: &[String]| clause.len() == 1 || has(ARTICLES, &clause[0]);
-    let named = |clause: &Vec<String>| clause.iter().any(|word| word == IT);
-    if let Some(first) = clauses.iter().position(named) {
-        let own: Vec<Said> = clauses.iter().filter(|clause| named(clause)).map(|clause| told_by(clause, true)).collect();
-        if own.iter().any(|said| *said != own[0]) {
-            return vec![Said::Unclear];
-        }
-        let mut all = vec![own[0].clone()];
-        if matches!(all[0], Said::Around(_)) && own.len() == 1 {
-            all.extend(clauses[first + 1..].iter().take_while(|clause| goes_on(clause)).map(|clause| told_by(&about_it(clause).1, false)).filter(|said| matches!(said, Said::Around(_))));
-        }
-        return all;
+    let words = as_corrected(words_of(asked, name));
+    if words.iter().any(|word| has(TAKES_BACK, word)) {
+        return vec![Said::Unclear];
     }
-    // Nobody said the name: "adiciona o café", with a button "Adicionar" for each thing.
+    let clauses = clauses(&words);
     let about_the_name = |verb: &str| {
         let first = name.split_whitespace().next().unwrap_or_default();
         let shared = verb.chars().zip(first.chars()).take_while(|(a, b)| a == b).count();
         shared >= 3 && shared + 2 >= verb.chars().count().min(first.chars().count())
     };
-    let mut asks: Vec<(String, Vec<Said>)> = Vec::new();
-    for clause in &clauses {
-        let clause: Vec<String> = clause.iter().skip_while(|word| has(FILLERS, word)).cloned().collect();
-        if clause.is_empty() {
-            continue;
-        }
-        let (verb, words) = about_it(&clause);
-        let bare = clause.len() == 1 && (about_the_name(&verb) || has(PRESSES, &verb) || has(OPENS, &verb));
-        let said = if bare { Said::Nothing } else { told_by(&words, false) };
-        match asks.last_mut() {
-            Some((_, all)) if goes_on(&clause) => all.extend(Some(said).filter(|said| matches!(said, Said::Around(_)))),
-            _ => asks.push((verb, vec![said])),
-        }
+    // The parts that are about them. Where nobody said the name, "adiciona o café" is about buttons "Adicionar", "clica no de
+    // baixo" about any, and "o de baixo" about what was asked.
+    let fits = |clause: &Clause, own: bool| {
+        let verb = verb_of(clause);
+        if own { about_the_name(&clause[0]) } else { has(PRESSES, verb) || links && has(OPENS, verb) || answers && verb.is_empty() }
+    };
+    let of = |chosen: &dyn Fn(&Clause) -> bool| (0..clauses.len()).filter(|&i| chosen(&clauses[i])).collect::<Vec<_>>();
+    let mut about = of(&is_named);
+    let named = !about.is_empty();
+    if !named {
+        about = of(&|clause| fits(clause, true));
     }
-    asks.retain(|(_, said)| said.iter().any(|said| *said != Said::Nothing));
-    if asks.iter().any(|(verb, _)| about_the_name(verb)) {
-        asks.retain(|(verb, _)| about_the_name(verb));
+    if about.is_empty() {
+        about = of(&|clause| fits(clause, false));
     }
-    match asks.as_slice() {
-        [] => vec![Said::Nothing],
-        [(verb, said)] => {
-            // "Abre o primeiro" is not about two buttons "Aceitar", and "coloca o tênis no carrinho" does not say the button.
-            let is_answer = verb.is_empty() || !has(TAKES_BACK, verb) && clauses.len() == 1 && clauses[0].len() == 1;
-            let fits = about_the_name(verb) || has(PRESSES, verb) || links && has(OPENS, verb) || answers && is_answer;
-            if has(TAKES_BACK, verb) {
-                vec![Said::Unclear]
-            } else if fits {
-                said.clone()
-            } else {
-                vec![Said::Nothing]
+    if about.is_empty() {
+        return vec![Said::Nothing];
+    }
+    let mut said: Vec<Said> = Vec::new();
+    for (nth, &i) in about.iter().enumerate() {
+        let mut own = vec![if named { told_by(&clauses[i], true) } else { told_by(&about_it(&clauses[i], about_the_name(&clauses[i][0])), false) }];
+        let until = about.get(nth + 1).copied().unwrap_or(clauses.len());
+        for more in clauses[i + 1..until].iter().take_while(|clause| goes_on(clause)) {
+            let (is_thing, is_nothing) = (matches!(own[0], Said::Thing(_)), own[0] == Said::Nothing);
+            match told_by(&about_it(more, false), false) {
+                Said::Nothing => {}
+                thing @ Said::Thing(_) if is_thing => own.push(thing),
+                // "E avisa".
+                _ if more.len() == 1 => {}
+                said if is_nothing => own[0] = said,
+                _ => return vec![Said::Unclear],
             }
         }
-        several if several.iter().any(|(verb, _)| has(TAKES_BACK, verb)) => vec![Said::Unclear],
-        several if several.iter().all(|(verb, _)| about_the_name(verb)) => several.iter().flat_map(|(_, said)| said.clone()).collect(),
-        _ => vec![Said::Nothing],
+        said.extend(own);
     }
+    let things = said.iter().all(|said| matches!(said, Said::Thing(_)));
+    if !named && things {
+        return said;
+    }
+    // Every time that it is said has to say the same.
+    if about.len() > 1 && said.iter().any(|one| *one != said[0]) { vec![Said::Unclear] } else if about.len() > 1 { vec![said.remove(0)] } else { said }
 }
 
-/// The verb of a request that does not say the name, and the same words with [`IT`] where the name would be.
-fn about_it(clause: &[String]) -> (String, Vec<String>) {
-    let at = clause.iter().take(2).position(|word| has(ARTICLES, word));
-    // "De baixo" and "segundo" answer without an article.
-    let answer = at == Some(0) || matches!(clause[0].as_str(), "de" | "do" | "da" | "esse" | "essa" | "este" | "esta" | "aquele" | "aquela" | "this" | "that") || Place::named(&clause[0]).is_some();
-    let verb = if answer { String::new() } else { clause[0].clone() };
-    let mut words = clause.to_vec();
-    match at {
-        Some(at) => words.insert(at, IT.into()),
-        None if clause.len() == 1 || answer => words.splice(..0, [IT.to_string(), "o".to_string()]).for_each(drop),
-        None => words.splice(1..1, [IT.to_string(), "o".to_string()]).for_each(drop),
-    }
-    (verb, words)
+/// The words of a part that does not say the name, with [`IT`] where it would be: after the verb.
+fn about_it(clause: &[String], verb: bool) -> Clause {
+    let has_verb = verb || !verb_of(clause).is_empty();
+    let (verb, rest) = clause.split_at(usize::from(has_verb));
+    // "Adiciona café".
+    let bare = rest.first().is_some_and(|word| !has(LINKS, word));
+    let article = bare.then(|| "o".to_string());
+    verb.iter().cloned().chain([IT.to_string()]).chain(article).chain(rest.iter().cloned()).collect()
 }
 
 /// What one part of a request says of [`IT`], which is in there. `named`: it is there for the name.
 fn told_by(words: &[String], named: bool) -> Said {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let its: Vec<usize> = (0..words.len()).filter(|&i| words[i] == IT).collect();
-    let [at] = its[..] else { return Said::Unclear };
-    if words.iter().any(|word| has(TAKES_BACK, word)) {
-        return Said::Unclear;
-    }
-    let telling = |words: &[&str]| -> Vec<String> {
-        let upto = words.iter().take_while(|word| !has(ENDS_IT, word));
-        upto.filter(|word| **word != IT && !has(LINKS, word) && !has(KINDS, word) && !has(TELLS_NOTHING, word)).map(|word| word.to_string()).collect()
+    let upto = words.iter().position(|word| *word == IT).and_then(|it| words[it..].iter().position(|word| has(ENDS_IT, word)).map(|end| it + end)).unwrap_or(words.len());
+    let words = &words[..upto];
+    let [at] = (0..words.len()).filter(|&i| words[i] == IT).collect::<Vec<_>>()[..] else { return Said::Unclear };
+    let strip = |mut words: &[&str]| -> usize {
+        let long = words.len();
+        while let [first, rest @ ..] = words
+            && has(KINDS, first)
+        {
+            words = rest;
+        }
+        long - words.len()
     };
-    if let Some(all) = words.iter().position(|word| has(ALL, word) || has(BOTH, word)) {
-        let more = telling(&words[all + 1..]);
-        return match has(ALL, words[all]) {
-            true => Said::All(more),
-            false if more.is_empty() => Said::Both,
-            false => Said::Unclear,
-        };
+    let kinds = words[..at].iter().rev().take_while(|word| has(KINDS, word)).count();
+    let before = &words[..at - kinds];
+    let after = &words[at + 1..];
+    let after = &after[strip(after)..];
+    let links = after.iter().take_while(|word| has(LINKS, word)).count();
+    let link = after[..links].last().copied().unwrap_or_default();
+    let core = &after[links..];
+    let core = &core[strip(core)..];
+    // "Todos os Próximo", "adiciona todos". Those of "compartilha com todos" are people.
+    let quantity = match (named, before, core) {
+        (true, [.., all, article], _) if has(ARTICLES, article) && (has(ALL, all) || has(BOTH, all)) => Some((*all, after)),
+        (true, [.., all], _) if has(ALL, all) || has(BOTH, all) => Some((*all, after)),
+        (false, _, [all, rest @ ..]) if (has(ALL, all) || has(BOTH, all)) && after[..links].iter().all(|word| *word == "em" || has(ARTICLES, word)) => Some((*all, rest)),
+        _ => None,
+    };
+    if let Some((quantity, rest)) = quantity {
+        let more = telling(rest);
+        return if has(ALL, quantity) { Said::All(more) } else if more.is_empty() { Said::Both } else { Said::Unclear };
     }
-    let (mut before, mut after) = (&words[..at], &words[at + 1..]);
-    while let [rest @ .., last] = before
-        && has(KINDS, last)
-    {
-        before = rest;
-    }
-    while let [first, rest @ ..] = after
-        && has(KINDS, first)
-    {
-        after = rest;
-    }
+    let of_the_whole = |rest: &[&str]| telling(rest).iter().all(|word| has(WHOLE, word));
     // "O primeiro Próximo", and not "primeiro clica em Próximo".
     if let [.., article, last] = before
         && (has(ARTICLES, article) || has(KINDS, article))
+        && let Some(ahead) = Place::named(last).map(Said::Place).or_else(|| has(SIGHTS, last).then(|| Said::Sight(last.to_string())))
     {
-        let ahead = Place::named(last).map(Said::Place).or_else(|| has(SIGHTS, last).then(|| Said::Sight(last.to_string())));
-        if let Some(ahead) = ahead {
-            // "Contando de baixo", "depois do aviso": it is another one then.
-            return if telling(after).is_empty() { ahead } else { Said::Unclear };
-        }
-    }
-    // "Adicionar café", when that is the button.
-    let is_verb = named && before.iter().all(|word| has(FILLERS, word));
-    let links = after.iter().take_while(|word| has(LINKS, word)).count();
-    let link = after[..links].last().copied().unwrap_or_default();
-    let mut core = &after[links..];
-    while let [first, rest @ ..] = core
-        && has(KINDS, first)
-        && !rest.is_empty()
-    {
-        core = rest;
+        // "Contando de baixo", "depois do aviso": it is another one then.
+        return if of_the_whole(after) { ahead } else { Said::Unclear };
     }
     let behind = match core {
         [] => Said::Nothing,
-        [place, rest @ ..] if Place::named(place).is_some_and(|place| !place.counts() || matches!(link, "o" | "a" | "the") || !named && has(ARTICLES, link)) => {
-            let mut rest = rest;
-            while let [first, more @ ..] = rest
-                && (has(KINDS, first) || has(GENERIC, first))
-            {
-                rest = more;
-            }
+        // "A de segunda" is a day of the week.
+        [place, rest @ ..] if Place::named(place).is_some_and(|place| !place.counts() || links == 0 || matches!(link, "o" | "a" | "the") || !named && has(ARTICLES, link)) => {
+            let rest = &rest[rest.iter().take_while(|word| has(KINDS, word) || has(GENERIC, word)).count()..];
             // "À direita do Cancelar" is not the one most to the right.
-            let of_another = matches!(rest, [link, what, ..] if matches!(*link, "de" | "do" | "da" | "dos" | "das" | "of" | "to") && !has(WHOLE, what));
-            let more: Vec<String> = telling(rest).into_iter().filter(|word| !has(WHOLE, word)).collect();
-            match Place::named(place) {
-                Some(place) if !of_another && more.is_empty() => Said::Place(place),
-                _ => Said::Unclear,
+            let of_another = matches!(rest, [link, what, ..] if has(BELONGS, link) && !has(WHOLE, what));
+            Place::named(place).filter(|_| !of_another && of_the_whole(rest)).map_or(Said::Unclear, Said::Place)
+        }
+        [sight, rest @ ..] if has(SIGHTS, sight) && of_the_whole(rest) => Said::Sight(sight.to_string()),
+        // "Para continuar" is why, and not which one.
+        _ if named && matches!(after[..links], ["para" | "pra" | "to", ..]) => Said::Nothing,
+        _ => {
+            let mut most = false;
+            let mut told: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while let Some(word) = after.get(i) {
+                match *word {
+                    "mais" | "most" if after.get(i + 1).is_some_and(|word| !has(LINKS, word)) => (most, i) = (true, i + 1),
+                    "cheapest" | "newest" | "oldest" | "latest" => most = true,
+                    word => told.push(word),
+                }
+                i += 1;
+            }
+            let words = telling(&told);
+            let of = after[..links].iter().any(|word| has(BELONGS, word));
+            // "Adicionar café", when that is the button.
+            let is_verb = before.is_empty();
+            match words.is_empty() && !most {
+                true => Said::Nothing,
+                false if links > 0 || most || is_verb => Said::Thing(Thing { words, of, most }),
+                false => Said::Unclear,
             }
         }
-        [sight, rest @ ..] if has(SIGHTS, sight) && telling(rest).is_empty() => Said::Sight(sight.to_string()),
-        core => match telling(core) {
-            words if words.is_empty() => Said::Nothing,
-            words if links > 0 || is_verb => Said::Around(words),
-            _ => Said::Unclear,
-        },
     };
     let around = match before {
         ["no" | "na" | "em" | "in" | "on", rest @ ..] => telling(rest),
@@ -524,25 +663,48 @@ fn told_by(words: &[String], named: bool) -> Said {
     };
     match behind {
         behind if around.is_empty() => behind,
-        Said::Nothing => Said::Around(around),
+        Said::Nothing => Said::Thing(Thing { words: around, ..Thing::default() }),
         _ => Said::Unclear,
     }
 }
 
-/// Those whose own part of the window has all these words. `None` when one of the parts was not read: it may have them too.
-fn with_words(words: &[String], parts: &[Option<Vec<String>>]) -> Option<Vec<usize>> {
-    let parts: Vec<String> = parts.iter().map(|part| part.as_ref().map(|part| plain(&part.join(" ")))).collect::<Option<_>>()?;
-    let with = |part: &str, word: &str, same: fn(&str, &str) -> bool| part.split_whitespace().any(|there| same(word, there));
-    let words: Vec<&String> = words.iter().filter(|word| !has(GENERIC, word) || parts.iter().any(|part| with(part, word, akin))).collect();
-    if words.is_empty() {
-        return Some(Vec::new());
-    }
-    let find = |same: fn(&str, &str) -> bool| -> Vec<usize> { (0..parts.len()).filter(|&i| words.iter().all(|word| with(&parts[i], word, same))).collect() };
-    let exact = find(|a, b| a == b);
-    Some(if exact.is_empty() { find(akin) } else { exact })
+/// Which parts have all of `words` that are in any of them, and the words that are in none. `None` when one of the parts
+/// was not read: it may have them too.
+fn having(words: &[String], parts: &[Option<Part>]) -> Option<(Vec<usize>, Vec<String>)> {
+    let parts: Vec<String> = parts.iter().map(|part| part.as_ref().map(|part| plain(&part.words.join(" ")))).collect::<Option<_>>()?;
+    let (there, absent): (Vec<&String>, Vec<&String>) = words.iter().partition(|word| parts.iter().any(|part| contains(part, word)));
+    let with = (0..parts.len()).filter(|&i| there.iter().all(|word| contains(&parts[i], word))).collect();
+    Some((with, absent.into_iter().filter(|word| !has(GENERIC, word)).cloned().collect()))
 }
 
-/// Whether two words are one: the same, or more than one of it. "Contato" and "contrato" are not, however alike.
+/// Which one `thing` is, by what is around each. A loaf of bread that "goes with coffee" is no coffee: where there are
+/// titles, the thing itself has to be in the title, and what cannot be `undone` needs that also where there are none.
+fn with_words(thing: &Thing, parts: &[Option<Part>], undone: bool) -> Told {
+    let Some((with, absent)) = having(&thing.words, parts) else { return Told::Unsaid };
+    let says_which = thing.of || thing.most;
+    // "O café" is by its name, and "o chá" is not there.
+    if with.is_empty() || !absent.is_empty() && !thing.of || !thing.most && thing.words.iter().all(|word| has(GENERIC, word)) {
+        return Told::Unsaid;
+    }
+    if !absent.is_empty() || thing.most {
+        return Told::Described(with);
+    }
+    let heads: Vec<String> = with.iter().map(|&i| parts[i].as_ref().map(|part| plain(&part.heads.join(" "))).unwrap_or_default()).collect();
+    let titled = parts.iter().flatten().any(|part| !part.heads.is_empty());
+    let in_title: Vec<usize> = with.iter().zip(&heads).filter(|(_, heads)| contains(heads, &thing.words[0])).map(|(i, _)| *i).collect();
+    match (titled || !undone, in_title.as_slice(), with.as_slice()) {
+        (true, [one], _) | (false, _, [one]) => Told::These(vec![*one]),
+        (true, [], _) if !undone && says_which => Told::Described(with),
+        _ => Told::Unsaid,
+    }
+}
+
+/// Whether `text`, as [`plain`] gives it, has this word, or the same for one more or one less of it.
+fn contains(text: &str, word: &str) -> bool {
+    text.split_whitespace().any(|there| akin(there, word))
+}
+
+/// Whether two words are one. "Contato" and "contrato" are not, however alike.
 fn akin(a: &str, b: &str) -> bool {
     /// What a person calls the window that says the other.
     const PRINTS: &[&str] = &["impressao", "imprimir", "imprime", "print", "printing"];
@@ -559,18 +721,30 @@ mod tests {
         said_of(asked, &plain(name), false, false)
     }
 
-    fn around(words: &[&str]) -> Said {
-        Said::Around(words.iter().map(|word| word.to_string()).collect())
+    fn thing(words: &[&str], of: bool, most: bool) -> Said {
+        Said::Thing(Thing { words: words.iter().map(|word| word.to_string()).collect(), of, most })
     }
 
-    fn parts(parts: &[&str]) -> Vec<Option<Vec<String>>> {
-        parts.iter().map(|part| Some(vec![part.to_string()])).collect()
+    fn parts(parts: &[&str]) -> Vec<Option<Part>> {
+        parts.iter().map(|part| Some(Part { words: vec![part.to_string()], heads: vec![] })).collect()
     }
 
-    /// Which of the things in these rows, all of them in view, with these words around them.
+    fn button(name: &str) -> Element {
+        crate::scene::tests::element(name, 0.0, 0.0, false)
+    }
+
+    /// `n` things, one under the other, all of them in view.
+    fn rows(n: usize) -> Vec<(Rect, bool)> {
+        (0..n).map(|row| (Rect { x: 100.0, y: 40.0 * row as f64, w: 100.0, h: 30.0 }, true)).collect()
+    }
+
+    fn told_as(asked: &str, name: &str, parts: &[Option<Part>], answers: bool) -> Told {
+        told(&said_of(asked, &plain(name), answers, false), &spoken(asked, &plain(name)), &rows(parts.len()), parts, can_be_undone(&button(name)))
+    }
+
+    /// Of buttons with these words around them.
     fn meant(asked: &str, name: &str, words: &[&str]) -> Told {
-        let places: Vec<(Rect, bool)> = (0..words.len()).map(|row| (Rect { x: 100.0, y: 40.0 * row as f64, w: 100.0, h: 30.0 }, true)).collect();
-        told(&said(asked, name), &places, &parts(words))
+        told_as(asked, name, &parts(words), false)
     }
 
     fn these(meant: &[usize]) -> Told {
@@ -580,14 +754,17 @@ mod tests {
     const SHOP: &[&str] = &["Café torrado 500 g R$ 20", "Leite integral R$ 6", "Pão de forma R$ 9"];
 
     #[test]
-    fn a_request_that_tells_which_one() {
+    fn a_request_that_tells_which_one_by_its_place() {
         for (asked, place) in [
             ("clica no Próximo de baixo", Place::Bottom),
             ("Clique no botão Próximo que está mais em cima, por favor.", Place::Top),
             ("clica no Próximo, o de baixo", Place::Bottom),
+            ("clica no Próximo, aquele de baixo", Place::Bottom),
             ("clica no Próximo à direita da tela", Place::Right),
             ("clica duas vezes no Próximo de baixo", Place::Bottom),
+            ("dá dois cliques no Próximo de baixo", Place::Bottom),
             ("clica no primeiro botão Próximo", Place::Nth(1)),
+            ("clica no primeiro Próximo da lista", Place::Nth(1)),
             ("abre a página e clica no último Próximo", Place::Last),
             ("click the second Próximo button", Place::Nth(2)),
             ("clica no de baixo", Place::Bottom),
@@ -600,12 +777,33 @@ mod tests {
         for asked in ["clica no Próximo verde", "clica no botão verde Próximo", "clica no verde"] {
             assert_eq!(said(asked, "Próximo"), [Said::Sight("verde".into())], "{asked}");
         }
-        for asked in ["clica no Próximo da janela de impressão", "na janela de impressão, clica em Próximo", "clica no da janela de impressão"] {
-            assert_eq!(said(asked, "Próximo"), [around(&["impressao"])], "{asked}");
+    }
+
+    #[test]
+    fn a_request_that_tells_which_one_by_a_thing() {
+        for asked in ["clica no Próximo da janela de impressão", "clica no da janela de impressão"] {
+            assert_eq!(said(asked, "Próximo"), [thing(&["impressao"], true, false)], "{asked}");
         }
-        assert_eq!(said("no campo Próximo da entrega escreve pagamento", "Próximo"), [around(&["entrega"])]);
+        assert_eq!(said("na janela de impressão, clica em Próximo", "Próximo"), [thing(&["impressao"], false, false)]);
+        assert_eq!(said("no campo Próximo da entrega escreve pagamento", "Próximo"), [thing(&["entrega"], true, false)]);
+        assert_eq!(said("adiciona o café mais barato", "Adicionar"), [thing(&["cafe"], false, true)]);
+        assert_eq!(said("adiciona o mais barato", "Adicionar"), [thing(&[], false, true)]);
+        assert_eq!(said("arquiva o do banco", "Arquivar"), [thing(&["banco"], true, false)]);
+        assert_eq!(said("clica no Próximo", "Próximo"), [Said::Nothing]);
+    }
+
+    #[test]
+    fn all_of_them_only_when_that_is_said_of_them() {
         assert_eq!(said("clica nos dois Próximo", "Próximo"), [Said::Both]);
-        assert_eq!(said("clica em todos os Próximo", "Próximo"), [Said::All(vec![])]);
+        assert_eq!(said("exclui os dois", "Excluir"), [Said::Both]);
+        for asked in ["clica em todos os Próximo", "clica em todos"] {
+            assert_eq!(said(asked, "Próximo"), [Said::All(vec![])], "{asked}");
+        }
+        // those are people
+        for asked in ["compartilha a foto da praia com todos", "compartilha o relatório com os dois"] {
+            assert!(said(asked, "Compartilhar").iter().all(|said| matches!(said, Said::Thing(_))), "{asked}");
+        }
+        assert_eq!(said("clica em Próximo depois de tudo", "Próximo"), [Said::Unclear]);
     }
 
     #[test]
@@ -614,6 +812,9 @@ mod tests {
             "",
             "clica em Próximo",
             "clica no botão Próximo da janela",
+            "clica no Próximo para continuar",
+            "clica no Próximo de novo",
+            "clica em Próximo, rápido",
             "primeiro clica em Próximo",
             "primeiro, clica em Próximo",
             "abre a primeira aba e clica em Próximo",
@@ -621,8 +822,13 @@ mod tests {
             "imprime a conta e clica em Próximo",
             "clica em Próximo por favor",
             "escreve de baixo no campo Próximo",
+            "faz a compra do café",
         ] {
             assert_eq!(said(asked, "Próximo"), [Said::Nothing], "{asked}");
+        }
+        // the first word is no verb of theirs
+        for (asked, name) in [("abre o primeiro", "Aceitar"), ("procura o email do banco e arquiva", "Arquivar"), ("coloca o leite no carrinho", "Adicionar")] {
+            assert_eq!(said(asked, name), [Said::Nothing], "{asked}");
         }
     }
 
@@ -631,6 +837,7 @@ mod tests {
         for asked in [
             "não clica no Próximo de baixo",
             "clica no Próximo que não é o de baixo",
+            "clica em Próximo, não o de baixo",
             "clica no Próximo de cima ou de baixo",
             "clica no Próximo de cima e depois no Próximo de baixo",
             "clica no Próximo de baixo e depois em Próximo",
@@ -640,9 +847,26 @@ mod tests {
             "clica no Próximo antes do aviso",
             "clica no segundo Próximo contando de baixo",
             "clica no outro Próximo",
+            "clica em todos os Próximo, menos o primeiro",
+            "clica no Próximo de baixo, não",
         ] {
-            let told = told(&said(asked, "Próximo"), &[(Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, true), (Rect { x: 0.0, y: 50.0, w: 9.0, h: 9.0 }, true)], &parts(&["Dados", "Pagamento"]));
-            assert_eq!(told, Told::Unsaid, "{asked}");
+            assert_eq!(said(asked, "Próximo"), [Said::Unclear], "{asked}");
+        }
+        for asked in ["exclui todos, menos o primeiro", "exclui todos menos o primeiro", "exclui o café, menos o moído"] {
+            assert_eq!(said(asked, "Excluir"), [Said::Unclear], "{asked}");
+        }
+    }
+
+    /// Who speaks corrects themselves, and the last thing counts.
+    #[test]
+    fn a_correction_takes_the_place_of_what_it_corrects() {
+        for asked in ["clica no Próximo de baixo, não, o de cima", "clica no Próximo de baixo, quer dizer, o de cima", "clica no Próximo de baixo, aliás, clica no Próximo de cima", "clica no de baixo, ou melhor, o de cima"] {
+            assert_eq!(said(asked, "Próximo"), [Said::Place(Place::Top)], "{asked}");
+        }
+        assert_eq!(said_of("o de baixo, não, o de cima", " proximo ", true, false), [Said::Place(Place::Top)]);
+        assert_eq!(said_of("não, o de cima", " proximo ", true, false), [Said::Place(Place::Top)]);
+        for asked in ["adiciona o café, não, o leite", "adiciona o café, ou melhor, o leite", "clica no Adicionar do café, não, do leite", "adiciona o café, ops, leite"] {
+            assert_eq!(meant(asked, "Adicionar", SHOP), these(&[1]), "{asked}");
         }
     }
 
@@ -661,53 +885,124 @@ mod tests {
                 ("adiciona o primeiro", &[0]),
                 ("adiciona o último produto", &[2]),
                 ("abre o site do mercado e adiciona o pão", &[2]),
+                ("adiciona o café e avisa", &[0]),
             ] {
                 assert_eq!(meant(asked, name, SHOP), these(which), "{name}: {asked}");
             }
         }
         assert_eq!(meant("clica no Adicionar do leite", "Adicionar", SHOP), these(&[1]));
         assert_eq!(meant("adicionar o café e o leite", "Adicionar", SHOP), these(&[0, 1]));
-        for asked in ["coloca o leite no carrinho", "adiciona um produto", "adiciona o café descafeinado", "adiciona todos menos o pão", "adiciona o chá", "não adiciona o café", "abre o primeiro", "o primeiro", "abre o leite e paga o pão"] {
+        for asked in ["coloca o leite no carrinho", "adiciona um produto", "adiciona o café descafeinado", "adiciona todos menos o pão", "adiciona o chá", "não adiciona o café", "abre o primeiro", "o primeiro", "abre o leite e paga o pão", "adiciona o chá mais barato"] {
             assert_eq!(meant(asked, "Adicionar", SHOP), Told::Unsaid, "{asked}");
         }
-        // the answers to the question
-        for (asked, which) in [("o do leite", 1), ("o leite", 1), ("leite", 1), ("o do leite integral", 1), ("o do pão de forma", 2), ("de baixo", 2), ("esse de cima", 0), ("o segundo", 1)] {
-            let places: Vec<(Rect, bool)> = (0..3).map(|row| (Rect { x: 0.0, y: 40.0 * f64::from(row), w: 100.0, h: 30.0 }, true)).collect();
-            for name in [" adicionar ", " aceitar "] {
-                assert_eq!(told(&said_of(asked, name, true, false), &places, &parts(SHOP)), these(&[which]), "{asked}");
-                assert_eq!(told(&said_of(asked, name, false, false), &places, &parts(SHOP)), Told::Unsaid, "{asked}: nobody had asked about that");
+        let coffees = &["Café torrado", "Café moído", "Leite"];
+        assert_eq!(meant("adiciona o café", "Adicionar", coffees), Told::Unsaid, "two of them");
+        assert_eq!(meant("adiciona o café moído", "Adicionar", coffees), these(&[1]));
+        assert_eq!(meant("adiciona o leite", "Adicionar", &["Café com leite", "Leites integrais"]), Told::Unsaid, "both say it");
+        assert_eq!(told_as("adiciona o café", "Adicionar", &[parts(&["Café torrado"]).remove(0), None], false), Told::Unsaid, "the other did not tell what it is");
+    }
+
+    /// What the Dive asks can be answered in a few words, whatever the name.
+    #[test]
+    fn a_short_answer_is_enough() {
+        for (asked, which) in [("o do leite", 1), ("o leite", 1), ("leite", 1), ("o do leite integral", 1), ("o do pão de forma", 2), ("de baixo", 2), ("o de baixo", 2), ("sim, o de baixo", 2), ("isso, o de baixo", 2), ("pode ser o de baixo", 2), ("esse de cima", 0), ("o segundo", 1), ("segundo", 1), ("o último", 2)] {
+            for name in ["Adicionar", "Abrir", "Próximo"] {
+                assert_eq!(told_as(asked, name, &parts(SHOP), true), these(&[which]), "{name}: {asked}");
+                assert_eq!(told_as(asked, name, &parts(SHOP), false), Told::Unsaid, "{name}: {asked}: nobody had asked about that");
             }
         }
-        assert_eq!(meant("adiciona o café", "Adicionar", &["Café torrado", "Café moído", "Leite"]), Told::Unsaid, "two of them");
-        assert_eq!(meant("adiciona o café", "Adicionar", &["Leite", "Pão", "Chá"]), Told::Unsaid, "none of them");
-        assert_eq!(told(&said("adiciona o café", "Adicionar"), &[(Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, true); 2], &[Some(vec!["Café torrado".into()]), None]), Told::Unsaid, "the other did not tell what it is");
-        let one_in_view = [(Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, true), (Rect { x: 0.0, y: 900.0, w: 9.0, h: 9.0 }, false)];
-        assert_eq!(told(&said("adiciona o café", "Adicionar"), &one_in_view, &parts(&["Leite", "Pão"])), Told::Unsaid, "the only one in view is of something else");
-        assert_eq!(meant("adiciona o café moído", "Adicionar", &["Café torrado", "Café moído", "Leite"]), these(&[1]));
+        // for one that nobody can point at there is still the question
+        assert_eq!(told_as("esse", "Adicionar", &parts(SHOP), true), Told::Unsaid);
+        assert_eq!(told_as("abre o primeiro", "Aceitar", &parts(SHOP), true), Told::Unsaid);
+        assert_eq!(said_of("abre o primeiro resultado", " detalhes ", false, true), [Said::Place(Place::Nth(1))], "they are links");
+    }
+
+    /// The model chooses only among those that the words of the user leave.
+    #[test]
+    fn what_is_described_is_for_the_model_to_choose() {
+        let coffees = &["Café torrado R$ 20", "Café moído R$ 12", "Leite R$ 6"];
+        assert_eq!(meant("adiciona o café mais barato", "Adicionar", coffees), Told::Described(vec![0, 1]));
+        assert_eq!(meant("adiciona o mais barato", "Adicionar", coffees), Told::Described(vec![0, 1, 2]));
+        assert_eq!(meant("clica no Abrir do vídeo mais visto", "Abrir", &["Gatos", "Cães"]), Told::Described(vec![0, 1]));
+        assert_eq!(meant("arquiva o do banco", "Arquivar", &["Itaú: fatura", "Ana: oi"]), Told::Described(vec![0, 1]));
+        assert_eq!(meant("arquiva o do banco", "Arquivar", &["Banco: fatura", "Ana: oi"]), these(&[0]), "it is written there");
+        assert_eq!(meant("compartilha a foto da praia com todos", "Compartilhar", &["Praia", "Serra"]), Told::Unsaid, "it is not the title");
+    }
+
+    /// The rule of the managers, for every way that a click may go.
+    #[test]
+    fn what_becomes_of_a_click() {
+        for undone in [true, false] {
+            for looked in [true, false] {
+                let next = |told: Told, at: &[usize]| next(&told, at, looked, undone);
+                // 1. nothing was said, or it cannot be made out
+                assert_eq!(next(Told::Unsaid, &[0]), Next::AskWhich);
+                // the screen shows which one
+                assert_eq!((next(these(&[0, 1]), &[1]), next(these(&[0]), &[0])), (Next::Press, Next::Press));
+                // 2. and 3. it was described
+                assert_eq!(next(Told::Described(vec![0, 1]), &[1]), if undone { Next::Press } else { Next::AskYes });
+                // 4. the choice is against what the user said
+                assert_eq!((next(these(&[0]), &[1]), next(Told::Described(vec![0, 1]), &[2])), (Next::AskWhich, Next::AskWhich));
+                assert_eq!((next(these(&[0]), &[0, 1]), next(these(&[0]), &[])), (Next::AskWhich, Next::AskWhich), "nobody tells which of them is there");
+                assert_eq!(next(Told::BySight, &[1]), if looked { Next::Press } else { Next::Look });
+            }
+        }
+        assert_eq!(next(&Told::BySight, &[], true, true), Next::AskWhich);
     }
 
     #[test]
-    fn the_first_of_a_list_goes_with_what_the_list_is() {
-        let first = [Said::Place(Place::Nth(1))];
-        assert_eq!(said_of("abre o primeiro resultado", " detalhes ", false, true), first);
-        assert_eq!(said_of("abre o primeiro", " aceitar ", false, false), [Said::Nothing], "that is not about the notice");
-        assert_eq!(said_of("aceita o primeiro", " aceitar ", false, false), first);
-        // without a verb it is an answer, and only to what was asked
-        assert_eq!(said_of("o primeiro", " aceitar ", true, false), first);
-        assert_eq!(said_of("o primeiro", " aceitar ", false, false), [Said::Nothing]);
-        assert_eq!(said_of("abre o primeiro", " aceitar ", true, false), [Said::Nothing]);
-        assert_eq!(said_of("o verde", " aceitar ", true, false), [Said::Sight("verde".into())]);
-        assert_eq!(said_of("a da esquerda", " aceitar ", true, false), [Said::Place(Place::Left)]);
+    fn what_can_be_undone() {
+        for name in ["Abrir", "Ver mapa", "Marcar", "Marcar como lida", "Adicionar", "Adicionar ao carrinho", "Arquivar", "Mover", "Mover para a lixeira", "Próximo", "Detalhes"] {
+            assert!(can_be_undone(&button(name)), "{name}");
+        }
+        for name in ["Excluir", "Enviar", "Pagar", "Comprar", "Publicar", "Confirmar", "Compartilhar", "Processar", "OK", "Adicionar e pagar"] {
+            assert!(!can_be_undone(&button(name)), "{name}");
+        }
+    }
+
+    /// The bread that goes with coffee, where there is no coffee.
+    #[test]
+    fn a_word_beside_the_title_is_not_the_thing_itself() {
+        let card = |title: &str, more: &str| Some(Part { words: vec![title.into(), more.into()], heads: vec![title.into()] });
+        let plain_card = |title: &str, more: &str| card(title, more).map(|part| Part { heads: vec![], ..part });
+        let (bread, milk) = (("Pão francês", "combina com café"), ("Leite", "integral"));
+        let adds = |parts: [Option<Part>; 2]| told_as("adiciona o café", "Adicionar", &parts, false);
+        // no titles: this is the limit that is told in the report
+        assert_eq!(adds([plain_card(bread.0, bread.1), plain_card(milk.0, milk.1)]), these(&[0]));
+        // the page has titles, and none of them says it
+        assert_eq!(adds([card(bread.0, bread.1), card(milk.0, milk.1)]), Told::Unsaid);
+        assert_eq!(adds([plain_card(bread.0, bread.1), card(milk.0, milk.1)]), Told::Unsaid);
+        // one of them does, and the rest of the words may be beside it
+        assert_eq!(adds([card(bread.0, bread.1), card("Café torrado", "500 g")]), these(&[1]));
+        assert_eq!(told_as("adiciona o café de 500 g", "Adicionar", &[card(bread.0, bread.1), card("Café torrado", "500 g")], false), these(&[1]));
+        // what cannot be taken back needs the title, wherever there is none
+        for (name, verb) in [("Excluir", "exclui"), ("Enviar", "envia"), ("Pagar", "paga"), ("Confirmar", "confirma"), ("Comprar", "compra")] {
+            let does = |rest: &str, parts: &[Option<Part>]| told_as(&format!("{verb} {rest}"), name, parts, false);
+            let untitled = [plain_card(bread.0, bread.1), plain_card(milk.0, milk.1)];
+            assert_eq!(does("o leite", &untitled), Told::Unsaid, "{name}");
+            assert_eq!(does("o do leite", &untitled), Told::Described(vec![1]), "{name}: the user says yes to that one");
+            assert_eq!(does("o leite", &[card(bread.0, bread.1), card(milk.0, milk.1)]), these(&[1]), "{name}");
+            assert_eq!(does("o de baixo", &[None, None]), these(&[1]), "{name}: the user said where");
+        }
+    }
+
+    #[test]
+    fn the_user_is_told_the_title_or_how_the_text_begins() {
+        let part = |words: &[&str], heads: &[&str]| Part { words: words.iter().map(|word| word.to_string()).collect(), heads: heads.iter().map(|head| head.to_string()).collect() };
+        assert_eq!(part(&["Novo!", "Pão francês"], &["Pão francês"]).called().as_deref(), Some("Pão francês"));
+        assert_eq!(part(&["Pão francês", "Pão francês", "R$ 9"], &[]).called().as_deref(), Some("Pão francês R$ 9"));
+        assert_eq!(part(&[&"pão ".repeat(40)], &[]).called().map(|said| said.chars().count() <= 61 && said.ends_with('…')), Some(true));
+        assert_eq!(part(&["  "], &[]).called(), None);
     }
 
     #[test]
     fn a_day_of_the_week_is_no_order() {
-        for asked in ["clica na Reunião de segunda", "clica na Reunião na segunda"] {
-            assert_eq!(said(asked, "Reunião"), [around(&["segunda"])], "{asked}");
-            assert_eq!(meant(asked, "Reunião", &["Segunda-feira 9h", "Quarta-feira 9h"]), these(&[0]), "{asked}");
-            assert_eq!(meant(asked, "Reunião", &["Terça 9h", "Quarta 9h"]), Told::Unsaid, "{asked}");
+        for asked in ["clica na Reunião de segunda", "clica na Reunião da segunda"] {
+            assert_eq!(said(asked, "Reunião"), [thing(&["segunda"], true, false)], "{asked}");
         }
-        assert_eq!(said_of("a de quarta", " reuniao ", true, false), [around(&["quarta"])]);
+        let told = |asked: &str, words: &[&str]| told(&said(asked, "Reunião"), &[], &rows(words.len()), &parts(words), true);
+        assert_eq!(told("clica na Reunião de segunda", &["Segunda-feira 9h", "Quarta-feira 9h"]), these(&[0]));
+        assert_eq!(told("clica na Reunião de segunda", &["9h", "10h"]), Told::Described(vec![0, 1]), "not the second one");
         assert_eq!(said("clica na segunda Reunião", "Reunião"), [Said::Place(Place::Nth(2))]);
     }
 
@@ -727,23 +1022,26 @@ mod tests {
         // one of them is seen: up and down are told by the page
         let one = [at(100.0, 200.0, true), at(100.0, 900.0, false)];
         assert_eq!((Place::Top.of(&one), Place::Bottom.of(&one)), (Some(0), Some(1)));
-        let parts = [None, None];
-        assert_eq!(told(&[Said::Nothing], &one, &parts), these(&[0]), "the user sees only that one");
-        assert_eq!(told(&[Said::Nothing], &three[..2], &parts), Told::Unsaid);
-        assert_eq!(told(&[Said::Unclear], &one, &parts), Told::Unsaid);
+    }
+
+    /// The user sees one of them, and that one is meant, unless what they speak of is by another.
+    #[test]
+    fn one_alone_in_view_is_the_one_that_is_meant() {
+        let at = |y: f64, shown: bool| (Rect { x: 0.0, y, w: 100.0, h: 30.0 }, shown);
+        let one = [at(0.0, true), at(900.0, false)];
+        let told = |asked: &str, name: &str, parts: &[Option<Part>]| told(&said(asked, name), &spoken(asked, &plain(name)), &one, parts, true);
+        assert_eq!(told("clica em Próximo", "Próximo", &[None, None]), these(&[0]));
+        assert_eq!(told("procura um voo para Recife", "Próximo", &parts(&["", ""])), these(&[0]));
+        assert_eq!(told("coloca o leite no carrinho", "Adicionar", &parts(&["Café", "Leite"])), Told::Unsaid);
+        assert_eq!(told("adiciona o leite", "Adicionar", &parts(&["Café", "Pão"])), Told::Unsaid);
+        assert_eq!(told("não clica em Próximo", "Próximo", &[None, None]), Told::Unsaid);
+        assert_eq!(told("clica no Próximo, aquele de baixo", "Próximo", &[None, None]), these(&[1]));
     }
 
     #[test]
-    fn words_tell_only_when_one_part_has_them_all() {
-        let with = |words: &[&str], there: &[Option<Vec<String>>]| with_words(&words.iter().map(|word| word.to_string()).collect::<Vec<_>>(), there);
-        let two = parts(&["Dados da conta", "Imprimir a conta"]);
-        for (words, which) in [(&["dados"][..], &[0][..]), (&["impressao"], &[1]), (&["impressao", "conta"], &[1]), (&["conta"], &[0, 1]), (&["contas"], &[0, 1]), (&["aviso"], &[]), (&["dados", "aviso"], &[]), (&["produto"], &[])] {
-            assert_eq!(with(words, &two).as_deref(), Some(which), "{words:?}");
-        }
-        assert_eq!(with(&["dados"], &[two[0].clone(), None]), None, "the other may have it too");
-        assert_eq!(with(&["entrega"], &parts(&["Entrada", "Pagamento"])), Some(vec![]));
-        assert_eq!(with(&["contrato"], &parts(&["Contato", "Outros"])), Some(vec![]));
-        assert_eq!(told(&[Said::Sight("azul".into())], &[(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, true); 2], &parts(&["Linha Azul", "Linha Verde"])), these(&[0]));
+    fn words_are_one_when_only_how_many_differs() {
+        assert!(akin("leite", "leites") && akin("flores", "flor") && akin("impressao", "imprimir"));
+        assert!(!akin("entrega", "entrada") && !akin("contrato", "contato") && !akin("nota", "notebook") && !akin("sair", "salvar"));
     }
 
     #[test]
@@ -756,15 +1054,15 @@ mod tests {
     /// One over the other, at the same place: what the app says is there counts, and not the first that fits.
     #[test]
     fn of_two_at_one_place_the_one_on_top_is_the_one_there() {
-        let mut all = vec![crate::scene::tests::element("Próximo", 0.0, 0.0, false), crate::scene::tests::element("Próximo", 0.0, 0.0, false)];
+        let mut all = vec![button("Próximo"), button("Próximo")];
         for (i, one) in all.iter_mut().enumerate() {
             one.obj = ObjRef::for_test(":1.7", &format!("/{i}"));
         }
         let (page, dialog, at) = (all[0].clone(), all[1].clone(), all[0].rect.center());
-        let alike = Alike { all, told: these(&[0]), rows: vec![(ObjRef::for_test(":1.7", "/row"), page.obj.clone())] };
-        assert!(alike.allows(at, Some(&page), false) && !alike.allows(at, Some(&dialog), true));
-        assert!(!alike.allows(at, None, true), "nobody tells which of them it is");
-        assert!(alike.allows(at, Some(&Element { obj: ObjRef::for_test(":1.7", "/row"), ..page.clone() }), false), "the row is the link in it");
-        assert!(!alike.allows(at, Some(&Element { obj: ObjRef::for_test(":1.7", "/x"), name: "Fechar".into(), ..page }), true));
+        let alike = Alike { all, told: these(&[0]), undone: true, parts: vec![], rows: vec![(ObjRef::for_test(":1.7", "/row"), page.obj.clone())] };
+        assert_eq!((alike.next(at, Some(&page), false), alike.next(at, Some(&dialog), true)), (Next::Press, Next::AskWhich));
+        assert_eq!(alike.next(at, None, true), Next::AskWhich, "nobody tells which of them it is");
+        assert_eq!(alike.next(at, Some(&Element { obj: ObjRef::for_test(":1.7", "/row"), ..page.clone() }), false), Next::Press, "the row is the link in it");
+        assert_eq!(alike.next(at, Some(&Element { obj: ObjRef::for_test(":1.7", "/x"), name: "Fechar".into(), ..page }), true), Next::AskWhich);
     }
 }

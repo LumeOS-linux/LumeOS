@@ -4194,10 +4194,8 @@ pub(crate) async fn start_prompt_turn(
         st.message = asks_to_send(&prompt).then(|| crate::router::normalize_pt(&prompt));
         st.texts.clear();
         st.unsure_text = false;
-        // By voice it was heard already.
-        if st.asked != prompt {
-            st.answers = std::mem::take(&mut st.in_doubt);
-        }
+        // Each request answers only what was asked right before it. What is heard does not come by here.
+        st.answers = std::mem::take(&mut st.in_doubt);
         st.asked = prompt.clone();
         st.asked_in = None;
         st.asked_among.clear();
@@ -5214,7 +5212,10 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
         }
     };
     if let Some(name) = line.strip_prefix("clicked ") {
-        format!("cliquei em {}", target(name))
+        match name.rsplit_once(crate::actions::BESIDE).filter(|(_, card)| card.starts_with('"') && card.ends_with('"')) {
+            Some((name, card)) => format!("cliquei em {} (em {})", target(name), proof::of_the_page(card.trim_matches('"'))),
+            None => format!("cliquei em {}", target(name)),
+        }
     } else if let Some(name) = line.strip_prefix("pointed at ") {
         format!("apontei para {}", target(name))
     } else if let Some(app) = line.strip_prefix(crate::actions::UNSEEN_IN) {
@@ -6759,6 +6760,7 @@ async fn note_steps(shared: &Arc<Mutex<SharedState>>, act: ActId, steps: &[Step]
         let mut add = |kind: Kind, what: String, fate: Fate| {
             let mut act = Act::new(kind, what, Some(fate));
             act.target.clone_from(&target);
+            act.card = saw.and_then(|saw| saw.card.clone()).filter(|_| kind.presses() || kind == Kind::Type);
             act.why = taken.filter(|_| kind == Kind::Type && fate == Fate::Ran);
             acts.push(act);
         };
@@ -9234,6 +9236,27 @@ pub(crate) mod tests {
         assert!(seen.lock().unwrap().is_empty(), "nothing reached the compositor");
         let _ = arm_kill_switch(&shared).await;
         assert!(seen.lock().unwrap().is_empty() && shared.lock().await.lease.is_none());
+    }
+
+    /// "O de baixo" is about what was asked right before, and is no answer when it is said once more.
+    #[tokio::test]
+    async fn a_request_answers_only_what_was_asked_right_before_it() {
+        let (sock, _) = fake_comp("answers-once", "ok");
+        let shared = acting(&sock);
+        let asks = || async { shared.lock().await.in_doubt = vec!["Próximo".into()] };
+        let left = || async { (shared.lock().await.request().answers, shared.lock().await.in_doubt.len()) };
+        // typed, and the same once more
+        asks().await;
+        assert!(start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await.ok);
+        assert_eq!(left().await, (vec!["Próximo".to_string()], 0));
+        assert!(start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await.ok);
+        assert_eq!(left().await, (vec![], 0));
+        // spoken: once it counts, and not again
+        asks().await;
+        shared.lock().await.heard("o de baixo");
+        assert_eq!(left().await, (vec!["Próximo".to_string()], 0));
+        shared.lock().await.heard("o de baixo");
+        assert_eq!(left().await, (vec![], 0));
     }
 
     #[tokio::test]
