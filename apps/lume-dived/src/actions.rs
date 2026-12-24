@@ -7052,10 +7052,11 @@ pub(crate) mod tests {
                 let first = refresh_scene(&shared, "test").await;
                 assert!(!first.elements.is_empty());
                 crate::direto::list_again(&shared, &mut had, Arc::clone(&first)).await;
-                for (back, all) in [(true, first.elements.len()), (false, 0)] {
+                // it comes back in time; it does not; and then it is not waited for any more
+                for (back, all, waits) in [(true, first.elements.len(), true), (false, 0, true), (false, 0, false)] {
                     desk.lock().unwrap().tree = Tree::None;
                     let scene = refresh_scene(&shared, "test").await;
-                    let began = Instant::now();
+                    let rev = scene.rev;
                     let comes = async {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         if back {
@@ -7063,8 +7064,7 @@ pub(crate) mod tests {
                         }
                     };
                     let (scene, ()) = tokio::join!(crate::direto::list_again(&shared, &mut had, scene), comes);
-                    assert_eq!(scene.elements.len(), all);
-                    assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+                    assert_eq!((scene.elements.len(), scene.rev != rev), (all, waits));
                 }
             });
         }

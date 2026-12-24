@@ -40,8 +40,9 @@ const LOOKS: usize = 4;
 /// Reading the elements of the window holds the picture up no longer than this.
 const LISTS_IN: Duration = Duration::from_millis(900);
 const MOST_LISTED: usize = 120;
-/// How long a window that listed something before is asked again when it lists nothing.
+/// How long a window that listed something before is asked again when it lists nothing, and the least time that the last ask gets.
 const LISTS_LATE: Duration = Duration::from_millis(300);
+const LAST_ASK: Duration = Duration::from_millis(100);
 const LONGEST_WAIT: u64 = 10_000;
 /// What a line holds down is let go when no other line came for this long.
 const HOLDS: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(6) };
@@ -604,7 +605,7 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
 
 /// What the window in front lists, asked again for a moment when it lists nothing and its app did list something in this request: a
 /// page that is changing has another title for the app than for lume-comp, and then it is not found. An app that never listed
-/// anything costs no wait. `had` are the apps that did.
+/// anything costs no wait, and one that lists nothing any more, as a game, costs it once. `had` are the apps that did.
 pub(crate) async fn list_again(shared: &Arc<Mutex<SharedState>>, had: &mut HashSet<String>, scene: Arc<Scene>) -> Arc<Scene> {
     let (began, mut scene, mut tries) = (Instant::now(), scene, 0);
     let why = if scene.no_tree { "no window with this title" } else { "nothing listed" };
@@ -612,7 +613,8 @@ pub(crate) async fn list_again(shared: &Arc<Mutex<SharedState>>, had: &mut HashS
         tokio::time::sleep(LISTS_LATE / 8).await;
         tries += 1;
         // With the windows of then: the title may have come meanwhile.
-        match tokio::time::timeout(LISTS_IN, crate::actions::refresh_scene(shared, "list_again")).await {
+        let left = LISTS_LATE.saturating_sub(began.elapsed()).max(LAST_ASK);
+        match tokio::time::timeout(left, crate::actions::refresh_scene(shared, "list_again")).await {
             Ok(now) => scene = now,
             Err(_) => break,
         }
@@ -622,6 +624,8 @@ pub(crate) async fn list_again(shared: &Arc<Mutex<SharedState>>, had: &mut HashS
     }
     if !scene.elements.is_empty() {
         had.insert(scene.app_id.clone());
+    } else if tries > 0 {
+        had.remove(&scene.app_id);
     }
     scene
 }
