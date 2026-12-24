@@ -17391,19 +17391,19 @@ sys.stdin.read()
         let failed = |said: &str| json!({ "type": "result", "is_error": true, "result": said });
         let cut = "A ligação com o Claude caiu no meio. Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
         for (at, said) in ["API Error: Connection closed mid-response.", "Unable to connect to API (ConnectionRefused)"].into_iter().enumerate() {
-            for (used, acts) in [("click", click()), ("none", vec![])] {
-                assert_eq!(long_request_that_ends(&format!("long-cut-{at}-{used}"), acts, &[failed(said)]).await, (1, false, cut.into()), "{said}");
+            for (used, acts, did) in [("click", click(), "\nFiz: clicar na tela."), ("none", vec![], "")] {
+                assert_eq!(long_request_that_ends(&format!("long-cut-{at}-{used}"), acts, &[failed(said)]).await, (1, false, format!("{cut}{did}")), "{said}");
             }
         }
         let no_room = "API Error: Request rejected (429) · No account in the pool can serve this model right now";
         let told = "Não consegui: nenhuma conta do Claude no Keyper tem cota agora. Tente mais tarde.";
         let part = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
         assert_eq!(long_request_that_ends("long-room", vec![], &[tool, failed(no_room)]).await, (1, false, told.into()), "it only looked");
-        assert_eq!(long_request_that_ends("long-room-click", click(), &[failed(no_room)]).await, (1, false, format!("{told} {part}")));
+        assert_eq!(long_request_that_ends("long-room-click", click(), &[failed(no_room)]).await, (1, false, format!("{told} {part}\nFiz: clicar na tela.")));
         // words that nobody here knows, as another version of `claude` may use
         let (asked, ok, summary) = long_request_that_ends("long-unknown-click", click(), &[failed("Zebra: the quasar left the building")]).await;
         assert_eq!((asked, ok), (1, false));
-        assert!(summary.ends_with(part) && !summary.contains("Zebra"), "{summary}");
+        assert!(summary.ends_with(&format!("{part}\nFiz: clicar na tela.")) && !summary.contains("Zebra"), "{summary}");
     }
 
     #[tokio::test]
@@ -19904,10 +19904,12 @@ sys.stdin.read()
         async fn a_click_nobody_saw_work_is_not_done_because_the_model_goes_on() {
             // R-VISTO B2: it wanted more, and then forgot to say `done`
             let more = r#"{"ops":[{"type":"click","x":5,"y":5}],"continue_loop":true}"#;
-            for (i, last) in [r#"{"say":"Pronto."}"#, r#"{"say":"Pronto.","done":true}"#].iter().enumerate() {
-                let turn = run(&format!("more{i}"), &[more, last], vec![worked("clicked \"Enviar\"", NOTHING, "")]).await;
-                assert!(!turn.ok && turn.spoken.is_empty(), "{last}: {}", turn.answer);
-            }
+            let turn = run("more0", &[more, r#"{"say":"Pronto."}"#], vec![worked("clicked \"Enviar\"", NOTHING, "")]).await;
+            assert!(!turn.ok && turn.spoken.is_empty(), "{}", turn.answer);
+            // it says that the picture shows it: no error, and not told as done either
+            let turn = run("more1", &[more, r#"{"say":"Pronto.","done":true}"#], vec![worked("clicked \"Enviar\"", NOTHING, "")]).await;
+            assert_eq!((turn.ok, turn.answer.as_str()), (true, "Cliquei em um item da tela. Parece feito; não consegui conferir. O modelo respondeu: Pronto."));
+            assert!(turn.spoken.iter().all(|said| said.contains("não consegui conferir")), "{:?}", turn.spoken);
         }
 
         #[tokio::test]
