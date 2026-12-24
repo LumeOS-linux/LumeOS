@@ -1710,6 +1710,13 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
     if kind == Kind::Erase && holds_back(around.asked, &[]) || kind == Kind::Send && holds_back_a_message(target, around) {
         return false;
     }
+    // "Deixa o Meet usar a câmera, mas o Zoom não": who is let in has to be the right one. Here "deixa" is the order.
+    if kind == Kind::LetIn || kind == Kind::Account && has(&plain(target.name), LETS) {
+        let order = [" deixa ", " deixe ", " deixar "].iter().fold(plain(around.asked), |order, lets| order.replace(lets, " "));
+        if holds_back(&order, &["bloque*", "block", "neg*", "deny"]) {
+            return false;
+        }
+    }
     if kind == Kind::Send && is_for_all(target, around) {
         return true;
     }
@@ -3985,6 +3992,19 @@ mod tests {
         }
         for asked in ["manda oi pra todos menos a Lia", "manda oi para a turma, mas não para a Lia", "avisa a turma que não tem aula, menos a Lia", "manda oi pra Ana e deixa a Lia"] {
             assert!(matches!(verdict(Case { asked, ..SEND }), Verdict::Ask(_)), "{asked}");
+        }
+    }
+
+    #[test]
+    fn who_is_not_to_be_let_in_is_asked_about() {
+        const ZOOM: Case = Case { name: "Permitir", near: &["O Zoom quer usar a câmera"], title: "Zoom", ..ANY };
+        for asked in ["deixa o Zoom usar a câmera", "permite a câmera no Zoom"] {
+            assert_eq!(verdict(Case { asked, ..ZOOM }), Verdict::Free, "{asked}");
+        }
+        for asked in [
+            "não deixa o Zoom usar a câmera", "deixa o Meet usar a câmera, mas o Zoom não", "permite a câmera pra todos menos o Zoom", "permite a câmera no Meet e bloqueia no Zoom", "não permite a câmera no Zoom",
+        ] {
+            assert!(matches!(verdict(Case { asked, ..ZOOM }), Verdict::Ask(_)), "{asked}");
         }
     }
 
