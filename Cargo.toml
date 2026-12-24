@@ -8,6 +8,7 @@ members = [
     "crates/lume-shell-core",
     "crates/lume-settings-core",
     "crates/lume-resources",
+    "crates/lume-routines",
     "crates/lume-switcher",
     "crates/plume-core",
     "crates/lume-a11y",
