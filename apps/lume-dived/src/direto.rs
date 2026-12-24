@@ -1838,6 +1838,43 @@ mod tests {
         }
     }
 
+    /// Half of a text went out. However the request ends then, the user reads that some of it may be there.
+    #[tokio::test]
+    async fn after_half_a_step_no_end_says_that_nothing_was_done() {
+        for (name, then) in [("half-insists", "done"), ("half-breaks", "exit"), ("half-blind", "blind")] {
+            let at = std::env::temp_dir().join(format!("lume-dived-half-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&at);
+            let says = |text: &str| format!("{}\nprintf '%s\\n' '{{\"type\":\"result\",\"result\":\"\"}}'", event(json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": text } })));
+            // Whoever comes after the first one says nothing at all.
+            let script = format!(
+                "mkdir '{}' 2>/dev/null || exit 1\nread -r l\n{}\nread -r l\n{1}\nread -r l\n{1}\n",
+                at.display(),
+                if then == "exit" { "exit 1".into() } else { says("done \"Pronto.\"") },
+            )
+            .replacen("read -r l\n", &format!("read -r l\n{}\nread -r l\n", says("type \"oi\"")), 1);
+            let cli = crate::model_cli::tests::FakeCli::saying(name, &script);
+            let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+            let (shared, seen, task) = direct::tests::turn_of(name, "escreve oi", direct::Mind::Lines { config }).await;
+            shared.lock().await.wm_state =
+                WmState { windows: vec![daemon::tests::window("half", "org.lumeos.LumeText", (0, 0, 800, 600), true)], focused_window: Some("half".into()), ..WmState::default() };
+            if then == "blind" {
+                crate::capture::AFTER_SHOT.set(Some(Box::new(|| crate::capture::PICTURE.set(None))));
+            }
+            let (_, ok, summary) = ends(&shared, task).await;
+            assert_eq!(daemon::tests::inputs(&seen), 1, "{name}: {summary}");
+            assert!(!ok && summary.ends_with(if then == "done" { IN_PART } else { daemon::MAYBE_DONE }), "{name}: {summary}");
+            let _ = std::fs::remove_dir_all(at);
+        }
+    }
+
+    #[test]
+    fn why_the_screen_cannot_be_seen_is_told_in_the_words_of_the_user() {
+        let private = "capture blocked: the private window 'Zebra' is in front";
+        assert_eq!(blind(private, false), "Não consegui ver a tela: há um app ou uma aba privada na frente, e o Dive não mexe nem olha.");
+        assert!(blind(private, true).ends_with(daemon::MAYBE_DONE));
+        assert!(!blind("grim: compositor doesn't support it", false).contains("grim"));
+    }
+
     /// Nothing went out: «Pronto.» is not true, and an answer is.
     #[test]
     fn when_nothing_went_out_the_user_reads_so_and_an_answer_is_told_as_it_is() {
