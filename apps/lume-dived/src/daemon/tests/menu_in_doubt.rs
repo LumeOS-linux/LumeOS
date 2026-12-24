@@ -119,10 +119,11 @@ async fn after_a_right_click_that_was_confirmed_the_entry_is_chosen() {
     assert_eq!(inputs(&seen), 2);
 }
 
-/// lume-comp went away in the middle, or says nothing and whoever waited is gone: the menu may open all the same.
+/// lume-comp went away in the middle, says nothing and whoever waited is gone, or says what this version does not know:
+/// the menu may open all the same.
 #[tokio::test]
-async fn a_right_click_without_any_answer_holds_the_window_as_well() {
-    for id in ["hangs-up", "silent"] {
+async fn a_right_click_without_an_answer_that_tells_holds_the_window_as_well() {
+    for id in ["hangs-up", "silent", "from-the-future"] {
         let (sock, seen) = fake_comp_showing(&format!("doubt-{id}"), "ok", vec![Some(alone(id, "gimp", PLACE))]);
         let shared = acting(&sock);
         let request = now_is(&shared).await;

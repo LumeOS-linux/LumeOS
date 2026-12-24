@@ -7891,11 +7891,8 @@ async fn dispatch_once(
     if !nothing {
         shared.lock().await.escaped = if closes_menu { crate::brake::Escaped::Just } else { crate::brake::Escaped::No };
     }
-    // As [`Went::Unknown`] is told below.
-    let unknown = match refused {
-        None => result.is_err(),
-        Some(r) => r.reason == Some(DiveReason::NotConfirmed) || !counts(r) && r.ops_done + r.typed == 0,
-    };
+    // Also with a number: where it is no proof, the click may have gone out and its menu may come.
+    let unknown = refused.map_or(result.is_err(), |r| !counts(r));
     if opens_a_menu && (nothing || !unknown) {
         shared.lock().await.knows_the_menu_of(&only.id);
     }
@@ -7942,7 +7939,7 @@ pub(crate) const TAKEN_UNCONFIRMED: &str = "the user took the pointer before the
      again unless they ask";
 /// What everything else gets that is for a window with a right click that was not confirmed.
 pub(crate) const MENU_IN_DOUBT: &str = "refused: the app did not confirm your right click in this window, and its menu may be open, or open \
-     later, where the user's mouse is. Nothing but Escape goes to this window until the user asks again: stop here, and tell the user to look at \
+     later, where the user's mouse is. No click, key or text but Escape goes to this window until the user asks again: stop here, and tell the user to look at \
      the screen";
 const APP_IS_SLOW: &str = "o programa demorou a responder, e não sei se o passo aconteceu";
 
@@ -8794,6 +8791,10 @@ pub(crate) mod tests {
                             // no menu of it is under the point
                             Some("dive_input") if req["target_window_id"] == "no-menu" => {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
+                            // a reason that this version does not know, and a number that proves nothing
+                            Some("dive_input") if req["target_window_id"] == "from-the-future" => {
+                                json!({ "ok": false, "error": "refused: the pen is down", "reason": "one_from_the_future", "ops_done": 1, "typed": 0 })
                             }
                             Some("dive_input") if req["target_window_id"] == "hangs-up" => return,
                             Some("dive_input") if req["target_window_id"] == "silent" => std::future::pending().await,
