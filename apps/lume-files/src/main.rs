@@ -2731,8 +2731,7 @@ impl App {
                 let content_w = self.content_w();
                 let header_h = self.header_h();
                 let tab = self.tab_mut();
-                let list_extra = if tab.view == View::List { 24.0 } else { 0.0 };
-                let total_h = view::rows(tab, &eff, content_w).height() + header_h + list_extra;
+                let total_h = view::rows(tab, &eff, content_w).height() + view::rows_inset(tab.view, header_h);
                 let max_y = (total_h - tab.viewport_h).max(0.0);
                 let new_y = (tab.scroll_y + delta).clamp(0.0, max_y);
                 let moved = (new_y - tab.scroll_y).abs() >= 0.25;
@@ -2918,7 +2917,7 @@ impl App {
                 None => {}
             },
             Message::Chooser(ev) => return self.handle_chooser(ev),
-            Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::WindowMenu => return lume_ui::shell::window::menu(self.core.main_window_id()),
             Message::ToggleMaximize => {
                 if let Some(id) = self.core.main_window_id() {
                     return window::toggle_maximize(id);
@@ -4886,16 +4885,11 @@ impl App {
         self.window_w - t.pad_x - 3.0 * t.button - t.gap
     }
 
-    /// Where the folder's title starts in the bar: over the names.
-    fn title_x(&self) -> f32 {
-        self.sidebar_w() + 16.0
-    }
-
     /// The search field's width: it gives way to a long title.
     fn search_w(&self) -> f32 {
         let gap = lume_ui::tokens::now().window.gap;
         let title = view::label_w(&self.toolbar_title(), lume_ui::text::Style::Title3, true);
-        let before = lume_ui::shell::window::title_at(self.title_x(), NAV_W) + title + gap;
+        let before = lume_ui::shell::window::title_at(NAV_W) + title + gap;
         let tools = VIEWS_W + 2.0 * TOOLBAR_GAP + BAR_GLYPH;
         (self.window_buttons_x() - before - tools).clamp(SEARCH_MIN_W, SEARCH_W)
     }
@@ -4960,7 +4954,7 @@ impl App {
             frame::Event::Drag => Message::Drag,
             frame::Event::Zoom => Message::ToggleMaximize,
         });
-        bar.nav(nav, self.title_x()).title(self.toolbar_title()).end(tools).view()
+        bar.nav(nav).title(self.toolbar_title()).end(tools).view()
     }
 
     /// Whether the window looks like the one in use. Its own menu is a surface

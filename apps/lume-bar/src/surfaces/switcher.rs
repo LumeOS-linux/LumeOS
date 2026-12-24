@@ -34,7 +34,7 @@ use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::mouse::{self, Interaction};
 use cosmic::iced::widget::{pin, stack};
 use cosmic::iced::{
-    Alignment, Border, ContentFit, Event, Length, Limits, Point, Rectangle, Size, Subscription, Transformation, Vector, event,
+    Alignment, Border, Color, ContentFit, Event, Length, Limits, Point, Rectangle, Size, Subscription, Transformation, Vector, event,
     window,
 };
 use cosmic::iced::runtime::image as image_cache;
@@ -1057,7 +1057,7 @@ impl Switcher {
     /// The pointer pressed a window's button. A press that is not for it asks
     /// for nothing, and puts nothing off.
     fn by_button(&mut self, i: usize, kind: QuickAction, cx: &mut Cx<'_, '_>) -> Task<Msg> {
-        if self.is_deaf() {
+        if !self.active || self.is_deaf() {
             return Task::none();
         }
         let list = self.list;
@@ -1065,7 +1065,13 @@ impl Switcher {
             QuickAction::Close => self.close_entry(i, cx),
             QuickAction::Minimize => self.minimize_entry(i, cx),
         };
-        if self.list == list || !self.active {
+        if !self.active {
+            // That was the last one: the next press is not for what is under
+            // the card either.
+            cx.close_holding(NEXT_PRESS);
+            return task;
+        }
+        if self.list == list {
             return task;
         }
         self.deaf = Some(Instant::now() + NEXT_PRESS);
@@ -1492,7 +1498,7 @@ impl<'a> Host<'a, Msg> for BarHost<'a, '_> {
         let (ix, iy) = (((w - iw) / 2.0).round(), ((h - ih) / 2.0).round());
         let boxed = (radius - ix.max(iy)).max(0.0);
         let r = if super::kit::nevoa() { window_corner(boxed, iw, e.width) } else { boxed };
-        stack([
+        let mut layers = vec![
             base.into(),
             pin(image(t.handle.clone())
                 .width(iw)
@@ -1503,8 +1509,14 @@ impl<'a> Host<'a, Msg> for BarHost<'a, '_> {
             .x(ix)
             .y(iy)
             .into(),
-        ])
-        .into()
+        ];
+        if let Some(line) = hairline(&pic, landed) {
+            let edge = container(widget::Space::new().width(iw).height(ih)).class(cosmic::style::Container::Custom(Box::new(move |_| {
+                container::Style { border: Border { radius: r.into(), width: 1.0, color: line }, ..Default::default() }
+            })));
+            layers.push(pin(edge).x(ix).y(iy).into());
+        }
+        stack(layers).into()
     }
 
     fn stack(&self, layers: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
@@ -1777,6 +1789,13 @@ impl Surface for Switcher {
             _ => return None,
         })
     }
+}
+
+/// The line around a picture that has `landed` this much. Not fainter with a
+/// far or a minimized window: there it is all that tells a white one from the
+/// card.
+fn hairline(pic: &Picture, landed: f32) -> Option<Color> {
+    (pic.line.a > 0.0).then(|| Color { a: pic.line.a * landed, ..pic.line })
 }
 
 fn input_event(event: Event, _status: event::Status, _id: window::Id) -> Option<Msg> {
@@ -2123,6 +2142,16 @@ pub(super) mod tests {
         slot.surface.entries[1].origin = Some(1);
         let _ = slot.update(Msg::MinimizeWindow(1), &shared);
         assert_eq!((slot.surface.entries.len(), slot.surface.deaf), (6, None));
+    }
+
+    #[test]
+    fn a_far_windows_line_is_as_strong_as_a_near_ones() {
+        let line = Color::from_rgba(0.0, 0.0, 0.0, 0.2);
+        let pic = |alpha, line| Picture { w: 90.0, h: 60.0, radius: 8.0, icon_px: 24.0, alpha, bg: Color::WHITE, line };
+        assert_eq!(hairline(&pic(1.0, line), 1.0), Some(line));
+        assert_eq!(hairline(&pic(0.2, line), 1.0), Some(line));
+        assert_eq!(hairline(&pic(1.0, line), 0.0).map(|l| l.a), Some(0.0), "it comes with the capture");
+        assert_eq!(hairline(&pic(1.0, Color::TRANSPARENT), 1.0), None, "today's has none");
     }
 
     /// Up and Down go by the grid of the monitor in use, whatever the columns

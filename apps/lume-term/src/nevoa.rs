@@ -53,6 +53,10 @@ type Tabs = segmented_button::Model<segmented_button::SingleSelect>;
 
 /// The sessions' side, and the status bar.
 const SIDE_W: f32 = 220.0;
+/// The title beside the sessions, from where the page begins.
+const TITLE_IN: f32 = 14.0;
+/// The word over the sessions, from the window's edge and from the page.
+const HEAD_IN: f32 = 17.0;
 const STATUS_H: f32 = 28.0;
 const TAB_W: f32 = 200.0;
 const GHOST_H: f32 = 28.0;
@@ -274,6 +278,30 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Outline<'_> {
     }
 }
 
+/// For what is over the sessions' side.
+fn over_sessions(p: &Palette, focused: bool) -> Palette {
+    sidebar::over_glass(p, sidebar::sheet(p, focused))
+}
+
+/// What the sessions begin with, on the window's bar.
+fn sessions_head<'a, M: 'a>(count: usize, p: &Palette) -> Element<'a, M> {
+    let faint = p.control.ink_3;
+    widget::row::with_children(vec![
+        text::emphasized("SESSIONS", Style::Footnote).class(ink(faint)).width(Length::Fill).into(),
+        text::mono(count.to_string(), Style::Footnote).class(ink(faint)).into(),
+    ])
+    .align_y(Alignment::Center)
+    .padding([0.0, HEAD_IN])
+    .into()
+}
+
+/// `bar` with `head` over the sessions, and the title where the page begins.
+fn beside_sessions<'a, M: Clone + 'static>(bar: window::Bar<'a, M>, head: Element<'a, M>, title: String) -> window::Bar<'a, M> {
+    let t = &tokens::now().window;
+    let before = widget::Space::new().width((TITLE_IN - t.pad_x - t.gap).max(0.0));
+    bar.side(head).start(before).title(title)
+}
+
 impl App {
     /// The palette of the window: the shell's, or, with Light or Dark fixed in
     /// the preferences, the same in that one.
@@ -346,15 +374,13 @@ impl App {
         let title = if self.title.is_empty() { self.active_location().0 } else { self.title.clone() };
         let bar = window::bar(self.lights, *p, framed).maximized(self.core.window.is_maximized);
         let bar = if self.side() {
-            // Over the page, not over the sessions.
-            bar.start(widget::Space::new().width(SIDE_W - set.pad_x - set.button)).title(title)
+            beside_sessions(bar, sessions_head(tabs.iter().count(), &over_sessions(p, self.lights.active)), title)
         } else if self.lume.chrome_mode == ChromeMode::Tabs || tabs.iter().count() > 1 {
             bar.tabs(self.nevoa_tabs(tabs, p, now))
         } else {
-            // In the middle of the window: there are three buttons more at the
-            // right end than at the left one.
+            // In the middle of the window: the four buttons are at its right.
             let title = one_line(title, Style::Subheadline, true).class(ink(if self.lights.active { p.fg } else { p.fg_subtle }));
-            bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: 3.0 * set.button + set.gap, ..Padding::ZERO }))
+            bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: 4.0 * set.button + 2.0 * set.gap, ..Padding::ZERO }))
         };
         // Without the focus it fades, as those of the window beside it.
         let look = if self.lights.active { *p } else { Palette { fg: p.fg_subtle, ..*p } };
@@ -372,7 +398,7 @@ impl App {
         let add = small(icons::add(), "New Tab", (side, FIND_GLYPH), false, Message::TabNew, &Palette { fg: ink, ..*p });
         // What `window::bar` has before the tabs, and after them with the ⋯.
         let w = &tokens::now().window;
-        let aside = [w.pad_x + w.button + w.gap, w.pad_x + 4.0 * w.button + 2.0 * w.gap];
+        let aside = [w.pad_x, w.pad_x + 4.0 * w.button + 2.0 * w.gap];
         let strip = tabs::tabs(items, edges, *p).track(add, aside, lit).focused(self.lights.active).wrap(move |i, tab| match names.get(i) {
             Some((entity, name)) => tab_dnd::drop_zone(tab_dnd::drag_source(tab, pane, *entity, i, name.clone(), look), 1000 + i as u64, i),
             None => tab,
@@ -385,12 +411,6 @@ impl App {
         let (set, active, focused) = (tokens::now(), tabs.active(), self.lights.active);
         let count = tabs.iter().count();
         let over = sidebar::on_glass(p);
-        let faint = over.control.ink_3;
-        let head = widget::row::with_children(vec![
-            text::emphasized("SESSIONS", Style::Footnote).class(ink(faint)).width(Length::Fill).into(),
-            text::mono(count.to_string(), Style::Footnote).class(ink(faint)).into(),
-        ])
-        .padding(Padding { top: 4.0, right: 9.0, bottom: 2.0, left: 9.0 });
         let pane = self.pane_model.focused();
         let items = tabs.iter().enumerate().map(|(i, tab)| {
             let name = tabs.text(tab).unwrap_or(NEW_TAB_TITLE);
@@ -415,7 +435,7 @@ impl App {
             .height(Length::Fill);
         let sheet = sidebar::sheet(p, focused);
         let new = button("New Session", over).strong().icon(icons::add()).width(Length::Fill).on_press(Message::TabNew);
-        container(widget::column::with_children(vec![head.into(), stop::stop(list, p), new.view()]).spacing(set.side.between))
+        container(widget::column::with_children(vec![stop::stop(list, p), new.view()]).spacing(set.side.between))
             .width(SIDE_W)
             .height(Length::Fill)
             .padding(Padding { top: 2.0, right: 8.0, bottom: 8.0, left: 8.0 })
@@ -1097,6 +1117,25 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The page's side of the bar begins where the sessions end, and counts
+    /// them once: the title is 14 px in.
+    #[test]
+    fn the_title_is_where_the_page_begins_beside_the_sessions() {
+        if !on() {
+            return;
+        }
+        let p = Palette::new(true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0);
+        sidebar::declare(cosmic::iced::window::Id::unique(), SIDE_W, true);
+        let bar = window::bar(lume_ui::lights::State::default(), p, |_| ());
+        let bar = beside_sessions(bar, sessions_head(3, &over_sessions(&p, true)), "A session".to_owned());
+        let words = lume_ui::shell::window::words(bar.view(), Size::new(900.0, 600.0));
+        let at = |what: &str| words.iter().find(|(said, _)| said == what).unwrap_or_else(|| panic!("{what} in {words:?}")).1;
+        assert_eq!(at("SESSIONS").x, HEAD_IN);
+        assert_eq!(at("A session").x, SIDE_W + 14.0);
+        assert!((at("SESSIONS").center_y() - 20.0).abs() <= 1.0 && (at("A session").center_y() - 20.0).abs() <= 1.0, "{words:?}");
+        sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
+    }
 
     /// The menu's surface is placed by [`menu_height`]: what is drawn is that
     /// tall, whichever set is in use.

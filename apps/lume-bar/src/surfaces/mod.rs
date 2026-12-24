@@ -341,6 +341,7 @@ pub struct Cx<'s, 'a> {
     keyboard: Option<bool>,
     open: bool,
     snap: bool,
+    hold: Option<Duration>,
     outbox: Vec<Message>,
 }
 
@@ -378,6 +379,13 @@ impl Cx<'_, '_> {
     pub fn snap_close(&mut self) {
         self.close = true;
         self.snap = true;
+    }
+    /// Close this surface as ever, but what is clicked where it was goes to
+    /// nobody for `hold`: the second press of a double click on what closed
+    /// it is not for what is under it.
+    pub fn close_holding(&mut self, hold: Duration) {
+        self.close = true;
+        self.hold = Some(hold);
     }
     /// The card changed size: give its new bounds the input.
     pub fn remeasure(&mut self) {
@@ -880,6 +888,8 @@ struct Host {
     popover_anim: Option<std::rc::Rc<PopoverAnim>>,
     /// Its input is off while it leaves on its own (`Surface::leaving`).
     quiet: bool,
+    /// How long it keeps its clicks once closed ([`Cx::close_holding`]).
+    hold: Option<Duration>,
     popover_gen: u64,
 }
 
@@ -932,6 +942,7 @@ pub struct Slot<S: Surface> {
 struct Fx {
     close: bool,
     snap: bool,
+    hold: Option<Duration>,
     remeasure: bool,
     keyboard: Option<bool>,
     open: bool,
@@ -999,6 +1010,9 @@ fn exit_towards(
             host.track = None;
             Motion::to(GONE)
         }
+        // The new one is on screen, whole: see-through on its way, this one
+        // showed what is behind it.
+        _ if feel.covers() => Motion::to(GONE),
         (track, Some(rest)) => {
             let from = track.map_or(rest, |t| t.seen(now));
             host.track = Some(applet_morph::Track::exit(rest, from, to, now, feel));
@@ -1039,11 +1053,12 @@ impl<S: Surface> Slot<S> {
 
     fn update(&mut self, msg: S::Msg, shared: &Shared) -> (Task<Message>, Fx) {
         let mut cx =
-            Cx { shared, close: false, remeasure: false, keyboard: None, open: false, snap: false, outbox: Vec::new() };
+            Cx { shared, close: false, remeasure: false, keyboard: None, open: false, snap: false, hold: None, outbox: Vec::new() };
         let task = self.surface.update(msg, &mut cx);
         let fx = Fx {
             close: cx.close,
             snap: cx.snap,
+            hold: cx.hold,
             remeasure: cx.remeasure,
             keyboard: cx.keyboard,
             open: cx.open,
@@ -1659,6 +1674,9 @@ impl Registry {
                     self.placing = None;
                     self.place_gen = self.place_gen.wrapping_add(1);
                 }
+                if let Some(s) = self.slot_mut(name) {
+                    s.host_mut().hold = fx.hold;
+                }
                 let close = match (fx.close, fx.snap) {
                     (true, true) => self.snap_close(name),
                     (true, false) => self.close(name),
@@ -2200,6 +2218,7 @@ impl Registry {
 
     fn close_one(&mut self, name: &str) -> Task<Message> {
         let Some(s) = self.slot_mut(name) else { return Task::none() };
+        let hold = s.host_mut().hold.take();
         if s.host().reveal.is_none() {
             return Task::none();
         }
@@ -2209,9 +2228,14 @@ impl Registry {
         s.host_mut().reveal = None;
         s.host_mut().quiet = false;
         let name = s.name();
-        if let Some(anim) = s.host().popover_anim.as_ref().filter(|a| a.fade_out > 0) {
+        if hold.is_some() && s.host().popover_anim.is_none() {
+            let host = s.host_mut();
+            host.popover_anim = Some(PopoverAnim::open(compositor_moves(), 0, 0, host.popover_gen));
+        }
+        if let Some(anim) = s.host().popover_anim.as_ref().filter(|a| a.fade_out > 0 || hold.is_some()) {
             anim.start_close(Instant::now());
             let out = Duration::from_millis(anim.fade_out);
+            let stays = hold.unwrap_or_default().max(out);
             let going = vec![(name, anim.close_gen)];
             let gone = if anim.by_compositor {
                 // Not on screen yet (a card coming out of another): it goes
@@ -2220,16 +2244,21 @@ impl Registry {
                 let exit = if unseen { Motion::to(GONE) } else { Motion::to(GONE).over(out, Curve::InOutQuad) };
                 let mut windows = s.host().window_ids().into_iter().map(|id| motion::surface_motion(id, exit));
                 let first = windows.next().unwrap_or_else(cosmic::iced::Task::none);
-                Task::batch([gone_after(first, out + EXIT_GRACE, going), Task::batch(windows.map(|w| w.discard()))])
+                // Held, it is over with the time, not with the motion.
+                let (seen, end) = match hold {
+                    Some(_) => (first.discard(), cosmic::iced::Task::future(tokio::time::sleep(stays))),
+                    None => (Task::none(), first),
+                };
+                Task::batch([seen, gone_after(end, stays + EXIT_GRACE, going), Task::batch(windows.map(|w| w.discard()))])
             } else {
-                let drawn = cosmic::iced::Task::future(tokio::time::sleep(out + FRAME));
-                gone_after(drawn, out + EXIT_GRACE, going)
+                let drawn = cosmic::iced::Task::future(tokio::time::sleep(stays + FRAME));
+                gone_after(drawn, stays + EXIT_GRACE, going)
             };
             // What is typed from now on is for the window underneath.
             let keys = keys_off(s).unwrap_or_else(Task::none);
             // Nor what is clicked: fading, or never seen, it is still over
             // there in the Overlay layer (R-F36).
-            let clicks = Task::batch(no_input(s.host()));
+            let clicks = if hold.is_some() { Task::none() } else { Task::batch(no_input(s.host())) };
             return Task::batch([keys, clicks, self.scrim_release(), gone]);
         }
         s.host_mut().popover_anim = None;
@@ -2283,6 +2312,12 @@ impl Registry {
         let (fade_in, fade_out) = (going.fade_in, going.fade_out);
         let screen = slot.host().screen.clone()?;
         let feel = applet_morph::Feel::now();
+        // With one card always whole, only one that never left turns around:
+        // on screen, waiting for the next one's first frame. Any other is
+        // gone, or was never seen: it comes in again, over the one there now.
+        if feel.covers() && !(slot.host().waits && slot.host().track.is_none_or(|t| !t.unseen())) {
+            return None;
+        }
         // Only another applet's card in its place.
         let open: Vec<&dyn AnySlot> =
             self.slots().into_iter().filter(|s| s.modal() && s.name() != name && s.host().is_open()).collect();
@@ -4044,6 +4079,74 @@ mod popover_tests {
         TEST_MOVES.set(None);
     }
 
+    /// From one card to the next, and back, one of them is always whole: the
+    /// glass goes with the card's opacity, so two half gone showed what is
+    /// behind them sharp (the owner, 23/12). Quicker than a card takes to come
+    /// in, too.
+    #[test]
+    fn a_whole_card_is_always_there_from_one_to_the_next() {
+        if !kit::nevoa() {
+            return;
+        }
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let (mut reg, bt, snd, swap) = bluetooth_then_sound(&b);
+        let opacity = |asked: &Asked, id| {
+            asked.motions.iter().filter(|(i, _)| *i == id).map(|(_, m)| (m.from.and_then(|f| f.opacity), m.to.opacity, m.duration.is_zero())).collect::<Vec<_>>()
+        };
+        // Sound comes with its first frame, whole; Bluetooth is left alone.
+        assert_eq!(opacity(&swap, snd), [(None, Some(1.0), true)]);
+        assert!(opacity(&swap, bt).is_empty(), "{:?}", swap.motions);
+        // On screen: it sets off, never less than whole, and Bluetooth goes at once.
+        let gen_id = reg.sound.host.popover_gen;
+        let off = asked(reg.morph_off("sound", gen_id));
+        assert_eq!(opacity(&off, snd), [(None, Some(1.0), false)]);
+        assert_eq!(opacity(&off, bt), [(None, Some(0.0), true)]);
+        // Wi-Fi at once after it, Sound still on its way: Sound stays whole
+        // until Wi-Fi is there.
+        let next = asked(reg.open("wifi", None, None, false, &b.shared(), b.env()));
+        let wifi = reg.wifi.host.id().unwrap();
+        assert_eq!(opacity(&next, wifi), [(None, Some(1.0), true)]);
+        assert!(opacity(&next, snd).is_empty(), "{:?}", next.motions);
+        let gen_id = reg.wifi.host.popover_gen;
+        let off = asked(reg.morph_off("wifi", gen_id));
+        assert_eq!(opacity(&off, snd), [(None, Some(0.0), true)]);
+        // Back to Sound, gone but not taken down yet: it comes in again, and
+        // Wi-Fi stays whole until it is there.
+        let back = asked(reg.open("sound", None, None, false, &b.shared(), b.env()));
+        let again = reg.sound.host.id().unwrap();
+        assert_ne!(again, snd);
+        assert_eq!(opacity(&back, again), [(None, Some(1.0), true)]);
+        assert!(opacity(&back, wifi).is_empty(), "{:?}", back.motions);
+        // And to Wi-Fi before Sound's first frame: it never left.
+        let back = asked(reg.open("wifi", None, None, false, &b.shared(), b.env()));
+        assert_eq!(reg.wifi.host.id(), Some(wifi), "the same card");
+        assert_eq!(opacity(&back, wifi), [(None, Some(1.0), false)]);
+        assert_eq!(opacity(&back, again), [(None, Some(0.0), true)]);
+        TEST_MOVES.set(None);
+    }
+
+    /// R-MENUS: Bluetooth, Sound, Wi-Fi and Sound again, before Sound's first
+    /// frame: Sound has nothing on screen to come back with, so Bluetooth, the
+    /// one still seen, stays until the new Sound is there.
+    #[test]
+    fn a_card_never_seen_does_not_come_back_as_if_it_were() {
+        if !kit::nevoa() {
+            return;
+        }
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let (mut reg, bt, snd, _) = bluetooth_then_sound(&b);
+        let _ = asked(reg.open("wifi", None, None, false, &b.shared(), b.env()));
+        let back = asked(reg.open("sound", None, None, false, &b.shared(), b.env()));
+        assert!(!back.motions.iter().any(|(id, m)| *id == bt && m.to.opacity == Some(0.0)), "{:?}", back.motions);
+        assert!(reg.bluetooth.host.waits && reg.sound.host.id() != Some(snd));
+        let gen_id = reg.sound.host.popover_gen;
+        let off = asked(reg.morph_off("sound", gen_id));
+        assert!(off.motions.iter().any(|(id, m)| *id == bt && gone_at_once(m)), "{:?}", off.motions);
+        TEST_MOVES.set(None);
+    }
+
     /// R-F36 #2: back to Bluetooth before Sound's first frame, Sound goes
     /// unseen instead of showing whole for a frame on its way.
     #[test]
@@ -4079,6 +4182,61 @@ mod popover_tests {
         TEST_MOVES.set(None);
     }
 
+    /// The switcher closed by its last window's button goes as ever, and holds
+    /// its clicks a while: the second press of a double click fell on what is
+    /// under the card. Closed any other way it holds nothing.
+    #[test]
+    fn the_last_window_closed_by_its_button_keeps_the_next_press() {
+        for (moves, animated) in [(true, true), (false, true), (true, false)] {
+            let mut b = Bench::new();
+            let _runtime = b.rt.enter();
+            TEST_MOVES.set(Some(moves));
+            // One window: the first one's address, 0x0, is nobody's.
+            b.sv.hypr = switcher::tests::desktop(2);
+            let up = || {
+                let mut reg = Registry::default();
+                let _ = asked(reg.open("switcher", None, None, false, &b.shared(), b.env()));
+                assert!(reg.is_open("switcher"), "moves {moves}, animated {animated}");
+                if !animated {
+                    reg.switcher.host.popover_anim = None;
+                }
+                let id = reg.switcher.host.id().unwrap();
+                (reg, id)
+            };
+            let on = |reg: &mut Registry, msg| asked(reg.handle(Event::Msg(SurfaceMsg::switcher(msg)), &b.shared(), b.env()));
+
+            let (mut reg, id) = up();
+            let last = on(&mut reg, switcher::Msg::CloseWindow(0));
+            let gone = |a: &Asked| a.zones.contains(&(id, Some(Vec::new())));
+            assert!(!reg.is_open("switcher") && !gone(&last), "{:?}", last.zones);
+            assert_eq!(last.motions.iter().any(|(at, m)| *at == id && m.to.opacity == Some(0.0)), moves, "it goes now");
+            assert_eq!(reg.switcher.host.id(), Some(id), "still there for the press");
+            let again = on(&mut reg, switcher::Msg::CloseWindow(0));
+            assert!(!gone(&again) && reg.switcher.host.hold.is_none(), "which asks for nothing");
+            // Asked for again meanwhile, the end of that one is not its end.
+            let ended = reg.switcher.host.popover_anim.as_ref().unwrap().close_gen;
+            let _ = asked(reg.open("switcher", None, None, false, &b.shared(), b.env()));
+            let _ = asked(reg.handle(Event::PopoverClosed("switcher", ended), &b.shared(), b.env()));
+            assert!(reg.is_open("switcher") && reg.switcher.host.id().is_some());
+            let shut = asked(reg.close("switcher"));
+            let now = reg.switcher.host.id();
+            assert!(now.is_none_or(|id| shut.zones.contains(&(id, Some(Vec::new())))), "{:?}", shut.zones);
+            // Held and over, its layer goes.
+            let (mut reg, _) = up();
+            let _ = on(&mut reg, switcher::Msg::CloseWindow(0));
+            let ended = reg.switcher.host.popover_anim.as_ref().unwrap().close_gen;
+            let _ = asked(reg.handle(Event::PopoverClosed("switcher", ended), &b.shared(), b.env()));
+            assert_eq!(reg.switcher.host.id(), None);
+
+            for msg in [switcher::Msg::Close, switcher::Msg::CloseSelected] {
+                let (mut reg, id) = up();
+                let shut = on(&mut reg, msg);
+                assert!(shut.zones.contains(&(id, Some(Vec::new()))), "{:?}", shut.zones);
+            }
+            TEST_MOVES.set(None);
+        }
+    }
+
     /// R-F36 3ª volta: a card that asked for the keys while open (Wi-Fi's
     /// password; its own mode is None) gives them back when it is replaced,
     /// turned back from or closed.
@@ -4103,9 +4261,12 @@ mod popover_tests {
         reg.sound.host.keyboard_on = true;
         let back = asked(reg.open("wifi", None, None, false, &b.shared(), b.env()));
         assert!(back.keys.contains(&(snd, false)), "turned back from: {:?}", back.keys);
+        // In the new look a card that left comes back in a layer of its own.
+        let again = reg.wifi.host.id().unwrap();
+        assert_eq!(again != wifi, kit::nevoa());
         reg.wifi.host.keyboard_on = true;
         let close = asked(reg.close("wifi"));
-        assert!(close.keys.contains(&(wifi, false)), "closed: {:?}", close.keys);
+        assert!(close.keys.contains(&(again, false)), "closed: {:?}", close.keys);
         TEST_MOVES.set(None);
     }
 
@@ -4122,7 +4283,8 @@ mod popover_tests {
         let _ = asked(reg.morph_off("sound", gen_id));
         let back = asked(reg.open("bluetooth", None, None, false, &b.shared(), b.env()));
         assert!(back.zones.contains(&(snd, Some(Vec::new()))), "{:?}", back.zones);
-        assert!(!reg.sound.host.waits);
+        // In the new look it stays, whole, until Bluetooth's card is there again.
+        assert_eq!(reg.sound.host.waits, kit::nevoa());
         TEST_MOVES.set(None);
     }
 
@@ -4146,6 +4308,10 @@ mod popover_tests {
     /// of its way.
     #[test]
     fn turned_back_it_is_seen_from_where_it_was() {
+        // In the new look a card that left does not turn back.
+        if kit::nevoa() {
+            return;
+        }
         let b = Bench::new();
         let _runtime = b.rt.enter();
         let (mut reg, _, _, _) = bluetooth_then_sound(&b);

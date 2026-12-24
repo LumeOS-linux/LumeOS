@@ -56,6 +56,10 @@ const SIDEBAR_INSET: f32 = 0.0;
 const SIDEBAR_W: f32 = 248.0;
 /// Back and forward in the new look's bar, as in Files.
 const NAV_BTN: f32 = 30.0;
+/// Between the two of them.
+const NAV_GAP: f32 = 2.0;
+/// What a long title leaves before the window's buttons.
+const TITLE_CLEAR: f32 = 12.0;
 /// Around the page, in the new look.
 const PAGE_PAD: f32 = 26.0;
 const SEARCH_H: f32 = widgets::TOOLBAR_H;
@@ -952,7 +956,7 @@ impl App {
             arrow(sym::CHEVRON_LEFT, !self.back.is_empty(), Message::Back),
             arrow(sym::CHEVRON_RIGHT, !self.forward.is_empty(), Message::Forward),
         ])
-        .spacing(2);
+        .spacing(NAV_GAP);
         let name = |section: Section, color: Color, strong: bool| {
             lume_ui::text::styled(section.info().label, lume_ui::text::Style::Title3, strong)
                 .wrapping(iced::widget::text::Wrapping::None)
@@ -960,20 +964,24 @@ impl App {
                 .class(cosmic::style::Text::Color(color))
         };
         let here = name(self.section, if self.frame_lights().active { ink.fg } else { ink.fg_subtle }, true);
-        let title: Element<'_, Message> = match self.section.parent() {
-            Some(parent) => widget::row::with_children(vec![
+        let title: Vec<Element<'_, Message>> = match self.section.parent() {
+            Some(parent) => vec![
                 widget::mouse_area(name(parent, ink.fg_subtle, false))
                     .interaction(iced::mouse::Interaction::Pointer)
                     .on_press(Message::Select(parent))
                     .into(),
                 symbol(sym::CHEVRON_RIGHT, 10.0, Weight::Medium).class(cosmic::style::Text::Color(ink.fg_subtle)).into(),
                 here.into(),
-            ])
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
-            None => here.into(),
+            ],
+            None => vec![here.into()],
         };
+        // In the middle of the page's side of the bar, and not of what the
+        // arrows and the window's buttons leave of it.
+        let w = &t.window;
+        let before = frame::title_at(2.0 * NAV_BTN + NAV_GAP) - SIDEBAR_W;
+        let after = w.gap + Light::ALL.len() as f32 * w.button + w.pad_x;
+        let clear = TITLE_CLEAR - w.gap;
+        let title = widget::container(widgets::middle_of(title, 8.0, [before, after + clear])).padding([0.0, clear, 0.0, 0.0]).width(Length::Fill);
         let bar = frame::bar(self.frame_lights(), p, |event| match event {
             Bar::Lights(e) => Message::Lights(e),
             Bar::Menu => Message::WindowMenu,
@@ -981,7 +989,7 @@ impl App {
             Bar::Zoom => Message::Lights(lights::Event::Press(Light::Zoom)),
         })
         .maximized(self.maximized)
-        .nav(nav, SIDEBAR_W + PAGE_PAD)
+        .nav(nav)
         .tabs(title);
         // What a page leaves over its first block is its own.
         let page = frame::page(self.page_body([0.0, PAGE_PAD, PAGE_PAD, PAGE_PAD]), true, &p);
@@ -1286,7 +1294,7 @@ impl App {
                 Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
                 None => {}
             },
-            Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::WindowMenu => return lume_ui::shell::window::menu(self.win),
             Message::SelectOpen(req) => {
                 let Some(parent) = self.win else {
                     return Task::none();
