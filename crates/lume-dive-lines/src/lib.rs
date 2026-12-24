@@ -8,6 +8,7 @@
 pub mod commands;
 pub mod elements;
 pub mod events;
+pub mod figuras;
 pub mod keys;
 pub mod mapping;
 #[rustfmt::skip]
