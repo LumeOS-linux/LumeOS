@@ -1254,6 +1254,34 @@ pub fn is_told(asked: &str, name: &str) -> bool {
     told
 }
 
+/// Whether what the model calls an entry is enough to press it in a menu that the app does not list. It says which one it
+/// is, the request is to do just that, and neither of them is about anything that is asked about. Nobody checks the name
+/// a second time, so whatever is not clear is no.
+pub fn is_clear_entry(around: &Around) -> bool {
+    const SENSITIVE: &[&[&str]] = &[ERASING, ENDING, SENDING, PAYING, CHANGING, RUNNING];
+    // "A opção Exportar do menu" is called "Exportar".
+    const LEADS: &[&str] = &["a", "o", "item", "opcao", "entrada", "botao", "do", "de", "menu", "the", "option", "entry", "button"];
+    const OR: &[&str] = &["ou", "or"];
+    let said = plain(around.said);
+    let words: Vec<&str> = said.split_whitespace().skip_while(|w| LEADS.contains(w)).collect();
+    let Some(act) = words.first().filter(|_| words.len() <= 5) else { return false };
+    if SENSITIVE.iter().any(|verbs| has(&said, verbs) || orders_one_of(around.asked, verbs)) || has(&said, OR) || has(&said, NO) {
+        return false;
+    }
+    let target = Target { name: around.said, role: "menuitem", in_page: true, ..Target::default() };
+    if needs(Press::Click, Some(&target), around) != Verdict::Free {
+        return false;
+    }
+    // "Exportar" for "exporta o relatório", and "Save as" for "save a copy".
+    let stem = ["ar", "er", "ir"].iter().find_map(|end| act.strip_suffix(*end)).filter(|stem| stem.chars().count() > 2).unwrap_or(act);
+    let same = |word: &str| word == *act || stem != *act && word.strip_prefix(stem).is_some_and(|rest| rest.chars().count() <= 4);
+    let ordered = clauses(around.asked).iter().any(|clause| {
+        let head = clause.split_whitespace().find(|w| !LEADS_IN.contains(w));
+        head.is_some_and(same)
+    });
+    ordered || is_told(around.asked, around.said)
+}
+
 const NO: &[&str] = &["nao", "sem", "nunca", "jamais", "not", "never", "without", "don", "dont"];
 
 /// How people order each kind of act. `*` stands for the ending of a verb, see [`orders`].
@@ -3439,6 +3467,20 @@ mod tests {
             ("Assinar", "assina o boletim", &["Boletim"]), ("Responder a todos", "responde a todos no e-mail da festa", &["Festa"]),
         ] {
             assert_eq!(verdict(Case { name, asked, near, ..ANY }), Verdict::Free, "{asked}: {name}");
+        }
+    }
+
+    /// In a menu that nobody lists the name has only what the model says of it.
+    #[test]
+    fn an_entry_is_clear_only_when_it_is_what_was_asked_for() {
+        for (asked, said, clear) in [
+            ("exporta o relatório", "Exportar", true), ("exporta o relatório em PDF", "Exportar como PDF…", true), ("salva uma cópia", "Salvar como", true), ("por favor imprime isso", "Imprimir", true),
+            ("copia o texto e abre o editor", "Copiar", true), ("clica em Propriedades", "Propriedades", true), ("export the report", "Export", true),
+            ("exporta o relatório", "", false), ("exporta o relatório", "o terceiro item", false), ("exporta o relatório", "item do menu", false), ("exporta o relatório", "Exportar ou Imprimir", false),
+            ("exporta o relatório", "Renomear", false), ("exporta o relatório", "Excluir", false), ("exporta o relatório", "Exportar e apagar os originais", false), ("não exporta nada", "Exportar", false),
+            ("exporta e envia o relatório", "Exportar", false), ("apaga o relatório", "Exportar", false), ("paga a conta", "Pagar", false), ("envia o arquivo", "Enviar", false), ("me ajuda com isso", "Exportar", false),
+        ] {
+            assert_eq!(is_clear_entry(&Around { asked, said, twins: 1, ..Around::default() }), clear, "{asked}: {said}");
         }
     }
 

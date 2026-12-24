@@ -531,7 +531,8 @@ async fn an_ordinary_click_costs_no_look_and_neither_do_the_keys_after_it() {
     let key = |key: &str| json!({ "type": "key", "key": key });
     for (name, steps) in [
         ("plain", vec![click(200, "left"), click(300, "left"), click(200, "left")]),
-        ("keys", vec![click(200, "left"), key("Down"), key("Return")]),
+        // no Enter: without a field that has the keyboard none goes out
+        ("keys", vec![click(200, "left"), key("Down"), key("Up")]),
     ] {
         let (sock, seen) = fake_comp_showing(&format!("menu-fast-{name}"), "ok", vec![Some(here())]);
         let shared = acting(&sock);
@@ -1373,4 +1374,76 @@ async fn a_try_while_the_button_is_held_does_not_make_the_next_window_the_dives(
         assert_eq!(st.front.acted.as_ref().map(|(at, _)| at.elapsed().as_secs()), now, "{before:?}");
     }
     assert_eq!(inputs(&seen), 2);
+}
+
+/// What the user asks, without a yes to anything.
+async fn only_asks(shared: &Arc<Mutex<SharedState>>, asked: &str) {
+    let mut st = shared.lock().await;
+    st.asked = asked.into();
+    st.turn_guard = TurnGuard::default();
+}
+
+/// In a menu that nobody lists what is under it does not count, whatever it is called. The request and what the model calls
+/// the entry tell, and without them the user is asked.
+#[tokio::test]
+async fn an_entry_that_nobody_lists_is_judged_by_what_it_is_called() {
+    for (i, (asked, name, under, goes)) in [
+        ("exporta o relatório", Some("Exportar"), "Ver detalhes", true),
+        ("exporta o relatório", Some("Exportar"), "Apagar tudo", true),
+        ("exporta o relatório", Some("a opção Exportar do menu"), "Ver detalhes", true),
+        // nobody says which one it is
+        ("exporta o relatório", None, "Ver detalhes", false),
+        ("exporta o relatório", None, "Exportar", false),
+        ("exporta o relatório", Some("o terceiro item"), "Ver detalhes", false),
+        // it is another one than what was asked for, or one that asks
+        ("exporta o relatório", Some("Renomear"), "Ver detalhes", false),
+        ("exporta o relatório", Some("Excluir"), "Ver detalhes", false),
+        ("apaga o relatório", Some("Exportar"), "Ver detalhes", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (kind, windows) in [("told", gtk()), ("untold", in_a_menu())] {
+            let (sock, seen) = fake_comp_showing(&format!("menu-named-{i}-{kind}"), "ok", vec![Some(windows)]);
+            let shared = acting(&sock);
+            a_picture();
+            describe_screen(Some(listed(vec![element(under, 185.0, 185.0, false)])));
+            assert!(dispatch_request(a_look(), &shared).await.ok);
+            only_asks(&shared, asked).await;
+            let mut click = json!({ "type": "click", "x": 200, "y": 200 });
+            if let Some(name) = name {
+                click["name"] = json!(name);
+            }
+            let reply = steps_of(&shared, vec![click]).await;
+            assert_eq!((reply.ok, points(&seen).len()), (goes, usize::from(goes)), "{asked}, {name:?} over {under}, {kind}: {:?}", reply.error);
+            assert!(goes || reply.error.unwrap().starts_with(crate::actions::ONLY_THE_USER), "{asked}, {name:?} over {under}, {kind}");
+            describe_screen(None);
+        }
+    }
+}
+
+/// An entry that the app lists is judged by its name, as any button is.
+#[tokio::test]
+async fn an_entry_that_is_listed_is_judged_by_its_name() {
+    let menu = |more: Vec<Element>| listed([vec![element("Ver detalhes", 20.0, 80.0, false), entry("Exportar", 24.0, 88.0), entry("Excluir", 24.0, 148.0)], more].concat());
+    for (i, (asked, target, more, goes)) in [
+        ("exporta o relatório", "Exportar", vec![], true),
+        ("exporta o relatório", "Excluir", vec![], false),
+        ("exporta o relatório", "Exportar", vec![entry("Exportar", 24.0, 208.0)], false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("menu-listed-name-{i}");
+        let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(here())]);
+        let shared = acting(&sock);
+        let cli = sees(&name, &json!({ "found": true, "x": 320, "y": 280 }));
+        shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+        a_picture();
+        describe_screen(Some(menu(more)));
+        only_asks(&shared, asked).await;
+        let reply = dispatch_request(step(json!({ "type": "click", "target": target })), &shared).await;
+        assert_eq!((reply.ok, points(&seen).len()), (goes, usize::from(goes)), "{asked}, {target}: {:?}", reply.error);
+        describe_screen(None);
+    }
 }

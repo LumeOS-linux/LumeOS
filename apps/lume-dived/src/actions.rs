@@ -548,6 +548,8 @@ struct Aimed {
     menu_of: Option<Pinned>,
     /// A menu was open as the picture was taken, so the point may be in it.
     in_menu: bool,
+    /// The entry of an open menu that was looked for: the app lists its name, and only the picture tells where it is.
+    entry: Option<Element>,
 }
 
 impl Aimed {
@@ -1313,7 +1315,7 @@ async fn aim_at_place(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: 
     if tests::screen().is_some() {
         tests::TOUCHED.with_borrow_mut(|touched| touched.push(element.name.clone()));
         let window = pinned(wm, &scene.window_id)?;
-        return Ok(Aimed { point: element.rect.center(), element: Some(element.clone()), method: method.into(), hit_test: "pass", window, menu_of: None, in_menu: false });
+        return Ok(Aimed { point: element.rect.center(), element: Some(element.clone()), method: method.into(), hit_test: "pass", window, menu_of: None, in_menu: false, entry: None });
     }
     let live = client.resolve_live(scene, element, wm, Some(&brake)).await?;
     if live.hit_test == "covered" {
@@ -1328,7 +1330,7 @@ async fn aim_at_place(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: 
         hit_test: live.hit_test,
         window: pinned(wm, &scene.window_id)?,
         menu_of: None,
-        in_menu: false,
+        in_menu: false, entry: None,
     })
 }
 
@@ -1348,6 +1350,7 @@ async fn aim_visually(
     if in_menu && scene.entries_called(description).count() > 1 {
         return Err(TWO_ENTRIES.into());
     }
+    let entry = if in_menu { scene.entries_called(description).next().cloned() } else { None };
     let (config, aimer, comp, arrivals) = {
         let st = shared.lock().await;
         (st.config.clone(), st.aimer.clone(), st.comp.clone(), st.arrivals.clone())
@@ -1419,7 +1422,7 @@ async fn aim_visually(
         hit_test: "unknown",
         window,
         menu_of: None,
-        in_menu: false,
+        in_menu: false, entry,
     };
     Ok(aimed.by_picture(&sight))
 }
@@ -1539,7 +1542,7 @@ async fn resolve_inner(
         }
         let method = if target.cell.is_some() { "look:cell" } else { "look:mark" };
         trace::emit("aim.mark", json!({ "id": id, "label": label, "point": point }));
-        return Ok(Aimed { point, element: None, method: method.into(), hit_test: "unknown", window: on, menu_of: None, in_menu: false });
+        return Ok(Aimed { point, element: None, method: method.into(), hit_test: "unknown", window: on, menu_of: None, in_menu: false, entry: None });
     }
     if let Some(id) = target.element {
         let known = client.lookup(id).await;
@@ -1640,7 +1643,7 @@ async fn resolve_inner(
             hit_test: "unknown",
             window,
             menu_of,
-            in_menu: false,
+            in_menu: false, entry: None,
         };
         return Ok(match &then {
             Some(sight) => aimed.by_picture(sight),
@@ -2257,6 +2260,8 @@ async fn type_into(
             return Err(why);
         }
         let taken = matches!(field, Field::Gone(_));
+        // Where nothing is typed again, a part that stays one is told as it is.
+        let told = !replace && matches!(field, Field::Begins(_));
         let shown = match field {
             Field::Holds(shown) => {
                 checked(Some(true), "holds", retried, None);
@@ -2289,7 +2294,7 @@ async fn type_into(
             () if !moved && !retried => Some("old_text"),
             () if !moved => Some("same_after_retry"),
             () if letters(&shown) => Some("sign_cut"),
-            () if coming => Some("part"),
+            () if coming && !told => Some("part"),
             () if only_signs => Some("only_signs"),
             () => None,
         };
@@ -2576,6 +2581,8 @@ tokio::task_local! {
 struct Meant {
     /// What a click is for, as it was found a moment ago.
     target: Option<Element>,
+    /// The same, for an entry of an open menu. Its place in the list is not where it is.
+    entry: Option<Element>,
     /// What the model calls it.
     said: String,
     /// The text field that keys are for.
@@ -2591,7 +2598,7 @@ struct Meant {
 impl Meant {
     fn click(aimed: &Aimed, at: &Target) -> Self {
         let said = [&at.text, &at.name].into_iter().flatten().cloned().collect::<Vec<_>>().join(" ");
-        Self { target: aimed.element.clone(), said, ..Self::default() }
+        Self { target: aimed.element.clone(), entry: aimed.entry.clone(), said, ..Self::default() }
     }
 
     fn keys_to(field: &Element) -> Self {
@@ -3040,6 +3047,11 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
     if press_point(ops).is_some() && only.outdated(&*shared.lock().await) {
         return Err(PICTURE_OLD.into());
     }
+    // A menu that its app may not list is over the window: of GTK and Qt, which take the keyboard, or one over its edge.
+    let menu_over = presses && (only.menu || match &wm.popup_window {
+        Some(of) => of.is_some(),
+        None => focused_window(&wm).is_none(),
+    });
     // Of a window that took its place not even the refusal tells anything.
     let ops = &shifted(ops, only.moved(&wm)?);
     let mut wm = wm;
@@ -3177,6 +3189,8 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
     let mut spends = Vec::new();
     // Still what was judged, and still there. The last thing before it goes out.
     let same = async |element: &Element, point| match client.read_again(&scene, element).await {
+        // Where an entry is only the picture tells.
+        Some(now) if element.menu && now.name == element.name => Ok(()),
         Some(now) if now.name == element.name && now.role == element.role => {
             let there = still_there(shared, &wm, &client, &scene, &now, point).await;
             if there { Ok(()) } else { Err(TARGET_CHANGED.to_string()) }
@@ -3194,7 +3208,15 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     pointer = Some((*x, *y));
                 }
                 let point = pointer.ok_or(NOTHING_KNOWN_THERE)?;
+                // With a menu open what is under it does not count, not even for its name.
+                let in_menu = menu_over || scene.menu_open();
+                let mut listed = scene.entries_called(meant.entry.as_ref().map_or(&meant.said, |e| &e.name));
+                let entry = listed.next().filter(|_| listed.next().is_none()).cloned();
                 let element = match &meant.target {
+                    // It came up over what was meant.
+                    Some(_) if in_menu => return Err(MENU_OPEN.into()),
+                    None if meant.entry.is_some() && entry.is_none() => return Err(TARGET_CHANGED.into()),
+                    None if in_menu => entry,
                     // It was found on a page that goes on by itself: what is pressed is what it is now.
                     Some(was) => match client.read_again(&scene, was).await {
                         // And where it was found is still it, not a box that opened over it.
@@ -3208,6 +3230,13 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let Some(element) = element else {
                     if hides {
                         return Err(no_page(front));
+                    }
+                    if in_menu {
+                        // Only the request and what the model calls it tell which entry it is.
+                        if !risk::is_clear_entry(&around) {
+                            spends.push(click_unnamed(shared, &front.id, &around).await?);
+                        }
+                        continue;
                     }
                     if let Some(words) = client.words_at(&scene, &wm, point).await {
                         let text = client.text_around(&words).await.unwrap_or_default();
@@ -3236,7 +3265,8 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     return Err(TERMINAL_IN_PAGE.into());
                 }
                 // It opens a menu, whose entries are judged when one is pressed.
-                if right {
+                // On an entry it may choose that one.
+                if right && !element.menu {
                     same(&element, point).await?;
                     continue;
                 }
@@ -3259,7 +3289,9 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let around = Around { near: &near, dialog: text.dialog, alert: text.alert && in_page, form: text.form, menu: text.menu, tools: text.tools, inside: &inside, twins, writes, draft, danger, ..around };
                 let spent = shared.lock().await.turn_guard.told.contains(&name);
                 let agreed = decide(Press::Click, Some((&element, in_page)), link, &Around { spent, ..around })?;
-                if agreed {
+                // "Excluir…" only opens the box that asks, and the yes is for the button there.
+                let asks_first = element.menu && element.name.trim_end().ends_with(['…', '.']);
+                if agreed && !asks_first {
                     spends.push(name);
                 }
                 same(&element, point).await?;

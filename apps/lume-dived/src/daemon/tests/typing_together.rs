@@ -34,6 +34,8 @@ struct App {
     /// Each text finds the field empty, as in a chat that was just opened.
     empties: bool,
     after: AfterEnter,
+    /// What its field is called. Only the one of a message is an editor.
+    field: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -71,7 +73,7 @@ enum AfterEnter {
     Button(&'static str),
 }
 
-const SLOW: App = App { pace: 6.0, most: usize::MAX, silent: Duration::ZERO, moves: None, empties: false, after: AfterEnter::Stays };
+const SLOW: App = App { pace: 6.0, most: usize::MAX, silent: Duration::ZERO, moves: None, empties: false, after: AfterEnter::Stays, field: "Mensagem" };
 
 fn status(said: &str) -> crate::scene::Words {
     crate::scene::Words { said: said.into(), ..says("status", true) }
@@ -89,8 +91,8 @@ impl Typing {
         let shared = acting(&sock);
         let mut scene = Scene::empty(1, Some(&in_front_is("1").windows[0]), "");
         // an editor that has the keyboard, or a field of one line, which is typed again when it shows something else
-        let line = if app.moves == Some(Moves::BeforeTheSecondTry) { 1 << 26 } else { 1 << 17 };
-        scene.elements = vec![Element { id: 8, role: "text", states: 1 << 7 | 1 << 12 | line, ..element("Mensagem", 80.0, 200.0, false) }];
+        let line = if app.moves == Some(Moves::BeforeTheSecondTry) || app.field != SLOW.field { 1 << 26 } else { 1 << 17 };
+        scene.elements = vec![Element { id: 8, role: "text", states: 1 << 7 | 1 << 12 | line, ..element(app.field, 80.0, 200.0, false) }];
         describe_screen(Some(scene.clone()));
         let way_out = shared.try_lock().unwrap().way_out();
         let mut entered: Option<Instant> = None;
@@ -486,7 +488,7 @@ async fn a_field_that_took_only_a_part_is_told_as_written_and_not_sent() {
             st.events_tx.subscribe()
         };
         picture_taken(&typing.shared).await;
-        assert!(start_prompt_turn(&typing.shared, "escreve bom dia na conversa".into(), None, None).await.ok);
+        assert!(start_prompt_turn(&typing.shared, if submit { "manda bom dia na conversa" } else { "escreve bom dia na conversa" }.into(), None, None).await.ok);
         let (ok, said) = finished(&mut events).await;
         FIELD.set(None);
         WORDS.set(None);
@@ -520,7 +522,9 @@ async fn a_text_of_many_lines_is_not_sent_in_pieces() {
 
 /// All that the user reads up to 3 s after the answer, how many Enters went out, and whether the screen was read again.
 async fn reads_last(name: &str, prompt: &str, after: AfterEnter, then: impl AsyncFnOnce(&Typing)) -> (Vec<(bool, String)>, usize, bool) {
-    let typing = Typing::into_an(App { after, ..SLOW }, name);
+    // A list of tags, or the message of a conversation.
+    let field = if prompt.contains("etiquetas") { "Etiquetas" } else { SLOW.field };
+    let typing = Typing::into_an(App { after, field, ..SLOW }, name);
     let plan = json!({ "ops": [{ "type": "type_text", "text": "bom dia", "submit": true }] }).to_string();
     let claude = FakeCli::saying(name, &format!("while read -r l; do cat <<'END'\n{}\nEND\ndone", json!({ "type": "result", "result": plan })));
     let mut events = {
@@ -605,7 +609,7 @@ async fn a_correction_denies_only_what_was_said() {
 async fn a_field_that_turns_a_text_into_a_tag_did_not_send_it() {
     let plan = |text: &str| line_of(json!({ "ops": [{ "type": "type_text", "text": text, "submit": true }] }));
     for (i, (prompt, text)) in [("põe urgente nas etiquetas", "urgente"), ("manda oi pra ana", "ana@loja.test")].into_iter().enumerate() {
-        let typing = Typing::into_an(App { after: AfterEnter::Leaves, ..SLOW }, &format!("tag-field-{i}"));
+        let typing = Typing::into_an(App { after: AfterEnter::Leaves, field: "Etiquetas", ..SLOW }, &format!("tag-field-{i}"));
         let name = format!("tag-{i}");
         let claude = FakeCli::saying(&name, &format!("while read -r l; do {}done", plan(text)));
         let mut events = {

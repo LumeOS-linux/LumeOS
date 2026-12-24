@@ -8089,7 +8089,7 @@ pub(crate) mod tests {
 
     /// The yes of the user to keys for windows that say nothing of themselves. A new request begins without it.
     fn agreed() -> Vec<String> {
-        crate::actions::tests::agreed_to(&["1", "2", "3", "7", "8", "10", "11", "12", "20", "30", "covered", "grabbed", "behind", "held", "dropped", "hangs-up", "half", "uncounted"])
+        crate::actions::tests::agreed_to(&["1", "2", "3", "7", "8", "10", "11", "12", "20", "30", "covered", "grabbed", "behind", "held", "dropped", "hangs-up", "half", "uncounted", "lets-go", "no-menu", "astray", "slips-next", "unsure", "unsure-zero", "unsure-hand", "unsure-new"])
     }
 
     fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {
@@ -15171,6 +15171,7 @@ sys.stdin.read()
             st.events_tx.subscribe()
         };
         assert!(start_prompt_turn(&shared, "pesquisa no jira e compara os dois projetos".into(), None, None).await.ok);
+        shared.lock().await.turn_guard.told = agreed();
         let many = acts.len();
         if many > 0 {
             let request = ClientRequest::McpSteps { steps: acts, reason: None, coord_space: Some("global".into()) };
