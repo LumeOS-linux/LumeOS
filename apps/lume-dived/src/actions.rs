@@ -5203,11 +5203,12 @@ async fn run_step(
                     #[cfg(test)]
                     let scene = tests::described().or(scene);
                     let beside = beside.filter(|clicked| clicked.left(&element));
-                    // An app may change the text before it says that the keyboard went on: no Ctrl+A where that may be to a draft.
+                    // An app may change the text before it says that the keyboard went on: no Ctrl+A where that may be to a draft,
+                    // and no text after the one of a cell.
                     let drafts = scene.as_ref().is_none_or(|scene| scene.elements.iter().any(|e| e.is_editable() && !e.menu && e.obj != element.obj && !takes_one_line(e)));
                     let holds = match &beside {
                         None => Holds::This,
-                        Some(clicked) if !drafts && clicked.went_on(shared, &element).await => Holds::This,
+                        Some(clicked) if clicked.went_on(shared, &element).await => if drafts { Holds::Maybe } else { Holds::This },
                         Some(clicked) if clicked.point.is_none() => Holds::Still,
                         Some(_) => Holds::Maybe,
                     };
@@ -5249,7 +5250,9 @@ async fn run_step(
                         let (shown, words, on) = tokio::join!(type_into(shared, &window, &element, holds, text, hand.enters, &mut hand.saw.wrote), words, on);
                         hand.saw.typed_on = on;
                         // Nobody asked for an Enter: that it was not pressed is no news.
-                        let shown = shown.map_err(|err| if *submit { err } else { err.strip_suffix(NOT_PRESSED).map_or_else(|| err.clone(), String::from) }).map_err(said)?;
+                        let shown = shown.map_err(|err| if *submit { err } else { err.strip_suffix(NOT_PRESSED).map_or_else(|| err.clone(), String::from) });
+                        let after_tab = beside.as_ref().is_some_and(|clicked| clicked.point.is_none());
+                        let shown = shown.map_err(|err| if after_tab && err == FOCUS_UNKNOWN { TAB_UNSEEN.into() } else { err }).map_err(said)?;
                         hand.saw.read = shown.is_some();
                         hand.wrote = shown.as_ref().map(|written| (element.clone(), written.shown.clone()));
                         let (added, replaced) = shown.as_ref().map_or((false, false), |written| (written.added, written.replaced));
@@ -9012,8 +9015,9 @@ pub(crate) mod tests {
                     desk.sent.clear();
                 }
                 later(&shared).await;
-                assert_eq!(run_at(&shared, &[key("Tab"), types("20")]).await.error, None);
-                assert_eq!(selects(&desk.lock().unwrap()), 0);
+                assert_eq!(run_at(&shared, &[key("Tab"), types("20")]).await.error.as_deref(), Some(TAB_UNSEEN));
+                let desk = desk.lock().unwrap();
+                assert_eq!((selects(&desk), desk.texts(), desk.widgets[0].text.as_str()), (0, 0, "velho"));
             });
         }
 

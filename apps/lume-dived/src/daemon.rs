@@ -4903,9 +4903,9 @@ const INSTEAD: &str = "troquei o que estava escrito";
 
 /// `said` of a text that was written and read back, with the text itself, for whoever has to find out in which cell the Dive stopped.
 /// Only the user's own words, and none where a password is about.
-fn with_the_text(said: String, step: &Step, saw: Option<&Saw>, prompt: &str, title: &str) -> String {
+fn with_the_text(said: String, step: &Step, saw: Option<&Saw>, prompt: &str, app: &str, title: &str) -> String {
     match step {
-        Step::Type { text, .. } if saw.is_some_and(|saw| saw.read) && has_the_words(text, prompt) && !crate::risk::tells_of_a_password(prompt, "", title) => {
+        Step::Type { text, .. } if saw.is_some_and(|saw| saw.read) && has_the_words(text, prompt) && !crate::risk::tells_of_a_password(prompt, app, title) => {
             let text = quoted(text);
             if said == INSTEAD { format!("{said} por {text}") } else { said.replacen("o texto", &text, 1) }
         }
@@ -6304,7 +6304,7 @@ async fn run_plan(
                 _ => told(line, read, prompt),
             };
             let stopped = report.error.as_deref() == Some(crate::actions::TAB_UNSEEN);
-            log.done.push(if stopped { with_the_text(said, &steps[steps_behind(i, &steps)], report.saw.get(i), prompt, &scene.title) } else { said });
+            log.done.push(if stopped { with_the_text(said, &steps[steps_behind(i, &steps)], report.saw.get(i), prompt, &scene.app_id, &scene.title) } else { said });
             log.done_raw.push(line.clone());
         }
         if report.made_a_folder() {
@@ -18930,11 +18930,13 @@ sys.stdin.read()
                 assert!(!turn.answer.contains("30") && turn.asked[1].contains("SO FAR"), "{}", turn.answer);
             }
             let step = parse_step(&serde_json::json!({ "type": "type_text", "text": "10" })).unwrap();
-            assert_eq!(with_the_text(INSTEAD.into(), &step, Some(&Saw { read: true, ..Saw::default() }), "escreve 10", ""), "troquei o que estava escrito por \"10\"");
-            let says = |read: bool, prompt: &str, title: &str| with_the_text("digitei o texto".into(), &step, Some(&Saw { read, ..Saw::default() }), prompt, title);
-            assert_eq!(says(true, "escreve 10", "Planilha"), "digitei \"10\"");
-            for (read, prompt, title) in [(true, "a senha é 10", "Planilha"), (true, "escreve 10", "Entrar"), (false, "escreve 10", "Planilha"), (true, "escreve 100", "Planilha")] {
-                assert_eq!(says(read, prompt, title), "digitei o texto", "{prompt} {title}");
+            assert_eq!(with_the_text(INSTEAD.into(), &step, Some(&Saw { read: true, ..Saw::default() }), "escreve 10", "chrome", ""), "troquei o que estava escrito por \"10\"");
+            let says = |read: bool, prompt: &str, app: &str, title: &str| with_the_text("digitei o texto".into(), &step, Some(&Saw { read, ..Saw::default() }), prompt, app, title);
+            assert_eq!(says(true, "escreve 10", "chrome", "Planilha"), "digitei \"10\"");
+            for (read, prompt, app, title) in [
+                (true, "a senha é 10", "chrome", "Planilha"), (true, "escreve 10", "chrome", "Entrar"), (true, "escreve 10", "pinentry", ""), (false, "escreve 10", "chrome", "Planilha"), (true, "escreve 100", "chrome", "Planilha"),
+            ] {
+                assert_eq!(says(read, prompt, app, title), "digitei o texto", "{prompt} {app} {title}");
             }
         }
 
