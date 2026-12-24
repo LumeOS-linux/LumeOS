@@ -3,6 +3,10 @@
 //! icons were put. `$XDG_STATE_HOME/lumeos/desktop.json`, written whole to a
 //! temporary file and renamed over the old one.
 //!
+//! The widgets of the phone's routines are apart, in `desktop-routines.json`:
+//! a desktop from before them reads no file with a kind it does not know, and
+//! would be left with nothing.
+//!
 //! A file that is there but cannot be read (or is not what it should be)
 //! is never written over: the session goes on with nothing kept, and
 //! nothing is saved until the desktop starts again with a file it can read.
@@ -34,6 +38,23 @@ pub struct Store {
     /// The file was there and could not be read: it is not written over.
     #[serde(skip)]
     pub unreadable: bool,
+    /// The same of the routines' own file, or it was not read: in today's look
+    /// they are not shown.
+    #[serde(skip)]
+    pub routines_unreadable: bool,
+}
+
+/// `desktop-routines.json`: each monitor's.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct RoutineWidgets {
+    v: u32,
+    monitors: BTreeMap<String, Vec<Placed>>,
+}
+
+/// What `desktop.json` has of a monitor's widgets.
+fn but_routines<S: serde::Serializer>(widgets: &[Placed], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(widgets.iter().filter(|w| w.kind != Kind::Routines))
 }
 
 /// The order the icons are kept in: where they were put (`None`), or one
@@ -93,6 +114,7 @@ pub struct SortKey<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Monitor {
+    #[serde(serialize_with = "but_routines")]
     pub widgets: Vec<Placed>,
     /// File name to (column from the right, row from the top).
     pub icons: BTreeMap<String, (u16, u16)>,
@@ -169,9 +191,15 @@ pub fn path() -> PathBuf {
     state.join("lumeos/desktop.json")
 }
 
+fn routines_of(path: &std::path::Path) -> PathBuf {
+    path.with_file_name("desktop-routines.json")
+}
+
 impl Store {
     pub fn load() -> Store {
-        Store::load_from(&path())
+        let path = path();
+        let store = Store::load_from(&path);
+        if crate::nevoa::on() { store.with_routines(&routines_of(&path)) } else { Store { routines_unreadable: true, ..store } }
     }
 
     /// No file: nothing kept yet. A file that cannot be read: nothing kept,
@@ -194,6 +222,33 @@ impl Store {
         }
     }
 
+    /// With the routines' widgets of `path`, as [`Store::load_from`] reads.
+    fn with_routines(mut self, path: &std::path::Path) -> Store {
+        let read = match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self,
+            read => read.and_then(|raw| Ok(serde_json::from_str::<RoutineWidgets>(&raw)?)),
+        };
+        let kept = match read {
+            Ok(kept) if kept.v == 1 => kept,
+            other => {
+                log::warn!("{}: {:?}; it will not be written over", path.display(), other.err());
+                self.routines_unreadable = true;
+                return self;
+            }
+        };
+        for (key, widgets) in kept.monitors {
+            for mut w in widgets.into_iter().filter(|w| w.kind == Kind::Routines) {
+                // A desktop from before them counted on without them.
+                if self.monitors.values().flat_map(|m| &m.widgets).any(|o| o.id == w.id) {
+                    w.id = self.next_id.max(w.id) + 1;
+                }
+                self.next_id = self.next_id.max(w.id);
+                self.monitor(&key).widgets.push(w);
+            }
+        }
+        self
+    }
+
     pub fn save(&self) {
         self.save_to(&path());
     }
@@ -206,16 +261,36 @@ impl Store {
             }
             return;
         }
-        if let Err(e) = self.write(path) {
+        if let Err(e) = Self::write(self, path) {
+            log::warn!("saving {}: {e}", path.display());
+        }
+        self.save_routines(&routines_of(path));
+    }
+
+    /// Only while there is something to say there.
+    fn save_routines(&self, path: &std::path::Path) {
+        let of = |m: &Monitor| m.widgets.iter().filter(|w| w.kind == Kind::Routines).copied().collect::<Vec<_>>();
+        let monitors: BTreeMap<String, Vec<Placed>> =
+            self.monitors.iter().map(|(key, m)| (key.clone(), of(m))).filter(|(_, w)| !w.is_empty()).collect();
+        if self.routines_unreadable {
+            if !monitors.is_empty() {
+                log::warn!("{} could not be read: its widgets are not saved this session", path.display());
+            }
+            return;
+        }
+        if monitors.is_empty() && !path.exists() {
+            return;
+        }
+        if let Err(e) = Self::write(&RoutineWidgets { v: 1, monitors }, path) {
             log::warn!("saving {}: {e}", path.display());
         }
     }
 
-    fn write(&self, path: &std::path::Path) -> std::io::Result<()> {
+    fn write(what: &impl Serialize, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let raw = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let raw = serde_json::to_string_pretty(what).map_err(std::io::Error::other)?;
         let tmp = path.with_extension(format!("json.{}", std::process::id()));
         // One left by a crash of a process with the same id is ours to drop;
         // anything else in its place (a link) is never written through.
@@ -353,6 +428,42 @@ mod tests {
         // Same name shown: the file's own name decides.
         let (a, b) = (SortKey { name: "a.txt", ..key("x", false, "", None, 0) }, SortKey { name: "b.txt", ..key("x", false, "", None, 0) });
         assert_eq!(Sort::Name.order(&a, &b), Ordering::Less);
+    }
+
+    /// A desktop from before the routines reads `desktop.json` whole.
+    #[test]
+    fn the_routines_widgets_are_in_a_file_of_their_own() {
+        let dir = std::env::temp_dir().join(format!("lume-desktop-routines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("desktop.json");
+        let load = || Store::load_from(&file).with_routines(&routines_of(&file));
+        let placed = |id, kind| Placed { id, kind, span: Span::M, spot: Spot { corner: Corner::TopLeft, dx: 2, dy: 3 }, hidden: false };
+        let mut s = Store::default();
+        let id = s.take_id();
+        s.monitor("a").widgets.push(placed(id, Kind::Clock));
+        s.save_to(&file);
+        assert!(!routines_of(&file).exists(), "none, no file");
+        let id = s.take_id();
+        s.monitor("a").widgets.push(placed(id, Kind::Routines));
+        s.save_to(&file);
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("routines"));
+        assert_eq!(load(), s);
+        // One from before them gave the same number to another.
+        let mut before = Store::load_from(&file);
+        before.next_id = 1;
+        let id = before.take_id();
+        before.monitor("a").widgets.push(placed(id, Kind::Battery));
+        Store::write(&before, &file).unwrap();
+        let ids: Vec<u64> = load().monitors["a"].widgets.iter().map(|w| w.id).collect();
+        assert_eq!(ids, [1, 2, 3]);
+        assert!(load().take_id() > 3);
+        // One it cannot read is left as it is, and the rest is kept.
+        std::fs::write(routines_of(&file), "{\"v\":2}").unwrap();
+        let s = load();
+        assert!(s.routines_unreadable && !s.unreadable && s.monitors["a"].widgets.len() == 2);
+        s.save_to(&file);
+        assert_eq!(std::fs::read_to_string(routines_of(&file)).unwrap(), "{\"v\":2}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

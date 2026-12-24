@@ -40,6 +40,7 @@
 //!   tile does nothing until the `notifications` piece is Rust's.
 
 pub(super) mod nevoa;
+mod routines;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -304,6 +305,8 @@ pub enum Msg {
     MediaNext,
     /// Opens the expanded Dynamic Island from the Now Playing card.
     OpenIsland,
+    /// Of the phone's routines.
+    Routine(routines::Msg),
 }
 
 /// Snapshot of Control Center preferences read from `settings.json` on open
@@ -315,6 +318,7 @@ struct CcSettings {
     pos: HashMap<TileId, (usize, usize)>,
     spans: HashMap<TileId, u8>,
     theme_toggle_cmd: Vec<String>,
+    routines: routines::Chosen,
 }
 
 impl CcSettings {
@@ -367,6 +371,7 @@ impl CcSettings {
                 out.spans.insert(id, span);
             }
         }
+        out.routines = routines::Chosen::from_keys(&get);
         if let Some(arr) = get("theme_toggle_cmd").and_then(|v| v.as_array()) {
             out.theme_toggle_cmd = arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
         }
@@ -427,13 +432,14 @@ impl CcSettings {
     }
 }
 
-/// Which of the four CC layout keys have been modified since opening.
+/// Which of the CC layout keys have been modified since opening.
 #[derive(Debug, Default, Clone, Copy)]
 struct DirtyKeys {
     pos: bool,
     order: bool,
     hidden: bool,
     spans: bool,
+    routines: bool,
 }
 
 /// Snapshot of modified Control Center layout keys to persist via [`Store`].
@@ -443,6 +449,7 @@ struct CcPersist {
     order: Option<Vec<&'static str>>,
     hidden: Option<Vec<String>>,
     spans: Option<Vec<(&'static str, u8)>>,
+    routines: Option<routines::Chosen>,
 }
 
 /// Serializes writes to `settings.json` from this process (preventing tmpfile
@@ -482,6 +489,10 @@ fn persist_to_path(path: &Path, patch: &CcPersist) -> Result<(), store::Error> {
                 obj.insert(key.to_string(), u64::from(span).into());
             }
             m.insert("cc_tile_spans".to_string(), obj.into());
+        }
+        if let Some(routines) = &patch.routines {
+            m.insert(routines::ORDER.to_string(), routines.order.clone().into());
+            m.insert(routines::HIDDEN.to_string(), routines.hidden.clone().into());
         }
     })
 }
@@ -791,6 +802,7 @@ pub struct ControlCenter {
     slides: HashMap<TileId, TileSlide>,
     dirty: DirtyKeys,
     persist_seq: u64,
+    routines: routines::Routines,
 }
 
 impl ControlCenter {
@@ -806,6 +818,7 @@ impl ControlCenter {
     }
 
     fn cancel_edit_gestures(&mut self) {
+        self.routines.held = None;
         self.drag = None;
         self.resize = None;
         self.slides.clear();
@@ -833,6 +846,9 @@ impl ControlCenter {
                 .filter_map(|&id| self.settings.spans.get(&id).map(|&s| (id.as_key(), s)))
                 .collect();
             patch.spans = Some(entries);
+        }
+        if self.dirty.routines {
+            patch.routines = Some(self.settings.routines.clone());
         }
         patch
     }
@@ -928,7 +944,7 @@ impl Surface for ControlCenter {
     const PLACEMENT: Placement = Placement::TopRight;
     const SERVICES: &'static [&'static str] = &[
         "airplane", "audio", "backlight", "bluelight", "bt", "caffeine", "cast", "media", "net", "notifications",
-        "pieces", "power",
+        "pieces", "power", "routines",
     ];
 
     fn max_height(&self, screen: &Screen) -> f32 {
@@ -1255,6 +1271,18 @@ impl Surface for ControlCenter {
             Msg::MediaPlayPause => send_media(media::Command::PlayPause),
             Msg::MediaNext => send_media(media::Command::Next),
             Msg::OpenIsland => cx.open_other("island"),
+            Msg::Routine(msg) => {
+                let (task, changed) = self.routines.update(msg, &cx.shared.sv.routines, &mut self.settings.routines);
+                if changed.saved {
+                    self.dirty.routines = true;
+                    cx.remeasure();
+                    return Task::batch([task, self.persist_task()]);
+                }
+                if changed.away {
+                    cx.close();
+                }
+                return task;
+            }
         }
         Task::none()
     }
@@ -1428,6 +1456,13 @@ impl ControlCenter {
             push_section(&mut sections, &mut prev_bled, true, true, 0.0, card);
         }
 
+        // The phone's routines, while there are any (the new look's alone).
+        if kit::nevoa()
+            && let Some(section) = self.routines.section(shared, &self.settings.routines, self.edit_mode)
+        {
+            push_section(&mut sections, &mut prev_bled, true, true, 0.0, section);
+        }
+
         // "Edit Controls" / "Done" capsule (4 px closer than the row gap, as in the QML).
         let capsule = container(edit_controls(look, self.edit_mode))
             .width(Length::Fill)
@@ -1469,7 +1504,10 @@ impl ControlCenter {
             );
         }
 
-        stack(root_layers).width(Length::Fill).into()
+        let root = stack(root_layers).width(Length::Fill);
+        // On a screen too low for it, it scrolls inside, and what follows a
+        // gesture with it (the new look's).
+        if kit::nevoa() { lume_ui::scroll::thin(root).width(Length::Fill).into() } else { root.into() }
     }
 
     /// Renders the 4-column free-layout tile grid directly from `slots`.
@@ -1695,6 +1733,7 @@ impl ControlCenter {
         let mut hidden = self.settings.hidden_controls();
         // It was taken out before, and cannot be put back while it does nothing.
         hidden.retain(|&key| key != TileId::NightLight.as_key() || Offered::of(shared).night_light);
+        let routines = if kit::nevoa() { routines::away(shared, &self.settings.routines) } else { Vec::new() };
 
         let title: Element<'a, Msg> = nevoa::lined(text("Add Controls"), 16.0)
             .size(lume_ui::text::px(12.0))
@@ -1702,7 +1741,7 @@ impl ControlCenter {
             .class(cosmic::style::Text::Color(look.fg))
             .into();
 
-        let body: Element<'a, Msg> = if hidden.is_empty() {
+        let body: Element<'a, Msg> = if hidden.is_empty() && routines.is_empty() {
             nevoa::lined(text("Every control is in Control Center. Use \u{2212} to remove one."), 14.0)
                 .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::Word)
@@ -1735,6 +1774,7 @@ impl ControlCenter {
                         .on_press(Msg::ShowControl(key))
                         .into()
                 })
+                .chain(routines)
                 .collect();
 
             widget::row::with_children(chips).spacing(8).width(Length::Fill).wrap().into()
@@ -2953,6 +2993,7 @@ mod tests {
             order: Some(vec!["wifiCard", "pmCard", "nlCard"]),
             hidden: Some(vec!["displayCard".into(), "dndCard".into()]),
             spans: Some(vec![("wifiCard", 1), ("pmCard", 2)]),
+            routines: None,
         };
         persist_to_path(&path, &patch).unwrap();
 

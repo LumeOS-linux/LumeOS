@@ -11,6 +11,7 @@ use lume_ui::palette::{Palette, Place};
 use lume_ui::text::Style;
 use lume_ui::tokens;
 
+use crate::devices;
 use crate::glass::{self, Cell, Device, Lang, MARGIN, Parts, Shown, What, centre, esc, month_grid, n2, squircle, title};
 
 /// A colour as a document has it: its channels, and its alpha in thousandths.
@@ -67,6 +68,9 @@ pub struct Look {
     bad: Paint,
     /// The processor's, the memory's and the graphics'.
     load: [Paint; 3],
+    /// The Control Center's tile: its fill, its line, and what is written on
+    /// it of a routine doing something now, and of one that waits.
+    tile: [Paint; 4],
 }
 
 /// Halves of a pixel, for the shadows to be compared.
@@ -97,7 +101,7 @@ impl Look {
     /// changes: not the card, which turns from tone to tone.
     pub fn written(&self) -> impl std::hash::Hash + use<> {
         let l = *self;
-        (l.dark, l.load, [l.ink, l.ink_2, l.ink_3, l.accent, l.on_accent, l.mark, l.line_on, l.track, l.good, l.bad])
+        (l.dark, l.load, [l.ink, l.ink_2, l.ink_3, l.accent, l.on_accent, l.mark, l.line_on, l.track, l.good, l.bad], l.tile)
     }
 
     fn new(p: &Palette, ink: &Palette, radius: f32, fill: Color, line: Color) -> Look {
@@ -128,6 +132,10 @@ impl Look {
             good: Paint::new(p.success),
             bad: Paint::new(p.danger),
             load: [cpu, memory, graphics],
+            tile: {
+                let plate = if ink.place == Place::Solid { ink.sheet.card_solid } else { ink.sheet.card };
+                [plate, ink.sheet.line, ink.on_soft(ink.success, plate), ink.on_soft(ink.warn, plate)].map(Paint::new)
+            },
         }
     }
 }
@@ -200,6 +208,11 @@ fn line(x: f64, top: f64, style: Style, weight: u16, c: Paint, s: &str, at: At) 
 
 /// The same with its middle at `cy`.
 fn sized(x: f64, cy: f64, size: f64, weight: u16, c: Paint, s: &str, at: At) -> String {
+    based(x, centre(cy, size), size, weight, c, s, at)
+}
+
+/// The same with its letters standing at `y`.
+fn based(x: f64, y: f64, size: f64, weight: u16, c: Paint, s: &str, at: At) -> String {
     let anchor = match at {
         At::Start => "start",
         At::Middle => "middle",
@@ -208,7 +221,7 @@ fn sized(x: f64, cy: f64, size: f64, weight: u16, c: Paint, s: &str, at: At) -> 
     format!(
         "<text x=\"{}\" y=\"{}\" font-family=\"{}\" font-size=\"{}\" font-weight=\"{weight}\" {} text-anchor=\"{anchor}\">{}</text>",
         n2(x),
-        n2(centre(cy, size)),
+        n2(y),
         glass::TEXT,
         n2(size),
         c.fill(),
@@ -238,8 +251,27 @@ fn bar(x: f64, y: f64, w: f64, v: u8, colour: Paint, track: Paint) -> String {
 
 /// A battery's kind, `size` tall and wide around (`cx`, `cy`).
 fn device(kind: Device, cx: f64, cy: f64, size: f64, c: Paint) -> String {
-    const DRAWN: f64 = 24.0;
-    format!("<g transform=\"translate({} {}) scale({})\">{}</g>", n2(cx), n2(cy), n2(size / DRAWN), glass::glyph_in(kind, 0.0, 0.0, &c.fill(), &c.stroke()))
+    format!(
+        "<path transform=\"translate({} {}) scale({})\" fill-rule=\"evenodd\" d=\"{}\" {}/>",
+        n2(cx - size / 2.0),
+        n2(cy - size / 2.0),
+        size / devices::DRAWN,
+        devices::path(kind),
+        c.fill()
+    )
+}
+
+/// The batteries that fit in `most`, as they come, and how many do not. The
+/// machine's own is always there; of the others, the ones nearer their end.
+fn nearer_their_end(mut all: Vec<Cell>, most: usize) -> (Vec<Cell>, usize) {
+    let left = all.len().saturating_sub(most);
+    for _ in 0..left {
+        // The fullest, and of two as full the last one.
+        let fullest = all.iter().enumerate().filter(|(_, b)| b.device != Device::Laptop).max_by_key(|(i, b)| (b.pct, *i));
+        let Some(at) = fullest.map(|(i, _)| i) else { break };
+        all.remove(at);
+    }
+    (all, left)
 }
 
 /// What a widget shows, as `glass::parts` has it.
@@ -362,23 +394,43 @@ pub fn parts(what: What, w: f64, h: f64, look: &Look, d: &Shown, lang: Lang) -> 
                 pieces.push(glass::piece((x, top - 1.0, cw, ch + 2.0), "", &body));
             }
         }
+        What::Routines => {
+            if d.no_routines {
+                s += &heading(t.routines());
+                s += &line(PAD, bot - high(Style::Callout), Style::Callout, 500, look.ink_2, t.no_routines, At::Start);
+            }
+            for (r, at) in d.routines.iter().zip(routine_cells(w, h)) {
+                s += &routine(look, r, at);
+            }
+        }
         What::Battery => {
             s += &heading(t.bat);
             let colour = |pct: u8| if pct <= glass::LOW { look.bad } else { look.good };
-            let all = glass::every_battery(d);
+            let every = glass::every_battery(d);
+            let (all, left) = nearer_their_end(every.clone(), if w == h { 3 } else { 4 });
+            if left > 0 {
+                s += &line(w - PAD, PAD, Style::Subheadline, 600, look.ink_2, &format!("+{left}"), At::End);
+            }
             if all.is_empty() {
                 s += &line(PAD, bot - high(Style::Callout), Style::Callout, 500, look.ink_2, t.no_batteries, At::Start);
             } else if w == h {
-                batteries_small(&mut s, look, d, &all, t, bot, iw, colour);
+                batteries_small(&mut s, look, d, &all, &every, t, bot, iw, colour);
+            } else if let [b] = &all[..] {
+                s += &device(b.device, PAD + 28.0, 80.0, 56.0, look.ink);
+                s += &based(88.0, 81.0, size_of(Style::Title1), 600, look.ink, &format!("{}%", b.pct), At::Start);
+                s += &status(look, d, t, b, &every, 88.0, 99.0, Style::Callout, w - PAD - 88.0);
+                s += &bar(PAD, 132.0, iw, b.pct, colour(b.pct), look.track);
             } else {
-                let (each, gap) = (70.0, 16.0);
-                let picture = 32.0;
-                let top = bot - (picture + 7.0 + high(Style::Title3) + 7.0 + BAR_H);
-                for (i, b) in all.iter().take(4).enumerate() {
+                let (each, gap) = match all.len() {
+                    2 => (154.0, 20.0),
+                    3 => (96.0, 20.0),
+                    _ => (70.0, 16.0),
+                };
+                for (i, b) in all.iter().enumerate() {
                     let x = PAD + i as f64 * (each + gap);
-                    s += &device(b.device, x + each / 2.0, top + picture / 2.0, picture, look.ink);
-                    s += &line(x + each / 2.0, top + picture + 7.0, Style::Title3, 600, look.ink, &format!("{}%", b.pct), At::Middle);
-                    s += &bar(x, bot - BAR_H, each, b.pct, colour(b.pct), look.track);
+                    s += &device(b.device, x + each / 2.0, 67.0, 44.0, look.ink);
+                    s += &based(x + each / 2.0, 115.0, size_of(Style::Title3), 600, look.ink, &format!("{}%", b.pct), At::Middle);
+                    s += &bar(x, 134.0, each, b.pct, colour(b.pct), look.track);
                 }
             }
         }
@@ -386,35 +438,153 @@ pub fn parts(what: What, w: f64, h: f64, look: &Look, d: &Shown, lang: Lang) -> 
     Parts { base: glass::document(w + 2.0 * MARGIN, h + 2.0 * MARGIN, "", &s), pieces }
 }
 
-/// The first one with its bar, and two more under it.
+/// What a battery says of itself, with a bolt while it charges, standing at `y`.
 #[allow(clippy::too_many_arguments)]
-fn batteries_small(s: &mut String, look: &Look, d: &Shown, all: &[Cell], t: &glass::Words, bot: f64, iw: f64, colour: impl Fn(u8) -> Paint) {
-    let main = &all[0];
-    let rest = &all[1..all.len().min(3)];
-    let (picture, row) = (30.0, 20.0);
-    let head = high(Style::Title1) + high(Style::Subheadline);
-    let under = if rest.is_empty() { 0.0 } else { 6.0 + rest.len() as f64 * row };
-    let top = bot - (head + 7.0 + BAR_H + under);
-    *s += &device(main.device, PAD + picture / 2.0, top + head / 2.0, picture, look.ink);
-    let x = PAD + picture + 10.0;
-    *s += &line(x, top, Style::Title1, 600, look.ink, &format!("{}%", main.pct), At::Start);
-    let (status, charging) = t.status(main, d.own, all);
-    let y = top + high(Style::Title1);
-    let mut from = x;
+fn status(look: &Look, d: &Shown, t: &glass::Words, b: &Cell, every: &[Cell], x: f64, y: f64, style: Style, room: f64) -> String {
+    let (words, charging) = t.status(b, d.own, every);
+    let size = size_of(style);
+    let (mut s, mut from) = (String::new(), x);
     if charging {
-        *s += &format!("<g {}>{}</g>", look.ink_2.fill(), glass::bolt_path(x + 4.0, y + high(Style::Subheadline) / 2.0));
+        let mid = y - centre(0.0, size);
+        s += &format!("<g {}>{}</g>", look.ink_2.fill(), glass::bolt_path(x + 4.0, mid));
         from += 11.0;
     }
-    *s += &line(from, y, Style::Subheadline, 500, look.ink_2, &status, At::Start);
+    s + &based(from, y, size, 500, look.ink_2, &cut(&words, room - (from - x), size), At::Start)
+}
+
+/// The first one with its bar, and two more under it.
+#[allow(clippy::too_many_arguments)]
+fn batteries_small(s: &mut String, look: &Look, d: &Shown, all: &[Cell], every: &[Cell], t: &glass::Words, bot: f64, iw: f64, colour: impl Fn(u8) -> Paint) {
+    let main = &all[0];
+    let rest = &all[1..];
+    let pct = format!("{}%", main.pct);
+    if rest.is_empty() {
+        *s += &device(main.device, PAD + 22.0, 64.0, 44.0, look.ink);
+        *s += &based(PAD, 113.0, size_of(Style::Title1), 600, look.ink, &pct, At::Start);
+        *s += &status(look, d, t, main, every, PAD, 129.0, Style::Subheadline, iw);
+        *s += &bar(PAD, 144.0, iw, main.pct, colour(main.pct), look.track);
+        return;
+    }
+    let (picture, row) = (36.0, 21.0);
+    let head = high(Style::Title1) + high(Style::Subheadline);
+    let top = bot - (head + 7.0 + BAR_H + 6.0 + rest.len() as f64 * row) - if rest.len() == 1 { 12.0 } else { 0.0 };
+    *s += &device(main.device, PAD + picture / 2.0, top + head / 2.0, picture, look.ink);
+    let x = 62.0;
+    *s += &line(x, top, Style::Title1, 600, look.ink, &pct, At::Start);
+    let y = centre(top + high(Style::Title1) + high(Style::Subheadline) / 2.0, size_of(Style::Subheadline));
+    *s += &status(look, d, t, main, every, x, y, Style::Subheadline, PAD + iw - x);
     *s += &bar(PAD, top + head + 7.0, iw, main.pct, colour(main.pct), look.track);
     for (i, b) in rest.iter().enumerate() {
         let mid = top + head + 7.0 + BAR_H + 6.0 + (i as f64 + 0.5) * row;
         let size = size_of(Style::Callout);
-        *s += &device(b.device, PAD + 7.5, mid, 15.0, look.ink_2);
+        *s += &device(b.device, PAD + 9.0, mid, 18.0, look.ink_2);
         // As long as it may be before the number.
-        let name = cut(&t.label(b, all), iw - 23.0 - 40.0, size);
-        *s += &sized(PAD + 23.0, mid, size, 500, look.ink, &name, At::Start);
+        let name = cut(&t.label(b, every), iw - 23.0 - 40.0, size);
+        *s += &sized(39.0, mid, size, 500, look.ink, &name, At::Start);
         *s += &sized(PAD + iw, mid, size, 600, look.ink, &format!("{}%", b.pct), At::End);
+    }
+}
+
+/// Where the four routines of a medium widget are: each is a button.
+pub fn routine_cells(w: f64, h: f64) -> [(f64, f64, f64, f64); 4] {
+    const EDGE: f64 = 12.0;
+    const GAP: f64 = 8.0;
+    let (cw, ch) = ((w - 2.0 * EDGE - GAP) / 2.0, (h - 2.0 * EDGE - GAP) / 2.0);
+    [0, 1, 2, 3].map(|i| (EDGE + f64::from(i % 2) * (cw + GAP), EDGE + f64::from(i / 2) * (ch + GAP), cw, ch))
+}
+
+/// `svg` in a square of `side` at (`x`, `y`), in `c`.
+fn symbol(svg: &str, x: f64, y: f64, side: f64, c: Paint) -> String {
+    let (x, y, side) = (n2(x), n2(y), n2(side));
+    svg.trim().replacen("<svg ", &format!("<svg x=\"{x}\" y=\"{y}\" width=\"{side}\" height=\"{side}\" {} ", c.fill()), 1)
+}
+
+/// One, as the Control Center's tiles: its symbol on its square, lit while it
+/// is on, with what it runs on at the corner; its name and how it is.
+fn routine(look: &Look, r: &glass::Routine, (x, y, w, h): (f64, f64, f64, f64)) -> String {
+    use lume_routines::words::{Icon, Tone};
+    const DISC: f64 = 38.0;
+    const SEAL: f64 = 16.0;
+    let [plate, edge, now, waits] = look.tile;
+    let icon = match r.icon {
+        Icon::Airplane => include_str!("../assets/routines/airplane.svg"),
+        Icon::Battery => include_str!("../assets/routines/battery_saver.svg"),
+        Icon::Speed => include_str!("../assets/routines/speedometer.svg"),
+        Icon::Wallpaper => include_str!("../assets/routines/image.svg"),
+        Icon::Routine => include_str!("../assets/routines/auto_mode.svg"),
+    };
+    let on = match r.on {
+        glass::On::Phone => include_str!("../assets/routines/device_phone_portrait.svg"),
+        glass::On::Tablet => include_str!("../assets/routines/device_tablet_portrait.svg"),
+        glass::On::Computer => include_str!("../assets/routines/desktopcomputer.svg"),
+    };
+    let (fill, ink) = if r.said.lit { (look.accent, look.on_accent) } else { (look.track, look.ink) };
+    let (radius, control) = (f64::from(tokens::now().sheet.card_radius), f64::from(tokens::now().control.radius));
+    let (dx, dy) = (x + 11.0, y + (h - DISC) / 2.0);
+    // Its line outside its fill, as a card's.
+    let mut s = format!(
+        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" {}/>\
+         <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" fill=\"none\" {} stroke-width=\"1\"/>\
+         <rect x=\"{}\" y=\"{}\" width=\"{DISC}\" height=\"{DISC}\" rx=\"{}\" {}/>",
+        n2(x),
+        n2(y),
+        n2(w),
+        n2(h),
+        n2(radius),
+        plate.fill(),
+        n2(x - 0.5),
+        n2(y - 0.5),
+        n2(w + 1.0),
+        n2(h + 1.0),
+        n2(radius + 0.5),
+        edge.stroke(),
+        n2(dx),
+        n2(dy),
+        n2(control),
+        fill.fill(),
+    );
+    s += &symbol(icon, dx + (DISC - 20.0) / 2.0, dy + (DISC - 20.0) / 2.0, 20.0, ink);
+    let (cx, cy) = (dx + DISC - 3.0, dy + DISC - 3.0);
+    let solid = Paint(look.fill.0, 1000);
+    let _ = write!(
+        s,
+        "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" {} {} stroke-width=\"1\"/>",
+        n2(cx),
+        n2(cy),
+        n2(SEAL / 2.0),
+        solid.fill(),
+        edge.stroke()
+    );
+    s += &symbol(on, cx - 5.0, cy - 5.0, 10.0, look.ink);
+    let from = dx + DISC + 11.0;
+    let room = x + w - 8.0 - from;
+    let ink = match r.said.tone {
+        Tone::Plain => look.ink_2,
+        Tone::Now => now,
+        Tone::Waits => waits,
+    };
+    let (name, sub) = (high(Style::Callout), high(Style::Subheadline));
+    let under = on_two(r.said.words, room, size_of(Style::Subheadline));
+    let top = y + (h - name - under.len() as f64 * sub) / 2.0;
+    let size = size_of(Style::Callout);
+    s += &sized(from, top + name / 2.0, size, 600, look.ink, &cut(&r.name, room, size), At::Start);
+    for (i, words) in under.iter().enumerate() {
+        s += &line(from, top + name + i as f64 * sub, Style::Subheadline, 500, ink, words, At::Start);
+    }
+    s
+}
+
+/// `words` whole on one line, or on two where they are too long for it.
+fn on_two(words: &str, room: f64, size: f64) -> Vec<String> {
+    let whole = cut(words, room, size);
+    if whole == words {
+        return vec![whole];
+    }
+    // The longest beginning that fits, and the rest.
+    let first = words.match_indices(' ').map(|(i, _)| &words[..i]).filter(|s| cut(s, room, size) == **s).last();
+    match first {
+        Some(first) => vec![first.to_string(), cut(words[first.len()..].trim_start(), room, size)],
+        None => vec![whole],
     }
 }
 
@@ -516,7 +686,7 @@ mod tests {
     use crate::glass::Own;
     use resvg::usvg;
 
-    const SIZES: [(What, f64, f64); 9] = [
+    const SIZES: [(What, f64, f64); 10] = [
         (What::Clock, 170.0, 170.0),
         (What::Clock, 360.0, 170.0),
         (What::Calendar, 170.0, 170.0),
@@ -526,6 +696,7 @@ mod tests {
         (What::System, 360.0, 170.0),
         (What::Battery, 170.0, 170.0),
         (What::Battery, 360.0, 170.0),
+        (What::Routines, 360.0, 170.0),
     ];
 
     /// The longest words there are: a Wednesday in September in Portuguese,
@@ -546,6 +717,18 @@ mod tests {
             history_min: 2,
             own: Some(Own { pct: 100, charging: true, full: false }),
             devices: vec![cell(Device::Mouse, "A mouse of a rather <long> name & more"), cell(Device::Mouse, "MX"), cell(Device::Other, "Pen 2"), cell(Device::Headset, "")],
+            routines: {
+                let raw = include_str!("../../../crates/lume-routines/tests/state-s22.json");
+                let mut routines = crate::widgets::Routines::default();
+                routines.state = Some(lume_routines::state::State { devices: lume_routines::state::parse("s22", raw).into_iter().collect() });
+                // Out of reach but for the first one, said in its longest.
+                let mut shown = routines.shown(false);
+                for r in shown.iter_mut().skip(1) {
+                    r.said.words = "Update Lume Routines";
+                }
+                shown
+            },
+            no_routines: false,
             events: Vec::new(),
         }
     }
@@ -627,6 +810,18 @@ mod tests {
                 assert!(ratio >= lume_ui::palette::SEEN, "{c:?} on {:?}: {ratio:.2}", look.fill);
             }
         }
+    }
+
+    /// What does not fit is the fullest, and never the machine's own.
+    #[test]
+    fn a_battery_near_its_end_is_never_left_out() {
+        let cell = |device, pct| Cell { device, pct, name: String::new() };
+        let all = vec![cell(Device::Laptop, 97), cell(Device::Mouse, 85), cell(Device::Keyboard, 90), cell(Device::Headset, 64), cell(Device::Pen, 6)];
+        let (shown, left) = nearer_their_end(all.clone(), 4);
+        assert_eq!((shown, left), (vec![all[0].clone(), all[1].clone(), all[3].clone(), all[4].clone()], 1));
+        let (shown, left) = nearer_their_end(all.clone(), 3);
+        assert_eq!((shown, left), (vec![all[0].clone(), all[3].clone(), all[4].clone()], 2));
+        assert_eq!(nearer_their_end(all[..3].to_vec(), 3), (all[..3].to_vec(), 0));
     }
 
     /// One of its lines is seen on white, on black and on any gray.

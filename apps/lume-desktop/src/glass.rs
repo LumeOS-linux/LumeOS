@@ -376,6 +376,10 @@ pub enum Device {
     Mouse,
     Keyboard,
     Headset,
+    Phone,
+    Tablet,
+    Controller,
+    Pen,
     Other,
 }
 
@@ -419,7 +423,7 @@ pub fn glyph_in(kind: Device, cx: f64, cy: f64, f: &str, s: &str) -> String {
                  <rect x=\"1.2\" y=\"10.5\" width=\"4.2\" height=\"6.5\" rx=\"1.6\" {f}/><rect x=\"12.6\" y=\"10.5\" width=\"4.2\" height=\"6.5\" rx=\"1.6\" {f}/>"
             ),
         ),
-        Device::Other => (
+        Device::Phone | Device::Tablet | Device::Controller | Device::Pen | Device::Other => (
             16.0,
             20.0,
             format!("<rect x=\"1.2\" y=\"1.2\" width=\"13.6\" height=\"17.6\" rx=\"3\" fill=\"none\" {s} stroke-width=\"1.8\"/>"),
@@ -533,6 +537,7 @@ pub struct Words {
     on_battery: &'static str,
     full: &'static str,
     pub no_batteries: &'static str,
+    pub no_routines: &'static str,
     battery: &'static str,
     pt: bool,
 }
@@ -546,6 +551,7 @@ const PT: Words = Words {
     on_battery: "Na bateria",
     full: "Carregada",
     no_batteries: "Sem baterias",
+    no_routines: "Sem rotinas: conecte o celular",
     battery: "Bateria",
     pt: true,
 };
@@ -559,6 +565,7 @@ const EN: Words = Words {
     on_battery: "On battery",
     full: "Charged",
     no_batteries: "No batteries",
+    no_routines: "No routines: connect your phone",
     battery: "Battery",
     pt: false,
 };
@@ -573,8 +580,19 @@ impl Words {
             (Device::Headset, false) => "Headset",
             (Device::Laptop, true) => "Notebook",
             (Device::Laptop, false) => "Laptop",
+            (Device::Phone, true) => "Celular",
+            (Device::Phone, false) => "Phone",
+            (Device::Tablet, _) => "Tablet",
+            (Device::Controller, true) => "Controle",
+            (Device::Controller, false) => "Controller",
+            (Device::Pen, true) => "Caneta",
+            (Device::Pen, false) => "Pen",
             (Device::Other, _) => self.battery,
         }
+    }
+
+    pub fn routines(&self) -> &'static str {
+        if self.pt { "ROTINAS" } else { "ROUTINES" }
     }
 
     /// What the first battery says of itself, and whether it charges.
@@ -592,7 +610,9 @@ impl Words {
     pub fn label(&self, b: &Cell, all: &[Cell]) -> String {
         let model = b.name.trim();
         let twins = all.iter().filter(|o| o.device == b.device).count() > 1;
-        if !model.is_empty() && (b.device == Device::Other || twins) { model.to_string() } else { self.device(b.device).to_string() }
+        // The kind alone says which mouse or keyboard; of the others, there may be any.
+        let own_kind = matches!(b.device, Device::Laptop | Device::Mouse | Device::Keyboard | Device::Headset);
+        if !model.is_empty() && (!own_kind || twins) { model.to_string() } else { self.device(b.device).to_string() }
     }
 }
 
@@ -645,6 +665,25 @@ pub struct Own {
     pub full: bool,
 }
 
+/// A routine shown, and how it is now.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Routine {
+    /// `<device>/<id>`: who is asked.
+    pub key: String,
+    pub icon: lume_routines::words::Icon,
+    pub name: String,
+    pub said: lume_routines::words::Said,
+    pub on: On,
+}
+
+/// What it runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum On {
+    Phone,
+    Tablet,
+    Computer,
+}
+
 /// An event of the day.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Event {
@@ -673,6 +712,9 @@ pub struct Shown {
     pub history_min: u32,
     pub own: Option<Own>,
     pub devices: Vec<Cell>,
+    pub routines: Vec<Routine>,
+    /// It is known that there is none.
+    pub no_routines: bool,
     pub events: Vec<Event>,
 }
 
@@ -683,6 +725,7 @@ pub enum What {
     Calendar,
     System,
     Battery,
+    Routines,
 }
 
 /// The card: its shadow, its tint and the light on its edge, in a document
@@ -1053,6 +1096,13 @@ fn draw(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, lang: Lan
                 s += &text(sx, sy + sh + 6.0, 14.0, p.body_px - 1.0, 600, TEXT, k.fg2, &format!("CPU · {} min", d.history_min), "", "");
             }
         }
+        // The gallery has them in `nevoa` alone: here, only what they say.
+        What::Routines => {
+            for (i, r) in d.routines.iter().take(4).enumerate() {
+                let words = format!("{}: {}", r.name, r.said.words);
+                s += &text(pad, pad + 28.0 * i as f64, 20.0, p.body_px, 500, TEXT, k.fg, &esc(&words), "", "");
+            }
+        }
         What::Battery => {
             s += &cap(pad, pad, t.bat, k.fg2, "");
             let col = |pct: u8| if pct <= LOW { k.red } else { k.bat };
@@ -1351,7 +1401,7 @@ mod tests {
                 Cell { device: Device::Mouse, pct: 100, name: "MX Anywhere 3S".into() },
                 Cell { device: Device::Keyboard, pct: 65, name: "K380".into() },
             ],
-            events: Vec::new(),
+            ..Default::default()
         }
     }
 

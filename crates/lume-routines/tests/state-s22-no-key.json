@@ -1,0 +1,46 @@
+{
+  "v": 1,
+  "device": "s22",
+  "name": "S22 Ultra",
+  "reachable": true,
+  "seen_ms": 1798146120000,
+  "epoch": 1798140000000,
+  "seq": 13,
+  "available": false,
+  "why": "no_pair_key",
+  "paused": false,
+  "routines": [
+    {
+      "id": "screen_off_airplane",
+      "enabled": true,
+      "active": false,
+      "waiting": [],
+      "since_ms": null,
+      "error": null
+    },
+    {
+      "id": "screen_off_power_save",
+      "enabled": true,
+      "active": false,
+      "waiting": [],
+      "since_ms": null,
+      "error": null
+    },
+    {
+      "id": "apps_faster",
+      "enabled": true,
+      "active": false,
+      "waiting": [],
+      "since_ms": null,
+      "error": null
+    },
+    {
+      "id": "theme_wallpaper",
+      "enabled": false,
+      "active": false,
+      "waiting": [],
+      "since_ms": null,
+      "error": null
+    }
+  ]
+}
