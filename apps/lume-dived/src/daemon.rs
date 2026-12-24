@@ -19265,8 +19265,8 @@ sys.stdin.read()
                     all
                 }).unwrap()
             };
-            // Any keys held together: the lines above stand for what they did, and Files is not in front here.
-            let n = r#"{"type":"key","keys":["shift","Tab"]}"#;
+            // Any one key: the lines above stand for what the steps did, and Files, which takes Ctrl+Shift+N, is not in front here.
+            let n = r#"{"type":"key","key":"Tab"}"#;
             let name = r#"{"type":"type_text","text":"Viagem"}"#;
             let enter = r#"{"type":"key","keys":["Return"]}"#;
             let plan = |steps: &[&str]| format!(r#"{{"ops":[{}]}}"#, steps.join(","));
