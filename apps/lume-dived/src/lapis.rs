@@ -78,7 +78,7 @@ pub(crate) struct Lapis {
     /// It was us who made the tools stay.
     locked: bool,
     is_solid: bool,
-    /// The last thing that was done to the board is a shape of ours, which one undo takes away.
+    /// The last thing that went out to the board is a shape of ours. Whether it came out there, the hands do not know.
     drew: bool,
 }
 
@@ -242,7 +242,8 @@ impl Lapis {
         }
     }
 
-    /// Takes away the last shape, and nothing else.
+    /// One undo of the app, once after a shape that went out. That it went out does not tell that the app took it: when the shape was
+    /// lost, this takes away the one before it. So it is only for a shape that is seen on the board.
     pub(crate) async fn undo(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
         if !std::mem::take(&mut self.drew) {
             return Err(before("the last thing on the board is no shape of this drawing"));
