@@ -278,7 +278,7 @@ pub(crate) mod tests {
         let mut allowed = None;
         while let Some(flag) = rest.next() {
             match *flag {
-                "--verbose" => {}
+                "--verbose" | "--include-partial-messages" => {}
                 "--input-format" | "--output-format" => assert_eq!(rest.next(), Some(&"stream-json")),
                 "--system-prompt" | "--model" | "--effort" => assert!(!rest.next().unwrap().starts_with("--")),
                 tools if tools.starts_with("--allowedTools=") && allowed.is_none() => allowed = Some(tools),
@@ -393,6 +393,8 @@ pub(crate) mod tests {
             crate::engine::ExecutionTier::Deep,
             lume_wm::WmState::default(),
             "x".into(),
+            crate::engine::Screen::default(),
+            &crate::engine::WarmDeep::new(crate::switch::Switch::new(true)),
             cancelled,
             7,
             tx,

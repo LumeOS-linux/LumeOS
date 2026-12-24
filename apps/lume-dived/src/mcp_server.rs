@@ -107,7 +107,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "include_a11y": {
                         "type": "boolean",
-                        "description": "Also list the clickable elements of the focused window with ids for dive_act_batch. Set true before clicking anything."
+                        "description": "Also list the clickable elements of the focused window with ids for dive_act_batch. Not needed after dive_act_batch, whose reply lists them already."
                     }
                 }
             }
@@ -252,8 +252,13 @@ async fn call_tool(sock: &Path, name: &str, args: Value) -> Result<Value, String
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let reply = daemon_request(sock, &ClientRequest::McpContext { include_a11y }).await?;
-            let text = serde_json::to_string_pretty(&reply.payload.unwrap_or(Value::Null))
-                .unwrap_or_else(|_| "{}".to_string());
+            let mut state = reply.payload.unwrap_or(Value::Null);
+            // The list in `a11y.text` has every id. The same again with its places is many times as long, stays in the
+            // conversation for good, and only marks on the screen are drawn by it.
+            if state["mode"] == "act" && let Some(a11y) = state["a11y"].as_object_mut() {
+                a11y.remove("elements");
+            }
+            let text = state.to_string();
             Ok(json!({
                 "content": [{ "type": "text", "text": text }]
             }))

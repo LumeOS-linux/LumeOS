@@ -73,6 +73,21 @@ pub fn of_the_account(error: &str) -> Option<String> {
     })
 }
 
+/// One word for the record, and nothing of what was written.
+pub fn class(error: &str) -> &'static str {
+    match kind(error) {
+        Some(Refusal::NoKey(_)) => "no key",
+        Some(Refusal::BadKey) => "bad key",
+        Some(Refusal::NoRoom) => "no room",
+        Some(Refusal::Limit) => "limit",
+        Some(Refusal::NoLogin) => "no login",
+        Some(Refusal::Out) => "out",
+        Some(Refusal::BrokeOff) => "broke off",
+        Some(Refusal::Stumbled) => "stumbled",
+        None => "other",
+    }
+}
+
 /// Whether it is worth asking once more. Never for the account, and never for one that took its time.
 pub fn may_pass(error: &str) -> bool {
     matches!(kind(error), Some(Refusal::Out | Refusal::BrokeOff | Refusal::Stumbled))

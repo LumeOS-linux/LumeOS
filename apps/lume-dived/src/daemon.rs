@@ -46,7 +46,7 @@ use crate::actions::{
 };
 use crate::aim::VisionAimer;
 use crate::capture::{CapturedFrame, Arrivals, Moved, ScreenCache, Sight, picture_of_now, still_shareable};
-use crate::engine::{ExecutionTier, TurnEvent, run_subscription_turn};
+use crate::engine::{ExecutionTier, Screen, TurnEvent, WarmDeep, run_subscription_turn};
 use crate::eleven_realtime::{
     LiveVoiceEvent, RealtimeToolCall, RealtimeToolResult, SessionInput, View, run_eleven_realtime_loop,
 };
@@ -191,6 +191,7 @@ pub(crate) struct SharedState {
     pub(crate) events_tx: broadcast::Sender<DaemonEvent>,
     pub(crate) comp: LumeCompBackend,
     pub(crate) worker_pool: WarmWorkerPool,
+    pub(crate) warm_deep: WarmDeep,
     pub(crate) screen_cache: ScreenCache,
     pub(crate) scene_client: SceneClient,
     pub(crate) scene_built_at: Option<Instant>,
@@ -226,6 +227,8 @@ pub(crate) struct SharedState {
     pub(crate) unsettled: Option<(String, Instant)>,
     /// What the tools of a request did, for its last word.
     deeds: crate::doing::Deeds,
+    /// The last requests, for a model that begins with nothing.
+    pub(crate) before: crate::before::Before,
     /// The last batch ended with a text that its field gave away: one more look follows the answer.
     pub(crate) given: Option<crate::actions::GivenAway>,
     pub(crate) agent_guard: TurnGuard,
@@ -419,6 +422,7 @@ impl SharedState {
             events_tx,
             comp: session::comp(),
             worker_pool: WarmWorkerPool::new(switch.clone()),
+            warm_deep: WarmDeep::new(switch.clone()),
             screen_cache: ScreenCache::new(),
             scene_client: SceneClient::default(),
             scene_built_at: None,
@@ -438,6 +442,7 @@ impl SharedState {
             menus_in_doubt: Vec::new(),
             unsettled: None,
             deeds: crate::doing::Deeds::default(),
+            before: crate::before::Before::default(),
             given: None,
             agent_guard: TurnGuard::for_agent(),
             confirm: crate::confirm::Desk::default(),
@@ -1369,14 +1374,15 @@ async fn get_ready(shared: &Arc<Mutex<SharedState>>) {
     let mut flag = std::pin::pin!(flag);
     // A session bus that takes long holds nobody up for longer than this.
     let (_, flagged) = tokio::join!(refresh_windows(shared), tokio::time::timeout(Duration::from_secs(2), &mut flag));
-    let (pool, aimer, config) = {
+    let (pool, aimer, deep, config) = {
         let st = shared.lock().await;
         st.awake.send_replace(true);
-        (st.worker_pool.clone(), st.aimer.clone(), st.config.clone())
+        (st.worker_pool.clone(), st.aimer.clone(), st.warm_deep.clone(), st.config.clone())
     };
     // The next turn does not wait for a CLI to start.
     pool.prewarm_in_background(config.clone());
     aimer.prewarm(&config, false).await;
+    deep.prewarm(&config).await;
     if flagged.is_err() {
         flag.await;
     }
@@ -1390,14 +1396,15 @@ fn offer_soon(shared: &Arc<Mutex<SharedState>>) {
 
 /// Ends the models that wait for the next turn, once the Dive is off.
 async fn rest(shared: &Arc<Mutex<SharedState>>) {
-    let (pool, aimer, eyes) = {
-        let st = shared.lock().await;
+    let (pool, aimer, eyes, deep) = {
+        let mut st = shared.lock().await;
         if st.config.enabled {
             return;
         }
-        (st.worker_pool.clone(), st.aimer.clone(), st.eyes.clone())
+        st.before.forget();
+        (st.worker_pool.clone(), st.aimer.clone(), st.eyes.clone(), st.warm_deep.clone())
     };
-    tokio::join!(pool.rest(), aimer.rest(), eyes.rest());
+    tokio::join!(pool.rest(), aimer.rest(), eyes.rest(), deep.rest());
 }
 
 /// The settings to start with, and why the Dive is off when the user had turned it on under other
@@ -2942,6 +2949,8 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             if worker_changed {
                 st.worker_pool
                     .recycle_and_prewarm(config.clone());
+                let (deep, config) = (st.warm_deep.clone(), config.clone());
+                tokio::spawn(async move { deep.prewarm(&config).await });
             }
             st.broadcast_status();
             let _ = st
@@ -4084,6 +4093,8 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     let blind = if stopped.is_none() { crate::a11y::tell_blind(&mut st.a11y_blind, front.as_deref()) } else { None };
     let blind = blind.map(|line| if summary.is_empty() { line } else { format!("{summary}\n{line}") });
     let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(went.as_deref()).or(stopped).or(blind.as_deref()).unwrap_or(summary));
+    let (asked, did) = (st.asked.clone(), st.proof.line().unwrap_or_default());
+    st.before.keep(&asked, &did, summary);
     st.halt_motion();
     // For whoever looks for what went wrong: what the user read, by the rule of every text of the trace.
     let mut typed = std::mem::take(&mut st.deeds.typed);
@@ -4617,8 +4628,12 @@ pub(crate) async fn start_prompt_turn(
         let mut at_work = Some(times.of(Some(epoch)).part(Part::Model));
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
         let switch = shared_clone.lock().await.switch.clone();
-        let prompt = format!("{}{prompt}", unsettled(&shared_clone).await);
-        tokio::spawn(switch.while_on(long_request(config, mode, wm_state, prompt, cancel_rx.clone(), epoch, tx)));
+        let before = shared_clone.lock().await.before.tells();
+        let prompt = format!("{before}{}{prompt}", unsettled(&shared_clone).await);
+        // Stopped, it goes on with nothing, and is told as a stop below.
+        let screen = unless_stopped(screen_for_a_long_request(Arc::clone(&shared_clone)), cancel_rx.clone()).await;
+        let deep = shared_clone.lock().await.warm_deep.clone();
+        tokio::spawn(switch.while_on(long_request(config, mode, wm_state, prompt, screen, deep, cancel_rx.clone(), epoch, tx)));
 
         while let Some(ev) = rx.recv().await {
             let mut st = shared_clone.lock().await;
@@ -4666,6 +4681,27 @@ pub(crate) async fn start_prompt_turn(
     DaemonReply::ok_status(st.status.clone())
 }
 
+/// What `work` gives, or nothing once the user stops it.
+async fn unless_stopped<T: Default>(work: impl std::future::Future<Output = T>, mut cancel_rx: watch::Receiver<bool>) -> T {
+    tokio::select! {
+        biased;
+        _ = cancel_rx.wait_for(|stop| *stop) => T::default(),
+        done = work => done,
+    }
+}
+
+/// What the tools of a model tell of the screen, before it asks: the same calls, and so the same checks.
+/// Boxed by its name, for those calls lead to `start_prompt_turn`, which is where this is asked for.
+fn screen_for_a_long_request(shared: Arc<Mutex<SharedState>>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Screen> + Send>> {
+    Box::pin(async move {
+        let told = dispatch_request(ClientRequest::McpContext { include_a11y: true }, &shared).await;
+        let seen = dispatch_request(ClientRequest::McpCapture { window_id: None, max_dim: None }, &shared).await;
+        let list = told.payload.as_ref().and_then(|told| told["a11y"]["text"].as_str()).unwrap_or_default().to_string();
+        let picture = seen.payload.filter(|_| seen.ok).and_then(|seen| Some((seen["mime_type"].as_str()?.to_string(), seen["base64"].as_str().filter(|data| !data.is_empty())?.to_string())));
+        Screen { list, picture }
+    })
+}
+
 /// A request the model carries out with Dive's tools. The tunnel is waited for before it, and never after: a tool
 /// may have acted by then, and a second model would do it again.
 async fn long_request(
@@ -4673,6 +4709,8 @@ async fn long_request(
     mode: DiveMode,
     wm_state: WmState,
     prompt: String,
+    screen: Screen,
+    deep: WarmDeep,
     mut cancel_rx: watch::Receiver<bool>,
     epoch: u64,
     tx: mpsc::Sender<TurnEvent>,
@@ -4682,7 +4720,11 @@ async fn long_request(
         () = async { _ = cancel_rx.wait_for(|stop| *stop).await } => Err("Cancelled by user.".into()),
     };
     match there {
-        Ok(()) => run_subscription_turn(config, mode, ExecutionTier::Deep, wm_state, prompt, cancel_rx, epoch, tx).await,
+        Ok(()) => {
+            run_subscription_turn(config.clone(), mode, ExecutionTier::Deep, wm_state, prompt, screen, &deep, cancel_rx, epoch, tx).await;
+            // For the next one.
+            deep.prewarm(&config).await;
+        }
         Err(summary) => _ = tx.send(TurnEvent::Finished { ok: false, summary }).await,
     }
 }
@@ -7061,6 +7103,7 @@ async fn run_claude_skydive_loop(
 ) -> Option<Climb> {
     let mut log = TurnLog { note: unsettled(&shared).await, orders: proof::Orders::of(prompt), ..TurnLog::default() };
     let (several, looks) = (log.orders.are_several(), log.looks());
+    let before = shared.lock().await.before.tells();
     // The tries the Fast loop has for an action that failed are gone, or its looks are with more to do.
     let mut gave_up = false;
     let mut shown = false;
@@ -7179,6 +7222,7 @@ async fn run_claude_skydive_loop(
             &scene,
             &frame,
             prompt,
+            &before,
             &log.note,
             step_idx,
             cancel_rx.clone(),
@@ -7471,6 +7515,7 @@ async fn run_claude_skydive_loop(
         tokio::time::sleep(Duration::from_millis(280)).await;
     }
 
+    worker_pool.request_over(config.clone());
     let mut st = shared.lock().await;
     if gave_up && still_on(&st, turn, epoch, &cancel_rx) && st.proof.may_climb() {
         return Some(Climb { story: st.proof.story(), told: log.unconfirmed(&st.proof), why: log.trouble });
@@ -17450,7 +17495,7 @@ sys.stdin.read()
         let (stop, stopped) = watch::channel(false);
         let (tx, mut rx) = mpsc::channel(4);
         let began = Instant::now();
-        let request = long_request(DiveConfig::default(), DiveMode::Act, WmState::default(), "oi".into(), stopped, 1, tx);
+        let request = long_request(DiveConfig::default(), DiveMode::Act, WmState::default(), "oi".into(), Screen::default(), WarmDeep::new(crate::switch::Switch::new(true)), stopped, 1, tx);
         let ((), ()) = tokio::join!(request, async {
             tokio::time::sleep(Duration::from_millis(50)).await;
             stop.send(true).unwrap();
@@ -17458,6 +17503,50 @@ sys.stdin.read()
         crate::session::KEYPER_MISSES.with(|left| left.set(0));
         assert!(matches!(rx.recv().await, Some(TurnEvent::Finished { ok: false, .. })));
         assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_long_request_begins_with_the_screen_and_with_the_requests_before() {
+        let asked = std::env::temp_dir().join(format!("lume-dived-first-{}", std::process::id()));
+        let _ = fs::remove_file(&asked);
+        let claude = FakeCli::saying("first-look", &format!("IFS= read -r l; printf '%s\\n' \"$l\" >> '{}'; echo '{{\"type\":\"result\",\"result\":\"Pronto.\"}}'", asked.display()));
+        let mut scene = crate::scene::Scene::empty(1, Some(&window("1", "firefox", PLACE, true)), "");
+        scene.elements = vec![crate::scene::tests::element("Quadro novo", 80.0, 200.0, false)];
+        crate::actions::tests::describe_screen(Some(scene));
+        let (sock, seen) = fake_comp("first-look", "ok");
+        let shared = acting(&sock);
+        let (mut events, screen) = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.before.keep("abre a planilha de custos", "Fiz: abri a planilha.", "Pronto, abri.");
+            (st.events_tx.subscribe(), st.screen_cache.clone())
+        };
+        let picture = crate::capture::CapturedFrame { base64: "Rm90bw".into(), ..blank() };
+        screen.store(picture).await;
+        assert!(start_prompt_turn(&shared, "pesquisa no jira e compara os dois projetos".into(), None, None).await.ok);
+        let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+        assert!(ok, "{summary}");
+        let first = fs::read_to_string(&asked).unwrap();
+        for words in ["Quadro novo", "Rm90bw", "\"image\"", "abre a planilha de custos", "abri a planilha", "compara os dois projetos"] {
+            assert!(first.contains(words), "{words}: {first}");
+        }
+        assert_eq!(inputs(&seen), 0, "it only looked");
+        let _ = fs::remove_file(&asked);
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_the_screen_is_read_does_not_wait_for_it() {
+        let (stop, stopped) = watch::channel(false);
+        let began = Instant::now();
+        let (screen, ()) = tokio::join!(unless_stopped(std::future::pending::<Screen>(), stopped.clone()), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop.send(true).unwrap();
+        });
+        assert!(screen.list.is_empty() && screen.picture.is_none() && began.elapsed() < Duration::from_secs(1));
+        // Stopped before it began, it is not even looked at.
+        assert_eq!(unless_stopped(async { 7 }, stopped).await, 0);
+        let (_on, goes_on) = watch::channel(false);
+        assert_eq!(unless_stopped(async { 7 }, goes_on).await, 7);
     }
 
     #[tokio::test]
