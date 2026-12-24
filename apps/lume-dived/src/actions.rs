@@ -5673,6 +5673,7 @@ pub(crate) mod tests {
             intent: vec![format!("click {i}")],
             screen: 7,
             moved_on: false,
+            never_left: false,
             error: error.map(String::from),
         };
         for i in 0..MAX_FAILURES {
