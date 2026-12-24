@@ -1195,6 +1195,8 @@ async fn an_open_menu_ends_every_request_in_the_same_way() {
         "mostra as opções",
         "exporta o relatório",
         "open the File menu",
+        // neither is the name of a file
+        "abre a imagem maior",
     ]
     .into_iter()
     .enumerate()

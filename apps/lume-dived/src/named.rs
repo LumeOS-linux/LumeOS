@@ -308,11 +308,42 @@ impl Waiting {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Request {
     Name(String, Wanted),
+    /// What only may be a name: "a pasta Fotos" is one, and "a pasta Enviados no Gmail" is not. See [`Request::if_there`].
+    Guess(String, Wanted),
+    /// A guess that is the name of something, and what was found.
+    Seen(String, Search),
     Path(String),
     /// One of those the Dive had shown.
     This(Found),
     /// A page of Settings.
     Page(&'static str),
+}
+
+impl Request {
+    /// A guess counts only when something has exactly that name. All the rest goes on as it is.
+    async fn if_there(self, shared: &Arc<TokioMutex<SharedState>>) -> Option<Self> {
+        match self {
+            Self::Guess(name, wanted) => {
+                let seen = look_for(shared, &name, wanted).await.ok()?;
+                (!seen.exact.is_empty()).then_some(Self::Seen(name, seen))
+            }
+            sure => Some(sure),
+        }
+    }
+}
+
+/// What `prompt` asks to open by its name. What only may be a name is looked for first, and not at all when the Dive does
+/// not act or has a shortcut for the request: it is `None` when nothing has that name, and the router goes on with it.
+pub(crate) async fn asked(shared: &Arc<TokioMutex<SharedState>>, prompt: &str) -> Option<Request> {
+    let request = request(prompt)?;
+    if matches!(request, Request::Guess(..)) {
+        let st = shared.lock().await;
+        let route = crate::router::route_prompt(prompt, true, &st.config.app_aliases);
+        if !st.acts_on_windows() || matches!(route, crate::router::RouteDecision::Reflex(_)) {
+            return None;
+        }
+    }
+    request.if_there(shared).await
 }
 
 fn by_name(name: &str, wanted: Wanted) -> Request {
@@ -326,8 +357,12 @@ fn bare(text: &str) -> &str {
     text.trim_matches(|c| matches!(c, '"' | '\'' | '«' | '»' | '“' | '”' | '`')).trim()
 }
 
+/// Words of English that begin with the kind of a file and are none: "the File menu", "the file manager", "video settings".
+const PARTS: [&str; 10] = ["menu", "manager", "explorer", "player", "editor", "viewer", "settings", "properties", "options", "tab"];
+
 /// A request that is only to open one thing, said by its name. `None` for all the rest, which goes on to
-/// the router: an app, a site, or more than one thing to do.
+/// the router: an app, a site, or more than one thing to do. What comes after the kind of a thing is only sure to be its
+/// name when the user wrote it as one; else it is a [`Request::Guess`].
 pub(crate) fn request(prompt: &str) -> Option<Request> {
     let mut rest = prompt.trim();
     for polite in [", por favor", " por favor", ", please", " please"] {
@@ -342,7 +377,9 @@ pub(crate) fn request(prompt: &str) -> Option<Request> {
     rest = strip_end(strip_end(rest, " no files"), " in files");
     let folder = strip_words(rest, &["pasta", "folder"]);
     let file = strip_words(rest, &["arquivo", "documento", "planilha", "imagem", "foto", "video", "musica", "apresentacao", "file", "document"]);
-    let named = folder.or(file).map(|rest| strip_words(rest, &["chamada", "chamado", "called", "named"]).unwrap_or(rest));
+    let kind = folder.or(file);
+    let called = kind.and_then(|rest| strip_words(rest, &["chamada", "chamado", "called", "named"]));
+    let named = called.or(kind);
     let name = bare(named.unwrap_or(rest));
     let is_path = name.starts_with('/') || name.starts_with("~/");
     // More than one thing to do is for the model, unless it is all between quotes.
@@ -357,7 +394,17 @@ pub(crate) fn request(prompt: &str) -> Option<Request> {
         _ => Wanted::Either,
     };
     // Without a word that says what it is, only a name that can be nothing else.
-    (named.is_some() || is_path || has_known_end(name)).then(|| by_name(name, wanted))
+    if named.is_none() && !is_path && !has_known_end(name) {
+        return None;
+    }
+    // One word that ends as a document does. An address has a slash, and "anexo fatura.pdf" is more than a name.
+    let is_file = has_known_end(name) && !name.contains(|c: char| c == '/' || c.is_whitespace());
+    if quoted || is_path || called.is_some() || is_file {
+        return Some(by_name(name, wanted));
+    }
+    let in_english = strip_words(rest, &["file", "folder", "document", "video"]).is_some();
+    let is_part = low(name).split_whitespace().next().is_some_and(|first| PARTS.contains(&first));
+    (!in_english || !is_part).then(|| Request::Guess(name.into(), wanted))
 }
 
 /// A name with an ending, as files have.
@@ -497,10 +544,11 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
             let (of, home) = (path.clone(), home.clone());
             (path, tokio::task::spawn_blocking(move || at(&of, &home)).await.map_err(|err| err.to_string())?)
         }
-        Request::Name(name, wanted) => {
+        Request::Name(name, wanted) | Request::Guess(name, wanted) => {
             let seen = look_for(shared, &name, wanted).await?;
             (name, seen)
         }
+        Request::Seen(name, seen) => (name, seen),
     };
     let next = next(&name, &seen, &home);
     trace::emit("named.searched", json!({ "exact": seen.exact.len(), "alike": seen.alike.len(), "whole": seen.whole }));
@@ -1266,10 +1314,12 @@ mod tests {
     #[test]
     fn a_request_to_open_one_thing_is_known_by_its_words() {
         let name = |name: &str, wanted| Some(Request::Name(name.into(), wanted));
+        let guess = |name: &str, wanted| Some(Request::Guess(name.into(), wanted));
         for (said, wants) in [
-            ("abre a pasta Fotos", name("Fotos", Wanted::Folder)),
+            ("abre a pasta Fotos", guess("Fotos", Wanted::Folder)),
             ("Abra o arquivo Relatório Final, por favor.", None),
-            ("Abra o arquivo Relatório Final por favor", name("Relatório Final", Wanted::File)),
+            ("Abra o arquivo Relatório Final por favor", guess("Relatório Final", Wanted::File)),
+            ("abre o arquivo relatório.pdf", name("relatório.pdf", Wanted::File)),
             ("abre relatório.pdf", name("relatório.pdf", Wanted::Either)),
             ("abre a pasta \"Contas e Notas\"", name("Contas e Notas", Wanted::Folder)),
             ("abre a planilha chamada gastos no Files", name("gastos", Wanted::File)),
@@ -1288,6 +1338,66 @@ mod tests {
         ] {
             assert_eq!(request(said), wants, "{said}");
         }
+    }
+
+    /// What begins with the kind of a file and is no name of one, in the words of every day.
+    const NO_NAMES: &[&str] = &[
+        "abre a pasta de downloads", "abre a pasta dos documentos", "abre a pasta do projeto", "abre a pasta Enviados no Gmail", "abre a pasta de spam",
+        "abre a foto do perfil dela", "abre a foto dela no Instagram", "abre o vídeo do YouTube", "abre a música da Anitta no Spotify",
+        "abre a planilha de gastos no navegador", "abre o arquivo mais recente", "abre o arquivo que eu baixei ontem", "abre a imagem maior", "abre o documento novo",
+        "abre o vídeo em tela cheia", "abre o documento em outra aba", "abre a imagem em uma nova aba", "abre a apresentação em modo de slides",
+        "abre o anexo fatura.pdf", "abre o link relatorio.pdf", "open https://site.com/a.pdf", "abre site.com/manual.pdf",
+        // with an article and in the plural
+        "abre as fotos da viagem", "abre os arquivos do projeto", "abre os documentos da empresa", "abre as músicas da Anitta", "abre os vídeos do canal",
+        "open the photos from the trip",
+        // the kind comes first in English, and is not what opens
+        "open the File menu", "open the file manager", "open the file explorer", "open the video player", "open video settings",
+        "open the document properties", "open the folder options", "open the file tab",
+    ];
+
+    /// Triagem of 2026-12-24, G4: "open the File menu" was told that there is no file "menu", and never got to a model.
+    #[test]
+    fn what_only_may_be_a_name_goes_on_when_nothing_has_it() {
+        let home = Home::new("guess");
+        let photos = home.0.join("Pictures/Fotos");
+        home.put("Documents/Relatório Final.pdf", b"%PDF", 1);
+        home.put("Pictures/capa.png", b"x", 1);
+        // nothing that is only like it opens for a guess, nor a file with the name of what is on the screen
+        home.put("Documents/Gastos de gastos no navegador.ods", b"PK", 1);
+        home.put("Documents/menu.txt", b"x", 1);
+        crate::daemon::tests::HOME.set(Some(home.0.clone()));
+        let config = lume_dive_core::config::DiveConfig {
+            enabled: true,
+            app_aliases: vec![lume_dive_core::config::AppAlias { spoken: "foto capa".into(), command: "album".into() }],
+            ..Default::default()
+        };
+        let mut st = SharedState::new(config, tokio::sync::broadcast::channel(16).0);
+        st.status.mode = lume_wm::DiveMode::Act;
+        let shared = Arc::new(TokioMutex::new(st));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for said in NO_NAMES {
+            assert_eq!(runtime.block_on(asked(&shared, said)), None, "{said}");
+        }
+        // the search has 300 ms, and the machine of the tests may be busy
+        let opens = |said: &str| (0..20).find_map(|_| match runtime.block_on(asked(&shared, said)) {
+            Some(Request::Seen(_, seen)) => seen.only().map(|found| found.path.clone()),
+            other => panic!("{said}: {other:?}"),
+        });
+        for said in ["abre a pasta Fotos", "Abre a pasta fotos, por favor", "open the folder Fotos"] {
+            assert_eq!(opens(said).as_deref(), Some(&*photos), "{said}");
+        }
+        assert_eq!(opens("abre o arquivo Relatório Final"), Some(home.0.join("Documents/Relatório Final.pdf")));
+        // what is a name for sure is told to be missing, as ever
+        for said in ["abre nada.pdf", "abre a pasta \"Nada\"", "abre o arquivo chamado nada", "abre ~/nada"] {
+            assert!(matches!(runtime.block_on(asked(&shared, said)), Some(Request::Name(..) | Request::Path(_))), "{said}");
+        }
+        // an app of the user comes first
+        assert!(opens("abre a imagem capa").is_some());
+        assert_eq!(runtime.block_on(asked(&shared, "abre a foto capa")), None);
+        // and where the Dive does not act nothing is looked for
+        runtime.block_on(shared.lock()).status.mode = lume_wm::DiveMode::Guide;
+        assert_eq!(runtime.block_on(asked(&shared, "abre a pasta Fotos")), None);
+        crate::daemon::tests::HOME.set(None);
     }
 
     #[test]

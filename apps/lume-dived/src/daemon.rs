@@ -4039,6 +4039,9 @@ pub(crate) async fn start_prompt_turn(
         Some(waiting) => waiting.request(shared, &prompt).await,
         None => None,
     };
+    // A file, a folder or a page of Settings by its name, in the words of the user and of nobody else. A search for what only
+    // may be a name is over before the windows are read, and a stop in the middle of it is seen below.
+    let named = crate::named::asked(shared, &prompt).await;
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
     let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
         let mut focus_read = refresh_windows(shared).await;
@@ -4083,10 +4086,9 @@ pub(crate) async fn start_prompt_turn(
             st.looked_under = st.looked.clone().or_else(|| crate::brake::menu_owner(&st.wm_state).map(|w| w.id.clone()));
         }
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
-        // A file, a folder or a page of Settings by its name, in the words of the user and of nobody else.
         let reflex = matches!(route, RouteDecision::Reflex(_));
         if st.acts_on_windows()
-            && let Some(request) = crate::named::request(&prompt).or_else(|| answer.filter(|_| !reflex))
+            && let Some(request) = named.or_else(|| answer.filter(|_| !reflex))
         {
             st.status.phase = DivePhase::Acting;
             st.broadcast_status();
