@@ -33,9 +33,23 @@ async fn begins(shared: &Arc<Mutex<SharedState>>) -> u64 {
     taken.turn().expect("it began")
 }
 
+/// The tests may do without a turn, and nothing else has a say in it.
 #[test]
 fn nothing_goes_out_without_a_turn_outside_the_tests() {
-    assert!(NEEDS_A_TURN);
+    let code: String = include_str!("../../daemon.rs").split_whitespace().collect();
+    let always = ["#[cfg(not(test))]pub(crate)fn", "needs_a_turn(&self)->bool{true}"].concat();
+    let field = ["#[cfg(test)]pub(crate)", "needs_a_turn:bool,"].concat();
+    assert!(code.contains(&always) && code.contains(&field));
+}
+
+/// The numbers of the turns that `op` was asked for with.
+fn numbers(seen: &std::sync::Mutex<Vec<Value>>, op: &str) -> Vec<Value> {
+    seen.lock().unwrap().iter().filter(|r| r["op"] == op).map(|r| r["turn"].clone()).collect()
+}
+
+fn a_scroll() -> ClientRequest {
+    let steps = vec![json!({ "type": "scroll", "dy": 300, "x": 100, "y": 100 })];
+    ClientRequest::McpSteps { steps, reason: None, coord_space: Some("global".into()) }
 }
 
 /// What nobody gave a moment to: a new way to act, the voice, and what the daemon would do by itself.
@@ -56,6 +70,140 @@ async fn what_nobody_can_say_since_when_esc_was_heard_of_does_not_go_out() {
     }
     assert!(turns(&seen).is_empty() && carried_out(&seen).is_empty(), "{:?}", seen.lock().unwrap());
     assert!(!in_plain_words(NOT_HEARD).contains("refused"));
+    // lume-comp goes on listening after the request of somebody else, and that says nothing of these
+    assert!(asks_as(&shared, Peer::Hud, &focus_on("1")).await.ok);
+    assert!(shared.lock().await.ear.is_some() && carried_out(&seen).len() == 1);
+    for action in [Action::Window(&focus, None), Action::Shortcut(&focus, None), Action::Open(None, None)] {
+        assert_eq!(as_task(&shared, Brake::admit(&shared, &action)).await.err().as_deref(), Some(NOT_HEARD), "{action:?}");
+    }
+    let held = as_task(&shared, take_lease(&shared)).await;
+    assert_eq!(held.err().map(|err| err.to_string()).as_deref(), Some(NOT_HEARD));
+    // whoever may ask for the controls is told so before they have a turn, and gets nothing else with that
+    let only_asks = as_task(&shared, Brake::rules(&shared, &Action::Lease)).await.unwrap();
+    assert_eq!(only_asks.clear().await.err().as_deref(), Some(NOT_HEARD));
+    assert_eq!(only_asks.window(focus.clone()).await.err().map(|err| err.to_string()).as_deref(), Some(NOT_HEARD));
+    assert_eq!(carried_out(&seen).len(), 1);
+}
+
+/// To look does nothing, so nobody has to hear Esc for it, and no controls are taken.
+#[tokio::test]
+async fn a_look_of_no_turn_asks_nobody_to_listen() {
+    let (shared, seen, _) = strict("turn-since-look").await;
+    a_picture();
+    let said = asks_as(&shared, Peer::Hud, &a_look()).await;
+    assert!(said.ok, "{:?}", said.error);
+    let said = as_task(&shared, run_voice_tool(&shared, "dive_look", &json!({}))).await.output;
+    assert!(said.contains("needs a `question`"), "{said}");
+    assert!(turns(&seen).is_empty() && acquired(&seen) == 0 && shared.lock().await.ear.is_none());
+}
+
+/// lume-comp turns down what comes with a turn that it stopped, however late the daemon hears of it: so the controls and the
+/// windows are asked for with the number that it listens under, whoever asks and whatever for.
+#[tokio::test]
+async fn whatever_goes_out_goes_out_by_the_turn_that_was_opened_for_it() {
+    for (name, ask) in [("key", a_key()), ("mouse", a_scroll()), ("window", focus_on("1"))] {
+        for model in [false, true] {
+            let what = format!("{name}, {model}");
+            let (shared, seen, _) = strict(&format!("turn-number-{name}-{model}")).await;
+            let (peer, of) = if model {
+                begins(&shared).await;
+                let mut st = shared.lock().await;
+                st.turn_guard.told = agreed();
+                (Peer::Model, Some(st.turn_gen))
+            } else {
+                (Peer::Hud, None)
+            };
+            let asks = async || {
+                let (client, server) = UnixStream::pair().unwrap();
+                tokio::spawn(serve(server, Arc::clone(&shared), peer, of));
+                let (read, mut write) = client.into_split();
+                send_line(&mut write, &ask).await;
+                serde_json::from_str::<DaemonReply>(&answer(&mut BufReader::new(read).lines()).await).unwrap()
+            };
+            let said = asks().await;
+            assert!(said.ok, "{what}: {:?}", said.error);
+            let went = carried_out(&seen).len();
+            assert!(went > 0, "{what}");
+            let opened = numbers(&seen, "dive_turn");
+            assert_eq!(opened.len(), 1, "{what}: {opened:?}");
+            let leases = numbers(&seen, "dive_acquire");
+            assert!(!leases.is_empty() && leases.iter().all(|turn| *turn == opened[0]), "{what}: {leases:?}");
+            assert!(numbers(&seen, "action").iter().all(|turn| *turn == opened[0]), "{what}");
+            if name == "window" {
+                // the user stops it there, and the daemon did not hear of it yet
+                seen.lock().unwrap().push(json!({ "op": "esc_twice" }));
+                assert!(!asks().await.ok, "{what}");
+            }
+        }
+    }
+}
+
+/// It takes longer than lume-comp is asked to listen for, and it is one act all the same.
+#[tokio::test]
+async fn a_long_scroll_goes_on_under_the_turn_it_began_with() {
+    let (shared, seen, _) = strict("turn-since-scroll").await;
+    shared.lock().await.hears_outside_for = Duration::from_millis(30);
+    let (mut lines, mut write) = connect_as(&shared, Peer::Hud);
+    send_line(&mut write, &slow_scroll()).await;
+    until_sent(&seen, 5).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let so_far = inputs(&seen);
+    until_sent(&seen, so_far + 3).await;
+    assert_eq!((turns(&seen).len(), acquired(&seen)), (1, 1));
+    assert!(shared.lock().await.ear.is_some(), "lume-comp listens all along");
+    assert!(asks_as(&shared, Peer::Hud, &ClientRequest::Stop).await.ok);
+    let said: DaemonReply = serde_json::from_str(&answer(&mut lines).await).unwrap();
+    let stopped = inputs(&seen);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!said.ok && inputs(&seen) == stopped, "{:?}", said.error);
+}
+
+/// The answer to a question comes from another client, and the window that it was about is brought back for the request.
+#[tokio::test]
+async fn a_window_comes_back_after_the_answer_by_the_turn_of_the_request() {
+    let (sock, seen) = fake_comp("turn-since-answer", "ok");
+    let shared = acting(&sock);
+    {
+        let mut st = shared.lock().await;
+        st.needs_a_turn = true;
+        st.wm_state.windows.push(window("2", "firefox", (800, 0, 800, 600), false));
+    }
+    let mut hud = confirm::tests::cards(&*shared.lock().await);
+    // What the daemon read a moment ago may put the other one back.
+    let keeps = async |front: &str, times: usize| {
+        for _ in 0..times {
+            {
+                let mut st = shared.lock().await;
+                st.wm_state.focused_window = Some(front.into());
+                st.wm_state.windows.iter_mut().for_each(|w| w.focused = w.id == front);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let user = async {
+        let (_, answer) = hud.recv().await.unwrap();
+        keeps("2", 60).await;
+        answer.send(true).unwrap();
+        while carried_out(&seen).is_empty() {
+            keeps("2", 1).await;
+        }
+        keeps("1", 2000).await;
+    };
+    let request = asked(Accepted::now(), shared.lock().await.stops, Beside::default());
+    let work = REQUEST.scope(
+        request,
+        confirm::until_done(&shared, |yes: Option<Yes>| async move {
+            Ok::<_, String>(if yes.is_some() { Try::Done(()) } else { Try::Asks(confirm::tests::delete_album()) })
+        }),
+    );
+    let done = tokio::select! {
+        done = work => done,
+        () = user => panic!("it never ends"),
+    };
+    assert_eq!(done, Ok(()));
+    let (opened, went) = (turns(&seen), carried_out(&seen));
+    assert_eq!((opened.len(), went.len()), (1, 1), "{went:?}");
+    assert_eq!((&went[0]["action"]["type"], &went[0]["turn"]), (&json!("focus_window"), &json!(opened[0].0)));
 }
 
 /// A request that is of no turn, of the window or of a program outside once those may act: it has one of its own, as of when
@@ -135,6 +283,47 @@ async fn a_request_that_stands_in_line_behind_another_is_stopped_with_it() {
     assert!(carried_out(&seen).is_empty());
 }
 
+/// The same behind a prompt, which waits for the Dive to wake up, and lume-comp heard Esc meanwhile.
+#[tokio::test]
+async fn a_request_that_stands_in_line_behind_a_prompt_is_stopped_with_it() {
+    let (shared, seen, sock) = strict("turn-since-behind").await;
+    shared.lock().await.awake.send_replace(false);
+    let (mut lines, mut write) = connect_as(&shared, Peer::Hud);
+    send_line(&mut write, &a_prompt("rola pra baixo")).await;
+    send_line(&mut write, &focus_on("1")).await;
+    waits_to_wake(&shared).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    ESCAPES.lock().unwrap().push((sock, Accepted::now().ms(), ESCAPED_SINCE));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    shared.lock().await.awake.send_replace(true);
+    let _ = answer(&mut lines).await;
+    let said: DaemonReply = serde_json::from_str(&answer(&mut lines).await).unwrap();
+    assert!(!said.ok && carried_out(&seen).is_empty(), "{:?}", said.error);
+    assert!(asks_as(&shared, Peer::Hud, &focus_on("1")).await.ok, "what is asked after it goes on");
+}
+
+/// However many stand there: what is not kept is not carried out later either, and each has its answer.
+#[tokio::test]
+async fn no_request_is_too_far_behind_to_be_stopped() {
+    let (shared, seen, _) = strict("turn-since-crowd").await;
+    let gate = { Arc::clone(&shared.lock().await.lease_gate) };
+    let held = gate.lock().await;
+    let (mut lines, mut write) = connect_as(&shared, Peer::Hud);
+    for _ in 0..AHEAD + 4 {
+        send_line(&mut write, &focus_on("1")).await;
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(asks_as(&shared, Peer::Hud, &ClientRequest::Stop).await.ok);
+    drop(held);
+    for which in 0..AHEAD + 4 {
+        let said: DaemonReply = serde_json::from_str(&answer(&mut lines).await).unwrap();
+        // the first is the one that is carried out
+        assert_eq!(said.error.as_deref(), Some(if which <= AHEAD { STOPPED } else { TOO_MANY }), "{which}");
+    }
+    assert!(carried_out(&seen).is_empty());
+    assert!(asks_as(&shared, Peer::Hud, &focus_on("1")).await.ok);
+}
+
 /// The turn began while the Dive only looked, so lume-comp was not told of it, and then the user let the Dive act.
 #[tokio::test]
 async fn a_turn_that_may_act_only_later_is_listened_for_since_it_was_asked_for() {
@@ -170,7 +359,25 @@ async fn an_app_does_not_open_once_lume_comp_stopped_the_turn() {
     seen.lock().unwrap().push(json!({ "op": "esc_twice" }));
     assert_eq!(admitted.clear().await.err().as_deref(), Some(STOPPED));
     let checked: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_turn_check").map(|r| r["turn"].clone()).collect();
-    assert_eq!(checked, [json!(admitted.turn); 2]);
+    assert_eq!(checked, vec![json!(admitted.turn); 2]);
+}
+
+/// Between the answer of lume-comp and the act somebody else had the state for too long: the user may have pressed Esc since.
+#[tokio::test]
+async fn an_old_answer_of_lume_comp_lets_nothing_out() {
+    let (shared, _, _) = strict("turn-since-late").await;
+    begins(&shared).await;
+    let epoch = shared.lock().await.turn_gen;
+    let admitted = in_task(epoch, Brake::admit(&shared, &Action::Open(None, None))).await.unwrap();
+    let (fresh, late, later) = (admitted.clear().await.unwrap(), admitted.clear().await.unwrap(), admitted.clear().await.unwrap());
+    assert_eq!(fresh.touch(async { 7 }).await, Ok(7));
+    tokio::time::sleep(crate::brake::CLEAR_FOR + Duration::from_millis(20)).await;
+    let touched = AtomicBool::new(false);
+    let said = late.touch(async { touched.store(true, Ordering::Release) }).await;
+    assert_eq!((said, touched.load(Ordering::Acquire)), (Err(NOT_HEARD.to_string()), false));
+    // it is not there, and to start it would say so
+    let mut nothing = tokio::process::Command::new("/nonexistent/lume-dive");
+    assert_eq!(later.start(&mut nothing).err().as_deref(), Some(NOT_HEARD));
 }
 
 /// The first of two requests was stopped while both waited for the Dive to wake up, and it comes second.

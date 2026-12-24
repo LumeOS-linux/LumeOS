@@ -1922,7 +1922,7 @@ async fn ensure_focus(
     if !focused {
         retried = true;
         let focus = Action::Element { element, on: &window.id, touch: Touch::Focus };
-        client.focus(element, &Brake::admit(shared, &focus).await?).await;
+        client.focus(element, &Brake::admit(shared, &focus).await?).await?;
         focused = client.wait_focused(element, FOCUS_TIMEOUT).await;
     }
     let error = (!focused).then(|| format!("\"{}\" did not receive keyboard focus", element.name));
@@ -5490,7 +5490,9 @@ pub(crate) mod tests {
         use zbus::zvariant::{OwnedObjectPath, Value as Variant};
 
         use super::*;
+        use crate::accept::{Accepted, Asked, NOT_HEARD, REQUEST};
         use crate::daemon::dispatch_ops;
+        use lume_dive_core::protocol::Beside;
 
         /// It does not answer what it is.
         const SILENT: &[(&str, &str)] = &[("", "")];
@@ -5614,6 +5616,10 @@ pub(crate) mod tests {
             /// What was pressed or sent with the keyboard.
             acted: Vec<String>,
             sent: Vec<Value>,
+            /// lume-comp stopped the turn.
+            over: bool,
+            /// The turns that were asked about.
+            checked: Vec<Value>,
         }
 
         impl Desk {
@@ -5652,6 +5658,8 @@ pub(crate) mod tests {
                     rows: Vec::new(),
                     acted: Vec::new(),
                     sent: Vec::new(),
+                    over: false,
+                    checked: Vec::new(),
                 }
             }
 
@@ -5776,6 +5784,11 @@ pub(crate) mod tests {
                                         Some(why) => json!({ "ok": false, "error": why, "ops_done": 0, "typed": 0 }),
                                         None => json!({ "ok": true }),
                                     }
+                                }
+                                Some("dive_turn_check") => {
+                                    let mut desk = desk.lock().unwrap();
+                                    desk.checked.push(req["turn"].clone());
+                                    if desk.over { json!({ "ok": false, "error": crate::daemon::STOPPED }) } else { json!({ "ok": true }) }
                                 }
                                 Some("action") if req["action"]["type"] == "focus_window" => {
                                     desk.lock().unwrap().front = if req["action"]["id"] == "1" { "1" } else { "2" };
@@ -6022,6 +6035,11 @@ pub(crate) mod tests {
                     desk.lock().unwrap().focus = at;
                     reply(h, &true)
                 }
+                // Every widget is back in its own row.
+                ("ScrollTo", _) if at.is_some() => {
+                    desk.lock().unwrap().rows.clear();
+                    reply(h, &true)
+                }
                 _ => refuse(h),
             }
         }
@@ -6235,6 +6253,45 @@ pub(crate) mod tests {
                 desk.lock().unwrap().widgets[0].name = "Próximo";
                 press().await.unwrap();
                 assert_eq!(desk.lock().unwrap().acted, ["clicked Próximo"]);
+            });
+        }
+
+        /// Nothing of it goes through lume-comp, which is asked right before whether the turn still goes on.
+        #[test]
+        fn what_an_app_is_asked_for_stays_in_once_lume_comp_stopped_the_turn() {
+            on("what_an_app_is_asked_for_stays_in_once_lume_comp_stopped_the_turn", Desk::new(Some(0), page()), async |shared, desk| {
+                shared.lock().await.needs_a_turn = true;
+                let scene = scene_now(&shared).await;
+                let field = scene.elements.iter().find(|e| e.name == "Buscar nota").cloned().expect("it is listed");
+                let window = pinned(&shared.lock().await.wm_state, "1").unwrap();
+                for over in [false, true] {
+                    {
+                        let mut desk = desk.lock().unwrap();
+                        (desk.over, desk.focus, desk.rows) = (over, Some(0), Vec::new());
+                        desk.checked.clear();
+                    }
+                    let request = || Arc::new(Asked::new(Accepted::now(), 0, Beside::default()));
+                    let said = REQUEST.scope(request(), ensure_focus(&shared, &window, &field)).await;
+                    assert_eq!(said, if over { Err(STOPPED.to_string()) } else { Ok(()) }, "focus");
+                    assert_eq!(desk.lock().unwrap().focus, Some(usize::from(!over)));
+                    // it stands far below the window
+                    desk.lock().unwrap().rows = vec![0, 20, 2];
+                    let said = REQUEST.scope(request(), aim_at_place(&shared, &scene, &field, "list")).await.map(|aimed| aimed.method);
+                    assert_eq!(said, if over { Err(STOPPED.to_string()) } else { Ok("list+scroll".to_string()) }, "scroll");
+                    let desk = desk.lock().unwrap();
+                    assert_eq!(desk.rows.is_empty(), !over);
+                    assert!(desk.checked.len() == 2 && desk.checked.iter().all(Value::is_u64), "each by its turn: {:?}", desk.checked);
+                }
+                // of no request, while lume-comp still listens for the last one: neither is asked for
+                {
+                    let mut desk = desk.lock().unwrap();
+                    (desk.over, desk.focus) = (false, Some(0));
+                    desk.checked.clear();
+                }
+                assert_eq!(ensure_focus(&shared, &window, &field).await, Err(NOT_HEARD.to_string()));
+                assert_eq!(aim_at_place(&shared, &scene, &field, "list").await.err().as_deref(), Some(NOT_HEARD));
+                let desk = desk.lock().unwrap();
+                assert!(desk.focus == Some(0) && !desk.rows.is_empty() && desk.checked.is_empty());
             });
         }
 

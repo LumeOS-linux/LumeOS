@@ -1144,7 +1144,7 @@ impl SceneClient {
         if !mapping.content.contains(cx, cy) || states >> STATE_SHOWING & 1 == 0 {
             let way = way.ok_or("element is out of view")?;
             let brake = &way.brake;
-            let _ = way.clear().await?.touch(call(&conn, &element.obj, COMPONENT, "ScrollTo", &(SCROLL_ANYWHERE,))).await;
+            let _ = way.clear().await?.touch(call(&conn, &element.obj, COMPONENT, "ScrollTo", &(SCROLL_ANYWHERE,))).await?;
             scrolled = true;
             // Wait for smooth scrolling to settle: two identical consecutive reads.
             for _ in 0..12 {
@@ -1249,12 +1249,12 @@ impl SceneClient {
         join_all(looks).await
     }
 
-    /// Moves the keyboard focus to an element without clicking.
-    pub async fn focus(&self, element: &Element, way: &Admitted) -> bool {
-        let Ok(conn) = self.connection().await else { return false };
-        let Ok(clear) = way.clear().await else { return false };
-        let reply = clear.touch(call(&conn, &element.obj, COMPONENT, "GrabFocus", &())).await;
-        reply.is_some_and(|r| r.body().deserialize::<bool>().unwrap_or(false))
+    /// Moves the keyboard focus to an element without clicking, and returns whether the app says it did. `Err`: it was not
+    /// asked, and why.
+    pub async fn focus(&self, element: &Element, way: &Admitted) -> Result<bool, String> {
+        let Ok(conn) = self.connection().await else { return Ok(false) };
+        let reply = way.clear().await?.touch(call(&conn, &element.obj, COMPONENT, "GrabFocus", &())).await?;
+        Ok(reply.is_some_and(|r| r.body().deserialize::<bool>().unwrap_or(false)))
     }
 
     /// What a text field holds right now. `None` when the app does not say, or when the content

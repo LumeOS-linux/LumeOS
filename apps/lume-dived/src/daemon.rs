@@ -277,7 +277,8 @@ pub(crate) struct SharedState {
     stop_pressed: Option<Accepted>,
     /// When the request of the turn that runs was taken.
     accepted: Option<Accepted>,
-    /// Nothing goes out without a turn that lume-comp listens for. Always so, but for the tests that say nothing of Esc.
+    /// The tests that say nothing of Esc do without a turn, see [`needs_a_turn`](Self::needs_a_turn).
+    #[cfg(test)]
     pub(crate) needs_a_turn: bool,
     /// After an act of a program outside, for as long as Esc twice stops the ones to come.
     ear: Option<Ear>,
@@ -430,7 +431,8 @@ impl SharedState {
             comp_turn: None,
             stop_pressed: None,
             accepted: None,
-            needs_a_turn: NEEDS_A_TURN && !cfg!(test),
+            #[cfg(test)]
+            needs_a_turn: false,
             menu_came: None,
             ear: None,
             ears: 0,
@@ -905,8 +907,26 @@ impl SharedState {
 
     /// The turn that a lease and a window action are asked for. Outside a turn it is the one that listens after the last act of a program
     /// outside: lume-comp itself then turns down the next, however late the daemon hears of Esc.
+    /// Only one that listens since this was taken: what is of no request may do nothing between two of them.
     pub(crate) fn lease_turn(&self) -> Option<u64> {
-        self.listens().map(|turn| turn.number)
+        self.listens().filter(|open| !self.needs_a_turn() || self.covers(open)).map(|turn| turn.number)
+    }
+
+    /// Nothing goes out without a turn that lume-comp listens for since the request was taken (`accept.rs`).
+    #[cfg(not(test))]
+    pub(crate) fn needs_a_turn(&self) -> bool {
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn needs_a_turn(&self) -> bool {
+        self.needs_a_turn
+    }
+
+    /// Whether `open` listens since what this task carries out was taken. A task of a turn that says no moment is as old as
+    /// the turn. Outside one nobody knows how old it is.
+    fn covers(&self, open: &CompTurn) -> bool {
+        crate::accept::request().map_or(self.turn_open, |asked| open.since <= asked.at)
     }
 
     fn listens(&self) -> Option<&CompTurn> {
@@ -1991,10 +2011,6 @@ const OUTSIDE_MAY_ACT: bool = false;
 /// of theirs, and lume-comp hears nothing without a lease or a turn: pressed between two, it would stop neither.
 const HEARS_OUTSIDE_FOR: Duration = Duration::from_secs(60);
 
-/// Nothing goes out without a turn that lume-comp listens for since the request was taken (`accept.rs`). The tests that say
-/// nothing of Esc do without; those of `since_accepted.rs` ask for it.
-const NEEDS_A_TURN: bool = true;
-
 /// The numbers of the turns that begin by only listening, which the count of the turns of the user never reaches.
 const EARS: u64 = 1 << 52;
 
@@ -2053,12 +2069,12 @@ async fn ensure_heard(shared: &Arc<Mutex<SharedState>>, epoch: u64) -> Result<()
     let own = crate::accept::request().map(|asked| asked.at);
     let (turn, since, socket) = {
         let mut st = shared.lock().await;
-        if !st.needs_a_turn || !st.may_act(epoch) {
+        if !st.needs_a_turn() || !st.may_act(epoch) {
             return Ok(());
         }
         if let Some(open) = st.listens() {
             // One that began to listen only after this was taken says nothing of the time before.
-            return if own.is_none_or(|own| open.since <= own) { Ok(()) } else { Err(crate::accept::NOT_HEARD.into()) };
+            return if st.covers(open) { Ok(()) } else { Err(crate::accept::NOT_HEARD.into()) };
         }
         let turn = st.turn_open.then_some(st.turns);
         // Of another client while a turn runs: what was taken first counts for both.
@@ -2248,36 +2264,17 @@ fn takes_controls(req: &ClientRequest) -> bool {
 async fn while_connected(
     shared: &Arc<Mutex<SharedState>>,
     lines: &mut ClientLines,
-    waiting: &mut VecDeque<(String, Accepted, u64)>,
+    waiting: &mut VecDeque<Waits>,
     delivered: Option<&AtomicBool>,
     work: impl std::future::Future<Output = DaemonReply> + Send + 'static,
 ) -> Option<DaemonReply> {
-    const AHEAD: usize = 16;
     let acts = usize::from(delivered.is_some());
     {
         let mut st = shared.lock().await;
         st.holders += 1;
         st.outside_at_work += acts;
     }
-    let mut task = tokio::spawn(work);
-    let reply = loop {
-        tokio::select! {
-            biased;
-            done = &mut task => {
-                break Some(done.unwrap_or_else(|_| DaemonReply::err("the step broke off before its end")));
-            }
-            line = lines.next_line(), if waiting.len() < AHEAD => if let Ok(Some(line)) = line {
-                // Taken now, however long it stays here: Esc and Stop count for it from this moment.
-                let at = Accepted::now();
-                let stops = shared.lock().await.stops;
-                waiting.push_back((line, at, stops));
-            } else {
-                task.abort();
-                let _ = (&mut task).await;
-                break None;
-            }
-        }
-    };
+    let reply = reading_ahead(shared, lines, waiting, true, work).await;
     if delivered.is_some_and(|delivered| delivered.load(Ordering::Acquire)) {
         listen_after_outside(shared).await;
     }
@@ -2293,6 +2290,55 @@ async fn while_connected(
         }
     }
     reply
+}
+
+/// What a client sent while its last request was carried out, and when.
+struct Waits {
+    /// None: there were too many, and it is not carried out.
+    line: Option<String>,
+    at: Accepted,
+    /// `SharedState::stops` at that moment.
+    stops: u64,
+}
+
+/// How many requests of one client may wait.
+const AHEAD: usize = 16;
+const TOO_MANY: &str = "refused: too many requests wait already, so this one was not carried out";
+
+/// Carries out `work`, and takes what its client sends meanwhile: Esc and Stop count for that from then on, however long it
+/// waits. With `ends_with_client` the work stops when the client is gone, and then there is nobody to answer.
+async fn reading_ahead(
+    shared: &Arc<Mutex<SharedState>>,
+    lines: &mut ClientLines,
+    waiting: &mut VecDeque<Waits>,
+    ends_with_client: bool,
+    work: impl std::future::Future<Output = DaemonReply> + Send + 'static,
+) -> Option<DaemonReply> {
+    let mut there = true;
+    // On its own: it may have the state in its hand while this waits for it.
+    let mut task = tokio::spawn(work);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut task => {
+                return Some(done.unwrap_or_else(|_| DaemonReply::err("the step broke off before its end")));
+            }
+            line = lines.next_line(), if there => match line {
+                Ok(Some(line)) => {
+                    let at = Accepted::now();
+                    let stops = shared.lock().await.stops;
+                    let line = Some(line).filter(|_| waiting.len() < AHEAD);
+                    waiting.push_back(Waits { line, at, stops });
+                }
+                _ if ends_with_client => {
+                    task.abort();
+                    let _ = (&mut task).await;
+                    return None;
+                }
+                _ => there = false,
+            }
+        }
+    }
 }
 
 async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> io::Result<()> {
@@ -2311,9 +2357,13 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
     let mut waiting = VecDeque::new();
 
     while let Some((line, at, before)) = match waiting.pop_front() {
-        Some((line, at, stops)) => Some((line, at, Some(stops))),
-        None => lines.next_line().await?.map(|line| (line, Accepted::now(), None)),
+        Some(Waits { line, at, stops }) => Some((line, at, Some(stops))),
+        None => lines.next_line().await?.map(|line| (Some(line), Accepted::now(), None)),
     } {
+        let Some(line) = line else {
+            send_reply(&mut write_half, &DaemonReply::err(TOO_MANY)).await?;
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -2458,14 +2508,13 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
                 None => dispatch_request(req, &owned).await,
             }
         });
-        let mut reply = if takes_controls {
-            match while_connected(&shared, &mut lines, &mut waiting, outside.then_some(&*delivered), work).await {
-                Some(reply) => reply,
-                None => return Ok(()),
-            }
+        let done = if takes_controls {
+            while_connected(&shared, &mut lines, &mut waiting, outside.then_some(&*delivered), work).await
         } else {
-            work.await
+            // A turn goes on when its client is gone.
+            reading_ahead(&shared, &mut lines, &mut waiting, false, work).await
         };
+        let Some(mut reply) = done else { return Ok(()) };
         reply.turn = asked.turn();
         send_reply(&mut write_half, &reply).await?;
     }
@@ -2820,8 +2869,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             }))
         }
         ClientRequest::McpCapture { window_id, max_dim } => {
-            // An agent that looks is about to act: Esc twice must already stop it (R2-B5a).
-            if let Err(why) = arm_kill_switch(shared).await {
+            if let Err(why) = arm_for_a_look(shared).await {
                 return DaemonReply::err(why);
             }
             let _time = times::part(shared, Part::Picture).await;
@@ -2908,7 +2956,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         ClientRequest::McpSteps { steps, reason, coord_space } => {
             let report = run_steps(shared, &steps, reason, coord_space.as_deref(), Actor::Agent, None).await;
             let payload = report_payload(&report, true);
-            DaemonReply { ok: report.ok(), error: report.error, status: None, payload: Some(payload) }
+            DaemonReply { ok: report.ok(), error: report.error, status: None, payload: Some(payload), turn: None }
         }
         ClientRequest::McpWindowAction { action } => execute_window_action(shared, action).await,
         ClientRequest::McpOpen { url, app, args } => {
@@ -3200,7 +3248,7 @@ pub(crate) async fn launch(
     };
     match started {
         Ok(_child) => Ok(()),
-        Err(err) if err == STOPPED => Err(err),
+        Err(err) if err == STOPPED || err == crate::accept::NOT_HEARD => Err(err),
         Err(err) => Err(format!("failed to launch '{bin}': {err}")),
     }
 }
@@ -3873,7 +3921,7 @@ pub(crate) async fn start_prompt_turn(
         let mut st = shared.lock().await;
         let since = match &asked {
             Some(asked) => asked.at,
-            None if st.needs_a_turn => return DaemonReply::err(crate::accept::NOT_HEARD),
+            None if st.needs_a_turn() => return DaemonReply::err(crate::accept::NOT_HEARD),
             None => Accepted::now(),
         };
         if asked.as_ref().is_some_and(|asked| asked.stops != st.stops || st.was_stopped_after(asked.at)) {
@@ -7312,6 +7360,13 @@ pub(crate) async fn arm_kill_switch(shared: &Arc<Mutex<SharedState>>) -> Result<
     armed
 }
 
+/// [`arm_kill_switch`] for what only looks. A model that looks is about to act, so Esc twice stops its turn from there on
+/// (R2-B5a). Outside a turn there is nothing to stop, and nobody has to hear Esc.
+async fn arm_for_a_look(shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+    let in_turn = { shared.lock().await.turn_open };
+    if in_turn { arm_kill_switch(shared).await } else { Ok(()) }
+}
+
 /// [`arm_kill_switch`] in a task of its own, under the generation of now: a stop that comes before
 /// that task runs leaves nothing armed (R3-D2).
 pub(crate) async fn arm_kill_switch_soon(shared: &Arc<Mutex<SharedState>>) -> tokio::task::JoinHandle<()> {
@@ -8303,8 +8358,8 @@ async fn handle_voice_tool(shared: Arc<Mutex<SharedState>>, call: RealtimeToolCa
 pub(crate) async fn run_voice_tool(shared: &Arc<Mutex<SharedState>>, name: &str, arguments: &serde_json::Value) -> RealtimeToolResult {
     let started = Instant::now();
     trace::emit("tool.call", json!({ "tool": name, "arguments": trace::without_typing(arguments) }));
-    // Esc twice must stop the task during a look as well (R2-B5a).
-    if let Err(why) = arm_kill_switch(shared).await {
+    let armed = if name == "dive_look" { arm_for_a_look(shared).await } else { arm_kill_switch(shared).await };
+    if let Err(why) = armed {
         return RealtimeToolResult::text(json!({ "ok": false, "error": why }));
     }
     let shared = Arc::clone(shared);

@@ -125,6 +125,8 @@ pub(crate) struct Admitted {
     pub(crate) closes_menu: bool,
     /// The turn it is of, as it was let through: never one that began since.
     pub(crate) turn: Option<u64>,
+    /// See `SharedState::needs_a_turn`.
+    needs_a_turn: bool,
     /// Nobody else makes one: whatever goes out was let through by [`Brake::admit`].
     comp: LumeCompBackend,
 }
@@ -134,6 +136,7 @@ impl Admitted {
     /// nothing to wait for in between: an Esc after the answer comes too late for that one act.
     pub(crate) async fn clear(&self) -> Result<Clear, String> {
         self.brake.check()?;
+        self.is_heard()?;
         if let Some(turn) = self.turn
             && let Err(err) = DiveTurnClient::goes_on_at(self.comp.socket_path(), turn).await
         {
@@ -148,10 +151,19 @@ impl Admitted {
     /// Asks the compositor for a window action of the turn. It hears of Esc twice before the Dive does, and turns down what
     /// comes after it by that turn.
     pub(crate) async fn window(&self, action: WmAction) -> std::io::Result<()> {
-        self.brake.check().map_err(std::io::Error::other)?;
+        self.brake.check().and_then(|()| self.is_heard()).map_err(std::io::Error::other)?;
         self.comp.send_action_of_turn(action, self.turn).await
     }
+
+    /// The controls are let through before they have a turn, and what only asked for those does nothing else.
+    fn is_heard(&self) -> Result<(), String> {
+        if self.needs_a_turn && self.turn.is_none() { Err(NOT_HEARD.into()) } else { Ok(()) }
+    }
 }
+
+/// For how long the answer of `lume-comp` that the turn goes on counts. Whoever had to wait longer than this between it and the
+/// act does not act: the user may have pressed Esc since. The record `esc.gap` tells how long it really takes.
+pub(crate) const CLEAR_FOR: Duration = Duration::from_millis(100);
 
 /// The turn went on a moment ago: what an app is opened with, and what the accessibility tree is asked for. It is for one act.
 pub(crate) struct Clear {
@@ -162,19 +174,29 @@ pub(crate) struct Clear {
 impl Clear {
     /// Starts an app.
     pub(crate) fn start(self, cmd: &mut tokio::process::Command) -> Result<tokio::process::Child, String> {
-        self.brake.check()?;
-        let gap = self.at.elapsed();
+        let gap = self.still_holds()?;
         let child = cmd.spawn().map_err(|err| err.to_string());
         self.tell("open", gap);
         child
     }
 
     /// Asks an app for something through the accessibility tree.
-    pub(crate) async fn touch<F: Future>(self, act: F) -> F::Output {
-        let gap = self.at.elapsed();
+    pub(crate) async fn touch<F: Future>(self, act: F) -> Result<F::Output, String> {
+        let gap = self.still_holds()?;
         let done = act.await;
         self.tell("touch", gap);
-        done
+        Ok(done)
+    }
+
+    /// How old the answer is, while it counts.
+    fn still_holds(&self) -> Result<Duration, String> {
+        self.brake.check()?;
+        let gap = self.at.elapsed();
+        if gap <= CLEAR_FOR {
+            return Ok(gap);
+        }
+        self.tell("late", gap);
+        Err(NOT_HEARD.into())
     }
 
     /// How long an Esc could still come between the answer of `lume-comp` and the act.
@@ -221,9 +243,7 @@ impl Brake {
         crate::daemon::arm_kill_switch(shared).await?;
         // Things may have changed while it asked.
         let admitted = Self::rules(shared, action).await?;
-        if admitted.turn.is_none() && shared.lock().await.needs_a_turn {
-            return Err(NOT_HEARD.into());
-        }
+        admitted.is_heard()?;
         Ok(admitted)
     }
 
@@ -429,7 +449,7 @@ impl Brake {
             Action::Open(..) => st.acts(Brings::Opened { bin: String::new(), site: None }),
         }
         let closes_menu = escapes(&ops) && menu_owner(&st.wm_state).is_some();
-        Ok(Admitted { brake: self.clone(), ops, closes_menu, turn: st.lease_turn(), comp: st.comp.clone() })
+        Ok(Admitted { brake: self.clone(), ops, closes_menu, turn: st.lease_turn(), needs_a_turn: st.needs_a_turn(), comp: st.comp.clone() })
     }
 
     /// Call it right before the action, with nothing to wait for in between.

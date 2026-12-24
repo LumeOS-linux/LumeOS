@@ -127,7 +127,7 @@ async fn wherever_esc_finds_a_request_nothing_of_it_goes_out() {
 /// Stopped meanwhile, the request never begins; the next one does.
 #[tokio::test]
 async fn a_request_that_waits_for_the_dive_to_wake_up_can_be_stopped() {
-    for name in ["button", "esc", "locked", "restarted", "nobody"] {
+    for name in ["button", "esc", "locked", "restarted", "gone", "nobody"] {
         let (sock, seen) = fake_comp(&format!("turn-asleep-{name}"), "ok");
         let shared = acting(&sock);
         shared.lock().await.awake.send_replace(false);
@@ -143,6 +143,11 @@ async fn a_request_that_waits_for_the_dive_to_wake_up_can_be_stopped() {
             "esc" => escapes(ESCAPED_SINCE),
             "locked" => escapes("refused: the session was locked after the request was accepted"),
             "restarted" => escapes("refused: lume-comp was not listening when the request was accepted"),
+            // it went down, and is not back yet
+            "gone" => {
+                fs::remove_file(&sock).unwrap();
+                shared.lock().await.needs_a_turn = true;
+            }
             _ => {}
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -153,6 +158,8 @@ async fn a_request_that_waits_for_the_dive_to_wake_up_can_be_stopped() {
         assert_eq!((ok, inputs(&seen) > 0), (goes_on, goes_on), "{name}: {summary}");
         if !goes_on {
             assert!(!seen.lock().unwrap().iter().any(|r| r["op"] == "dive_acquire"), "{name}: nor are the controls asked for");
+        }
+        if !goes_on && name != "gone" {
             assert!(asks_as(&shared, Peer::Hud, &a_prompt("rola pra baixo")).await.ok);
             assert!(finished(&mut events).await.0 && inputs(&seen) > 0, "{name}: what is asked after the stop goes on");
         }
