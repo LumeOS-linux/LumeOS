@@ -18,8 +18,8 @@ use super::*;
 const SIZE: Size = Size::new(1000.0, 700.0);
 /// In the text, clear of the sidebar and of the find bar.
 const TEXT: Point = Point::new(700.0, 400.0);
-/// What the file has: one word, long enough to press on.
-const WRITTEN: &str = "textextextextextextextextextextextextext";
+/// What the file has: one word, long enough to press on, with no letter that a test types.
+const WRITTEN: &str = "lumenlumenlumenlumenlumenlumenlumenlumen";
 
 /// What is written in the window, and where; and what has the keyboard.
 #[derive(Default)]
@@ -51,6 +51,10 @@ struct Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // No second panic, wherever the first one was.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| eprintln!("{}", self.state())));
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -89,6 +93,18 @@ impl Window {
         window
     }
 
+    /// Where everything is, for a test that fails.
+    fn state(&mut self) -> String {
+        let text = self.app.doc().text();
+        let cursor = {
+            let editor = self.app.doc().tab.editor.lock().unwrap();
+            (editor.cursor(), editor.selection())
+        };
+        let mut words = Words::default();
+        self.with(|ui, renderer| ui.operate(renderer, &mut words));
+        format!("text {text:?}, cursor and selection {cursor:?}, search {:?}, keyboard {:?}, shown {:?}", self.app.find.query(), words.1, words.0)
+    }
+
     /// What was typed after what the file had, whose last line ending is not in the text.
     fn typed(&self) -> String {
         let text = self.app.doc().text();
@@ -107,7 +123,16 @@ impl Window {
         let Some(mut stream) = task::into_stream(task) else { return };
         while let Ok(Some(action)) = self.tokio.block_on(async { tokio::time::timeout(Duration::from_millis(400), stream.next()).await }) {
             match action {
-                Action::Widget(mut operation) => self.with(|ui, renderer| ui.operate(renderer, operation.as_mut())),
+                // Some look at all of the window first, and only then do what they are for.
+                Action::Widget(operation) => {
+                    let mut next = Some(operation);
+                    while let Some(mut operation) = next.take() {
+                        self.with(|ui, renderer| ui.operate(renderer, operation.as_mut()));
+                        if let operation::Outcome::Chain(more) = operation.finish() {
+                            next = Some(more);
+                        }
+                    }
+                }
                 Action::Output(cosmic::Action::App(message)) => self.send(message),
                 _ => {}
             }
@@ -124,11 +149,16 @@ impl Window {
 
     fn event(&mut self, event: Event, at: Point) {
         let mut messages = Vec::new();
+        let moves = matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. }));
         let status = self.with(|ui, renderer| ui.update(&[event.clone()], mouse::Cursor::Available(at), renderer, &mut clipboard::Null, &mut messages).1[0]);
         // What the widgets say goes first, as it does in a window.
         messages.extend(heard(event, status, self.app.core.main_window_id().unwrap()));
         for message in messages {
             self.send(message);
+        }
+        if moves {
+            // Drawn each time, the two presses of a double click would be too far apart.
+            return;
         }
         // The text only gets its size, and its lines, when it is drawn: a click before that finds none.
         let ink = Style { text_color: cosmic::iced::Color::BLACK, ..Default::default() };
