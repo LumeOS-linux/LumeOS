@@ -95,6 +95,9 @@ class SealedExecTest {
     fun aShellThatFailsOnceAskedMayHaveBegun() {
         assertEquals("shell_lost", exec("id") { _, _ -> throw IllegalStateException("dead") }.getString("error"))
         assertEquals("shell_unavailable", exec("id") { _, _ -> null }.getString("error"))
+        // Cut short, whatever its last bytes look like.
+        val cut = byteArrayOf(65, 66, 67, 1, 0, 0, 0, 0)
+        assertEquals("shell_lost", exec("id") { _, _ -> cut.inputStream() }.getString("error"))
     }
 
     @Test

@@ -28,7 +28,9 @@ object ShellPipe {
         data object Lost : End
     }
 
-    private const val TAIL = 5
+    /** Told apart from output cut short; made up of no text. */
+    private val MARK = byteArrayOf(0, -1, 0x4c, 0x4d, 0x45, 0x58, -1, 0)
+    private const val TAIL = 13
     private const val EXITED = 1
     private const val TIMED_OUT = 2
     private const val TOO_BIG = 3
@@ -48,6 +50,7 @@ object ShellPipe {
         val process = ProcessBuilder("sh", "-c", if (byInput) "eval \"\$(cat)\"" else command)
             .redirectErrorStream(true).start()
         val over = CountDownLatch(1)
+        val gone = CountDownLatch(1)
         // Held to write to [to]; for as long as it is full.
         val writing = ReentrantLock()
         var written = 0
@@ -72,16 +75,20 @@ object ShellPipe {
                 }
             }.onFailure { process.destroy() }
             over.countDown()
+            // Here, with no end to it: with one, Android looks only every 100 ms.
+            process.waitFor()
+            gone.countDown()
         }
         daemon("lume-exec-end") {
             val said = until(by, clock) { over.await(it, TimeUnit.MILLISECONDS) }
-            val exited = said && !tooBig && until(by, clock) { process.waitFor(it, TimeUnit.MILLISECONDS) }
+            val exited = said && !tooBig && until(by, clock) { gone.await(it, TimeUnit.MILLISECONDS) }
             if (!exited) process.destroyForcibly()
             // Whoever stopped reading does not hold its end: without a tail it is lost.
             val mine = writing.tryLock(1, TimeUnit.SECONDS)
             ended = true
             runCatching {
                 if (mine) DataOutputStream(to).run {
+                    write(MARK)
                     writeByte(if (exited) EXITED else if (said && tooBig) TOO_BIG else TIMED_OUT)
                     writeInt(if (exited) process.exitValue() else 0)
                 }
@@ -113,10 +120,13 @@ object ShellPipe {
             if (all.size() > SealedRequests.MAX_TEXT + TAIL) return End.TooBig
         }
         val b = all.toByteArray()
-        if (b.size < TAIL) return End.Lost
-        val code = ByteBuffer.wrap(b, b.size - TAIL + 1, 4).int
-        return when (b[b.size - TAIL].toInt()) {
-            EXITED -> End.Exited(code, String(b, 0, b.size - TAIL, Charsets.UTF_8))
+        val at = b.size - TAIL
+        if (at < 0 || !b.copyOfRange(at, at + MARK.size).contentEquals(MARK)) return End.Lost
+        val end = ByteBuffer.wrap(b, at + MARK.size, TAIL - MARK.size)
+        val how = end.get().toInt()
+        val code = end.int
+        return when (how) {
+            EXITED -> End.Exited(code, String(b, 0, at, Charsets.UTF_8))
             TIMED_OUT -> End.TimedOut
             TOO_BIG -> End.TooBig
             else -> End.Lost
