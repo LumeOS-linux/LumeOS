@@ -15683,6 +15683,17 @@ pub(crate) mod tests {
         APP.get_or_init(start).id()
     }
 
+    /// A program that does nothing, of the test itself: no other one is started by a test (`session::program`). A link and
+    /// not a copy, so nobody has it open for writing.
+    fn own_true(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("lume-dived-true-{}-{name}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("true");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink("/usr/bin/true", &link).unwrap();
+        link.to_str().unwrap().into()
+    }
+
     pub(crate) fn start(bin: &Path, args: &[&Path]) -> std::process::Child {
         spawn(std::process::Command::new(bin).args(args).stdin(std::process::Stdio::piped()))
     }
@@ -16432,16 +16443,17 @@ sys.stdin.read()
         let broken = std::env::temp_dir().join(format!("lume-dived-broken-{}", std::process::id()));
         fs::write(&broken, "x").unwrap();
         let broken = broken.to_str().unwrap();
-        for (bin, ready) in [("/usr/bin/true", Err("the file changed".to_string())), (broken, Ok(()))] {
+        let program = own_true("did-not-open");
+        for (bin, ready) in [(program.as_str(), Err("the file changed".to_string())), (broken, Ok(()))] {
             let before = shared.lock().await.sent();
             assert!(launch(&shared, epoch, (bin, None), &[], (None, None), || ready.clone()).await.is_err(), "{bin}");
             let st = shared.lock().await;
             assert!(st.front.acted.is_none() && st.front.opening.is_none() && st.sent() == before, "{bin}: {:?}", st.front.opening);
         }
         let _ = fs::remove_file(broken);
-        assert_eq!(launch(&shared, epoch, ("/usr/bin/true", None), &[], (None, None), || Ok(())).await, Ok(()));
+        assert_eq!(launch(&shared, epoch, (&program, None), &[], (None, None), || Ok(())).await, Ok(()));
         let st = shared.lock().await;
-        assert!(matches!(&st.front.acted, Some((_, Brings::Opened { bin, .. })) if bin == "/usr/bin/true") && st.front.opening.is_some());
+        assert!(matches!(&st.front.acted, Some((_, Brings::Opened { bin, .. })) if *bin == program) && st.front.opening.is_some());
     }
 
     /// The whole way of "abre jogo.sh" from a model: nothing starts before the yes, nor after a no.
