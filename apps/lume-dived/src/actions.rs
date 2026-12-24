@@ -2981,6 +2981,29 @@ async fn click_unnamed(shared: &Arc<Mutex<SharedState>>, window: &str, around: &
     Err(format!("{why}. {NO_NAME}"))
 }
 
+/// Kept in `told` beside the name of an entry that was pressed: the program, and the windows where a button of that name
+/// is not of a box that it brought up.
+fn entry_done<'a>(name: &str, pid: u32, windows: impl Iterator<Item = &'a str>) -> String {
+    json!({ "entry": name, "pid": pid, "windows": windows.collect::<Vec<_>>() }).to_string()
+}
+
+/// After another press a box may be of that one, and not of the entry.
+pub(crate) fn forgets_its_box(told: &mut Vec<String>, ops: &[DiveInputOp]) {
+    if ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { pressed: true, .. } | DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { pressed: true, .. })) {
+        told.retain(|told| !told.starts_with('{'));
+    }
+}
+
+/// Whether the button `name` in `front` is of the box that the entry of that name brought up, by what [`entry_done`] kept.
+async fn is_in_its_box(client: &SceneClient, wm: &WmState, front: &WmWindow, told: &[String], name: &str, in_dialog: bool) -> bool {
+    let entry = told.iter().rev().filter_map(|told| serde_json::from_str::<Value>(told).ok()).find(|told| told["entry"] == name);
+    let Some(entry) = entry.filter(|entry| front.pid != 0 && entry["pid"] == json!(front.pid)) else { return false };
+    if entry["windows"].as_array().is_none_or(|before| before.iter().any(|id| *id == front.id)) {
+        return false;
+    }
+    in_dialog || client.role_in_front(wm).await.is_some_and(|(role, modal)| modal || crate::scene::DIALOG_ROLES.contains(&role))
+}
+
 /// Why a key that presses something is for no one to press in `window`, which has the keyboard: its page is not
 /// described. It looks now, and not at what was there before.
 async fn hidden_now(shared: &Arc<Mutex<SharedState>>, window: &str) -> Option<&'static str> {
@@ -3287,11 +3310,23 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let writes = scene.elements.iter().any(|e| is_beside(e, &element) && risk::is_for_others(&as_target(e, true)));
                 let (draft, danger) = tokio::join!(has_draft(&client, &scene, &element), client.is_marked_dangerous(&element));
                 let around = Around { near: &near, dialog: text.dialog, alert: text.alert && in_page, form: text.form, menu: text.menu, tools: text.tools, inside: &inside, twins, writes, draft, danger, ..around };
-                let spent = shared.lock().await.turn_guard.told.contains(&name);
+                let told = shared.lock().await.turn_guard.told.clone();
+                let spent = match told.iter().filter(|told| **told == name).count() {
+                    0 => false,
+                    // The button of the box that the entry brought up is still the same act.
+                    1 if !element.menu => !is_in_its_box(&client, &wm, front, &told, &name, text.dialog).await,
+                    _ => true,
+                };
                 let agreed = decide(Press::Click, Some((&element, in_page)), link, &Around { spent, ..around })?;
                 // "Excluir…" only opens the box that asks, and the yes is for the button there.
-                let asks_first = element.menu && element.name.trim_end().ends_with(['…', '.']);
+                let asks_first = element.menu && ["…", "..."].iter().any(|end| element.name.trim_end().ends_with(end));
                 if agreed && !asks_first {
+                    if element.menu {
+                        // A button that was there before is of no box that this brings up.
+                        let before = scene.elements.iter().any(|e| !e.menu && risk::plain(&e.name) == name);
+                        let windows = wm.windows.iter().filter(|w| before || w.id != front.id).map(|w| w.id.as_str());
+                        spends.push(entry_done(&name, front.pid, windows));
+                    }
                     spends.push(name);
                 }
                 same(&element, point).await?;

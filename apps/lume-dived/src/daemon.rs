@@ -7131,6 +7131,7 @@ pub(crate) async fn dispatch(
     let press_before = {
         let mut st = shared.lock().await;
         let before = st.last_press;
+        crate::actions::forgets_its_box(&mut st.turn_guard.told, &ops);
         st.turn_guard.told.append(&mut seen.told);
         if ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })) {
             st.last_press = Some((Instant::now(), crate::actions::press_point(&ops)));
@@ -8935,6 +8936,13 @@ pub(crate) mod tests {
     /// In front, a program that describes nothing and has a rule of its own, so that clicks and keys go to it.
     fn game(id: &str) -> WmState {
         alone(id, RULED, PLACE)
+    }
+
+    /// The same, with the windows `ids` of a program whose own rule lets everything go: what holds a step back there is not
+    /// that nothing is known of the window.
+    fn ruled(mut wm: WmState, ids: &[&str]) -> WmState {
+        wm.windows.iter_mut().filter(|w| ids.contains(&w.id.as_str())).for_each(|w| w.app_id = RULED.into());
+        wm
     }
 
     fn describes_nothing(id: &str) {
@@ -12617,7 +12625,7 @@ pub(crate) mod tests {
             let epoch = shared.lock().await.turn_gen;
             crate::scene::tests::ROLE.set(role);
             describes_nothing(targets_of.last().unwrap());
-            after_inputs(&sock, 1, showing(&["1", "3"], Some("3")));
+            after_inputs(&sock, 1, ruled(showing(&["1", "3"], Some("3")), &["3"]));
             let steps = vec![json!({ "type": "key_combo", "keys": ["ctrl", "o"] }), json!({ "type": "type_text", "text": "nome" })];
             let reply = in_task(epoch, dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: None }, &shared)).await;
             assert_eq!(targets(&seen), targets_of, "{name}: {reply:?}");
@@ -12672,10 +12680,10 @@ pub(crate) mod tests {
         // another program, whose files can be read; it ends with the test
         let other = start(Path::new("cat"), &[]);
         // a click opens a file, a page to log in or a message to write, in this program or in another, soon or late
-        for (name, app, after) in [("came-link", "firefox", Duration::ZERO), ("came-file", "files", Duration::from_secs(2)), ("came-late", "notas", Duration::from_secs(9))] {
+        for (name, app, after) in [("came-link", "firefox", Duration::ZERO), ("came-file", "files", Duration::from_secs(2)), ("came-late", RULED, Duration::from_secs(9))] {
             let one = || {
                 let mut wm = showing(&["1"], Some("1"));
-                (wm.windows[0].app_id, wm.windows[0].title) = ("notas".into(), "Notas".into());
+                (wm.windows[0].app_id, wm.windows[0].title) = (RULED.into(), "Notas".into());
                 wm
             };
             let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(one())]);
@@ -13188,7 +13196,7 @@ pub(crate) mod tests {
             ("terminal", "2", "1", "foot", vec![], None),
             ("no-menu", "2", "no-menu", "firefox", vec!["no-menu"], None),
         ] {
-            let mut both = alone(menu, "firefox", (0, 0, 400, 600));
+            let mut both = alone(menu, RULED, (0, 0, 400, 600));
             both.windows.push(window(beside, app, (400, 0, 400, 600), false));
             let name = format!("menu-open-turn-{name}");
             let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(both.clone())]);
@@ -13355,13 +13363,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_effect_of_an_act_is_looked_at_once_it_is_known_who_brought_the_window() {
         for (name, title, brought) in [("effect-user", "Inbox", false), ("effect-link", "Pedido", true)] {
-            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(names_two("Inbox", "1"))]);
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(ruled(names_two("Inbox", "1"), &["1"]))]);
             let shared = acting(&sock);
             shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
             turn_that_waits(&shared).await;
             let epoch = shared.lock().await.turn_gen;
             describes_nothing("1");
-            after_inputs(&sock, 1, names_two(title, "2"));
+            after_inputs(&sock, 1, ruled(names_two(title, "2"), &["1"]));
             let request = ClientRequest::McpSteps { steps: vec![json!({ "type": "key_combo", "keys": ["Return"] })], reason: None, coord_space: None };
             let began = Instant::now();
             crate::actions::tests::WHILE_READING.set(Some(Box::new(|| describes_nothing("2"))));
@@ -13417,7 +13425,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_dialog_of_a_shortcut_ends_nothing_as_it_opens_or_closes() {
-        let (sock, seen) = fake_comp_showing("dialog-turn", "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+        let (sock, seen) = fake_comp_showing("dialog-turn", "ok", vec![Some(ruled(showing(&["1", "2"], Some("1")), &["1"]))]);
         let shared = acting(&sock);
         shared.lock().await.config.claude_bin = Some(FakeCli::mute("dialog-turn").bin);
         turn_that_waits(&shared).await;
@@ -13430,6 +13438,7 @@ pub(crate) mod tests {
             ("3", &["Return"], showing(&["1", "2"], Some("1"))),
             ("1", &["Down"], showing(&["1", "2"], Some("1"))),
         ] {
+            let then = ruled(then, &["1", "3"]);
             describes_nothing(id);
             crate::scene::tests::ROLE.set(Some((16, false)));
             shared.lock().await.looked = Some(id.into());

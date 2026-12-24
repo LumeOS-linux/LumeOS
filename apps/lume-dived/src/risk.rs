@@ -1254,32 +1254,34 @@ pub fn is_told(asked: &str, name: &str) -> bool {
     told
 }
 
-/// Whether what the model calls an entry is enough to press it in a menu that the app does not list. It says which one it
-/// is, the request is to do just that, and neither of them is about anything that is asked about. Nobody checks the name
-/// a second time, so whatever is not clear is no.
+/// Whether what the model calls an entry is enough to press it in a menu that the app does not list: it says which one it
+/// is, and nothing that is asked about. It need not be what was asked for, since "Arquivo" is on the way to "Exportar", and
+/// what the request is about is judged at the entry that does it. Nobody checks the name a second time.
 pub fn is_clear_entry(around: &Around) -> bool {
-    const SENSITIVE: &[&[&str]] = &[ERASING, ENDING, SENDING, PAYING, CHANGING, RUNNING];
+    const SENSITIVE: &[&[&str]] = &[ERASING, ENDING, SENDING, PAYING, &["execut*", "instal*", "run", "install", "rodar", "desativ*", "disable", "terminal"]];
     // "A opção Exportar do menu" is called "Exportar".
-    const LEADS: &[&str] = &["a", "o", "item", "opcao", "entrada", "botao", "do", "de", "menu", "the", "option", "entry", "button"];
-    const OR: &[&str] = &["ou", "or"];
+    const LEADS: &[&str] = &["a", "o", "item", "opcao", "entrada", "botao", "do", "da", "de", "no", "na", "menu", "submenu", "the", "of", "in", "option", "entry", "button"];
+    // It points at one, and does not say what it is called.
+    const POINTS: &[&str] = &[
+        "primeir*", "segund*", "terceir*", "quart*", "quint*", "ultim*", "penultim*", "first", "second", "third", "fourth", "fifth", "last", "este", "esta", "esse", "essa", "aquele", "aquela", "isso", "isto", "aqui", "ali", "algo", "algum", "alguma",
+        "this", "that", "here", "there", "something", "some", "one", "desconhecid*", "unknown", "unnamed", "talvez", "parece", "provavel*", "maybe", "probably", "ou", "or",
+    ];
+    // "O de baixo de Renomear" is another one, and "Inserir linha abaixo" is called so.
+    const BESIDE: &[&str] = &["abaixo", "acima", "embaixo", "depois", "antes", "perto", "entre", "proximo", "proxima", "below", "above", "after", "before", "beside", "under", "next", "near", "icone", "icon", "simbolo", "desenho", "seta"];
+    // Where it is or how it looks, and nothing else of it.
+    const LOOKS: &[&str] = &[
+        "em", "ao", "lado", "com", "cima", "baixo", "topo", "meio", "centro", "fim", "final", "esquerda", "direita", "top", "bottom", "middle", "left", "right", "with", "at", "on", "azul", "vermelho", "vermelha", "verde", "amarelo", "amarela", "preto", "branco", "cinza",
+        "blue", "red", "green", "yellow", "black", "white", "gray", "grey",
+    ];
     let said = plain(around.said);
     let words: Vec<&str> = said.split_whitespace().skip_while(|w| LEADS.contains(w)).collect();
-    let Some(act) = words.first().filter(|_| words.len() <= 5) else { return false };
-    if SENSITIVE.iter().any(|verbs| has(&said, verbs) || orders_one_of(around.asked, verbs)) || has(&said, OR) || has(&said, NO) {
+    let named = words.iter().any(|w| !LEADS.contains(w) && !LOOKS.contains(w) && w.chars().any(char::is_alphabetic));
+    let beside = words.iter().enumerate().any(|(at, w)| BESIDE.contains(w) && (at == 0 || words.get(at + 1).is_some_and(|next| LEADS.contains(next))));
+    if !named || words.len() > 6 || beside || has(&said, POINTS) || has(&said, &["nao", "nunca", "not", "never", "dont"]) || SENSITIVE.iter().any(|verbs| has(&said, verbs)) {
         return false;
     }
     let target = Target { name: around.said, role: "menuitem", in_page: true, ..Target::default() };
-    if needs(Press::Click, Some(&target), around) != Verdict::Free {
-        return false;
-    }
-    // "Exportar" for "exporta o relatório", and "Save as" for "save a copy".
-    let stem = ["ar", "er", "ir"].iter().find_map(|end| act.strip_suffix(*end)).filter(|stem| stem.chars().count() > 2).unwrap_or(act);
-    let same = |word: &str| word == *act || stem != *act && word.strip_prefix(stem).is_some_and(|rest| rest.chars().count() <= 4);
-    let ordered = clauses(around.asked).iter().any(|clause| {
-        let head = clause.split_whitespace().find(|w| !LEADS_IN.contains(w));
-        head.is_some_and(same)
-    });
-    ordered || is_told(around.asked, around.said)
+    !is_warned_off(&target, around) && needs(Press::Click, Some(&target), around) == Verdict::Free
 }
 
 const NO: &[&str] = &["nao", "sem", "nunca", "jamais", "not", "never", "without", "don", "dont"];
@@ -3472,15 +3474,27 @@ mod tests {
 
     /// In a menu that nobody lists the name has only what the model says of it.
     #[test]
-    fn an_entry_is_clear_only_when_it_is_what_was_asked_for() {
-        for (asked, said, clear) in [
-            ("exporta o relatório", "Exportar", true), ("exporta o relatório em PDF", "Exportar como PDF…", true), ("salva uma cópia", "Salvar como", true), ("por favor imprime isso", "Imprimir", true),
-            ("copia o texto e abre o editor", "Copiar", true), ("clica em Propriedades", "Propriedades", true), ("export the report", "Export", true),
-            ("exporta o relatório", "", false), ("exporta o relatório", "o terceiro item", false), ("exporta o relatório", "item do menu", false), ("exporta o relatório", "Exportar ou Imprimir", false),
-            ("exporta o relatório", "Renomear", false), ("exporta o relatório", "Excluir", false), ("exporta o relatório", "Exportar e apagar os originais", false), ("não exporta nada", "Exportar", false),
-            ("exporta e envia o relatório", "Exportar", false), ("apaga o relatório", "Exportar", false), ("paga a conta", "Pagar", false), ("envia o arquivo", "Enviar", false), ("me ajuda com isso", "Exportar", false),
+    fn an_entry_is_clear_when_it_has_a_name_and_no_danger_in_it() {
+        for said in [
+            "Exportar", "Exportar como PDF…", "Salvar como", "Imprimir", "Copiar", "Propriedades", "Renomear", "Export", "Save as", "a opção Exportar do menu", "o item Renomear",
+            "Arquivo", "File", "Ferramentas", "Tools", "Exportar para", "Inserir linha abaixo", "Alinhar à esquerda", "Abrir em nova guia", "Colar sem formatação",
         ] {
-            assert_eq!(is_clear_entry(&Around { asked, said, twins: 1, ..Around::default() }), clear, "{asked}: {said}");
+            // It need not be what was asked for, and the danger of the request is judged where it is done.
+            for asked in ["exporta o relatório", "apaga o relatório", "paga a conta", "envia o relatório para a Bia", "me ajuda com isso"] {
+                assert!(is_clear_entry(&Around { asked, said, twins: 1, ..Around::default() }), "{asked}: {said}");
+            }
+        }
+        for said in [
+            // no name, or one that says nothing
+            "", " ", "…", "3", "o terceiro item", "item do menu", "a última opção", "este", "aquela entrada", "o de baixo", "a opção de cima", "o azul", "o item abaixo de Renomear", "o ícone ao lado de Copiar", "the second one", "next to Copy", "Exportar ou Imprimir", "talvez Exportar", "desconhecido",
+            // one that is asked about
+            "Excluir", "Excluir…", "Apagar", "Mover para a lixeira", "Esvaziar lixeira", "Exportar e apagar os originais", "Delete", "Pagar", "Comprar agora", "Transferir", "Enviar", "Enviar por e-mail", "Compartilhar", "Send", "Publicar", "Cancelar assinatura", "Encerrar conta", "Executar", "Instalar", "Abrir no terminal",
+            // a sentence is no name
+            "a opção que serve para exportar o relatório em um arquivo novo",
+        ] {
+            for asked in ["exporta o relatório", "apaga o relatório", "clica em Excluir", "clica em Enviar"] {
+                assert!(!is_clear_entry(&Around { asked, said, twins: 1, ..Around::default() }), "{asked}: {said}");
+            }
         }
     }
 
