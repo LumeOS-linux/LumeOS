@@ -3933,6 +3933,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("lume-comp refused the scroll: refused: stopped by the user", INTERRUPTED),
     ("lume-comp refused ", "o sistema recusou o controle da tela"),
     (UNCONFIRMED, APP_IS_SLOW),
+    (UNCONFIRMED_MENU, APP_IS_SLOW),
     (TAKEN_UNCONFIRMED, INTERRUPTED),
     ("lume-comp input batch rejected: ", "o sistema não confirmou o passo, que pode ter acontecido em parte"),
     ("lume-comp window action failed: ", "a janela não aceitou o comando"),
@@ -7101,7 +7102,13 @@ pub(crate) async fn dispatch(
         };
         if refused.reason == Some(DiveReason::NotConfirmed) {
             // Whatever it counts, the step may have happened, and may still happen.
-            let why = if refused.error == HAND_IN_BETWEEN { TAKEN_UNCONFIRMED } else { UNCONFIRMED }.to_string();
+            let opens_a_menu = ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { button: lume_wm::DiveMouseButton::Right, .. }));
+            let why = match refused.error == HAND_IN_BETWEEN {
+                true => TAKEN_UNCONFIRMED,
+                false if opens_a_menu => UNCONFIRMED_MENU,
+                false => UNCONFIRMED,
+            };
+            let why = why.to_string();
             return NotSent { said: why.clone(), why, went: Went::Unknown, reason: refused.reason, surely_nothing: false };
         }
         let (ops, typed) = (refused.ops_done, refused.typed);
@@ -7123,6 +7130,9 @@ pub(crate) async fn dispatch(
 pub(crate) const HAND_IN_BETWEEN: &str = "refused: the user took the pointer before the app confirmed the input";
 pub(crate) const UNCONFIRMED: &str = "the app did not confirm this step in time, and it may have happened or still happen: do NOT do it \
      again, tell the user to look at the screen";
+/// The same for the right button: the menu shows by itself whether it happened.
+pub(crate) const UNCONFIRMED_MENU: &str = "the app did not confirm this right click in time, and its menu may be open or still open: do NOT click \
+     there again. Look at the screen: if the menu is there, go on in it; if it is not, tell the user";
 pub(crate) const TAKEN_UNCONFIRMED: &str = "the user took the pointer before the app confirmed this step, and it may have happened: do NOT do it \
      again unless they ask";
 const APP_IS_SLOW: &str = "o programa demorou a responder, e não sei se o passo aconteceu";
@@ -7902,6 +7912,10 @@ pub(crate) mod tests {
                             Some("dive_input") if req["target_window_id"] == "slips-late" && log.lock().unwrap().iter().filter(|r| r["ops"].to_string().contains("scroll")).count() > 3 => {
                                 json!({ "ok": false, "error": "refused: the pointer is not on the target window", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
                             }
+                            // F88, 1b9801f2: only the right button waits for the app, and this one is slow
+                            Some("dive_input") if req["target_window_id"] == "slow-menu" && req["ops"].to_string().contains(r#""button":"right""#) => {
+                                json!({ "ok": false, "error": "refused: the app did not confirm the input in time", "reason": "not_confirmed", "ops_done": 1, "typed": 0 })
+                            }
                             // it went out, and the app said nothing: once it is to scroll, or at once
                             Some("dive_input") if req["target_window_id"].as_str().is_some_and(|id| id.starts_with("unsure")) && req["ops"].to_string().contains(if req["target_window_id"].as_str().unwrap().contains("scroll") { "scroll" } else { "" }) => {
                                 let id = req["target_window_id"].as_str().unwrap();
@@ -7911,6 +7925,10 @@ pub(crate) mod tests {
                                     _ => ("refused: the app did not confirm the input in time", "not_confirmed"),
                                 };
                                 json!({ "ok": false, "error": error, "reason": reason, "ops_done": u8::from(!id.contains("zero") && !id.ends_with("new")), "typed": 0 })
+                            }
+                            // it went out whole, and the program did or did not say that it read it
+                            Some("dive_input") if req["target_window_id"].as_str().is_some_and(|id| id.starts_with("settled-")) => {
+                                json!({ "ok": true, "settled": req["target_window_id"] == "settled-yes" })
                             }
                             Some("dive_input") if req["target_window_id"] == "uncounted" => {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere" })
@@ -11089,16 +11107,19 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_step_that_the_app_did_not_confirm_is_in_doubt_and_not_done_again() {
         const NEW: &str = "lume-comp input batch rejected: refused: the pen is down";
-        for (id, why, words) in [
-            ("unsure", UNCONFIRMED, APP_IS_SLOW),
-            ("unsure-zero", UNCONFIRMED, APP_IS_SLOW),
-            ("unsure-hand", TAKEN_UNCONFIRMED, INTERRUPTED),
-            ("unsure-new", NEW, "o sistema não confirmou o passo, que pode ter acontecido em parte"),
+        for (id, button, why, words) in [
+            ("unsure", "left", UNCONFIRMED, APP_IS_SLOW),
+            ("unsure", "right", UNCONFIRMED_MENU, APP_IS_SLOW),
+            ("unsure-zero", "left", UNCONFIRMED, APP_IS_SLOW),
+            ("unsure-hand", "left", TAKEN_UNCONFIRMED, INTERRUPTED),
+            // the user has the pointer, whatever it was for
+            ("unsure-hand", "right", TAKEN_UNCONFIRMED, INTERRUPTED),
+            ("unsure-new", "left", NEW, "o sistema não confirmou o passo, que pode ter acontecido em parte"),
         ] {
-            let (sock, seen) = fake_comp_showing(id, "ok", vec![Some(alone(id, "firefox", PLACE))]);
+            let (sock, seen) = fake_comp_showing(&format!("{id}-{button}"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
             let shared = acting(&sock);
             shared.lock().await.looked = Some(id.into());
-            let click = json!({ "type": "click", "x": 100, "y": 100 });
+            let click = json!({ "type": "click", "x": 100, "y": 100, "button": button });
             let down = json!({ "type": "key", "key": "Down" });
             let report = as_task(&shared, crate::actions::run_steps(&shared, &[click, down], None, Some("global"), Actor::Agent, None)).await;
             assert_eq!((report.error.as_deref(), &report.fates[..], inputs(&seen)), (Some(why), &[Fate::Unknown][..], 1), "{id}: {report:?}");
@@ -11124,6 +11145,36 @@ pub(crate) mod tests {
             assert!(said.starts_with("scrolled down ") && said.ends_with(ends), "{id}: {said}");
             assert_eq!((in_plain_words(&said), proof::fate_of_failure(&said, true), inputs(&seen)), (words, Fate::Unknown, 2), "{id}");
         }
+    }
+
+    /// F88: a program of X11 is not asked, so its scroll comes back as not confirmed. A click does too, always, and
+    /// that says nothing.
+    #[tokio::test]
+    async fn a_scroll_that_nobody_measured_or_confirmed_is_told_so_and_a_click_is_not() {
+        for (id, line) in [
+            ("not-said", "scrolled down some way".to_string()),
+            ("settled-yes", "scrolled down some way".to_string()),
+            ("settled-no", format!("scrolled down some way, {}", crate::glide::NOT_CONFIRMED_AT_ALL)),
+        ] {
+            let (sock, seen) = fake_comp_showing(&format!("{id}-scroll"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
+            let shared = acting(&sock);
+            let reach = crate::glide::Reach::By { dx: 0.0, dy: 120.0 };
+            let said = crate::glide::scroll(&shared, (100.0, 100.0), &Pinned::anywhere(id), reach, crate::glide::Pace::default()).await;
+            assert_eq!(said, Ok(line.clone()), "{id}");
+            assert!(inputs(&seen) > 1, "{id}");
+            assert_eq!(super::told(&line, true, ""), "rolei para baixo, mas não deu para medir se a página andou", "{id}");
+        }
+        let mut clicks = Vec::new();
+        for id in ["not-said", "settled-no"] {
+            let (sock, _seen) = fake_comp_showing(&format!("{id}-click"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
+            let shared = acting(&sock);
+            shared.lock().await.looked = Some(id.into());
+            let click = json!({ "type": "click", "x": 100, "y": 100 });
+            let report = as_task(&shared, crate::actions::run_steps(&shared, &[click], None, Some("global"), Actor::Agent, None)).await;
+            clicks.push((report.error, report.done, report.fates));
+        }
+        assert_eq!(clicks[0], clicks[1]);
+        assert!(clicks[0].0.is_none(), "{clicks:?}");
     }
 
     #[tokio::test]

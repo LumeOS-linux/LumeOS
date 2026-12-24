@@ -155,6 +155,8 @@ async fn what_comes_after_an_escape_waits_until_the_menu_is_gone() {
         // nobody waits for nothing
         ("no-menu", vec![none()], vec![escape(), a_click()], vec![true, true], 2),
         ("untold", vec![Some(with_popup(None))], vec![escape(), a_click()], vec![true, true], 2),
+        // a menu that leaves the keyboard to its window (Chrome): what comes next goes there as ever
+        ("keeps-the-keyboard", vec![Some(WmState { popup_window: Some(Some("1".into())), ..with_popup(Some(None)) })], vec![escape(), press(&["Down"])], vec![true, true], 2),
         ("no-escape", vec![open()], vec![vec![DiveInputOp::PointerMoveAbs { x: 9.0, y: 9.0 }], a_click()], vec![true, true], 2),
         // the menu that opens after an Escape that found none is not one that it did not close
         ("opened-later", vec![none(), open()], vec![escape(), a_click()], vec![true, true], 2),
@@ -230,6 +232,50 @@ async fn a_stop_does_not_wait_for_a_menu_to_close() {
     shared.lock().await.halt_motion();
     let said = tokio::time::timeout(Duration::from_millis(150), click).await.expect("at once").unwrap();
     assert_eq!((said, inputs(&seen)), (Err(STOPPED.into()), 1));
+}
+
+/// The windows with a slow app in front: its menu, once it is open, has the keyboard.
+fn slow_app(open: bool) -> WmState {
+    let mut now = alone("slow-menu", "gimp", PLACE);
+    if open {
+        no_keyboard(&mut now);
+    }
+    WmState { popup_window: Some(open.then(|| "slow-menu".into())), ..now }
+}
+
+/// F88: a right click that the app did not confirm in time. The menu that comes up after it is the one of the request:
+/// the model goes on in it, and the entry is chosen once.
+#[tokio::test]
+async fn the_model_goes_on_in_the_menu_of_a_right_click_that_was_not_confirmed() {
+    let click = |x: u32, button: &str| act(vec![json!({ "type": "click", "x": x, "y": 200, "button": button })]);
+    // the menu is there by the end of the step, or only at the next look
+    for (name, late) in [("at-once", false), ("late", true)] {
+        let (sock, seen) = fake_comp_showing(&format!("slow-menu-{name}"), "ok", vec![Some(slow_app(false))]);
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute(&format!("slow-menu-{name}")).bin);
+        turn_that_waits(&shared).await;
+        let epoch = shared.lock().await.turn_gen;
+        a_picture();
+        in_task(epoch, async {
+            assert!(dispatch_request(a_look(), &shared).await.ok, "{name}");
+            if !late {
+                after_inputs(&sock, 1, slow_app(true));
+            }
+            let right = dispatch_request(click(200, "right"), &shared).await;
+            assert_eq!((right.error.as_deref(), inputs(&seen)), (Some(UNCONFIRMED_MENU), 1), "{name}");
+            if late {
+                after_inputs(&sock, 1, slow_app(true));
+            }
+            assert!(dispatch_request(a_look(), &shared).await.ok, "{name}");
+            after_inputs(&sock, 2, slow_app(false));
+            let entry = dispatch_request(click(260, "left"), &shared).await;
+            assert!(entry.ok, "{name}: {:?}", entry.error);
+        })
+        .await;
+        let all = sent(&seen);
+        let went: Vec<_> = all.iter().map(|r| (r["target_window_id"].as_str(), r["ops"][0]["button"].as_str(), r["ops"][0]["x"].as_f64())).collect();
+        assert_eq!(went, [(Some("slow-menu"), Some("right"), Some(200.0)), (Some("slow-menu"), Some("left"), Some(260.0))], "{name}");
+    }
 }
 
 /// Everything that a step does with the pointer or the keyboard. There is no drag: a button never stays down.
