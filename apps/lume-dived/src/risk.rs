@@ -968,7 +968,8 @@ pub fn lets_this_go(around: &Around) -> bool {
     const SAYS_IT: &[&str] = &["salvar", "salva", "salvo", "salve", "gravar", "saving", "save", "without", "dont", "don", "descarta", "descartar", "descarte", "discard", "joga", "jogar", "fora", "assim", "anyway", "nada", "precisa", "alteracoes", "mudancas", "changes", "aba", "abas", "tab", "tabs", "window", "windows", "janelas"];
     const ANY_PROGRAM: &[&str] = &["editor", "programa", "app", "aplicativo", "program"];
     const ANY_FILE: &[&str] = &["arquivo", "file", "documento", "document", "texto", "text", "arquivos", "files", "documentos", "documents"];
-    if !lets_go(around.asked) {
+    // "Fecha tudo sem salvar, menos a ata", or "e salva a ata": a name in it may be of what has to stay.
+    if !lets_go(around.asked) || holds_back(around.asked, &["salv*", "grav*", "save", "guard*"]) {
         return false;
     }
     let texts = around.near.iter().filter(|text| around.dialog || is_unsaved(text) || has(&plain(text), TO_SAVE));
@@ -990,12 +991,6 @@ pub fn lets_this_go(around: &Around) -> bool {
         let stem: String = word.chars().take(word.chars().count().saturating_sub(1).max(3)).collect();
         plain(text).contains(&format!(" {stem}"))
     };
-    // "Fecha tudo sem salvar, menos a ata": what the user holds back is not let go, by whatever else they said.
-    if spared(around.asked).iter().filter(|w| w.chars().count() > 2 && ![SAYS_IT, ACTS, EMPTY].iter().any(|list| list.contains(&w.as_str()))).any(|w| {
-        shown.iter().any(|file| says(file, w)) || says(head, w) || !ANY_PROGRAM.contains(&w.as_str()) && (says(program, w) || says(&around.app_id.replace('.', " "), w))
-    }) {
-        return false;
-    }
     let in_sight = |title: &str| shown.iter().all(|file| plain(title).contains(file.as_str()));
     // the file by its name, alone or with the rest of it in the title: "ata de maio.md"
     let is_named = |file: &String| named.iter().any(|word| says(file, word) || plain(head).contains(file.as_str()) && !ANY_FILE.contains(word) && !ANY_PROGRAM.contains(word) && says(head, word));
@@ -1011,6 +1006,35 @@ pub fn lets_this_go(around: &Around) -> bool {
     let of_the_program = |word: &&str| says(&around.app_id.replace('.', " "), word) || says(program, word);
     let another_file = which.iter().filter(|word| !of_the_program(word)).any(|word| around.then.iter().any(|was| says(split_title(&was.title).0, word)));
     which.iter().any(of_the_program) && !another_file && mine.any(|was| all || in_sight(&was.title))
+}
+
+/// Whether a request says no to something or leaves something out, wherever it says so: then nothing in it is a yes to what
+/// cannot be taken back, and the user is asked. A question too many is better than a lost file. The "não" of "não salva" and
+/// the "sem" of "sem salvar" are the order itself. `also` is more that says so.
+fn holds_back(asked: &str, also: &[&str]) -> bool {
+    const HOLDS: &[&str] = &[
+        "nao", "n", "nunca", "jamais", "nem", "sem", "menos", "exceto", "excecao", "salvo", "tirando", "mas", "porem", "deixa", "deixe", "deixar", "deixando", "mantem", "mantenha", "manter", "mantendo", "preserv*", "poup*", "evit*", "cuidado",
+        // The English "no" is left out: "apaga a ata no Gmail".
+        "not", "never", "don", "dont", "without", "except", "but", "keep", "leave", "unless",
+    ];
+    let mut said = plain(asked);
+    for order in LETS_GO.iter().filter(|order| !order.ends_with('*')) {
+        said = said.replace(&format!(" {order} "), " ");
+    }
+    // "Joga a ata fora" throws it away, and "tudo fora a ata" does not.
+    let leaves_out = has(&said, &["fora"]) && !has(&said, &["joga", "jogar", "jogue"]);
+    leaves_out || has(&said, HOLDS) || has(&said, also)
+}
+
+/// The same for a message, whose own words say no to other things: "avisa a Lia que não vou". What comes after them holds
+/// back only whom it names: "avisa a turma que não tem aula, mas não a Lia".
+fn holds_back_a_message(target: &Target, around: &Around) -> bool {
+    let order = clauses(around.asked).join(" ");
+    let order = format!(" {order} ");
+    // "Deixa o vídeo público" is the order itself.
+    let order = if has(&order, SAYS_PUBLIC) { [" deixa ", " deixe "].iter().find_map(|leads| order.strip_prefix(leads)).map_or(order.clone(), |rest| format!(" {rest}")) } else { order };
+    let whom: Vec<String> = [around.title, target.name].into_iter().chain(around.inside.iter().copied()).map(plain).collect();
+    holds_back(order.split(" que ").next().unwrap_or_default(), &[]) || spared(around.asked).iter().filter(|w| w.chars().count() > 2 && !EMPTY.contains(&w.as_str())).any(|w| whom.iter().any(|text| has(text, &[w])))
 }
 
 /// The words of what a request leaves out or says no to: "menos a ata", "mas não a ata", "não fecha a ata". The "não" of
@@ -1669,6 +1693,9 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
         return lets_this_go(around);
     }
     if goes_further(kind, target, around) {
+        return false;
+    }
+    if kind == Kind::Erase && holds_back(around.asked, &[]) || kind == Kind::Send && holds_back_a_message(target, around) {
         return false;
     }
     if kind == Kind::Send && is_for_all(target, around) {
@@ -3122,17 +3149,25 @@ mod tests {
             ("fecha tudo sem salvar", &one, PAD, contas, true),
             ("fecha todas as janelas do mousepad sem salvar", &beside, PAD, contas, true),
             ("fecha tudo sem salvar", &one, "org.kde.kate", ata, false),
-            // what they hold back. The rest has a name in its order, which is not its own, and is asked about
+            // with anything held back nothing is let go, wherever and however it is said
             ("fecha tudo sem salvar, menos a ata", &one, PAD, ata, false),
-            ("fecha tudo sem salvar, mas não a ata", &one, PAD, ata, false),
             ("fecha tudo sem salvar, menos a ata", &one, PAD, contas, false),
-            ("fecha tudo sem salvar menos a nota e a ata", &one, PAD, ata, false),
+            ("fecha tudo sem salvar, mas não a ata", &one, PAD, ata, false),
+            ("fecha tudo sem salvar, só não a ata", &one, PAD, ata, false),
+            ("fecha tudo sem salvar sem ser a ata", &one, PAD, ata, false),
+            ("deixa a ata e fecha tudo sem salvar", &one, PAD, ata, false),
+            ("fecha tudo sem salvar exceto a ata", &one, PAD, ata, false),
+            ("fecha tudo sem salvar: a ata não", &one, PAD, ata, false),
+            ("fecha tudo sem salvar e salva a ata", &one, PAD, ata, false),
+            ("a ata não, o resto fecha sem salvar", &one, PAD, ata, false),
             ("não fecha a ata, fecha o mousepad sem salvar", &one, PAD, ata, false),
             ("fecha o firefox sem salvar, mas não o mousepad", &one, PAD, ata, false),
+            ("não fecha essa, fecha tudo sem salvar", &one, PAD, ata, false),
             ("close everything without saving except the ata", &one, PAD, ata, false),
-            // a "não" that is part of the order holds nothing back
+            // one question too many
+            ("não, fecha a ata sem salvar", &one, PAD, ata, false),
+            // and a "não" that is the order itself
             ("fecha a ata, não precisa salvar", &one, PAD, ata, true),
-            ("não, fecha a ata sem salvar", &one, PAD, ata, true),
             ("não salva a ata, só fecha", &one, PAD, ata, true),
         ] {
             let around = Around { app_id, title, asked, near: &[text], dialog: true, then, twins: 1, ..Around::default() };
@@ -3905,6 +3940,27 @@ mod tests {
             ("Assinar", "assina o boletim", &["Boletim"]), ("Responder a todos", "responde a todos no e-mail da festa", &["Festa"]),
         ] {
             assert_eq!(verdict(Case { name, asked, near, ..ANY }), Verdict::Free, "{asked}: {name}");
+        }
+    }
+
+    #[test]
+    fn a_request_that_holds_something_back_is_no_yes_to_erase_or_to_send() {
+        const ERASE: Case = Case { name: "Excluir", near: &["ata.md", "Excluir ata.md?"], dialog: true, title: "Arquivos", ..ANY };
+        for asked in ["exclui a ata", "joga a ata fora", "apaga a ata.md", "apaga a ata no Drive"] {
+            assert_eq!(verdict(Case { asked, ..ERASE }), Verdict::Free, "{asked}");
+        }
+        for asked in [
+            "exclui tudo menos a ata", "exclui tudo, mas não a ata", "exclui as notas e deixa a ata", "apaga o que tem aqui, só não a ata", "a ata não, apaga o resto", "exclui tudo sem ser a ata", "exclui tudo fora a ata", "delete everything except ata.md",
+        ] {
+            assert!(matches!(verdict(Case { asked, ..ERASE }), Verdict::Ask(_)), "{asked}");
+        }
+        const SEND: Case = Case { name: "Enviar", near: &["Lia"], title: "Lia - Conversas", ..ANY };
+        // a "não" in what the message says holds nothing back
+        for asked in ["manda oi para a Lia", "avisa a Lia que não vou"] {
+            assert_eq!(verdict(Case { asked, ..SEND }), Verdict::Free, "{asked}");
+        }
+        for asked in ["manda oi pra todos menos a Lia", "manda oi para a turma, mas não para a Lia", "avisa a turma que não tem aula, menos a Lia", "manda oi pra Ana e deixa a Lia"] {
+            assert!(matches!(verdict(Case { asked, ..SEND }), Verdict::Ask(_)), "{asked}");
         }
     }
 
