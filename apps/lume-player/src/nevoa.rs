@@ -425,7 +425,7 @@ fn preview_layer<'a>(active: preview::Active, p: Palette) -> Element<'a, Message
 fn menu_layer(app: &App, of: Menu) -> Element<'_, Message> {
     let p = app.look;
     widget::responsive(move |size| {
-        let menu = menu::menu(lines(app, of), p).width(MENU_W);
+        let menu = menu::menu(lines(app, of), p).width(MENU_W).keys();
         // A film with many subtitles: its menu scrolls in the room there is.
         let room = size.height - OVER_CONTROLS - MARGIN;
         let menu = if menu.height() > room { menu.scroll_id(MENU_SCROLL.clone()).scroll((room - 2.0 * tokens::now().menu.card_pad).max(0.0)) } else { menu };

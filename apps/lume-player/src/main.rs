@@ -356,6 +356,10 @@ impl App {
         if mods.alt() {
             return if named(Named::Enter) { self.update(Message::ToggleFullscreen) } else { Task::none() };
         }
+        // Under a menu these are its own, or nothing: the film goes on.
+        if self.menu.is_some() && under_menu(&key) {
+            return Task::none();
+        }
         let message = if ch(" ") || ch("p") {
             Message::PlayPause
         } else if named(Named::ArrowLeft) {
@@ -839,6 +843,12 @@ impl App {
 
 }
 
+/// The keys that go about a menu: not the film's while one is open.
+fn under_menu(key: &Key) -> bool {
+    use Named::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, End, Enter, Home};
+    matches!(key, Key::Named(ArrowDown | ArrowLeft | ArrowRight | ArrowUp | End | Enter | Home))
+}
+
 /// What an event of the window is to the player.
 fn heard(event: Event, status: event::Status) -> Option<Message> {
     match event {
@@ -918,6 +928,16 @@ mod tests {
         let (mut app, _) = App::init(Core::default(), Flags { urls: Vec::new() });
         let _ = app.update(Message::PlaybackError("gst-stream-error-quark: Internal data stream error. (1)".into()));
         assert_eq!(app.error.as_deref(), Some(CANNOT_PLAY));
+    }
+
+    #[test]
+    fn the_arrows_under_a_menu_are_not_the_film_s() {
+        let (mut app, _) = App::init(Core::default(), Flags { urls: Vec::new() });
+        for key in [Named::ArrowDown, Named::ArrowUp, Named::ArrowLeft, Named::ArrowRight, Named::Enter] {
+            app.menu = Some(Menu::Speed);
+            let task = app.on_key(Modifiers::empty(), Key::Named(key));
+            assert!(task.units() == 0 && app.menu == Some(Menu::Speed), "{key:?}");
+        }
     }
 
     /// The pointer may come over the window in one step, and be still: the
