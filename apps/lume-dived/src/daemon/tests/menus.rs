@@ -387,6 +387,8 @@ async fn a_window_that_the_user_drags_is_waited_for() {
     for (id, tries) in [("dropped-here", Some((true, 4))), ("dropped-behind", Some((false, 4))), ("in-hand", None)] {
         let (sock, seen) = fake_comp_showing(&format!("drags-{id}"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
         let shared = acting(&sock);
+        // a key goes only to the window that was looked at
+        shared.lock().await.looked = Some(id.into());
         let (before, began) = (shared.lock().await.sent(), Instant::now());
         let reply = tokio::time::timeout(Duration::from_secs(10), dispatch_request(ask(), &shared)).await.expect("the wait has an end");
         let all = sent(&seen);
@@ -409,6 +411,7 @@ async fn a_window_that_the_user_drags_is_waited_for() {
 async fn a_stop_ends_the_wait_for_a_window_in_the_hand() {
     let (sock, seen) = fake_comp_showing("drags-stop", "ok", vec![Some(alone("in-hand", "firefox", PLACE))]);
     let shared = acting(&sock);
+    shared.lock().await.looked = Some("in-hand".into());
     let stop = async {
         until_sent(&seen, 2).await;
         shared.lock().await.halt_motion();

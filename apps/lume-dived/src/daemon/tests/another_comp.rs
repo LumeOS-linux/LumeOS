@@ -224,6 +224,8 @@ async fn a_click_over_something_else_is_no_act_of_the_dive_and_may_be_tried_agai
         let shared = acting(&sock);
         let screen = |more: bool| {
             let mut screen = Scene::empty(1, in_front(&on("1")), "");
+            // the page describes itself, and says nothing of that point
+            screen.has_page = true;
             screen.elements = vec![element("Enviar", 20.0, 80.0, false)];
             screen.elements.extend(more.then(|| Element { id: 2, ..element("Enviado", 300.0, 300.0, false) }));
             screen
