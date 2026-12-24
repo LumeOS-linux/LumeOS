@@ -521,6 +521,29 @@ async fn esc_twice_is_heard_while_a_question_about_a_name_stands() {
     let _ = fs::remove_dir_all(home);
 }
 
+/// lume-comp may tell of Esc for the turn that ended with a question when the next request has begun. That one goes on.
+#[tokio::test]
+async fn esc_twice_on_a_question_does_not_stop_the_request_after_it() {
+    let (shared, _, _) = strict("esc-late-name").await;
+    let old = begins(&shared).await;
+    {
+        let mut st = shared.lock().await;
+        st.name_asked.ask(Instant::now());
+        end_turn(&mut st, old, false, "Qual abro?");
+        assert_eq!(st.ear.as_ref().map(|ear| ear.turn.number), Some(old), "it is listened for");
+    }
+    let new = begins(&shared).await;
+    let mut st = shared.lock().await;
+    let (stops, epoch) = (st.stops, st.turn_gen);
+    assert_eq!((new > old, st.comp_turn.as_ref().map(|turn| turn.number)), (true, Some(new)));
+    on_aborted(&mut st, 0, DiveAbortReason::DoubleEscape, Some(old));
+    assert!(st.turn_open && st.active_cancel.is_some() && st.stopped_by.is_none() && st.may_act(epoch));
+    assert_eq!((st.stops, st.turns, st.comp_turn.as_ref().map(|turn| turn.number)), (stops, new, Some(new)), "lume-comp still listens for it");
+    // and its own stops it
+    on_aborted(&mut st, 0, DiveAbortReason::DoubleEscape, Some(new));
+    assert!(st.active_cancel.is_none() && st.stops > stops && !st.may_act(epoch));
+}
+
 /// The daemon reads the stop before the prompt that it is for. A shortcut would be over by the time anybody could stop it again.
 #[tokio::test]
 async fn a_stop_that_is_read_first_holds_the_prompt_that_it_is_for() {
