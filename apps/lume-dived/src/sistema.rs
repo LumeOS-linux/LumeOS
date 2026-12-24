@@ -36,6 +36,15 @@ pub(crate) const ATOS: &[(&str, &str)] = &[
     (r#"sys telacheia "Firefox""#, "põe em tela cheia"),
     (r#"sys mover "Firefox" 2"#, "leva a janela para esse espaço de trabalho"),
     (r#"sys monitor "Firefox" HDMI-A-1"#, "leva a janela para esse monitor"),
+    ("sys energia desempenho", "modo de energia: desempenho, equilibrado ou economia"),
+    ("sys som 50", "volume em %, +10, -10, mudo ou ligado"),
+    (r#"sys saida "Caixa""#, "por onde o som sai"),
+    ("sys fone celular", "passa o fone Bluetooth para pc, celular ou tablet"),
+    ("sys celular bateria", "diz como o celular está; sys celular wifi desligar, também dados e aviao; sys celular copiar \"texto\" põe na área de transferência dele"),
+    ("sys wifi desligar", "liga ou desliga o Wi-Fi, ou entra numa rede já salva: sys wifi \"Casa\""),
+    (r#"sys bluetooth "JBL" ligar"#, "conecta ou desconecta um aparelho pareado; sem o nome, liga ou desliga o Bluetooth: sys bluetooth ligar"),
+    ("sys naoperturbe ligar", "liga ou desliga o não perturbe"),
+    ("sys tema escuro", "tema escuro ou claro"),
     ("sys brilho 40", "brilho em %, ou +10 e -10 a partir do que está; com mais um campo, só nesse monitor: sys brilho 40 DP-1"),
 ];
 
@@ -47,7 +56,7 @@ pub(crate) fn em_json() -> String {
         let mut fields = vec![format!(r#""type":"sistema","nome":{}"#, json!(ato.nome))];
         fields.extend([("alvo", &ato.alvo), ("valor", &ato.valor), ("monitor", &ato.monitor)].into_iter().filter(|(_, value)| !value.is_empty()).map(|(key, value)| format!(r#""{key}":{}"#, json!(value))));
         // What comes after the colon is how a line says it.
-        Some(format!("{{{}}} {}", fields.join(","), does.split(": sys ").next().unwrap_or(does)))
+        Some(format!("{{{}}} {}", fields.join(","), does.split("sys ").next().unwrap_or(does).trim_end_matches([':', ';', ' '])))
     };
     ATOS.iter().filter_map(line).collect::<Vec<_>>().join("\n")
 }
@@ -81,6 +90,9 @@ impl Ato {
         let (first, second) = (field(0), field(1));
         let (most, ato) = match nome.as_str() {
             "abrir" | "mover" => (2, Self { alvo: first, valor: second, ..Self::default() }),
+            "energia" | "som" | "naoperturbe" | "tema" => (1, Self { valor: first, ..Self::default() }),
+            "saida" | "fone" | "wifi" => (1, Self { alvo: first, ..Self::default() }),
+            "celular" | "bluetooth" => (2, Self { alvo: first, valor: second, ..Self::default() }),
             "monitor" => (2, Self { alvo: first, monitor: second, ..Self::default() }),
             "brilho" => (2, Self { valor: first, monitor: second, ..Self::default() }),
             "fechar" | "matar" | "focar" | "minimizar" | "restaurar" | "telacheia" => (1, Self { alvo: first, ..Self::default() }),
@@ -106,9 +118,18 @@ pub(crate) async fn faz(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato)
     let began = Instant::now();
     let done = in_task(epoch, act(shared, epoch, ato)).await.map_err(|why| if why.starts_with("não foi feito") { why } else { format!("não foi feito: {why}") });
     let (ok, disse) = (done.is_ok(), done.as_ref().unwrap_or_else(|why| why));
-    trace::emit("sistema.ato", json!({ "nome": ato.nome, "alvo": ato.alvo, "valor": ato.valor, "monitor": ato.monitor, "ok": ok, "disse": disse, "ms": began.elapsed().as_millis() as u64 }));
+    // A text of the user may be a password: only how long it is.
+    let valor = if copies(ato) { format!("({} letras)", ato.valor.chars().count()) } else { ato.valor.clone() };
+    trace::emit("sistema.ato", json!({ "nome": ato.nome, "alvo": ato.alvo, "valor": valor, "monitor": ato.monitor, "ok": ok, "disse": disse, "ms": began.elapsed().as_millis() as u64 }));
     done
 }
+
+/// Whether it hands a text of the user to another device.
+fn copies(ato: &Ato) -> bool {
+    normalize_pt(&ato.nome) == "celular" && COPY.contains(&normalize_pt(&ato.alvo).as_str())
+}
+
+const COPY: &[&str] = &["copiar", "area de transferencia"];
 
 /// What the acts of one answer said, for the user.
 pub(crate) fn in_one_line(said: &[String]) -> String {
@@ -147,7 +168,13 @@ fn is_of_the_system(part: &str, wm: &WmState, apps: &[App]) -> bool {
     if has(&["brilho"]) {
         return begins(&["aument", "diminu", "abaix", "sub", "baix", "deix", "coloc", "colo", "poe", "ponha", "bot", "mud", "reduz", "ajust"]);
     }
+    let flips = || begins(&["lig", "deslig", "ativ", "desativ"]);
     match () {
+        () if has(&["volume", "som"]) => begins(&["aument", "diminu", "abaix", "sub", "baix", "deix", "coloc", "poe", "ponha", "mud", "reduz", "tir", "deslig", "lig"]) && !has(&["video", "musica", "aba"]),
+        () if has(&["desempenho", "economia", "equilibrado"]) => has(&["modo", "energia"]) && !flips() | has(&["modo"]),
+        () if has(&["wifi", "bluetooth", "perturbe"]) => flips() && !has(&["celular", "tablet"]) && rest.split(' ').count() <= 4,
+        () if has(&["tema", "modo"]) && has(&["escuro", "claro"]) => !has(&["site", "app", "pagina"]) && rest.split(' ').count() <= 5,
+        () if has(&["fone", "fones", "headset"]) => begins(&["mov", "mand", "pass", "lev", "troc", "conect", "bot", "coloc"]) && has(&["celular", "pc", "computador", "tablet", "notebook"]),
         () if begins(&["abr", "inici"]) => is_an_app(rest),
         () if begins(&["fech", "encerr", "minimiz", "restaur", "mat"]) => is_a_window(rest),
         () if begins(&["forc"]) => has(&["fechamento", "fechar", "encerrar"]),
@@ -172,6 +199,15 @@ async fn act(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato) -> Result<
         "telacheia" => by.window(&ato.alvo, "em tela cheia", |id| WmAction::ToggleFullscreen { id }, |w| w.fullscreen).await,
         "mover" => by.move_to(ato).await,
         "monitor" => by.to_monitor(ato).await,
+        "energia" => by.power(&ato.valor).await,
+        "som" => by.sound(&ato.valor).await,
+        "saida" => by.sink(&ato.alvo).await,
+        "fone" => by.headset(&ato.alvo).await,
+        "celular" => by.phone(ato).await,
+        "wifi" => by.wifi(&ato.alvo).await,
+        "bluetooth" => by.bluetooth(ato).await,
+        "naoperturbe" => by.quiet(&ato.valor).await,
+        "tema" => by.theme(&ato.valor).await,
         "brilho" => by.brightness(ato).await,
         _ => Err(format!("não conheço o ato «{}»", ato.nome)),
     }
@@ -396,12 +432,19 @@ impl Hands<'_> {
     /// Ends the program behind a window. Only when the user said so in these words, and only the one that they named: what the
     /// model asks for says which act it is, and never on what.
     async fn force(self, said: &str) -> Result<String, String> {
-        let asked = self.shared.lock().await.asked.clone();
+        // "Essa janela" is the one that was in front when they asked: something may have come up since.
+        let (asked, front) = {
+            let st = self.shared.lock().await;
+            (st.asked.clone(), st.asked_in.clone().or_else(|| in_front(&st.wm_state).map(|w| w.id.clone())))
+        };
         if !asks_to_kill(&asked) {
             return Err("só encerro um programa à força quando você pede com essas palavras".into());
         }
+        if spares_one(&asked) {
+            return Err("o pedido poupa algum programa, e não sei separar com certeza: diga só o nome do que é para encerrar".into());
+        }
         let (wm, found) = self.meant(said).await?;
-        let named = to_kill(&asked, &wm, in_front(&wm).map(|w| w.id.as_str()), &all_apps().await);
+        let named = to_kill(&asked, &wm, front.as_deref(), &all_apps().await);
         if let Some(other) = found.iter().find(|w| !named.contains(&w.id)) {
             return Err(format!("o seu pedido não diz para encerrar «{}», e não encerrei nada", title_of(other)));
         }
@@ -454,6 +497,193 @@ impl Hands<'_> {
             Err(err) if err.kind() == std::io::ErrorKind::Unsupported => Err(NO_MONITOR_YET.into()),
             Err(err) => Err(err.to_string()),
         }
+    }
+
+    /// Runs what changes something, and `Err` with what it complained of when it did not go well.
+    async fn does(self, bin: &str, args: &[&str], limit: Duration) -> Result<String, String> {
+        let ran = self.run(bin, args, limit).await?;
+        if ran.ok { Ok(ran.said) } else { Err(complaint(&ran).unwrap_or_else(|| format!("«{}» falhou sem dizer por quê", short(bin)))) }
+    }
+
+    async fn power(self, said: &str) -> Result<String, String> {
+        const MODES: [(&str, &str); 3] = [("performance", "desempenho"), ("balanced", "equilibrado"), ("power-saver", "economia")];
+        let plain = normalize_pt(said);
+        let has = |all: &[&str]| all.iter().any(|begins| plain.split(' ').any(|word| word.starts_with(begins)));
+        let mode = match () {
+            () if has(&["desempenh", "performance", "maxim", "turbo"]) => MODES[0],
+            () if has(&["equilibr", "balance", "normal", "medio"]) => MODES[1],
+            () if has(&["econom", "poup", "saver", "bateria"]) => MODES[2],
+            () => return Err(format!("não conheço o modo de energia «{said}»: há desempenho, equilibrado e economia")),
+        };
+        let set = self.does("powerprofilesctl", &["set", mode.0], QUICK).await;
+        let now = self.does("powerprofilesctl", &["get"], QUICK).await?;
+        let shown = MODES.iter().find(|(id, _)| *id == now.trim()).map_or(now.trim(), |(_, name)| *name);
+        if now.trim() == mode.0 { Ok(format!("modo de energia agora: {shown}")) } else { Err(format!("o modo de energia continua em {shown}{}", because(set.err()))) }
+    }
+
+    async fn sound(self, said: &str) -> Result<String, String> {
+        const HERE: &str = "@DEFAULT_SINK@";
+        let mute = match normalize_pt(said).as_str() {
+            "mudo" | "mutar" | "silencio" | "sem som" | "0" => Some(true),
+            _ => on_or_off(said).map(|on| !on),
+        };
+        let read = async || -> Result<(Option<u32>, bool), String> {
+            let volume = self.does("pactl", &["get-sink-volume", HERE], QUICK).await?;
+            let muted = self.does("pactl", &["get-sink-mute", HERE], QUICK).await?;
+            Ok((volume.split_whitespace().find_map(|word| word.strip_suffix('%')?.parse().ok()), muted.contains("yes")))
+        };
+        if let Some(mute) = mute {
+            self.does("pactl", &["set-sink-mute", HERE, if mute { "1" } else { "0" }], QUICK).await?;
+            return match read().await? {
+                (volume, now) if now == mute => Ok(if now { "o som está mudo".into() } else { format!("o som está ligado, em {}%", volume.unwrap_or_default()) }),
+                _ => Err("pedi, e o som não mudou".into()),
+            };
+        }
+        let wanted = Level::of(said).ok_or_else(|| format!("não entendi o volume «{said}»"))?;
+        let before = read().await?.0.ok_or("não consegui ler o volume")?;
+        let aim = wanted.from(before);
+        self.does("pactl", &["set-sink-volume", HERE, &format!("{aim}%")], QUICK).await?;
+        self.does("pactl", &["set-sink-mute", HERE, "0"], QUICK).await?;
+        match read().await? {
+            (Some(now), false) if now.abs_diff(aim) <= 1 => Ok(format!("volume agora {now}% (era {before}%)")),
+            (now, muted) => Err(format!("pedi {aim}%, e o volume está em {}%{}", now.unwrap_or_default(), if muted { ", mudo" } else { "" })),
+        }
+    }
+
+    async fn sink(self, said: &str) -> Result<String, String> {
+        let list = self.does("pactl", &["-f", "json", "list", "sinks"], QUICK).await?;
+        let list: Value = serde_json::from_str(&list).map_err(|_| "não consegui ler as saídas de som")?;
+        let all: Vec<(&str, &str)> = list.as_array().into_iter().flatten().filter_map(|sink| Some((sink["name"].as_str()?, sink["description"].as_str().or(sink["name"].as_str())?))).collect();
+        let wanted = spoken(said);
+        let found = all.iter().find(|(name, shown)| normalize_pt(shown) == wanted || *name == said).or_else(|| all.iter().find(|(_, shown)| has_words(&normalize_pt(shown), &wanted)));
+        let Some(&(name, shown)) = found else {
+            return Err(format!("não achei a saída «{said}». Há: {}", all.iter().map(|(_, shown)| *shown).collect::<Vec<_>>().join("; ")));
+        };
+        self.does("pactl", &["set-default-sink", name], QUICK).await?;
+        let now = self.does("pactl", &["get-default-sink"], QUICK).await?;
+        if now.trim() == name { Ok(format!("o som agora sai por {shown}")) } else { Err(format!("pedi {shown}, e o som continua em {}", all.iter().find(|(name, _)| *name == now.trim()).map_or(now.trim(), |(_, shown)| *shown))) }
+    }
+
+    /// Asks the other devices of the user, through lumed.
+    async fn ctl(self, args: &[&str], limit: Duration) -> Result<Value, String> {
+        let ran = self.run("lume-ctl", args, limit).await?;
+        let answer: Value = serde_json::from_str(&ran.said).unwrap_or_default();
+        // It says of a headset that did not go that it asked for it.
+        match [&answer["error"], &answer["data"]["error"]].into_iter().find_map(Value::as_str) {
+            Some(why) => Err(why.chars().take(160).collect()),
+            None if ran.ok && answer["ok"] == true && answer["data"]["ok"] != false => Ok(answer["data"].clone()),
+            None => Err(complaint(&ran).unwrap_or_else(|| "o lumed não respondeu".into())),
+        }
+    }
+
+    async fn headset(self, said: &str) -> Result<String, String> {
+        let (to, name) = match normalize_pt(said).as_str() {
+            "pc" | "computador" | "notebook" | "desktop" => ("pc", "o PC"),
+            "celular" | "telefone" | "phone" | "fone" => ("phone", "o celular"),
+            "tablet" => ("tablet", "o tablet"),
+            _ => return Err(format!("não conheço o aparelho «{said}»: há pc, celular e tablet")),
+        };
+        let now = self.ctl(&["fone", to], Duration::from_secs(60)).await?;
+        let with = now["with"].as_str().unwrap_or_default();
+        let battery = now["battery"].as_i64().filter(|left| *left >= 0).map(|left| format!(", com {left}% de bateria")).unwrap_or_default();
+        match with {
+            "" => Ok(format!("mandei o fone para {name}, mas o sistema não disse com quem ele ficou")),
+            with if with == to || to == "pc" && !matches!(with, "phone" | "tablet") => Ok(format!("o fone agora está com {name}{battery}")),
+            with => Err(format!("o fone está com {with}")),
+        }
+    }
+
+    async fn phone(self, ato: &Ato) -> Result<String, String> {
+        let limit = Duration::from_secs(12);
+        let status = async || self.ctl(&["phone-status", "phone"], limit).await.map(|data| data["status"].clone());
+        let (what, value) = (normalize_pt(&ato.alvo), ato.valor.as_str());
+        if COPY.contains(&what.as_str()) {
+            self.ctl(&["clip", "--to", "phone", "--", value], limit).await?;
+            return Ok("mandei o texto para a área de transferência do celular; ele não confirma que recebeu".into());
+        }
+        let radio = match what.as_str() {
+            "wifi" | "wi fi" => Some(("wifi", "/wifi/on", "o Wi-Fi do celular")),
+            "dados" | "dados moveis" | "4g" | "5g" => Some(("data", "/mobile_data", "os dados do celular")),
+            "aviao" | "modo aviao" => Some(("airplane", "/airplane", "o modo avião do celular")),
+            _ => None,
+        };
+        let shows = |on: bool| if on { "ligado" } else { "desligado" };
+        if let Some((radio, at, name)) = radio.filter(|_| !value.is_empty()) {
+            let on = on_or_off(value).ok_or_else(|| format!("não entendi «{value}»: ligar ou desligar"))?;
+            self.ctl(&["phone-status", "phone", "--set", radio, "--state", if on { "on" } else { "off" }], limit).await?;
+            // Without that radio the phone may be out of reach from now on.
+            return match status().await.ok().and_then(|now| now.pointer(at)?.as_bool()) {
+                Some(now) if now == on => Ok(format!("{name}: {}", shows(now))),
+                Some(now) => Err(format!("{name} continua {}", shows(now))),
+                None => Ok(format!("pedi {name} {}, mas não consegui ler como ficou", shows(on))),
+            };
+        }
+        let now = status().await?;
+        let mut said = Vec::new();
+        if let Some(level) = now.pointer("/battery/level").and_then(Value::as_i64) {
+            said.push(format!("bateria {level}%{}", if now["battery"]["charging"] == true { ", carregando" } else { "" }));
+        }
+        if let Some(on) = now.pointer("/wifi/on").and_then(Value::as_bool) {
+            let net = now["wifi"]["ssid"].as_str().filter(|net| on && !net.is_empty()).map(|net| format!(" em {net}")).unwrap_or_default();
+            said.push(format!("Wi-Fi {}{net}", shows(on)));
+        }
+        said.extend(now["mobile_data"].as_bool().map(|on| format!("dados {}", if on { "ligados" } else { "desligados" })));
+        if said.is_empty() { Err("o celular não disse como está".into()) } else { Ok(format!("celular: {}", said.join("; "))) }
+    }
+
+    async fn wifi(self, said: &str) -> Result<String, String> {
+        if let Some(on) = on_or_off(said) {
+            self.does("nmcli", &["radio", "wifi", if on { "on" } else { "off" }], QUICK).await?;
+            let now = self.does("nmcli", &["-t", "-f", "WIFI", "radio"], QUICK).await?.trim() == "enabled";
+            return if now == on { Ok(format!("Wi-Fi {}", if now { "ligado" } else { "desligado" })) } else { Err("pedi, e o Wi-Fi não mudou".into()) };
+        }
+        let saved = self.does("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show"], QUICK).await?;
+        let saved: Vec<String> = saved.lines().filter_map(|line| line.strip_suffix(":802-11-wireless")).map(|name| name.replace("\\:", ":").replace("\\\\", "\\")).collect();
+        let wanted = normalize_pt(said);
+        let net = saved.iter().find(|net| normalize_pt(net) == wanted).or_else(|| saved.iter().find(|net| has_words(&normalize_pt(net), &wanted)));
+        let Some(net) = net else { return Err(format!("a rede «{said}» não está salva; entre nela uma vez pelos Ajustes. Salvas: {}", saved.join("; "))) };
+        self.does("nmcli", &["-w", "20", "connection", "up", "id", net], Duration::from_secs(25)).await?;
+        let on = self.does("nmcli", &["-t", "-f", "NAME", "connection", "show", "--active"], QUICK).await?;
+        if on.lines().any(|line| line.replace("\\:", ":") == *net) { Ok(format!("Wi-Fi conectado em {net}")) } else { Err(format!("não entrou em {net}")) }
+    }
+
+    async fn bluetooth(self, ato: &Ato) -> Result<String, String> {
+        if let Some(on) = on_or_off(&ato.alvo) {
+            self.does("bluetoothctl", &["power", if on { "on" } else { "off" }], Duration::from_secs(6)).await?;
+            let now = self.does("bluetoothctl", &["show"], QUICK).await?.contains("Powered: yes");
+            return if now == on { Ok(format!("Bluetooth {}", if now { "ligado" } else { "desligado" })) } else { Err("pedi, e o Bluetooth não mudou".into()) };
+        }
+        let on = if ato.valor.is_empty() { true } else { on_or_off(&ato.valor).ok_or_else(|| format!("não entendi «{}»: ligar ou desligar", ato.valor))? };
+        let paired = self.does("bluetoothctl", &["devices"], QUICK).await?;
+        let paired: Vec<(&str, &str)> = paired.lines().filter_map(|line| line.strip_prefix("Device ")?.split_once(' ')).collect();
+        let wanted = spoken(&ato.alvo);
+        let Some((mac, name)) = paired.iter().find(|(_, name)| has_words(&normalize_pt(name), &wanted)) else {
+            return Err(format!("não achei o aparelho «{}». Pareados: {}", ato.alvo, paired.iter().map(|(_, name)| *name).collect::<Vec<_>>().join("; ")));
+        };
+        let did = self.does("bluetoothctl", &[if on { "connect" } else { "disconnect" }, mac], Duration::from_secs(20)).await;
+        let now = self.does("bluetoothctl", &["info", mac], QUICK).await?.contains("Connected: yes");
+        if now == on { Ok(format!("{name} {}", if now { "conectado" } else { "desconectado" })) } else { Err(format!("{name} continua {}{}", if now { "conectado" } else { "desconectado" }, because(did.err()))) }
+    }
+
+    async fn quiet(self, said: &str) -> Result<String, String> {
+        let on = on_or_off(said).ok_or_else(|| format!("não entendi «{said}»: ligar ou desligar"))?;
+        self.does("lume-bar", &["msg", "dnd", if on { "true" } else { "false" }], QUICK).await?;
+        Ok(format!("mandei {} o não perturbe; a barra não diz como ficou", if on { "ligar" } else { "desligar" }))
+    }
+
+    async fn theme(self, said: &str) -> Result<String, String> {
+        let plain = normalize_pt(said);
+        let (mode, name) = match () {
+            () if plain.contains("escur") || plain.contains("dark") => ("dark", "escuro"),
+            () if plain.contains("clar") || plain.contains("light") => ("light", "claro"),
+            () => return Err(format!("não conheço o tema «{said}»: há escuro e claro")),
+        };
+        // The service of the Dive does not look there by itself.
+        let own = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/toggle-theme")).filter(|own| own.is_file() && place().programs.is_none());
+        let tool = own.map_or_else(|| "toggle-theme".into(), |own| own.to_string_lossy().into_owned());
+        let did = self.does(&tool, &[mode, "-q", "--no-notify"], Duration::from_secs(10)).await;
+        let now = self.does(&tool, &["status"], QUICK).await?;
+        if now.trim() == mode { Ok(format!("tema {name}")) } else { Err(format!("o tema não mudou{}", because(did.err()))) }
     }
 
     async fn open(self, ato: &Ato) -> Result<String, String> {
@@ -560,6 +790,26 @@ fn output_of(wm: &WmState, window: &WmWindow, said: &str) -> Result<String, Stri
         _ => wm.outputs.iter().find(|out| normalize_pt(&out.name) == wanted).or_else(|| wm.outputs.iter().find(|out| has_words(&normalize_pt(&format!("{} {} {}", out.name, out.make, out.model)), &wanted))),
     };
     found.map(|out| out.name.clone()).ok_or_else(|| format!("não sei qual é o monitor «{said}». Há: {}", all()))
+}
+
+/// For what only reads or flips something.
+const QUICK: Duration = Duration::from_secs(4);
+/// The last thing that a program wrote of what went wrong.
+fn complaint(ran: &Ran) -> Option<String> {
+    let line = [&ran.complained, &ran.said].into_iter().find_map(|text| text.lines().rev().map(str::trim).find(|line| !line.is_empty()))?;
+    Some(line.chars().take(160).collect())
+}
+
+fn because(why: Option<String>) -> String {
+    why.map(|why| format!(" ({why})")).unwrap_or_default()
+}
+
+fn on_or_off(said: &str) -> Option<bool> {
+    match normalize_pt(said).as_str() {
+        "ligar" | "liga" | "ligue" | "ligado" | "ligados" | "ativar" | "ativado" | "conectar" | "conecta" | "on" | "sim" | "true" => Some(true),
+        "desligar" | "desliga" | "desligue" | "desligado" | "desligados" | "desativar" | "desativado" | "desconectar" | "desconecta" | "off" | "nao" | "false" => Some(false),
+        _ => None,
+    }
 }
 
 /// What the user reads of a brightness, `now` as it was read after the act.
@@ -683,6 +933,11 @@ fn asks_to_kill(asked: &str) -> bool {
     let begins = |with: &[&str]| words.iter().enumerate().any(|(i, word)| with.iter().any(|w| word.starts_with(w)) && !(i > 0 && words[i - 1] == "nao"));
     let says = |all: &[&str]| words.iter().enumerate().any(|(i, word)| all.contains(word) && !(i > 0 && words[i - 1] == "nao"));
     says(&["mata", "mate", "matar", "kill"]) || begins(&["forc"]) && begins(&["fech", "encerr", "finaliz"])
+}
+
+/// "Mata tudo menos o Firefox": what is to stay could be read as what is to go.
+fn spares_one(asked: &str) -> bool {
+    normalize_pt(asked).split(' ').any(|word| matches!(word, "menos" | "exceto" | "sem" | "nao" | "fora" | "salvo" | "tirando" | "except" | "not" | "but"))
 }
 
 /// The windows whose program the user wants ended, by their own words alone.
@@ -1054,6 +1309,7 @@ mod tests {
             let nome = words.remove(0);
             assert!(of(&nome, &words.iter().map(String::as_str).collect::<Vec<_>>()).is_ok(), "{line}");
         }
+        assert!(copies(&of("celular", &["Copiar", "x"]).unwrap()) && !copies(&of("celular", &["wifi", "ligar"]).unwrap()));
         let json = em_json();
         assert_eq!(json.lines().count(), ATOS.len());
         assert!(json.contains(r#"{"type":"sistema","nome":"mover","alvo":"Firefox","valor":"2"} leva"#) && !json.contains("sys "), "{json}");
@@ -1157,10 +1413,15 @@ mod tests {
             "força o fechamento do Chrome",
             "traz o Telegram para a frente",
             "minimiza o Chrome, abre a calculadora e aumenta o brilho",
+            "coloque o pc no modo desempenho",
+            "mova o meu fone para o celular",
+            "aumenta o volume",
+            "desliga o wifi",
+            "ativa o modo escuro",
         ] {
             assert!(serves(yes), "{yes}");
         }
-        for no in ["abre o Telegram e manda oi pra Ana", "abre o email da Ana", "fecha a aba do YouTube", "clica em Fechar", "abre o primeiro link", "desenha uma casa", "move o quadrado para a direita", "mostra o que tem no Telegram", "manda a foto para a Ana", ""] {
+        for no in ["abre o Telegram e manda oi pra Ana", "abre o email da Ana", "fecha a aba do YouTube", "clica em Fechar", "abre o primeiro link", "desenha uma casa", "move o quadrado para a direita", "mostra o que tem no Telegram", "manda a foto para a Ana", "aumenta o volume do video", "liga para a Ana", ""] {
             assert!(!serves(no), "{no}");
         }
         assert_eq!(in_one_line(&["brilho agora 40%".into(), "«Ana» fechou".into()]), "Brilho agora 40%. «Ana» fechou");
@@ -1253,13 +1514,16 @@ mod tests {
                 let pid = std::fs::read_to_string(dir.join(file)).unwrap().trim().parse::<i32>().unwrap();
                 // A zombie of somebody else counts as gone.
                 let is_there = || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or_default().trim().starts_with('Z'));
+                // Twice in a row: a process on its way out was once told as gone and then as there, in the sandbox of a Colab.
+                let mut times_gone = 0;
                 for _ in 0..100 {
-                    if !is_there() {
+                    times_gone = if is_there() { 0 } else { times_gone + 1 };
+                    if times_gone == 2 {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                assert!(!is_there(), "{what}: {file} is still there");
+                assert_eq!(times_gone, 2, "{what}: {file} is still there");
                 std::fs::remove_file(dir.join(file)).unwrap();
             }
         };
@@ -1356,6 +1620,18 @@ mod tests {
             let said = now(&shared, &["matar", target]).await.unwrap_err();
             assert!(said.contains("não encerrei nada"), "{asked}, {target}: {said}");
         }
+        for asked in ["mata tudo menos a loja", "mata as notas mas não a loja"] {
+            shared.lock().await.asked = asked.into();
+            assert!(now(&shared, &["matar", "1"]).await.unwrap_err().contains("poupa algum programa"), "{asked}");
+        }
+        {
+            // Another window was in front when they asked, and this one came up since.
+            let mut st = shared.lock().await;
+            st.asked = "mata essa janela".into();
+            st.asked_in = Some("9".into());
+        }
+        assert!(now(&shared, &["matar", ""]).await.unwrap_err().contains("não encerrei nada"));
+        shared.lock().await.asked_in = None;
         shared.lock().await.asked = "força o fechamento da loja".into();
         assert!(!waits.is_finished());
         shared.lock().await.wm_state = showing(vec![of("1", "Loja", pid)]).unwrap();
@@ -1437,5 +1713,65 @@ mod tests {
         assert_eq!((ids("Notas — Mozilla Firefox"), ids("firefox"), ids("org.app.X")), (vec!["5".to_string()], vec!["1".into(), "5".into()], vec!["3".into(), "4".into()]));
         // And to open it again by that name.
         assert_eq!(best("org.lumeos.Calc", all_apps().await).unwrap()[0].name, "Calculator");
+    }
+
+    /// Runs `of` on a fake system with these programs; what each was asked is in `asked`.
+    async fn on(name: &str, programs: &[(&str, &str)], of: &[&str]) -> (Result<String, String>, String) {
+        let logged: Vec<(&str, String)> = programs.iter().map(|(bin, does)| (*bin, format!("echo {bin} \"$@\" >> asked\n{does}"))).collect();
+        let dir = system(name, &logged.iter().map(|(bin, does)| (*bin, does.as_str())).collect::<Vec<_>>());
+        let (sock, _) = fake_comp(&format!("sistema-{name}"), "ok");
+        let shared = acting(&sock);
+        let done = now(&shared, of).await;
+        (done, std::fs::read_to_string(dir.join("asked")).unwrap_or_default())
+    }
+
+    fn ok(said: &str) -> Result<String, String> {
+        Ok(said.into())
+    }
+
+    fn no(said: &str) -> Result<String, String> {
+        Err(format!("não foi feito: {said}"))
+    }
+
+    #[tokio::test]
+    async fn the_power_and_the_sound_are_read_again() {
+        let power = "case $1 in set) echo $2 > mode;; get) cat mode 2>/dev/null || echo balanced;; esac";
+        assert_eq!(on("power", &[("powerprofilesctl", power)], &["energia", "modo desempenho"]).await.0, ok("modo de energia agora: desempenho"));
+        let stuck = "case $1 in set) echo 'Error: held by TLP' >&2; exit 1;; get) echo balanced;; esac";
+        assert_eq!(on("power-no", &[("powerprofilesctl", stuck)], &["energia", "economia"]).await.0, no("o modo de energia continua em equilibrado (Error: held by TLP)"));
+        assert!(on("power-what", &[], &["energia", "azul"]).await.0.unwrap_err().contains("há desempenho, equilibrado e economia"));
+        let sound = "case $1 in set-sink-volume) echo $3 > v;; set-sink-mute) echo $3 > m;; get-sink-volume) echo \"Volume: front-left: 32768 /  $(cat v 2>/dev/null || echo 50%) / -18 dB\";; get-sink-mute) [ \"$(cat m 2>/dev/null)\" = 1 ] && echo Mute: yes || echo Mute: no;; esac";
+        assert_eq!(on("sound", &[("pactl", sound)], &["som", "+10"]).await.0, ok("volume agora 60% (era 50%)"));
+        assert_eq!(on("mute", &[("pactl", sound)], &["som", "mudo"]).await.0, ok("o som está mudo"));
+        let sinks = "case $1 in -f) echo '[{\"name\":\"hdmi\",\"description\":\"TV HDMI\"},{\"name\":\"box\",\"description\":\"Caixa JBL\"}]';; set-default-sink) echo $2 > d;; get-default-sink) cat d;; esac";
+        assert_eq!(on("sink", &[("pactl", sinks)], &["saida", "a caixa"]).await.0, ok("o som agora sai por Caixa JBL"));
+        assert_eq!(on("sink-no", &[("pactl", sinks)], &["saida", "fone"]).await.0, no("não achei a saída «fone». Há: TV HDMI; Caixa JBL"));
+    }
+
+    #[tokio::test]
+    async fn the_other_devices_answer_for_themselves() {
+        let went = r#"echo '{"ok":true,"data":{"t":"headset_state","ok":true,"with":"phone","battery":80}}'"#;
+        assert_eq!(on("fone", &[("lume-ctl", went)], &["fone", "celular"]).await, (ok("o fone agora está com o celular, com 80% de bateria"), "lume-ctl fone phone\n".into()));
+        let stayed = r#"echo '{"ok":true,"data":{"ok":false,"with":"","error":"LUME_HEADSET_MAC not configured on lumed"}}'"#;
+        assert_eq!(on("fone-no", &[("lume-ctl", stayed)], &["fone", "pc"]).await.0, no("LUME_HEADSET_MAC not configured on lumed"));
+        let phone = r#"case "$*" in *--set*) echo '{"ok":true,"data":{"ok":true}}';; clip*) echo '{"ok":true,"data":{"sent":true}}';; *) echo '{"ok":true,"data":{"status":{"airplane":false,"mobile_data":true,"battery":{"level":61,"charging":true},"wifi":{"on":false,"ssid":""}}}}';; esac"#;
+        assert_eq!(on("phone", &[("lume-ctl", phone)], &["celular", "bateria"]).await.0, ok("celular: bateria 61%, carregando; Wi-Fi desligado; dados ligados"));
+        assert_eq!(on("phone-wifi", &[("lume-ctl", phone)], &["celular", "wifi", "desligar"]).await.0, ok("o Wi-Fi do celular: desligado"));
+        assert_eq!(on("phone-stays", &[("lume-ctl", phone)], &["celular", "wifi", "ligar"]).await.0, no("o Wi-Fi do celular continua desligado"));
+        assert_eq!(on("phone-clip", &[("lume-ctl", phone)], &["celular", "copiar", "--secret x"]).await.1, "lume-ctl clip --to phone -- --secret x\n");
+    }
+
+    #[tokio::test]
+    async fn the_radios_and_the_look() {
+        let nm = "case \"$*\" in 'radio wifi '*) echo $3 > r;; *radio) [ \"$(cat r)\" = on ] && echo enabled || echo disabled;; *NAME,TYPE*) echo 'Casa 5G:802-11-wireless'; echo 'eth:802-3-ethernet';; *up*) echo up > c;; *--active) [ -e c ] && echo 'Casa 5G';; esac";
+        assert_eq!(on("wifi", &[("nmcli", nm)], &["wifi", "desligar"]).await.0, ok("Wi-Fi desligado"));
+        assert_eq!(on("wifi-net", &[("nmcli", nm)], &["wifi", "casa"]).await.0, ok("Wi-Fi conectado em Casa 5G"));
+        assert!(on("wifi-new", &[("nmcli", nm)], &["wifi", "Vizinho"]).await.0.unwrap_err().contains("não está salva"));
+        let bt = "case $1 in devices) echo 'Device AA:BB JBL Flip 5';; connect) echo yes > c;; info) echo \"Connected: $(cat c 2>/dev/null || echo no)\";; power) echo $2 > p;; show) [ \"$(cat p)\" = on ] && echo 'Powered: yes';; esac";
+        assert_eq!(on("bt", &[("bluetoothctl", bt)], &["bluetooth", "JBL"]).await.0, ok("JBL Flip 5 conectado"));
+        assert_eq!(on("bt-on", &[("bluetoothctl", bt)], &["bluetooth", "ligar"]).await.0, ok("Bluetooth ligado"));
+        let theme = "case $1 in status) cat t;; *) echo $1 > t;; esac";
+        assert_eq!(on("theme", &[("toggle-theme", theme)], &["tema", "escuro"]).await.0, ok("tema escuro"));
+        assert_eq!(on("dnd", &[("lume-bar", "")], &["naoperturbe", "ligar"]).await, (ok("mandei ligar o não perturbe; a barra não diz como ficou"), "lume-bar msg dnd true\n".into()));
     }
 }
