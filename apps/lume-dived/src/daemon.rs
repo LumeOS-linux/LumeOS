@@ -51,6 +51,7 @@ use crate::eleven_realtime::{
     LiveVoiceEvent, RealtimeToolCall, RealtimeToolResult, SessionInput, View, run_eleven_realtime_loop,
 };
 use crate::lumeos_apps;
+use crate::named::Reads;
 use crate::glide::Halt;
 use crate::look::{self, Marks};
 use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt};
@@ -305,6 +306,10 @@ impl SharedState {
     /// What the apps of LumeOS are judged by besides the input, for this task.
     pub(crate) fn typed_now(&self, task: u64) -> crate::lumeos_apps::Typed {
         self.typed.clone().during(task).asked_with(&self.asked_with)
+    }
+
+    fn titles_of_the_editor(&self) -> Vec<&str> {
+        self.wm_state.windows.iter().filter(|w| lumeos_apps::is_editor(w)).map(|w| w.title.as_str()).collect()
     }
 
     /// The user said something, with this window in front.
@@ -3179,6 +3184,7 @@ async fn execute_mcp_open(
     if let (Some(name), None, true) = (app.as_deref(), url.as_deref(), args.is_empty()) {
         let asked = { shared.lock().await.asked.clone() };
         if let Some(request) = crate::named::in_request(&asked, name) {
+            let file = request.file();
             return match crate::named::open(shared, epoch, request).await {
                 // The names of the folders are for the HUD, and a model gets none.
                 Ok(done) => {
@@ -3190,7 +3196,13 @@ async fn execute_mcp_open(
                 }
                 Err(why) => {
                     let step = StepEntry { kind: "open".into(), detail: why.user.clone() };
-                    let _ = shared.lock().await.events_tx.send(DaemonEvent::StepLog { step });
+                    let mut st = shared.lock().await;
+                    // What the model does next is for that file, and the editor may have another one in front.
+                    if let Some(file) = file.filter(|_| st.may_act(epoch)) {
+                        let typed = st.typed.clone().did_not_open(epoch, file, &st.titles_of_the_editor());
+                        st.typed = typed;
+                    }
+                    let _ = st.events_tx.send(DaemonEvent::StepLog { step });
                     DaemonReply { payload: Some(json!({ "for_user": why.user })), ..DaemonReply::err(why.model) }
                 }
             };
@@ -3264,6 +3276,14 @@ pub(crate) async fn launch(
     // A stop while the app was looked up: it does not open.
     let mut cmd = app_command(bin)?;
     let in_the_editor = lumeos_apps::opened_in_the_editor(bin, args);
+    // Before anything opens: the editor would stay on the text of before, where what comes next would go.
+    let reads = match args.last().filter(|_| in_the_editor.is_some()) {
+        Some(file) => match crate::named::editor_reads(file).await {
+            Reads::No(why) => return Err(crate::named::not_read(file, why)),
+            reads => reads,
+        },
+        None => Reads::Unsure,
+    };
     // The brake begins to wait for a window already.
     let (last_act, opening) = {
         let st = shared.lock().await;
@@ -3302,8 +3322,7 @@ pub(crate) async fn launch(
                 st.went_out();
                 st.opened_as(child.id());
                 if let Some(names) = in_the_editor {
-                    let there: Vec<&str> = st.wm_state.windows.iter().filter(|w| lumeos_apps::is_editor(w)).map(|w| w.title.as_str()).collect();
-                    let typed = st.typed.clone().opening(epoch, names, &there);
+                    let typed = st.typed.clone().opening(epoch, names, &st.titles_of_the_editor(), reads == Reads::Yes);
                     st.typed = typed;
                 }
             }
@@ -16519,7 +16538,13 @@ sys.stdin.read()
         let program = own_true("opens-in-the-editor");
         let editor = std::path::Path::new(&program).with_file_name("lume-edit");
         crate::model_cli::tests::program_at(&editor, "/usr/bin/true");
-        let (editor, file) = (editor.to_str().unwrap(), ["/x/dados.csv".to_string()]);
+        let put = |name: &str, what: &[u8]| {
+            let path = editor.with_file_name(name);
+            fs::write(&path, what).unwrap();
+            [path.to_str().unwrap().to_string()]
+        };
+        let (file, latin) = (put("dados.csv", "ação".as_bytes()), put("latin.csv", b"a\xe7\xe3o"));
+        let editor = editor.to_str().unwrap();
         for (bin, waits) in [(editor, true), (program.as_str(), false)] {
             let shared = acting(&sock);
             let epoch = shared.lock().await.halt.load(Ordering::Acquire);
@@ -16530,6 +16555,48 @@ sys.stdin.read()
             assert_eq!((typed.still_comes("notas.txt").is_some(), typed.still_comes("dados.csv")), (waits, None), "{bin}");
             assert!(shared.lock().await.typed_now(epoch + 1).still_comes("notas.txt").is_none(), "{bin}: another request");
         }
+
+        // With one of the same name in front, a file that the editor reads is waited for a moment and not refused.
+        let editor_shows = |title: &str| lume_wm::WmWindow { id: "9".into(), app_id: "org.lumeos.Edit".into(), title: title.into(), ..Default::default() };
+        let in_front = async |title: &str| {
+            let shared = acting(&sock);
+            shared.lock().await.wm_state.windows = vec![editor_shows(title)];
+            let epoch = shared.lock().await.halt.load(Ordering::Acquire);
+            (shared, epoch)
+        };
+        let ops = [DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "a".into()] }, DiveInputOp::TypeText { text: "oi".into() }];
+        const ASKED: &str = "abre dados.csv, apaga tudo, escreve oi e salva";
+        let refused = |typed: &lumeos_apps::Typed, title: &str| {
+            let said = lumeos_apps::judge(lumeos_apps::App::Editor, title, ASKED, "", typed, &ops);
+            if let lumeos_apps::Say::Never(why) = said { Some(why) } else { None }
+        };
+        let (shared, epoch) = in_front("dados.csv").await;
+        assert_eq!(launch(&shared, epoch, (editor, None), &file, (None, None), || Ok(())).await, Ok(()));
+        let typed = shared.lock().await.typed_now(epoch);
+        assert!(typed.still_comes("dados.csv").is_some() && refused(&typed, "dados.csv").is_none(), "the user asked for that one");
+
+        // What it does not read is not opened: nothing starts, and the user is told why.
+        let (shared, epoch) = in_front("notas.txt").await;
+        let sent = shared.lock().await.sent();
+        let why = launch(&shared, epoch, (editor, None), &latin, (None, None), || panic!("it is not to open")).await.unwrap_err();
+        assert!(why.contains("latin.csv") && why.contains("UTF-8") && crate::named::is_said_to_the_user(&why), "{why}");
+        assert_eq!(shared.lock().await.sent(), sent);
+        // Any other program gets what it is given.
+        assert_eq!(launch(&shared, epoch, (program.as_str(), None), &latin, (None, None), || Ok(())).await, Ok(()));
+
+        // Nor does anything go in the text in front when the file that a model opens by its name did not open.
+        let home = std::path::Path::new(editor).with_file_name("home");
+        fs::create_dir_all(&home).unwrap();
+        HOME.set(Some(home));
+        for (title, why) in [("notas.txt", lumeos_apps::NOT_OPEN), ("dados.csv", lumeos_apps::SAME_NAME)] {
+            let (shared, epoch) = in_front(title).await;
+            shared.lock().await.asked = ASKED.into();
+            assert!(!execute_mcp_open(&shared, None, Some("dados.csv".into()), vec![]).await.ok);
+            let typed = shared.lock().await.typed_now(epoch);
+            assert_eq!((refused(&typed, title), typed.still_comes(title)), (Some(why), None));
+            assert_eq!(refused(&shared.lock().await.typed_now(epoch + 1), title), None, "another request is another");
+        }
+        HOME.set(None);
     }
 
     /// The whole way of "abre jogo.sh" from a model: nothing starts before the yes, nor after a no.

@@ -8069,7 +8069,7 @@ pub(crate) mod tests {
                 let opens = async || {
                     let mut st = shared.lock().await;
                     let task = st.halt.load(Ordering::Acquire);
-                    st.typed = crate::lumeos_apps::Typed::default().opening(task, vec!["dados.csv".into()], &["notas.txt"]);
+                    st.typed = crate::lumeos_apps::Typed::default().opening(task, vec!["dados.csv".into()], &["notas.txt"], true);
                 };
                 let takes = crate::lumeos_apps::PROGRAM_OPENS;
                 opens().await;

@@ -444,6 +444,8 @@ struct Opens {
     what: Awaited,
     /// The title cannot tell: it was the same before, and that may be a file of another folder.
     doubt: bool,
+    /// The title was the same before, but the file is one that the editor reads: it is there a moment later.
+    settles: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -479,6 +481,12 @@ pub(crate) fn opened_in_the_editor(bin: &str, args: &[String]) -> Option<Vec<Str
 impl Opens {
     fn left(&self) -> Option<std::time::Duration> {
         self.takes.checked_sub(self.at.elapsed()).filter(|left| !left.is_zero())
+    }
+
+    /// How long the text of before, of the same name, may still be the one in front.
+    fn settling(&self, title: &str) -> Option<std::time::Duration> {
+        let left = FILE_OPENS.checked_sub(self.at.elapsed()).filter(|left| !left.is_zero())?;
+        (self.settles && self.is_there(title)).then_some(left)
     }
 
     /// Whether the text in front is the one that was to come, or none was.
@@ -820,7 +828,8 @@ impl Typed {
 
     /// How long the file that was asked for may still take to show in `front`, for what would change the text there.
     pub(crate) fn comes_in(&self, front: &WmWindow, ops: &[DiveInputOp], said: &str) -> Option<std::time::Duration> {
-        if !ops.iter().any(|op| touches(op, said)) || !is_editor(front) {
+        // What is selected before it comes is of the text of before.
+        if !ops.iter().any(|op| touches(op, said) || selects_all(op)) || !is_editor(front) {
             return None;
         }
         self.still_comes(&front.title)
@@ -832,21 +841,30 @@ impl Typed {
     }
 
     pub(crate) fn still_comes(&self, title: &str) -> Option<std::time::Duration> {
-        self.opens.as_ref().filter(|opens| !opens.is_there(title))?.left()
+        let opens = self.opens.as_ref()?;
+        if opens.is_there(title) { opens.settling(title) } else { opens.left() }
     }
 
     /// A program opened a file in the editor for `task`, by one of these `names`. With none it opens a new text where the editor
-    /// is open already, and else the ones of before. `there` are the titles that the editor has now.
-    pub(crate) fn opening(mut self, task: u64, names: Vec<String>, there: &[&str]) -> Self {
+    /// is open already, and else the ones of before. `there` are the titles that the editor has now. `reads`: the file was looked
+    /// at, and the editor does open it.
+    pub(crate) fn opening(mut self, task: u64, names: Vec<String>, there: &[&str], reads: bool) -> Self {
         let new = names.is_empty();
         if new && there.is_empty() {
             return self;
         }
         let what = Awaited::Named(if new { vec!["Untitled".into()] } else { names });
-        let opens = Opens { task, at: std::time::Instant::now(), takes: PROGRAM_OPENS, what, doubt: false };
-        let doubt = !new && there.iter().any(|title| opens.is_there(title));
-        self.opens = Some(Opens { doubt, ..opens });
+        let opens = Opens { task, at: std::time::Instant::now(), takes: PROGRAM_OPENS, what, doubt: false, settles: false };
+        let same = !new && there.iter().any(|title| opens.is_there(title));
+        self.opens = Some(Opens { doubt: same && !reads, settles: same && reads, ..opens });
         self
+    }
+
+    /// The file called `name` did not open for `task`, and nothing is on its way.
+    pub(crate) fn did_not_open(self, task: u64, name: String, there: &[&str]) -> Self {
+        let mut typed = self.opening(task, vec![name], there, false);
+        typed.opens.iter_mut().for_each(|opens| opens.takes = std::time::Duration::ZERO);
+        typed
     }
 
     /// What was done in the window that chooses a file for another program.
@@ -925,13 +943,15 @@ impl Typed {
         let at = |from: Keyboard, ops: &[DiveInputOp]| ops.iter().fold(from, |at, op| at.after(op, &self.said));
         let from = self.keyboard();
         // What was to come is there: from here on the user, or the request, may go to another.
-        let mut opens = self.opens.clone().filter(|opens| opens.doubt || opens.what == Awaited::Maybe || !opens.is_there(&front.title));
+        let mut opens = self.opens.clone().filter(|opens| opens.doubt || opens.what == Awaited::Maybe || !opens.is_there(&front.title) || opens.settling(&front.title).is_some());
         for (n, op) in ops.iter().enumerate() {
             if let Some(what) = self.awaits(op, at(from, &ops[..n]), &front.title) {
                 // A click on that same name proves nothing more.
-                let doubted = opens.is_some_and(|opens| opens.doubt && opens.is_there(&front.title));
-                let now = Opens { task, at: std::time::Instant::now(), takes: FILE_OPENS, what, doubt: false };
-                opens = Some(Opens { doubt: doubted && now.is_there(&front.title), ..now });
+                let doubted = opens.as_ref().is_some_and(|opens| opens.doubt && opens.is_there(&front.title));
+                let settles = opens.is_some_and(|opens| opens.settling(&front.title).is_some());
+                let now = Opens { task, at: std::time::Instant::now(), takes: FILE_OPENS, what, doubt: false, settles: false };
+                let same = now.is_there(&front.title);
+                opens = Some(Opens { doubt: doubted && same, settles: settles && same, ..now });
             }
         }
         // Nothing that began or ended in a field is a piece of the text.
@@ -2343,7 +2363,7 @@ mod tests {
         for (bin, given) in [("lume-edit", args(&["/x/dados.csv"])), ("gio", args(&["launch", "/usr/share/applications/org.lumeos.Edit.desktop", "/x/dados.csv"]))] {
             let names = opened_in_the_editor(bin, &given).unwrap();
             assert_eq!(names, ["dados.csv"], "{bin}");
-            let opens = Typed { window: "9".into(), ..Typed::default() }.opening(7, names, &[NOTES]);
+            let opens = Typed { window: "9".into(), ..Typed::default() }.opening(7, names, &[NOTES], true);
             assert!(opens.still_comes(NOTES).is_some_and(|left| left <= PROGRAM_OPENS) && opens.still_comes("dados.csv").is_none());
             for change in changes() {
                 let change = std::slice::from_ref(&change);
@@ -2353,7 +2373,7 @@ mod tests {
         }
         // With that name in front before, the title does not tell whether it opened: the text may be of another folder.
         for (there, doubt) in [(&["dados.csv"][..], true), (&["\u{2022} dados.csv"], true), (&[NOTES], false), (&[], false)] {
-            let opens = fresh().opening(7, vec!["dados.csv".into()], there);
+            let opens = fresh().opening(7, vec!["dados.csv".into()], there, false);
             for change in [keys("ctrl+a"), text("oi"), keys("Delete"), keys("ctrl+s")] {
                 let change = std::slice::from_ref(&change);
                 let goes = if doubt { Err(SAME_NAME) } else { Ok(()) };
@@ -2366,10 +2386,33 @@ mod tests {
             let writes = |ops: &[DiveInputOp]| super::judge(App::Editor, "dados.csv", "abre dados.csv e escreve oi", "", &opens, ops);
             assert_eq!(writes(&[text("oi")]), Say::Go, "{there:?}");
         }
+        // One that the editor reads does come: the user asked for it, and is obeyed as soon as it had the time to.
+        for title in ["dados.csv", "\u{2022} dados.csv"] {
+            let opens = fresh().opening(7, vec!["dados.csv".into()], &[title], true);
+            for change in changes() {
+                assert_eq!(run(&opens, &[(title, "", std::slice::from_ref(&change))]), Ok(()), "{change:?}");
+            }
+            let front = WmWindow { app_id: "org.lumeos.Edit".into(), title: title.into(), ..WmWindow::default() };
+            let waits = |opens: &Typed, ops: &[DiveInputOp]| opens.comes_in(&front, ops, "").is_some_and(|left| left <= FILE_OPENS);
+            assert!(waits(&opens, &[text("oi")]) && waits(&opens, &[keys("ctrl+a")]) && !waits(&opens, &[keys("Down")]), "it may be the one of before");
+            assert!(waits(&opens.clone().in_the_editor(&front, &[keys("Down")], 7), &[text("oi")]), "a key in between does not end the wait");
+            let clicked = opens.clone().pointing_at("dados.csv").in_the_editor(&front, &on, 7);
+            assert!(waits(&clicked, &[text("oi")]), "nor does a click on that name");
+            let mut later = opens.clone();
+            later.opens.as_mut().unwrap().at -= FILE_OPENS;
+            assert!(!waits(&later, &[text("oi")]), "and it ends");
+        }
+        // One that did not open is not waited for, and nothing goes in its place.
+        let gone = fresh().did_not_open(7, "dados.csv".into(), &[NOTES]);
+        assert_eq!(gone.still_comes(NOTES), None);
+        for change in changes() {
+            assert_eq!(run(&gone, &[(NOTES, "", std::slice::from_ref(&change))]), Err(NOT_OPEN), "{change:?}");
+        }
+        assert_eq!(run(&fresh().did_not_open(7, "dados.csv".into(), &["dados.csv"]), &[("dados.csv", "", &[keys("ctrl+a")])]), Err(SAME_NAME));
         // The editor with no file: a new text where it is open, and the ones of before where it is not.
-        assert_eq!(run(&fresh().opening(7, vec![], &[NOTES]), &[(NOTES, "", &[text("oi")])]), Err(NOT_OPEN));
-        assert_eq!(run(&fresh().opening(7, vec![], &[NOTES]), &[("Untitled", "", &[text("oi")])]), Ok(()));
-        assert_eq!(run(&fresh().opening(7, vec![], &[]), &[(NOTES, "", &[text("oi")])]), Ok(()));
+        assert_eq!(run(&fresh().opening(7, vec![], &[NOTES], false), &[(NOTES, "", &[text("oi")])]), Err(NOT_OPEN));
+        assert_eq!(run(&fresh().opening(7, vec![], &[NOTES], false), &[("Untitled", "", &[text("oi")])]), Ok(()));
+        assert_eq!(run(&fresh().opening(7, vec![], &[], false), &[(NOTES, "", &[text("oi")])]), Ok(()));
         assert_eq!(opened_in_the_editor("lume-edit", &[]), Some(vec![]));
         for (bin, given) in [("gio", args(&["launch", "/usr/share/applications/org.gnome.Loupe.desktop", "/x/a.png"])), ("lume-files", args(&["/x"])), ("firefox", vec![])] {
             assert_eq!(opened_in_the_editor(bin, &given), None, "{bin}");
