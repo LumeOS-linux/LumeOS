@@ -66,7 +66,7 @@ pub fn parse_hex(s: &str) -> Option<Color> {
 
 impl Look {
     /// The colours of the pages, all from the palette of the shared controls.
-    fn of_palette(palette: lume_ui::palette::Palette) -> Look {
+    pub(crate) fn of_palette(palette: lume_ui::palette::Palette) -> Look {
         let (p, c) = (palette, palette.control);
         Look {
             dark: p.dark,
