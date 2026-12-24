@@ -89,6 +89,7 @@ import javax.net.ssl.SSLSocketFactory;
  *            12 ROTATE
  *            13 PING   nothing for {@link #SILENCE_MS} ends us
  *            14 AGAIN  the video from its beginning: the decoder there is a new one
+ *            15 FINE   longest(u16): the longest side of the picture from here on
  * Points are fractions of the screen, 65535 its far edge.
  */
 public final class MirrorServer {
@@ -116,6 +117,8 @@ public final class MirrorServer {
     private static boolean sRunning = true;
     private static boolean sStreaming = true;
     private static boolean sAgain;
+    /** The longest side of the picture; 0 for all of the screen's. */
+    private static int sMaxSize;
     private static long sHeard;
 
     // The size of the display as it is turned now.
@@ -182,7 +185,11 @@ public final class MirrorServer {
             control.start();
 
             sHevc = "h265".equalsIgnoreCase(codec);
-            runVideo(link.video, maxSize, maxFps, bitrate, relayUrl != null);
+            // A word of the PC's may have come first.
+            synchronized (sLock) {
+                if (sMaxSize == 0) sMaxSize = maxSize;
+            }
+            runVideo(link.video, maxFps, bitrate, relayUrl != null);
         } catch (Throwable t) {
             System.err.println("lume-mirror-server: " + t);
             t.printStackTrace(System.err);
@@ -629,7 +636,7 @@ public final class MirrorServer {
         }
     }
 
-    private static void runVideo(VideoOut out, int maxSize, int maxFps,
+    private static void runVideo(VideoOut out, int maxFps,
             int targetBitrate, boolean isRelay) throws Exception {
         Bitrate bitrate = new Bitrate(targetBitrate, isRelay);
         while (true) {
@@ -644,7 +651,7 @@ public final class MirrorServer {
                     told = locked;
                 }
                 if (!locked) {
-                    encode(out, maxSize, maxFps, bitrate);
+                    encode(out, maxFps, bitrate);
                 } else {
                     synchronized (sLock) {
                         if (sRunning && sStreaming) sLock.wait(LOOK_MS);
@@ -681,19 +688,21 @@ public final class MirrorServer {
     }
 
     /** Sends the screen until it is turned or locked, or nobody wants it. */
-    private static void encode(VideoOut out, int maxSize, int maxFps, Bitrate bitrate)
+    private static void encode(VideoOut out, int maxFps, Bitrate bitrate)
             throws Exception {
         int[] display = display();
         sDisplayW = display[0];
         sDisplayH = display[1];
-        int[] size = computeScaledSize(display[0], display[1], maxSize);
-        out.sendStatus(STATUS_SIZE, size[0], size[1]);
-
         boolean isHevc;
+        int maxSize;
         synchronized (sLock) {
             sAgain = false;
             isHevc = sHevc;
+            maxSize = sMaxSize;
         }
+        int[] size = computeScaledSize(display[0], display[1], maxSize);
+        out.sendStatus(STATUS_SIZE, size[0], size[1]);
+        bitrate.fits(size);
 
         MediaCodec codec = null;
         Surface surface = null;
@@ -760,18 +769,35 @@ public final class MirrorServer {
 
     /** Lowers the bitrate as soon as a write has to wait, and raises it slowly once none does. */
     private static final class Bitrate {
-        private final int target;
-        private final int least;
+        /** What a picture of {@link #USUAL} pixels takes. */
+        private final int usual;
+        private final boolean isRelay;
+        private static final int USUAL = 1600 * 744;
+        private int target;
+        private int least;
         private final long slowMs;
         int now;
         private long changed = System.nanoTime();
         private int fast;
 
         Bitrate(int target, boolean isRelay) {
+            this.usual = target;
+            this.isRelay = isRelay;
+            this.slowMs = isRelay ? 22 : 14;
+            aim(target);
+        }
+
+        private void aim(int target) {
             this.target = target;
             this.least = Math.min(target, Math.max(isRelay ? 1_500_000 : 3_000_000, target / 4));
-            this.slowMs = isRelay ? 22 : 14;
             this.now = target;
+        }
+
+        /** A larger picture takes more, up to twice as much. Before its encoder is made. */
+        void fits(int[] size) {
+            double more = Math.max(1, Math.min(2, (double) size[0] * size[1] / USUAL));
+            int target = (int) (usual * more);
+            if (target != this.target) aim(target);
         }
 
         void wrote(MediaCodec codec, long ms) {
@@ -831,6 +857,16 @@ public final class MirrorServer {
                     case 12:
                         rotate();
                         break;
+                    case 15: {
+                        int longest = msg.getShort() & 0xffff;
+                        synchronized (sLock) {
+                            if (longest > 0 && longest != sMaxSize) {
+                                sMaxSize = longest;
+                                sAgain = true;
+                            }
+                        }
+                        break;
+                    }
                     case 14:
                         synchronized (sLock) {
                             // Nothing there reads the denser one.
