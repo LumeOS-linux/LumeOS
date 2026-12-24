@@ -55,6 +55,13 @@ const TOGETHER: usize = 2;
 const EVERY: Duration = if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(12) };
 /// The program gets this long to see the press before anything moves, and the last place before the release.
 const SETTLES: Duration = if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(40) };
+/// It rests on a corner for longer than a frame of 60 Hz. A program that takes one place for each frame would cut the corner, by up to
+/// 15 pixels.
+const RESTS: Duration = if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(20) };
+/// A turn sharper than this, in degrees, is a corner. The points of a curve turn less, as there are many of them.
+const CORNER: f64 = 35.0;
+/// More corners than this get no rest: a drag has to end before [`MOST`].
+const MOST_RESTS: usize = 80;
 /// Points closer than this are a click for every program.
 const APART: f64 = 6.0;
 
@@ -72,10 +79,12 @@ pub async fn drag(
     let held = Held::watch(&lease).map_err(Broke::Failed)?;
     let last = parts.len() - 1;
     let all = async {
-        for (at, part) in parts.into_iter().enumerate() {
+        let mut rests = false;
+        for (at, (part, corner)) in parts.into_iter().enumerate() {
             if at > 0 {
-                tokio::time::sleep(if at == 1 || at == last { SETTLES } else { EVERY }).await;
+                tokio::time::sleep(if at == 1 || at == last { SETTLES } else if rests { RESTS } else { EVERY }).await;
             }
+            rests = corner;
             lease.send_input_to(part, window).await.map_err(|err| {
                 let only_moved = at == 0 && InputRefused::of(&err).is_some_and(|refused| refused.counted && refused.ops_done <= 1);
                 if only_moved { Broke::NotBegun(err) } else { Broke::Failed(err) }
@@ -97,8 +106,20 @@ pub async fn drag(
     }
 }
 
+/// Whether the way turns sharply at the point `at` of it.
+fn is_corner(points: &[(f64, f64)], at: usize) -> bool {
+    let here = points[at];
+    let apart = |other: &&(f64, f64)| (other.0 - here.0).hypot(other.1 - here.1) >= 1.0;
+    let (Some(from), Some(to)) = (points[..at].iter().rev().find(apart), points[at + 1..].iter().find(apart)) else { return false };
+    let turn = ((to.1 - here.1).atan2(to.0 - here.0) - (here.1 - from.1).atan2(here.0 - from.0)).to_degrees().rem_euclid(360.0);
+    turn.min(360.0 - turn) > CORNER
+}
+
+/// One batch, and whether it ends on a corner.
+type Part = (Vec<DiveInputOp>, bool);
+
 /// The batches of a drag: the press, the way and the release. `None` when it goes nowhere.
-fn along(points: &[(f64, f64)], hold: Option<Hold>) -> Option<Vec<Vec<DiveInputOp>>> {
+fn along(points: &[(f64, f64)], hold: Option<Hold>) -> Option<Vec<Part>> {
     let far = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
     let &start = points.first()?;
     // "NaN" and "inf" are no place either.
@@ -110,18 +131,29 @@ fn along(points: &[(f64, f64)], hold: Option<Hold>) -> Option<Vec<Vec<DiveInputO
     let go = |(x, y): (f64, f64)| DiveInputOp::PointerMoveAbs { x, y };
     let button = |pressed| DiveInputOp::PointerButton { button: DiveMouseButton::Left, pressed };
     let key = |pressed| hold.map(|hold| DiveInputOp::KeySym { keysym: hold.key().into(), pressed });
-    let mut way = Vec::new();
-    for two in points.windows(2) {
+    let mut way: Vec<Part> = Vec::new();
+    // What came since the last corner. A batch ends on each of them, so that nothing goes past one before the rest.
+    let (mut since, mut rests) = (Vec::new(), 0);
+    for (i, two) in points.windows(2).enumerate() {
         let steps = (far(two[0], two[1]) / stride).ceil().max(1.0) as u32;
-        way.extend((1..=steps).map(|i| {
+        since.extend((1..=steps).map(|i| {
             let part = f64::from(i) / f64::from(steps);
             // The corner itself, whatever the sum of its parts comes to.
             go(if i == steps { two[1] } else { (two[0].0 + (two[1].0 - two[0].0) * part, two[0].1 + (two[1].1 - two[0].1) * part) })
         }));
+        let corner = rests < MOST_RESTS && is_corner(points, i + 1);
+        if corner || i + 2 == points.len() {
+            rests += usize::from(corner);
+            way.extend(since.chunks(TOGETHER).map(|ops| (ops.to_vec(), false)));
+            since.clear();
+            if let Some(last) = way.last_mut() {
+                last.1 = corner;
+            }
+        }
     }
     let press = [go(start), button(true)].into_iter().chain(key(true)).collect();
     let release = [button(false)].into_iter().chain(key(false)).collect();
-    Some(std::iter::once(press).chain(way.chunks(TOGETHER).map(<[_]>::to_vec)).chain([release]).collect())
+    Some(std::iter::once((press, false)).chain(way).chain([(release, false)]).collect())
 }
 
 /// Closes the connection of a lease when it is dropped, or when [`MOST`] is over, unless what it holds is up.
@@ -493,11 +525,29 @@ mod tests {
     }
 
     #[test]
+    fn it_rests_on_the_corners_and_not_along_a_curve() {
+        let rests = |points: &[(f64, f64)]| -> Vec<(f64, f64)> {
+            let parts = along(points, None).unwrap();
+            parts.iter().filter(|(_, corner)| *corner).map(|(ops, _)| if let Some(DiveInputOp::PointerMoveAbs { x, y }) = ops.last() { (*x, *y) } else { panic!("{ops:?}") }).collect()
+        };
+        assert_eq!(rests(&WAY), [WAY[1]], "neither the start nor the end");
+        // the head of an arrow, with a point that is there twice
+        assert_eq!(rests(&[(80.0, 185.0), (100.0, 200.0), (100.0, 200.0), (80.0, 215.0)])[0], (100.0, 200.0));
+        assert_eq!(rests(&[(0.0, 0.0), (100.0, 0.0), (0.0, 0.0)]), [(100.0, 0.0)], "round and back");
+        let circle: Vec<(f64, f64)> = (0..=24).map(|i| f64::from(i) * std::f64::consts::TAU / 24.0).map(|a| (300.0 + 90.0 * a.cos(), 300.0 + 90.0 * a.sin())).collect();
+        assert!(rests(&circle).is_empty() && rests(&[(0.0, 0.0), (500.0, 0.0)]).is_empty());
+        // so many that it would never end
+        let teeth: Vec<(f64, f64)> = (0..230).map(|i| (f64::from(i) * 5.0, if i % 2 == 0 { 0.0 } else { 14.0 })).collect();
+        let took = along(&teeth, None).unwrap().iter().map(|(_, corner)| if *corner { 20 } else { 12 }).sum::<u64>();
+        assert!(rests(&teeth).len() == MOST_RESTS && took < 5000, "{took} ms");
+    }
+
+    #[test]
     fn the_way_has_no_leaps_and_what_goes_nowhere_is_none() {
-        let points: Vec<(f64, f64)> = along(&WAY, None).unwrap().concat().iter().filter_map(|op| if let DiveInputOp::PointerMoveAbs { x, y } = op { Some((*x, *y)) } else { None }).collect();
+        let points: Vec<(f64, f64)> = along(&WAY, None).unwrap().iter().flat_map(|(ops, _)| ops).filter_map(|op| if let DiveInputOp::PointerMoveAbs { x, y } = op { Some((*x, *y)) } else { None }).collect();
         assert!(points.windows(2).all(|two| (two[0].0 - two[1].0).hypot(two[0].1 - two[1].1) <= STRIDE + 0.01), "{points:?}");
         assert!(points.contains(&WAY[1]), "the corner is on the way");
-        assert!(along(&[(0.0, 0.0), (9000.0, 0.0)], None).unwrap().concat().len() < 250, "a long way takes no more moves");
+        assert!(along(&[(0.0, 0.0), (9000.0, 0.0)], None).unwrap().len() < 130, "a long way takes no more moves");
         assert!(along(&[WAY[0], WAY[1], WAY[0]], None).is_some(), "round and back");
         for nowhere in [&[][..], &[WAY[0]], &[WAY[0], (102.0, 101.0)], &[WAY[0], (f64::NAN, 1.0)], &[WAY[0], (f64::INFINITY, 1.0)]] {
             assert!(along(nowhere, None).is_none(), "{nowhere:?}");

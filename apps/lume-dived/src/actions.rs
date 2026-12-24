@@ -7038,6 +7038,37 @@ pub(crate) mod tests {
             });
         }
 
+        /// A page that is changing is not found by its title for a moment, and the direct Dive had only a picture of it then.
+        #[test]
+        fn an_app_that_listed_something_is_asked_again_and_another_one_is_not() {
+            on("an_app_that_listed_something_is_asked_again_and_another_one_is_not", Desk::new(Some(1), page()), async |shared, desk| {
+                let mut had = std::collections::HashSet::new();
+                desk.lock().unwrap().tree = Tree::None;
+                let scene = refresh_scene(&shared, "test").await;
+                assert!(scene.no_tree && scene.elements.is_empty());
+                let rev = scene.rev;
+                assert_eq!(crate::direto::list_again(&shared, &mut had, scene).await.rev, rev, "it never listed anything, so it is not asked again");
+                desk.lock().unwrap().tree = Tree::Full;
+                let first = refresh_scene(&shared, "test").await;
+                assert!(!first.elements.is_empty());
+                crate::direto::list_again(&shared, &mut had, Arc::clone(&first)).await;
+                // it comes back in time; it does not; and then it is not waited for any more
+                for (back, all, waits) in [(true, first.elements.len(), true), (false, 0, true), (false, 0, false)] {
+                    desk.lock().unwrap().tree = Tree::None;
+                    let scene = refresh_scene(&shared, "test").await;
+                    let rev = scene.rev;
+                    let comes = async {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if back {
+                            desk.lock().unwrap().tree = Tree::Full;
+                        }
+                    };
+                    let (scene, ()) = tokio::join!(crate::direto::list_again(&shared, &mut had, scene), comes);
+                    assert_eq!((scene.elements.len(), scene.rev != rev), (all, waits));
+                }
+            });
+        }
+
         #[test]
         fn what_was_looked_at_holds_only_for_the_window_it_was_in() {
             on("what_was_looked_at_holds_only_for_the_window_it_was_in", Desk::new(Some(1), page()), async |shared, desk| {
