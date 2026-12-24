@@ -1903,7 +1903,7 @@ fn restart_is_offered_only_when_there_is_something_to_start() {
         }
     }
     for (which, restart, says) in [
-        ("ausente", false, "Not installed"),
+        ("ausente", false, "Not installed on this computer"),
         ("parado", true, "Not running · Press Restart to connect your devices"),
     ] {
         let mut b = Bench::new(Section::Devices);
