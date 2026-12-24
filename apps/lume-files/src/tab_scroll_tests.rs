@@ -562,6 +562,7 @@ fn back_and_forward_never_move() {
             ui.operate(&sim.renderer, &mut bar);
             sim.cache = ui.into_cache();
             // From left to right: whatever letter the symbols have here.
+            bar.0.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
             let [first, back, forward, name, ..] = &bar.0[..] else { panic!("{w}: {:?}", bar.0) };
             let page = sim.app.content_x();
             assert!(first.0 == "Favorites" && (first.1.x - 16.0).abs() < 1.0, "{w}: over the places is {first:?}");
@@ -602,6 +603,151 @@ fn back_and_forward_never_move() {
             assert_eq!(press(60.0, 90.0), (false, false, true), "{w}: the bar over the sidebar");
         }
     }
+}
+
+/// The places go up to the top of the window with the title over them. There
+/// a place is still a place, in what is seen of it, and the rest is the bar.
+#[test]
+fn the_places_scroll_over_the_bar() {
+    use cosmic::iced::Color;
+    use cosmic::iced::advanced::renderer::Style;
+    /// What is written in the sidebar, each with where its middle is seen.
+    #[derive(Default)]
+    struct Side {
+        at: Option<f32>,
+        names: Vec<(String, f32)>,
+    }
+    impl Operation for Side {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+
+        fn scrollable(&mut self, _: Option<&Id>, of: Rectangle, _: Rectangle, at: Vector, _: &mut dyn operation::Scrollable) {
+            self.at = (of.x < 1.0 && of.y < 1.0 && of.height == SIZE.height).then_some(at.y);
+        }
+
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            if let Some(at) = self.at {
+                self.names.push((text.to_string(), bounds.center_y() - at));
+            }
+        }
+    }
+    fn seen(sim: &mut Sim, name: &str) -> f32 {
+        let mut side = Side::default();
+        sim.operate(&mut side);
+        side.names.iter().find(|(text, _)| text == name).unwrap_or_else(|| panic!("no {name} in {:?}", side.names)).1
+    }
+    /// Scrolls it until the middle of `name` is `to`.
+    fn bring(sim: &mut Sim, name: &str, to: f32) {
+        let by = to - seen(sim, name);
+        let delta = mouse::ScrollDelta::Pixels { x: 0.0, y: by };
+        sim.event_at(Event::Mouse(mouse::Event::WheelScrolled { delta }), Point::new(100.0, 300.0), None);
+        sim.now = sim.now.max(Instant::now());
+        for _ in 0..60 {
+            sim.frame(Duration::from_millis(16));
+        }
+        let is = seen(sim, name);
+        assert!((is - to).abs() < 1.5, "{name} is at {is} and not at {to}");
+    }
+    /// The folder a press at `y` goes to, and whether one there moves the window.
+    fn press(sim: &mut Sim, y: f32) -> (Option<PathBuf>, bool) {
+        let [down, up] = [mouse::Event::ButtonPressed, mouse::Event::ButtonReleased].map(|e| e(mouse::Button::Left));
+        let to = |position| mouse::Event::CursorMoved { position };
+        let (at, aside) = (Point::new(60.0, y), Point::new(90.0, y));
+        let mut said = Vec::new();
+        for (event, at) in [(to(at), at), (down, at), (up, at), (to(aside), aside), (down, aside), (to(at), at), (up, at)] {
+            let mut ui =
+                UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+            let _ = ui.update(&[Event::Mouse(event)], mouse::Cursor::Available(at), &mut sim.renderer, &mut clipboard::Null, &mut said);
+            sim.cache = ui.into_cache();
+        }
+        let gone = said.iter().find_map(|m| match m {
+            Message::Go(Location::Path(path)) => Some(path.clone()),
+            _ => None,
+        });
+        (gone, said.iter().any(|m| matches!(m, Message::Drag)))
+    }
+    /// The folder that files let go at `y` go to, as the compositor tells it:
+    /// by the one of the rectangles it was given.
+    fn drop_at(sim: &mut Sim, y: f32) -> Option<dnd::DropTo> {
+        use cosmic::iced::clipboard::dnd::{DndAction, DndEvent, OfferEvent};
+        let ui = UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+        let rects = ui.dnd_rectangles(0, &sim.renderer).into_rectangles();
+        sim.cache = ui.into_cache();
+        let (x, y) = (60.0, f64::from(y));
+        let under = |r: &cosmic::iced::clipboard::dnd::Rectangle| r.x <= x && x < r.x + r.width && r.y <= y && y < r.y + r.height;
+        let id = rects.iter().find(|r| under(&r.rectangle))?.id;
+        let mut said = Vec::new();
+        for event in [
+            OfferEvent::Motion { x, y },
+            OfferEvent::SelectedAction(DndAction::Move),
+            OfferEvent::Drop,
+            OfferEvent::Data { data: b"file:///x/a\r\n".to_vec(), mime_type: "text/uri-list".into() },
+        ] {
+            let mut ui =
+                UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+            let event = Event::Dnd(DndEvent::Offer(Some(id), event));
+            let _ = ui.update(&[event], mouse::Cursor::Unavailable, &mut sim.renderer, &mut clipboard::Null, &mut said);
+            sim.cache = ui.into_cache();
+        }
+        said.into_iter().find_map(|m| match m {
+            Message::FileDrop(to, ..) => Some(to),
+            _ => None,
+        })
+    }
+    if !look::nevoa() {
+        return;
+    }
+    let folder = |n: usize| PathBuf::from(format!("/tmp/place {n:02}"));
+    let mut sim = Sim::new();
+    sim.app.bookmarks = (0..40).map(|n| (folder(n), format!("Place {n:02}"))).collect();
+    sim.app.refresh_places();
+    // Enough under the second title for it to get to the top.
+    let [favorites, locations] = &mut sim.app.sections[..] else { panic!("they are two") };
+    let after = favorites.places.len() - 32;
+    locations.places.splice(0..0, favorites.places.split_off(after));
+    sim.read(View::List, 40);
+    assert!((seen(&mut sim, "Favorites") - 20.0).abs() < 1.0, "it is on the line of the window's title");
+    assert_eq!(press(&mut sim, 20.0), (None, true), "on the title is the bar");
+
+    bring(&mut sim, "Place 03", 20.0);
+    assert!(seen(&mut sim, "Favorites") < 0.0, "it went with the places");
+    assert_eq!(press(&mut sim, 20.0), (Some(folder(3)), false), "a place on the bar");
+    assert_eq!(drop_at(&mut sim, 20.0), Some(dnd::DropTo::Folder(folder(3))), "files let go on it");
+    // It is the one shown: it has the plate, and its ink, over the bar's.
+    sim.app.tab_mut().location = Location::Path(folder(3));
+    sim.app.sync_plate();
+    std::thread::sleep(Duration::from_millis(400));
+    let ink = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: 1.0 };
+    let mut ui = UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+    ui.draw(&mut sim.renderer, &cosmic::theme::active(), &ink, mouse::Cursor::Unavailable);
+    sim.cache = ui.into_cache();
+    let shot = Headless::screenshot(&mut sim.renderer, Size::new(SIZE.width as u32, SIZE.height as u32), 1.0, Color::BLACK);
+    let side = look::palette().window.side.into_rgba8();
+    let inked = (12..28)
+        .flat_map(|y| (16..120).map(move |x| 4 * (y * SIZE.width as usize + x)))
+        .filter(|&k| (0..3).any(|c| shot[k + c].abs_diff(side[c]) > 40))
+        .count();
+    assert!(inked > 20, "nothing is written on the bar: {inked} px");
+    // Between two places.
+    let next = seen(&mut sim, "Place 04");
+    let plated = |y: f32| {
+        let k = 4 * (y as usize * SIZE.width as usize + 12);
+        (0..3).any(|c| shot[k + c] != side[c])
+    };
+    assert_eq!([plated(20.0), plated(next)], [true, false], "the plate is not under the place shown");
+    let between = (seen(&mut sim, "Place 03") + next) / 2.0;
+    assert!(between < 40.0, "{between} is under the bar");
+    assert_eq!(press(&mut sim, between), (None, true), "between two places is the bar");
+
+    // Cut by the top of the window, what is left of it.
+    bring(&mut sim, "Place 05", 4.0);
+    assert_eq!(press(&mut sim, 3.0), (Some(folder(5)), false), "a place that is cut");
+    assert_eq!(drop_at(&mut sim, 3.0), Some(dnd::DropTo::Folder(folder(5))), "files let go on one that is cut");
+
+    bring(&mut sim, "Locations", 20.0);
+    assert!(seen(&mut sim, "Favorites") < 0.0 && seen(&mut sim, "Place 07") < 0.0);
+    assert_eq!(press(&mut sim, 20.0), (None, true), "on the second title is the bar too");
 }
 
 /// The sidebar is of one tone from the top of the window to its foot, and the

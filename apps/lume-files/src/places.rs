@@ -411,8 +411,7 @@ pub fn active_row(sections: &[Section], current: &Location, listing: Listing, la
     None
 }
 
-/// A section's title: over its rows, and in the new look the first one's on the
-/// window's bar ([`first_title`]).
+/// A section's title, over its rows.
 fn section_title<'a>(title: &'static str) -> Element<'a, Message> {
     let font = cosmic::iced::Font {
         family: cosmic::iced::font::Family::Name("SF Pro Text"),
@@ -427,17 +426,32 @@ fn section_title<'a>(title: &'static str) -> Element<'a, Message> {
     widget::text(title).size(lume_ui::text::px(11.0)).font(font).class(ink).into()
 }
 
-/// The title of the first section, on the line of the window's in the new look:
-/// the places begin right under the bar.
-pub fn first_title<'a>(sections: &[Section], layout: &Layout) -> Option<Element<'a, Message>> {
-    let first = sections.iter().find(|s| !s.places.is_empty())?;
-    (layout.section_headers && !first.title.is_empty())
-        .then(|| widget::container(section_title(first.title)).padding([0.0, 8.0, 0.0, PAD + 8.0]).into())
+/// In the new look, what the places are on under the window's bar, which has
+/// the same over it: one layer in all, for it is seen through.
+pub fn ground<'a>(width: f32, focused: bool) -> Element<'a, Message> {
+    widget::container(widget::Space::new())
+        .width(width)
+        .height(Length::Fill)
+        .class(cosmic::style::Container::Custom(Box::new(move |_: &cosmic::Theme| {
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(lume_ui::sidebar::sheet(&look::palette(), focused))),
+                // On whole pixels, as the bar over it ends.
+                snap: true,
+                ..Default::default()
+            }
+        })))
+        .into()
 }
+
+/// How far over the first of the places the list begins.
+const OVER: f32 = 2.0;
 
 /// The Finder's sidebar (macOS Tahoe): a card floating [`INSET`] in from
 /// the window, [`RADIUS`] corners, the window's lights over its top
-/// [`LIGHTS_ROOM`], 32 pt rows, section titles 11 semibold and grey.
+/// [`LIGHTS_ROOM`], 32 pt rows, section titles 11 semibold and grey. In the new
+/// look it is just the list, from the top of the window to its foot and over
+/// the bar: the first title begins on the line of the window's and goes with
+/// the rest, and what has no use for a press leaves it to the bar.
 pub fn view<'a>(
     sections: &'a [Section],
     bookmark_rename: Option<&'a BookmarkRename>,
@@ -462,11 +476,12 @@ pub fn view<'a>(
                 (false, true) => [2.0, 0.0, 4.0, 8.0],
                 (false, false) => [14.0, 0.0, 4.0, 8.0],
             };
+            let title = section_title(section.title);
             column = column.push(if new && first {
-                // On the bar; still one of the rows the plate counts.
-                Element::from(widget::Space::new())
+                // As tall as the bar is, and in the middle of it.
+                widget::container(title).height(look::bar_h()).align_y(Alignment::Center).padding([0.0, 8.0, 2.0 * OVER, 8.0])
             } else {
-                widget::container(section_title(section.title)).padding(pad).into()
+                widget::container(title).padding(pad)
             });
             row_idx += 1;
         } else if !first {
@@ -489,24 +504,18 @@ pub fn view<'a>(
     // The current place's accent pill is drawn under the column and slides
     // smoothly from row to row.
     let column = crate::motion::Plate::new(column, plate).radius(row_radius());
-    let top = if look::nevoa() { 2.0 } else { 6.0 };
+    // With no title there, the places begin under the bar.
+    let titled = layout.section_headers && sections.iter().find(|s| !s.places.is_empty()).is_some_and(|s| !s.title.is_empty());
+    let top = match look::nevoa() {
+        true if titled => OVER,
+        true => look::bar_h() + OVER,
+        false => 6.0,
+    };
     let list = lume_ui::shell::fast_wheel::fast_wheel(widget::container(column).padding([top, PAD, PAD, PAD]))
         .locked(locked)
         .height(Length::Fill);
     if look::nevoa() {
-        // The window's bar is over it, with the window's buttons.
-        return widget::container(list)
-            .width(width)
-            .height(Length::Fill)
-            .class(cosmic::style::Container::Custom(Box::new(move |_: &cosmic::Theme| {
-                cosmic::iced::widget::container::Style {
-                    background: Some(Background::Color(lume_ui::sidebar::sheet(&look::palette(), focused))),
-                    // On whole pixels, as the bar over it ends.
-                    snap: true,
-                    ..Default::default()
-                }
-            })))
-            .into();
+        return widget::container(list).width(width).height(Length::Fill).into();
     }
     let body = widget::container(
         widget::column::with_capacity(2)

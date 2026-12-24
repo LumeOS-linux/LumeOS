@@ -4991,11 +4991,7 @@ impl App {
         // As far from a title that is cut as it is to be.
         let clear = TITLE_CLEAR - lume_ui::tokens::now().window.gap;
         let tools = widget::container(tools).padding([0.0, 0.0, 0.0, clear]);
-        let bar = bar.nav(nav).title(self.bar_title()).end(tools);
-        match places::first_title(&self.sections, &self.layout) {
-            Some(title) => bar.side(title).view(),
-            None => bar.view(),
-        }
+        bar.nav(nav).title(self.bar_title()).end(tools).view()
     }
 
     /// Whether the window looks like the one in use. Its own menu is a surface
@@ -5489,14 +5485,16 @@ impl Application for App {
             .width(Length::Fill)
             .height(Length::Fill)
             .class(view::fill(under));
-        let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(5);
+        let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(6);
         layers.push(ground.into());
         layers.push(float::mute_cursor(content, popup_open));
-        let sidebar = widget::container(sidebar).padding([look::bar_h(), 0.0, 0.0, 0.0]);
-        layers.push(float::mute_cursor(sidebar.width(Length::Shrink).height(Length::Fill), popup_open));
         if new {
+            let ground = places::ground(sidebar_w, self.active_window());
+            layers.push(widget::container(ground).padding([look::bar_h(), 0.0, 0.0, 0.0]).into());
             layers.push(float::mute_cursor(self.window_bar(), popup_open));
         }
+        // Over the bar, which has the presses it takes nothing of.
+        layers.push(float::mute_cursor(widget::container(sidebar).width(Length::Shrink).height(Length::Fill), popup_open));
         // Typing a path (Go to Folder): the field over the toolbar's middle,
         // its suggestions hanging under it over the folder.
         if let Some(edit) = &self.path_edit {
