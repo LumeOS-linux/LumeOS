@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Freefall contributors
 //
 // From Freefall, clients/brain/lines/src/commands.rs, commit 5b2430cd1ff8417cf43e6cdbc0bb0ecd66b7436e. The license is in LICENSE-MIT.
-// Changed for LumeOS: the lines that draw over the screen, point, inspect, copy, tasks and the check of links are gone; `sys` and the speed of `type` are new; `scan.rs` reads what regular expressions read there.
+// Changed for LumeOS: the lines that draw over the screen, point, inspect, copy, tasks and the check of links are gone; `sys`, `path` and the speed of `type` are new; `scan.rs` reads what regular expressions read there.
 
 //! The line grammar: one command per line, parsed as soon as its newline
 //! arrives. Port of `freefall/commands.py` (parse_line, LineParser, the
@@ -22,7 +22,7 @@ use crate::keys::{is_modifier, normalize_key, parse_combo};
 
 pub const VERBS: &[&str] = &[
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait", "say", "done",
-    "note", "focus", "open", "sys",
+    "note", "focus", "open", "sys", "path",
 ];
 pub const VERB_ALIASES: &[(&str, &str)] = &[
     ("doubleclick", "double"),
@@ -40,10 +40,12 @@ pub const VERB_ALIASES: &[(&str, &str)] = &[
     ("write", "type"),
 ];
 pub const ELEMENT_VERBS: &[&str] = &["el_press", "el_type", "el_focus"];
-pub const POINTER: &[&str] = &["move", "click", "double", "drag", "scroll"];
+pub const POINTER: &[&str] = &["move", "click", "double", "drag", "scroll", "path"];
 pub const STRING_VERBS: &[&str] = &["type", "say", "done", "note", "open"];
 pub const MAX_WAIT_MS: i64 = 10_000;
 pub const MAX_TYPE_CHARS: usize = 2_000;
+/// The points of one `path`.
+pub const MAX_PATH_POINTS: usize = 500;
 pub const MAX_OPEN_CHARS: usize = 200;
 pub const MAX_ELEMENT_ID: i64 = 100_000;
 pub const GRID: i64 = 1000;
@@ -249,24 +251,21 @@ fn pace(digits: &str) -> Result<i64, String> {
 }
 
 /// `sys mover "Firefox" 2`: the name of the act, and what it takes, in the order of the line and without the quotes. Which acts
-/// there are, and which value is which, is for who does them. `None` for prose that begins with the word.
-fn sys_words(rest: &str, prose: bool) -> Option<Result<(String, Vec<String>), String>> {
+/// there are, and which value is which, is for who does them.
+fn sys_words(rest: &str) -> Result<(String, Vec<String>), String> {
     const MOST: usize = 8;
-    let bad = |why: String| (!prose).then_some(Err(why));
-    let Some(mut words) = scan::words(rest) else {
-        return bad("unterminated quoted string".into());
-    };
+    let mut words = scan::words(rest).ok_or("unterminated quoted string")?;
     if words.is_empty() || !scan::is_a_tag(&words[0]) {
-        return bad("sys needs the name of an act first: sys NAME VALUE...".into());
+        return Err("sys needs the name of an act first: sys NAME VALUE...".into());
     }
     let name = lower(&words.remove(0));
     if words.len() > MOST {
-        return bad(format!("sys takes at most {MOST} values, and quotes around one with spaces"));
+        return Err(format!("sys takes at most {MOST} values, and quotes around one with spaces"));
     }
     if words.iter().any(|word| len(word) > MAX_OPEN_CHARS || !is_printable(word)) {
-        return bad(format!("a value of sys must be 0-{MAX_OPEN_CHARS} printable chars"));
+        return Err(format!("a value of sys must be 0-{MAX_OPEN_CHARS} printable chars"));
     }
-    Some(Ok((name, words)))
+    Ok((name, words))
 }
 
 /// A number token: `float()` then `round()`, within a 32-bit int, or None.
@@ -446,10 +445,12 @@ pub fn parse_line(
     }
 
     if verb == "sys" {
-        return match sys_words(&rest, first_upper(&verb_word)) {
-            Some(Ok((name, given))) => Some(Parsed::Command(Command::new("sys", args! {"name" => name, "fields" => given}, raw, index))),
-            Some(Err(why)) => bad(why),
-            None => None,
+        if first_upper(&verb_word) {
+            return None; // "Sys admins use this" is prose, not a command
+        }
+        return match sys_words(&rest) {
+            Ok((name, fields)) => Some(Parsed::Command(Command::new("sys", args! {"name" => name, "fields" => fields}, raw, index))),
+            Err(why) => bad(why),
         };
     }
 
@@ -563,6 +564,22 @@ pub fn parse_line(
             }
             cmd("drag", args! {"x1" => v[0], "y1" => v[1], "x2" => v[2], "y2" => v[3]})
         }
+        "path" => {
+            if !first_is_num {
+                return None; // "path to the file" is prose
+            }
+            let Some(v) = nums(&tokens, tokens.len()).filter(|v| v.len() >= 4 && v.len() % 2 == 0) else {
+                return bad("path needs X1 Y1 X2 Y2 ..., two points or more".into());
+            };
+            if v.len() > 2 * MAX_PATH_POINTS {
+                return bad(format!("path takes at most {MAX_PATH_POINTS} points"));
+            }
+            let points: Vec<[i64; 2]> = v.chunks_exact(2).map(|p| [p[0], p[1]]).collect();
+            if let Some([x, y]) = points.iter().find(|[x, y]| !bounds.contains(*x, *y)) {
+                return bad(format!("path point {x},{y} outside screenshot"));
+            }
+            cmd("path", args! {"points" => points})
+        }
         "scroll" => {
             let Some(v) = nums(&tokens, 4) else {
                 return bad("scroll needs X Y DX DY".into());
@@ -630,6 +647,12 @@ pub fn grid_to_px(value: i64, size: i64) -> i64 {
     ((v as f64 / GRID as f64 * size as f64) as i64).min(size - 1).max(0)
 }
 
+/// The points of a `path`.
+pub fn points(args: &Map<String, Value>) -> Vec<[i64; 2]> {
+    let points = args.get("points").and_then(Value::as_array).into_iter().flatten();
+    points.filter_map(|p| Some([p.get(0)?.as_i64()?, p.get(1)?.as_i64()?])).collect()
+}
+
 /// Canonical line for a pointer command (used after a coordinate change).
 pub fn format_command(cmd: &Command) -> String {
     let a = |k: &str| cmd.int(k);
@@ -643,6 +666,7 @@ pub fn format_command(cmd: &Command) -> String {
         }
         "drag" => format!("drag {} {} {} {}", a("x1"), a("y1"), a("x2"), a("y2")),
         "scroll" => format!("scroll {} {} {} {}", a("x"), a("y"), a("dx"), a("dy")),
+        "path" => points(&cmd.args).iter().fold("path".into(), |line, [x, y]| format!("{line} {x} {y}")),
         _ => cmd.raw.clone(),
     }
 }
@@ -658,6 +682,10 @@ pub fn grid_to_frame(cmd: Command, width: i64, height: i64) -> Parsed {
             a.insert(kx.into(), json!(grid_to_px(x, width)));
             a.insert(ky.into(), json!(grid_to_px(y, height)));
         }
+    }
+    if cmd.verb == "path" {
+        let points: Vec<_> = points(&a).iter().map(|[x, y]| [grid_to_px(*x, width), grid_to_px(*y, height)]).collect();
+        a.insert("points".into(), json!(points));
     }
     let mut out = Command::new(&cmd.verb, a, &cmd.raw, cmd.index);
     out.source = Some(cmd.raw.clone());

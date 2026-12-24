@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use crate::commands::{Command, Elements, GRID, LineParser, PIXELS, Parsed, Rejected, THINK_CLOSE, THINK_OPEN};
+use crate::commands::{self, Command, Elements, GRID, LineParser, PIXELS, Parsed, Rejected, THINK_CLOSE, THINK_OPEN};
 use crate::keys;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +22,8 @@ pub enum Act {
     /// `double` is a click with a count of 2.
     Click { x: i64, y: i64, button: Button, count: u8 },
     Drag { x1: i64, y1: i64, x2: i64, y2: i64 },
+    /// One drag through all the points, two or more, in their order: the button goes down at the first and up at the last.
+    Path { points: Vec<(i64, i64)> },
     /// A positive `dy` goes down the page.
     Scroll { x: i64, y: i64, dx: i64, dy: i64 },
     /// `type "oi"`, or at a speed in words per minute: `type 80wpm "oi"`.
@@ -174,6 +176,7 @@ fn act(command: &Command) -> Result<Act, String> {
         "click" => Act::Click { x: int("x"), y: int("y"), button: button(), count: u8::try_from(int("count")).unwrap_or(1) },
         "double" => Act::Click { x: int("x"), y: int("y"), button: Button::Left, count: 2 },
         "drag" => Act::Drag { x1: int("x1"), y1: int("y1"), x2: int("x2"), y2: int("y2") },
+        "path" => Act::Path { points: commands::points(&command.args).iter().map(|[x, y]| (*x, *y)).collect() },
         "scroll" => Act::Scroll { x: int("x"), y: int("y"), dx: int("dx"), dy: int("dy") },
         "type" => Act::Type { text: str("text"), wpm: wpm() },
         "press" => Act::Press { keys: list("keys").iter().map(|k| key(k)).collect::<Result<_, _>>()? },

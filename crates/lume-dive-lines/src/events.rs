@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Freefall contributors
 //
 // From Freefall, clients/brain/lines/src/events.rs, commit 5b2430cd1ff8417cf43e6cdbc0bb0ecd66b7436e. The license is in LICENSE-MIT.
-// Changed for LumeOS: the macOS key codes and flags are gone; a key goes by its name.
+// Changed for LumeOS: the macOS key codes and flags are gone; a key goes by its name; `path` is new.
 
 //! A command as the OS input events live mode would post. Port of
 //! `freefall/act/events.py` (pure: dry runs and tests see exactly what
@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::text::{len, round};
 
+use crate::commands::points;
 use crate::keys::{MODIFIERS, is_key};
 use crate::mapping::Mapping;
 
@@ -206,7 +207,7 @@ pub fn plan_events(
     mapping: Option<&Mapping>,
     held: &mut HeldState,
 ) -> Result<Vec<OsEvent>, PlanError> {
-    let pointer = matches!(verb, "move" | "click" | "double" | "scroll" | "drag");
+    let pointer = matches!(verb, "move" | "click" | "double" | "scroll" | "drag" | "path");
     let m = match (pointer, mapping) {
         (true, None) => return Err(PlanError::NoMapping),
         (_, m) => m,
@@ -256,6 +257,20 @@ pub fn plan_events(
                 evs.push(OsEvent::sleep(12));
             }
             evs.push(OsEvent::at("mouse_up", (x2, y2)));
+            Ok(evs)
+        }
+        "path" => {
+            let (m, points) = (m.unwrap(), points(a));
+            let (Some(first), Some(last), true) = (points.first(), points.last(), points.len() >= 2) else {
+                return Err(PlanError::Invalid);
+            };
+            let at = |[x, y]: &[i64; 2]| m.to_global(*x as f64, *y as f64);
+            let mut evs = vec![OsEvent::at("mouse_move", at(first)), OsEvent::at("mouse_down", at(first)), OsEvent::sleep(50)];
+            for p in &points[1..] {
+                evs.push(OsEvent::at("mouse_drag", at(p)));
+                evs.push(OsEvent::sleep(12));
+            }
+            evs.push(OsEvent::at("mouse_up", at(last)));
             Ok(evs)
         }
         "scroll" => {

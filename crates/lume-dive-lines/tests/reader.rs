@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What a user of the crate sees: pieces of text in, things to do out.
 
+use lume_dive_lines::commands::{Parsed, grid_to_frame, parse_line};
+use lume_dive_lines::mapping::Mapping;
 use lume_dive_lines::events::{HeldState, plan_events, release_all};
 use lume_dive_lines::keys::{KEY_NAMES, on_linux};
 use lume_dive_lines::{Act, Button, Ending, Read, Reader};
@@ -66,6 +68,34 @@ fn each_command_is_its_act() {
     ] {
         assert_eq!(act(line), want, "{line}");
     }
+}
+
+#[test]
+fn a_path_is_one_drag_through_its_points() {
+    let path = |points: &[(i64, i64)]| Act::Path { points: points.to_vec() };
+    assert_eq!(act("path 0 0 1000 1000"), path(&[(0, 0), (1000, 1000)]));
+    assert_eq!(act("path 1 2, 3 4, 5 6 7 8"), path(&[(1, 2), (3, 4), (5, 6), (7, 8)]));
+    for line in ["path 1", "path 1 2", "path 1 2 3", "path 1 2 3 4 5", "path 1 2 3 x", "path 1 2 3 4 red"] {
+        assert!(why(line).contains("two points or more"), "{line}");
+    }
+    assert!(why("path 1 2 3 4 5 1001 7 8").contains("5,1001 outside"));
+    assert!(why("path -1 2 3 4").contains("outside"));
+    assert!(matches!(act(&format!("path{}", " 1 2".repeat(500))), Act::Path { points } if points.len() == 500));
+    assert!(why(&format!("path{}", " 1 2".repeat(501))).contains("at most 500"));
+    assert_eq!(read("path to the file\n"), []);
+}
+
+#[test]
+fn a_path_goes_through_every_point_with_the_button_down() {
+    let Some(Parsed::Command(command)) = parse_line("path 0 0 500 0 1000 1000", Some(1001), Some(1001), 0, None, true) else {
+        panic!("not a command")
+    };
+    let Parsed::Command(command) = grid_to_frame(command, 200, 100) else { panic!("not a command") };
+    assert_eq!(command.raw, "path 0 0 100 0 199 99");
+    let mapping = Mapping::for_size(200, 100);
+    let events = plan_events("path", &command.args, Some(&mapping), &mut HeldState::default()).unwrap();
+    let kinds: Vec<_> = events.iter().map(|e| e.kind).filter(|k| *k != "sleep").collect();
+    assert_eq!(kinds, ["mouse_move", "mouse_down", "mouse_drag", "mouse_drag", "mouse_up"]);
 }
 
 #[test]
@@ -170,7 +200,7 @@ fn prose_and_the_commands_that_are_not_here_do_nothing() {
     let text = "Vou abrir o menu.\nbox 1 2 3 4\npoint 1 2 \"aqui\"\ntask add \"x\"\ncopy 1 2 30 40\nSys admins use this.\n```\nwait 5\n```\n";
     let out = reader.feed(text);
     assert!(matches!(out.as_slice(), [Read::Act(line)] if line.act == Act::Wait { ms: 5 }), "{out:?}");
-    assert_eq!(reader.prose().len(), 5, "{:?}", reader.prose());
+    assert_eq!(reader.prose().len(), 6, "{:?}", reader.prose());
 }
 
 #[test]
