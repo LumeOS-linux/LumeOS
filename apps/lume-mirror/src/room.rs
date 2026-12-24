@@ -15,20 +15,20 @@ const EDGE: f32 = 8.0;
 pub struct Room {
     /// What the window may have.
     pub size: Size,
-    /// From the top of the window to the end of the screen.
-    down: f32,
+    /// From the window's corner that stays to the ends of the screen: to the right, and down.
+    from: Size,
     pub scale: f32,
 }
 
 impl Room {
     #[cfg(test)]
-    pub fn new(size: Size, down: f32, scale: f32) -> Room {
-        Room { size, down, scale }
+    pub fn new(size: Size, from: Size, scale: f32) -> Room {
+        Room { size, from, scale }
     }
 
-    /// What it may have without going up.
-    pub fn below(&self) -> Size {
-        Size::new(self.size.width, self.down.min(self.size.height))
+    /// What it may have where it is: a window that is sized grows to the right and down.
+    pub fn where_it_is(&self) -> Size {
+        Size::new(self.from.width.min(self.size.width), self.from.height.min(self.size.height))
     }
 }
 
@@ -50,7 +50,10 @@ fn room(state: &WmState, bar: Option<&WmLayerGeometry>, pid: u32) -> Option<Room
     let size = Size::new(width - 2.0 * EDGE, height - bar - capsules - EDGE);
     Some(Room {
         size: Size::new(size.width.max(1.0), size.height.max(1.0)),
-        down: (output.y as f32 + height - window.y as f32 - EDGE).max(1.0),
+        from: Size::new(
+            (output.x as f32 + width - window.x as f32 - EDGE).max(1.0),
+            (output.y as f32 + height - window.y as f32 - EDGE).max(1.0),
+        ),
         scale: if output.scale.is_finite() && output.scale > 0.0 { output.scale as f32 } else { 1.0 },
     })
 }
@@ -63,10 +66,10 @@ mod tests {
     #[test]
     fn it_is_the_room_of_the_screen_the_window_is_on() {
         let output = |name: &str, y, width, height, scale| WmOutput {
-            name: name.into(), y, width, height, scale, ..WmOutput::default()
+            name: name.into(), x: if y == 0 { 1920 } else { 0 }, y, width, height, scale, ..WmOutput::default()
         };
         let window = |pid, output: &str, y| WmWindow {
-            pid, y, output: output.into(), app_id: crate::APP_ID.into(), ..WmWindow::default()
+            pid, x: 3360, y, output: output.into(), app_id: crate::APP_ID.into(), ..WmWindow::default()
         };
         let state = WmState {
             outputs: vec![output("eDP-1", 46, 1920, 1200, 1.0), output("HDMI-A-1", 0, 3840, 2160, 4.0 / 3.0)],
@@ -78,11 +81,13 @@ mod tests {
         assert_eq!(large.size.width, 2864.0);
         assert!((1500.0..1530.0).contains(&large.size.height), "{large:?}");
         assert!((large.scale - 4.0 / 3.0).abs() < 0.001);
-        assert_eq!(large.below().height, 1620.0 - 237.0 - EDGE);
+        assert_eq!(large.where_it_is().height, 1620.0 - 237.0 - EDGE);
+        // Half of it is to its left.
+        assert_eq!(large.where_it_is().width, 2880.0 - 1440.0 - EDGE);
         let small = room(&state, Some(&bar), 8).unwrap();
         assert!((1080.0..1110.0).contains(&small.size.height) && small.scale == 1.0, "{small:?}");
         // The screen begins at 46.
-        assert_eq!(small.below().height, 1100.0 - EDGE);
+        assert_eq!(small.where_it_is().height, 1100.0 - EDGE);
         assert_eq!(room(&state, Some(&bar), 9), None);
     }
 }

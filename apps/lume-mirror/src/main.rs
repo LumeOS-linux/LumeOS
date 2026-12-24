@@ -398,27 +398,30 @@ impl App {
     }
 
     fn step_zoom(&mut self, by: i32) -> Task<Message> {
-        let zoom = zoom_step(self.zoom, by, self.most_down());
+        let zoom = zoom_step(self.zoom, by, self.most_where_it_is());
         self.wished(zoom)
     }
 
     /// A size the person asks for.
     fn wished(&mut self, zoom: f32) -> Task<Message> {
-        self.wish = zoom;
+        // To ask for more where there is no more is no wish for less.
+        if (zoom - self.zoom).abs() > 0.001 {
+            self.wish = zoom;
+        }
         self.resize(self.shape, zoom)
     }
 
-    /// The largest it may be without going up, for it grows downwards: no
+    /// The largest it may be where it is, for it grows to the right and down: no
     /// further than the screen goes. One that is larger already may stay so.
-    fn most_down(&self) -> f32 {
-        let below = self.room.map_or(ZOOMS[ZOOMS.len() - 1], |room| zoom_in(self.shape, room.below()));
-        below.max(self.zoom)
+    fn most_where_it_is(&self) -> f32 {
+        let most = self.room.map_or(ZOOMS[ZOOMS.len() - 1], |room| zoom_in(self.shape, room.where_it_is()));
+        most.max(self.zoom)
     }
 
     /// The size it has on this screen: the person's, or as much of it as there is room for.
     fn fitting(&self) -> f32 {
         let most = self.most();
-        if self.zoom > most { most } else { self.wish.min(most).min(self.most_down()) }
+        if self.zoom > most { most } else { self.wish.min(most).min(self.most_where_it_is()) }
     }
 
     /// The largest it may be where it is.
@@ -547,7 +550,7 @@ impl App {
             session::Event::Size(w, h) if is_same_shape(self.shape, (w, h)) => Task::none(),
             session::Event::Size(w, h) => {
                 // On its side it may have less room.
-                let zoom = self.room.map_or(self.wish, |room| self.wish.min(zoom_in((w, h), room.size)));
+                let zoom = self.room.map_or(self.wish, |room| self.wish.min(zoom_in((w, h), room.where_it_is())));
                 self.resize((w, h), zoom)
             }
             session::Event::Showing => {
@@ -792,7 +795,7 @@ impl cosmic::Application for App {
             Message::Pad(pad::Done::Told(told)) => self.tell(told),
             Message::Pad(pad::Done::Drag) | Message::Drag => return self.drag(),
             Message::Pad(pad::Done::Size(at)) => {
-                let zoom = zoom_to(self.shape, at.x, at.y, self.most_down());
+                let zoom = zoom_to(self.shape, at.x, at.y, self.most_where_it_is());
                 return self.wished(zoom);
             }
             Message::Tool(tool) => return self.tool(tool),
@@ -1030,21 +1033,24 @@ mod tests {
             let _ = app.update(Message::Room(Some(room)));
         };
         let (large, small) = (Size::new(2864.0, 1518.0), Size::new(1904.0, 1098.0));
-        goes(&mut app, room::Room::new(large, 1580.0, 1.0));
+        goes(&mut app, room::Room::new(large, Size::new(2864.0, 1580.0), 1.0));
         assert_eq!(app.zoom, 1.0);
         let _ = app.update(Message::Pad(pad::Done::Size(iced::Point::new(10.0, 1500.0))));
         let made = app.zoom;
         assert!((1.89..1.91).contains(&made), "{made}");
-        goes(&mut app, room::Room::new(small, 1098.0, 1.0));
+        goes(&mut app, room::Room::new(small, Size::new(1904.0, 1098.0), 1.0));
         assert!(app.zoom < 1.4 && app.wish == made);
+        // There it has no more to give, which changes nothing.
+        let _ = app.step_zoom(1);
+        assert_eq!(app.wish, made);
         // On its side too, and back.
         let _ = app.session(session::Event::Size(SHAPE.1, SHAPE.0));
         let _ = app.session(session::Event::Size(SHAPE.0, SHAPE.1));
-        goes(&mut app, room::Room::new(large, 1580.0, 1.0));
+        goes(&mut app, room::Room::new(large, Size::new(2864.0, 1580.0), 1.0));
         assert_eq!(app.zoom, made);
         // Where the compositor makes it smaller it is not made larger again and again.
         app.zoom = 1.2;
-        goes(&mut app, room::Room::new(large, 1580.0, 1.0));
+        goes(&mut app, room::Room::new(large, Size::new(2864.0, 1580.0), 1.0));
         assert_eq!(app.zoom, 1.2);
     }
 
@@ -1053,11 +1059,18 @@ mod tests {
         let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
         app.core.set_main_window_id(Some(window::Id::unique()));
         (app.shape, app.zoom, app.wish) = (SHAPE, 1.0, 1.0);
-        app.room = Some(room::Room::new(Size::new(2864.0, 1518.0), 1000.0, 1.0));
+        app.room = Some(room::Room::new(Size::new(2864.0, 1518.0), Size::new(1800.0, 1000.0), 1.0));
         // To the side, where there is plenty of room.
         let _ = app.update(Message::Pad(pad::Done::Size(iced::Point::new(900.0, 790.0))));
         let tall = window_size(app.shape, app.zoom).height;
         assert!(tall <= 1000.0 && tall > 995.0, "{tall}");
+        // On its side it is the other end that it comes to.
+        let _ = app.session(session::Event::Size(SHAPE.1, SHAPE.0));
+        for _ in 0..12 {
+            let _ = app.step_zoom(1);
+        }
+        let wide = window_size(app.shape, app.zoom).width;
+        assert!(wide <= 1800.0 && wide > 1795.0, "{wide}");
     }
 
     #[test]
