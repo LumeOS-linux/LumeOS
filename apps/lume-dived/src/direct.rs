@@ -1009,11 +1009,17 @@ mod tests {
         let long = format!("type \"{}\"", "a".repeat(2001));
         let refused: &[&str] = &[&long];
         let done: &[&str] = &["done \"Pronto.\""];
+        let in_part: &[&str] = &["click 100 50\n", &long];
         for (name, replies, inputs, fine) in [
             // it says so again
             ("lines-undone", vec![refused, done, done], 0, false),
             // it gives up, and tells why
             ("lines-gives-up", vec![refused, &["say \"Não consegui.\""]], 0, false),
+            // a line before it went out: one more look, and then its word counts
+            ("lines-in-part", vec![in_part, done, done], 1, true),
+            ("lines-in-part-gives-up", vec![in_part, &["say \"Não consegui.\""]], 1, false),
+            // it went out in part and then not at all
+            ("lines-in-part-undone", vec![in_part, refused, done, done], 1, false),
             // it finds another way, which counts
             ("lines-redone", vec![refused, done, &["type \"oi\""], done], 1, true),
         ] {

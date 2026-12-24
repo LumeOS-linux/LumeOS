@@ -546,6 +546,17 @@ fn elements(scene: Option<&Scene>, scale: Scale) -> String {
 
 // ---- the loop ----
 
+/// The last line that was to do something did not go out, and none has since: a `done` is not taken at its word.
+#[derive(Clone, Copy, PartialEq)]
+enum Undone {
+    /// Others of its reply did. It may have been one that the task does not need, so a second `done` counts.
+    InPart,
+    /// Nothing of its reply did.
+    Nothing,
+    /// And the model said once that it is done all the same.
+    Insists,
+}
+
 /// What one reply came to.
 #[derive(Default)]
 struct Round {
@@ -586,8 +597,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let mut seen: Option<CapturedFrame> = None;
     let (mut history, mut told): (Vec<String>, String) = (Vec::new(), String::new());
     let (mut empty, mut failures) = (0, 0);
-    // The last line that was to do something did not go out, and nothing has since. How often the model said that it was done all the same.
-    let mut undone: Option<usize> = None;
+    let mut undone: Option<Undone> = None;
     for round in 1usize.. {
         // Before each picture, and so before each input: the mark may be gone.
         if Allowed::here().is_none() {
@@ -698,11 +708,12 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             }),
         );
         history.append(&mut this.ran.clone());
-        if !this.ran.is_empty() {
-            undone = None;
-        } else if this.broken.is_some() {
-            undone.get_or_insert(0);
-        }
+        undone = match (&this.broken, this.ran.is_empty()) {
+            (Some(_), false) => Some(Undone::InPart),
+            (Some(_), true) => Some(undone.filter(|undone| *undone != Undone::InPart).unwrap_or(Undone::Nothing)),
+            (None, false) => None,
+            (None, true) => undone,
+        };
         if let (Some(done), true, None, None) = (&this.done, this.ran.is_empty(), &this.broken, undone) {
             return ended(true, if done.trim().is_empty() { "Pronto." } else { done });
         }
@@ -717,12 +728,16 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         }
         failures = 0;
         told = this.told();
-        if let (Some(times), true) = (&mut undone, this.done.is_some()) {
-            *times += 1;
-            if *times > 1 {
-                return ended(false, "Não terminei: o último passo não saiu.");
-            }
+        if let (Some(which), true) = (undone, this.done.is_some()) {
             told.push_str("done does not count: nothing ran since the command that failed. Do what it was for in another way. If it cannot be done, say why with say \"...\" and stop.\n");
+            undone = match which {
+                Undone::Nothing => Some(Undone::Insists),
+                Undone::Insists => return ended(false, "Não terminei: o último passo não saiu."),
+                Undone::InPart => {
+                    told.push_str("If the new picture shows all of the task there without it, write done again.\n");
+                    None
+                }
+            };
         } else if this.done.is_some() {
             told.push_str("done came together with other commands, so it does not count yet: look at the new picture, and write it alone when all of the task is there.\n");
         } else if this.ran.is_empty() && this.broken.is_none() {
