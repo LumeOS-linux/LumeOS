@@ -1033,9 +1033,8 @@ async fn bring_back(shared: &Arc<Mutex<SharedState>>, asked: &Subject, front: Op
         tokio::time::sleep(CHECK_EVERY).await;
     }
     let focus = WmAction::FocusWindow { id: asked.window.clone() };
-    let comp = shared.lock().await.comp.clone();
     let admitted = Brake::admit(shared, &Action::Window(&focus, None)).await?;
-    let done = admitted.brake.window(&comp, focus.clone(), admitted.turn).await;
+    let done = admitted.window(focus.clone()).await;
     trace::emit("confirm.window_back", json!({ "error": done.err().map(|err| err.to_string()) }));
     for _ in 0..WINDOW_COMES_BACK {
         if there().await? == Some(true) {
@@ -1375,8 +1374,7 @@ pub(crate) mod tests {
     }
 
     async fn window_action(shared: &Shared, action: WmAction, by_user: bool) -> Result<(), String> {
-        let comp = shared.lock().await.comp.clone();
-        daemon_window_action(shared, task_gen(shared).await, &comp, &action, by_user).await
+        daemon_window_action(shared, task_gen(shared).await, &action, by_user).await
     }
 
     #[tokio::test]

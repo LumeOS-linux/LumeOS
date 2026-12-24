@@ -2,6 +2,7 @@
 //! `lume-dived`: headless daemon, embedded MCP server (`--mcp`), and quick CLI helper for Lume Dive.
 
 mod a11y;
+mod accept;
 mod actions;
 mod aim;
 mod brain;

@@ -8,9 +8,11 @@ mod orb;
 mod panel;
 mod question;
 mod session;
+mod wire;
 
 use std::io::Write;
 use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::PathBuf;
 use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
 
@@ -33,9 +35,10 @@ use cosmic::widget::{Canvas, mouse_area, svg, text_input};
 use cosmic::{Application, Element, executor};
 use lume_dive_core::config::{AppAlias, DiveConfig, DiveEngine, REALTIME_MODELS, VoiceProvider};
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
-use lume_dive_core::protocol::{Accessibility, ClientRequest, DaemonEvent, DivePhase, DiveStatus};
+use lume_dive_core::protocol::{Accessibility, Beside, ClientRequest, DaemonEvent, DivePhase, DiveStatus};
 use lume_ui::palette::Palette;
 use lume_wm::DiveMode;
+use tokio::sync::watch;
 
 type WlOutput = cosmic::cctk::wayland_client::protocol::wl_output::WlOutput;
 
@@ -280,6 +283,8 @@ enum Msg {
     AnimTick,
     RequestResult(Result<(), String>),
     Question(question::Touch),
+    /// What the daemon answered to the prompt of this number, which it does once the turn began: which one, if it runs.
+    PromptTaken(u64, Result<Option<u64>, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -307,6 +312,16 @@ struct Guide {
     output: String,
 }
 
+/// A prompt on its way to the daemon: while the Dive wakes up that takes seconds, and the user has to be able to stop it.
+/// What the daemon tells meanwhile may be of the turn before: only its answer to the prompt says which turn is of this one.
+struct Sent {
+    number: u64,
+    /// Whether it was written.
+    written: watch::Receiver<bool>,
+    /// The turn that it began, by the answer of the daemon, until the daemon tells everybody of that turn.
+    turn: Option<u64>,
+}
+
 struct DiveApp {
     core: Core,
     palette: Palette,
@@ -323,6 +338,14 @@ struct DiveApp {
     active_task: Option<String>,
     /// What Dive asks before it acts. It takes the place of the answer.
     question: Option<question::Asked>,
+    sent: Option<Sent>,
+    prompts: u64,
+    /// The last turn that the daemon said runs or ended.
+    told_turn: u64,
+    /// The last prompt that the user stopped before the daemon answered to it.
+    stopped: Option<u64>,
+    /// The socket of the daemon.
+    daemon: PathBuf,
     bubble_text: String,
     bubble_updated_at: Option<Instant>,
     /// Why another engine answers; the daemon says it once and it stays apart from the answer.
@@ -722,15 +745,57 @@ impl DiveApp {
     }
 
     fn is_busy(&self) -> bool {
-        matches!(
-            self.status.phase,
-            DivePhase::Thinking | DivePhase::Guiding | DivePhase::Acting
-        ) || self.status.lease_active
+        wire::busy(&self.status)
+    }
+
+    /// Something runs, or is about to since the user sent it.
+    fn has_work(&self) -> bool {
+        self.is_busy() || self.sent.is_some()
     }
 
     /// Whether the Stop button is there, in the place of the microphone.
     fn offers_stop(&self) -> bool {
-        self.status.voice_listening || self.is_busy()
+        self.status.voice_listening || self.has_work()
+    }
+
+    /// What the Stop button asks for: everything there is ends, what runs or is on its way first. `Stop` leaves the
+    /// microphone open, and whoever presses the button does not expect to be heard any longer.
+    fn what_stops(&self) -> Vec<ClientRequest> {
+        let task = (self.has_work() || !self.status.voice_listening).then_some(ClientRequest::Stop);
+        let voice = self.status.voice_listening.then_some(ClientRequest::VoiceStop);
+        task.into_iter().chain(voice).collect()
+    }
+
+    /// The user ends what runs or was sent, and the microphone. Returns what to wait for before the daemon is told.
+    fn lets_go(&mut self) -> Option<watch::Receiver<bool>> {
+        self.overlays.clear();
+        self.active_task = None;
+        self.voice_partial.clear();
+        self.status.voice_listening = false;
+        let sent = self.sent.take()?;
+        self.stopped = Some(sent.number);
+        Some(sent.written)
+    }
+
+    /// The daemon told of the turn of its status, that it runs or that it ended. From here on that is what the window shows.
+    fn heard_of_turn(&mut self) {
+        self.told_turn = self.status.turn;
+        let told = self.told_turn;
+        self.sent.take_if(|sent| sent.turn.is_some_and(|turn| turn <= told));
+    }
+
+    /// A turn ended, which may be the one before what is on its way.
+    fn turn_over(&mut self) {
+        self.heard_of_turn();
+        if self.sent.is_none() {
+            self.active_task = None;
+        }
+    }
+
+    /// Asks the daemon to end the prompt `written` tells of, or only what runs in `turn`.
+    fn ends(&self, written: Option<watch::Receiver<bool>>, asks: Vec<ClientRequest>, turn: Option<u64>) -> Task<Msg> {
+        let daemon = self.daemon.clone();
+        cosmic::task::future(async move { Msg::RequestResult(wire::end(&daemon, written, asks, turn).await) })
     }
 
     /// How to stop it. Esc twice reaches only what may act: lume-comp follows no turn that only looks.
@@ -751,7 +816,7 @@ impl DiveApp {
     }
 
     fn capsule_label(&self) -> String {
-        if self.is_busy() {
+        if self.has_work() {
             if let Some(task) = self.active_task.as_deref().filter(|s| !s.trim().is_empty()) {
                 return truncate_chars(task, 32);
             }
@@ -858,12 +923,17 @@ impl DiveApp {
         self.engine_note = None;
         self.active_task = Some(prompt.clone());
         self.settings_open = false;
-        let (mode, engine) = (self.status.mode, self.status.engine);
+        self.prompts += 1;
+        let number = self.prompts;
+        let (writes, written) = watch::channel(false);
+        self.sent = Some(Sent { number, written, turn: None });
+        let daemon = self.daemon.clone();
+        let ask = ClientRequest::Prompt { text: prompt, mode: Some(self.status.mode), engine: Some(self.status.engine) };
+        // The user asked now, however long it takes to get there.
+        let beside = Beside { asked_ms: Some(lume_dive_core::clock::now_ms()), of_turn: None };
         Task::batch([
             self.sync_panel(),
-            cosmic::task::future(async move {
-                Msg::RequestResult(send_request(ClientRequest::Prompt { text: prompt, mode: Some(mode), engine: Some(engine) }).await)
-            }),
+            cosmic::task::future(async move { Msg::PromptTaken(number, wire::ask(&daemon, &ask, beside, writes).await) }),
         ])
     }
 
@@ -1040,6 +1110,11 @@ impl Application for DiveApp {
             alias_cmd_input: String::new(),
             active_task: None,
             question: None,
+            sent: None,
+            prompts: 0,
+            told_turn: 0,
+            stopped: None,
+            daemon: session::daemon_socket(),
             bubble_text: String::new(),
             bubble_updated_at: None,
             engine_note: None,
@@ -1077,6 +1152,13 @@ impl Application for DiveApp {
             Msg::Daemon(DaemonSignal::Disconnected) => {
                 self.daemon_connected = false;
                 self.question = None;
+                // Another daemon counts anew. What was answered already is not waited for, for nobody may tell of it now; the
+                // answer to the rest comes by itself.
+                self.told_turn = 0;
+                self.sent.take_if(|sent| sent.turn.is_some());
+                if self.sent.is_none() {
+                    self.active_task = None;
+                }
                 return self.sync_panel();
             }
             Msg::Daemon(DaemonSignal::Event(ev)) => match ev {
@@ -1089,7 +1171,9 @@ impl Application for DiveApp {
                     if self.status.off_notice != was.off_notice || self.status.outside_shut && !was.outside_shut || a11y {
                         self.tell_off();
                     }
-                    if !self.is_busy() && was_busy {
+                    if self.is_busy() {
+                        self.heard_of_turn();
+                    } else if was_busy && self.sent.is_none() {
                         self.active_task = None;
                     }
                     if self.says_it_outside(&was) {
@@ -1137,13 +1221,13 @@ impl Application for DiveApp {
                     }
                 }
                 DaemonEvent::TurnFinished { summary, .. } => {
-                    self.active_task = None;
+                    self.turn_over();
                     self.bubble_text = summary;
                     self.bubble_updated_at = Some(Instant::now());
                     return self.sync_panel();
                 }
                 DaemonEvent::Aborted { reason } => {
-                    self.active_task = None;
+                    self.turn_over();
                     self.bubble_text = reason;
                     self.bubble_updated_at = Some(Instant::now());
                     return self.sync_panel();
@@ -1427,53 +1511,27 @@ impl Application for DiveApp {
             }
             Msg::Stop => {
                 self.question = None;
-                self.overlays.clear();
-                self.active_task = None;
-                self.voice_partial.clear();
-                if self.status.voice_listening && !self.is_busy() {
-                    self.status.voice_listening = false;
-                    return Task::batch([
-                        self.sync_panel(),
-                        cosmic::task::future(async move {
-                            Msg::RequestResult(send_request(ClientRequest::VoiceStop).await)
-                        }),
-                    ]);
-                }
-                return Task::batch([
-                    self.sync_panel(),
-                    cosmic::task::future(async move {
-                        Msg::RequestResult(send_request(ClientRequest::Stop).await)
-                    }),
-                ]);
+                let stops = self.what_stops();
+                let written = self.lets_go();
+                return Task::batch([self.sync_panel(), self.ends(written, stops, None)]);
             }
             Msg::HideHud => {
                 self.hud_visible = false;
                 self.question = None;
                 self.settings_open = false;
                 self.drag = None;
-                self.overlays.clear();
-                self.active_task = None;
-                self.voice_partial.clear();
-                let was_listening = self.status.voice_listening;
-                self.status.voice_listening = false;
-                return Task::batch([
-                    self.sync_panel(),
-                    cosmic::task::future(async move {
-                        if was_listening {
-                            let _ = send_request(ClientRequest::VoiceStop).await;
-                        }
-                        let _ = send_request(ClientRequest::Stop).await;
-                        Msg::RequestResult(send_request(ClientRequest::HudHide).await)
-                    }),
-                ]);
+                let voice = self.status.voice_listening.then_some(ClientRequest::VoiceStop);
+                let asks = voice.into_iter().chain([ClientRequest::Stop, ClientRequest::HudHide]).collect();
+                let written = self.lets_go();
+                return Task::batch([self.sync_panel(), self.ends(written, asks, None)]);
             }
             Msg::QuitApp => {
                 self.hud_visible = false;
                 self.settings_open = false;
                 self.drag = None;
+                let (daemon, written) = (self.daemon.clone(), self.lets_go());
                 return cosmic::task::future(async move {
-                    let _ = send_request(ClientRequest::VoiceStop).await;
-                    let _ = send_request(ClientRequest::Stop).await;
+                    let _ = wire::end(&daemon, written, vec![ClientRequest::VoiceStop, ClientRequest::Stop], None).await;
                     if let Err(refused) = session::reach() {
                         return Msg::RequestResult(Err(refused));
                     }
@@ -1583,6 +1641,37 @@ impl Application for DiveApp {
                 }
                 None => {}
             },
+            Msg::PromptTaken(number, said) => {
+                if self.stopped.take_if(|stopped| *stopped == number).is_some() {
+                    // The daemon reads each connection by itself, and may have read the stop first.
+                    // Only that turn: another prompt may run by now.
+                    return match said {
+                        Ok(Some(turn)) => self.ends(None, vec![ClientRequest::Stop], Some(turn)),
+                        _ => Task::none(),
+                    };
+                }
+                let Some(sent) = self.sent.as_mut().filter(|sent| sent.number == number) else {
+                    // Another one was sent since.
+                    return Task::none();
+                };
+                if let Ok(Some(turn)) = said
+                    && turn > self.told_turn
+                {
+                    // The status that says so is on its way, and the button is there until then.
+                    sent.turn = Some(turn);
+                    return Task::none();
+                }
+                self.sent = None;
+                if said.is_err() || !self.is_busy() {
+                    // Of a turn that goes on nobody keeps the words.
+                    self.active_task = None;
+                }
+                if let Err(err) = said {
+                    self.bubble_text = err;
+                    self.bubble_updated_at = Some(Instant::now());
+                }
+                return self.sync_panel();
+            }
         }
         Task::none()
     }
@@ -1717,7 +1806,7 @@ impl DiveApp {
         // 2. Smooth radial-gradient SVG AI presence orb (22×22, native subpixel antialiased!)
         let orb_kind = if self.is_deep_active() {
             PillIconKind::OrbDeep
-        } else if self.status.voice_listening || self.is_busy() {
+        } else if self.offers_stop() {
             PillIconKind::OrbLive
         } else {
             PillIconKind::OrbIdle
@@ -2387,6 +2476,212 @@ mod tests {
                 assert!(told(mode, phase, false).1, "{mode:?} {phase:?}: the button is there");
             }
         }
+    }
+
+    /// While the Dive wakes up the daemon says nothing of a prompt for seconds, and it may be stopped all the same.
+    #[test]
+    fn stop_is_there_from_when_a_prompt_is_sent() {
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let status = |phase, voice_listening| DaemonEvent::Status { status: DiveStatus { phase, voice_listening, ..DiveStatus::default() } };
+        let of_turn = |turn, phase| DaemonEvent::Status { status: DiveStatus { phase, turn, ..DiveStatus::default() } };
+        let sends = |hud: &mut DiveApp, text: &str| {
+            let _ = hud.update(Msg::PromptChanged(text.into()));
+            let _ = hud.update(Msg::SubmitPrompt);
+        };
+        let new = || {
+            let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+            let _ = hud.update(event(DaemonEvent::ConfigUpdated { config: DiveConfig { enabled: true, ..DiveConfig::default() } }));
+            hud
+        };
+        let mut hud = new();
+        sends(&mut hud, "   ");
+        assert!(!hud.offers_stop(), "nothing was sent");
+        // only the answer to it, or the user, ends the wait: the rest may be of the turn before
+        for (name, ends, stays) in [
+            ("stopped", Msg::Stop, false),
+            ("over by now", Msg::PromptTaken(1, Ok(None)), false),
+            ("turned down", Msg::PromptTaken(1, Err("não deu".into())), false),
+            ("finished", event(DaemonEvent::TurnFinished { ok: true, summary: "Pronto.".into() }), true),
+            ("aborted", event(DaemonEvent::Aborted { reason: "Parei.".into() }), true),
+            ("hidden", Msg::HideHud, false),
+            ("not heard", Msg::Daemon(DaemonSignal::Disconnected), true),
+            ("says nothing of it", event(status(DivePhase::Idle, false)), true),
+            ("begins", event(status(DivePhase::Thinking, false)), true),
+            ("taken", Msg::PromptTaken(1, Ok(Some(1))), true),
+            ("answer to another", Msg::PromptTaken(7, Ok(None)), true),
+        ] {
+            let mut hud = new();
+            sends(&mut hud, "rola pra baixo");
+            assert!(hud.offers_stop(), "{name}: right after it was sent");
+            assert_eq!(hud.capsule_label(), "rola pra baixo", "{name}");
+            let _ = hud.update(ends);
+            assert_eq!(hud.offers_stop(), stays, "{name}");
+        }
+        // what the daemon answers is read: it may have waited in vain
+        let mut hud = new();
+        sends(&mut hud, "rola pra baixo");
+        let _ = hud.update(Msg::PromptTaken(1, Err("ainda está começando".into())));
+        assert_eq!(hud.current_bubble().as_deref(), Some("ainda está começando"));
+        // the answer to the first says nothing of the second, nor of one that was stopped
+        let mut hud = new();
+        sends(&mut hud, "um");
+        sends(&mut hud, "dois");
+        let _ = hud.update(Msg::PromptTaken(1, Err("trocado".into())));
+        assert!(hud.offers_stop() && hud.current_bubble().is_none());
+        let _ = hud.update(Msg::Stop);
+        let _ = hud.update(Msg::PromptTaken(2, Err("tarde".into())));
+        assert!(!hud.offers_stop() && hud.current_bubble().is_none());
+        // it began, and then it ended: the button goes with the turn
+        let mut hud = new();
+        sends(&mut hud, "rola pra baixo");
+        for (phase, stop) in [(DivePhase::Acting, true), (DivePhase::Idle, false)] {
+            let _ = hud.update(event(status(phase, false)));
+            assert_eq!(hud.offers_stop(), stop, "{phase:?}");
+        }
+        // the answer may come before the status that says that it runs, or after it: the button never blinks
+        for answer_first in [true, false] {
+            let mut hud = new();
+            sends(&mut hud, "rola pra baixo");
+            let (taken, runs) = (Msg::PromptTaken(1, Ok(Some(1))), event(of_turn(1, DivePhase::Thinking)));
+            for msg in if answer_first { [taken, runs] } else { [runs, taken] } {
+                let _ = hud.update(msg);
+                assert!(hud.offers_stop() && hud.active_task.is_some(), "{answer_first}");
+            }
+            assert!(hud.sent.is_none(), "{answer_first}");
+            let _ = hud.update(event(status(DivePhase::Idle, false)));
+            assert!(!hud.offers_stop() && hud.active_task.is_none(), "{answer_first}");
+        }
+        // with another one that runs: its end may be heard after the answer to the new one, and the place of the button never
+        // turns into the microphone, where the same click would open it
+        let mut hud = new();
+        let _ = hud.update(event(of_turn(1, DivePhase::Acting)));
+        sends(&mut hud, "rola pra baixo");
+        for (msg, stop) in [
+            (Msg::PromptTaken(1, Ok(Some(2))), true),
+            (event(DaemonEvent::TurnFinished { ok: false, summary: "Parei.".into() }), true),
+            (event(of_turn(1, DivePhase::Idle)), true),
+            (event(of_turn(2, DivePhase::Thinking)), true),
+            (event(DaemonEvent::TurnFinished { ok: true, summary: "Pronto.".into() }), true),
+            (event(of_turn(2, DivePhase::Idle)), false),
+        ] {
+            let told = format!("{msg:?}");
+            let _ = hud.update(msg);
+            assert_eq!(hud.offers_stop(), stop, "{told}");
+        }
+        assert!(hud.active_task.is_none());
+        // turned down while another one runs: the pill does not go on saying what was not taken
+        let mut hud = new();
+        let _ = hud.update(event(of_turn(1, DivePhase::Acting)));
+        sends(&mut hud, "rola pra baixo");
+        let _ = hud.update(Msg::PromptTaken(1, Err("não deu".into())));
+        assert!(hud.offers_stop() && hud.active_task.is_none() && hud.capsule_label() != "rola pra baixo");
+        // answered, and then the daemon went away: nobody will tell of that turn
+        let mut hud = new();
+        sends(&mut hud, "rola pra baixo");
+        let _ = hud.update(Msg::PromptTaken(1, Ok(Some(3))));
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
+        assert!(!hud.offers_stop() && hud.active_task.is_none());
+        // whatever is heard of the turn before, or of nothing at all, what became of this prompt is read
+        for (name, before) in [
+            ("the one before runs", event(status(DivePhase::Acting, false))),
+            ("the one before ended", event(DaemonEvent::TurnFinished { ok: true, summary: "Pronto.".into() })),
+            ("the one before was stopped", event(DaemonEvent::Aborted { reason: "Parei.".into() })),
+            ("the daemon went away", Msg::Daemon(DaemonSignal::Disconnected)),
+        ] {
+            let mut hud = new();
+            sends(&mut hud, "rola pra baixo");
+            let _ = hud.update(before);
+            assert!(hud.offers_stop() && hud.active_task.is_some(), "{name}");
+            let _ = hud.update(Msg::PromptTaken(1, Err("não deu".into())));
+            assert_eq!(hud.current_bubble().as_deref(), Some("não deu"), "{name}");
+            assert!(hud.sent.is_none(), "{name}");
+        }
+        // with nothing on its way, a daemon that went away leaves no request behind
+        let mut hud = new();
+        hud.active_task = Some("rola pra baixo".into());
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
+        assert!(hud.active_task.is_none());
+        // one press ends all of it: the prompt on its way, or the turn that runs, and the microphone
+        for (name, voice, prompt, phase, asks) in [
+            ("both", true, true, DivePhase::Idle, vec![ClientRequest::Stop, ClientRequest::VoiceStop]),
+            ("a turn and the voice", true, false, DivePhase::Acting, vec![ClientRequest::Stop, ClientRequest::VoiceStop]),
+            ("the voice alone", true, false, DivePhase::Idle, vec![ClientRequest::VoiceStop]),
+            ("the prompt alone", false, true, DivePhase::Idle, vec![ClientRequest::Stop]),
+        ] {
+            let mut hud = new();
+            let _ = hud.update(event(status(phase, voice)));
+            if prompt {
+                sends(&mut hud, "rola pra baixo");
+            }
+            assert_eq!(hud.what_stops(), asks, "{name}");
+            let _ = hud.update(Msg::Stop);
+            assert!(!hud.status.voice_listening && hud.sent.is_none(), "{name}");
+        }
+    }
+
+    /// Runs what the window asked for, and returns the messages that came of it.
+    async fn carried_out(task: Task<Msg>) -> Vec<Msg> {
+        use cosmic::iced::futures::StreamExt;
+        let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) else { return Vec::new() };
+        let mut told = Vec::new();
+        while let Some(action) = stream.next().await {
+            if let cosmic::iced::runtime::Action::Output(cosmic::Action::App(msg)) = action {
+                told.push(msg);
+            }
+        }
+        told
+    }
+
+    /// The button itself, down to what the daemon reads and in which order.
+    #[tokio::test]
+    async fn the_stop_button_tells_the_daemon_after_the_prompt() {
+        let sock = std::env::temp_dir().join(format!("lume-dive-button-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let next = || async {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect("the window asks").unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            (serde_json::from_str::<ClientRequest>(line.trim()).unwrap(), Beside::of(line.trim()), stream)
+        };
+        for (name, press, asks) in [
+            ("stop", Msg::Stop, vec![ClientRequest::Stop, ClientRequest::VoiceStop]),
+            ("hide", Msg::HideHud, vec![ClientRequest::VoiceStop, ClientRequest::Stop, ClientRequest::HudHide]),
+        ] {
+            let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+            hud.daemon = sock.clone();
+            hud.status.voice_listening = true;
+            let _ = hud.update(Msg::PromptChanged("rola pra baixo".into()));
+            let prompt = hud.update(Msg::SubmitPrompt);
+            // pressed before the prompt had a chance to go out
+            let press = tokio::spawn(carried_out(hud.update(press)));
+            assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(), "{name}: nothing goes ahead of the prompt");
+            let prompt = tokio::spawn(carried_out(prompt));
+            let (first, beside, waits) = next().await;
+            assert!(matches!(first, ClientRequest::Prompt { .. }), "{name}: {first:?}");
+            assert!(beside.asked_ms.is_some_and(|ms| ms <= lume_dive_core::clock::now_ms()), "{name}: when the user asked goes along");
+            for ask in asks {
+                let (said, beside, _) = next().await;
+                assert_eq!((said, beside.of_turn), (ask, None), "{name}");
+            }
+            press.await.unwrap();
+            // the daemon read the stop first, and the prompt began all the same: it is told again
+            use tokio::io::AsyncWriteExt;
+            let mut waits = waits.into_inner();
+            let runs = DiveStatus { phase: DivePhase::Thinking, turn: 5, ..DiveStatus::default() };
+            let reply = lume_dive_core::protocol::DaemonReply { turn: Some(5), ..lume_dive_core::protocol::DaemonReply::ok_status(runs) };
+            waits.write_all((serde_json::to_string(&reply).unwrap() + "\n").as_bytes()).await.unwrap();
+            let mut told = prompt.await.unwrap();
+            assert!(matches!(told[..], [Msg::PromptTaken(1, Ok(Some(5)))]), "{name}: {told:?}");
+            let again = tokio::spawn(carried_out(hud.update(told.remove(0))));
+            let (said, beside, _) = next().await;
+            assert_eq!((said, beside.of_turn), (ClientRequest::Stop, Some(5)), "{name}: that turn, and none that began since");
+            again.await.unwrap();
+        }
+        let _ = std::fs::remove_file(&sock);
     }
 
     #[test]

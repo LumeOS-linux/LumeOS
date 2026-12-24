@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
-use crate::brake::Brake;
+use crate::brake::Admitted;
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const COMPONENT: &str = "org.a11y.atspi.Component";
@@ -1092,7 +1092,7 @@ impl SceneClient {
         scene: &Scene,
         element: &Element,
         wm: &WmState,
-        brake: Option<&Brake>,
+        way: Option<&Admitted>,
     ) -> Result<LiveTarget, String> {
         let conn = self.connection().await?;
         let win = wm
@@ -1122,9 +1122,9 @@ impl SceneClient {
         let mut scrolled = false;
         let (cx, cy) = rect.center();
         if !mapping.content.contains(cx, cy) || states >> STATE_SHOWING & 1 == 0 {
-            let brake = brake.ok_or("element is out of view")?;
-            brake.check()?;
-            let _ = call(&conn, &element.obj, COMPONENT, "ScrollTo", &(SCROLL_ANYWHERE,)).await;
+            let way = way.ok_or("element is out of view")?;
+            let brake = &way.brake;
+            let _ = way.clear().await?.touch(call(&conn, &element.obj, COMPONENT, "ScrollTo", &(SCROLL_ANYWHERE,))).await;
             scrolled = true;
             // Wait for smooth scrolling to settle: two identical consecutive reads.
             for _ in 0..12 {
@@ -1230,10 +1230,10 @@ impl SceneClient {
     }
 
     /// Moves the keyboard focus to an element without clicking.
-    pub async fn focus(&self, element: &Element, brake: &Brake) -> bool {
+    pub async fn focus(&self, element: &Element, way: &Admitted) -> bool {
         let Ok(conn) = self.connection().await else { return false };
-        let Ok(()) = brake.check() else { return false };
-        let reply = call(&conn, &element.obj, COMPONENT, "GrabFocus", &()).await;
+        let Ok(clear) = way.clear().await else { return false };
+        let reply = clear.touch(call(&conn, &element.obj, COMPONENT, "GrabFocus", &())).await;
         reply.is_some_and(|r| r.body().deserialize::<bool>().unwrap_or(false))
     }
 

@@ -1339,7 +1339,7 @@ async fn aim_at_element(
 async fn aim_at_place(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: &Element, method: &str) -> Result<Aimed, String> {
     let client = { shared.lock().await.scene_client.clone() };
     let reveal = Action::Element { element, on: &scene.window_id, touch: Touch::Reveal };
-    let brake = Brake::admit(shared, &reveal).await?.brake;
+    let way = Brake::admit(shared, &reveal).await?;
     let wm = &shared.lock().await.wm_state.clone();
     #[cfg(test)]
     if tests::screen().is_some() {
@@ -1347,7 +1347,7 @@ async fn aim_at_place(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: 
         let window = pinned(wm, &scene.window_id)?;
         return Ok(Aimed { point: element.rect.center(), element: Some(element.clone()), method: method.into(), hit_test: "pass", window, menu_of: None, in_menu: false, entry: None });
     }
-    let live = client.resolve_live(scene, element, wm, Some(&brake)).await?;
+    let live = client.resolve_live(scene, element, wm, Some(&way)).await?;
     if live.hit_test == "covered" {
         let what = live.covered_by.unwrap_or_default();
         return Err(format!("\"{}\" is covered by \"{what}\"", element.name));
@@ -1917,7 +1917,7 @@ async fn ensure_focus(
     if !focused {
         retried = true;
         let focus = Action::Element { element, on: &window.id, touch: Touch::Focus };
-        client.focus(element, &Brake::admit(shared, &focus).await?.brake).await;
+        client.focus(element, &Brake::admit(shared, &focus).await?).await;
         focused = client.wait_focused(element, FOCUS_TIMEOUT).await;
     }
     let error = (!focused).then(|| format!("\"{}\" did not receive keyboard focus", element.name));
@@ -8874,9 +8874,8 @@ pub(crate) mod tests {
                 let desk = Desk { title: "*ata.md", ..Desk::new(None, vec![widget("Excluir", BUTTON, "")]) };
                 on("asked::a_yes_to_close_a_window_is_none_to_erase_in_it_and_the_other_way", desk, async |shared, desk| {
                     let mut hud = hud(&shared).await;
-                    let comp = shared.lock().await.comp.clone();
                     let window = lume_wm::WmAction::CloseWindow { id: "1".into() };
-                    let closes = async || as_task(&shared, crate::daemon::window_action(&shared, task_gen(&shared).await, &comp, &window, false)).await;
+                    let closes = async || as_task(&shared, crate::daemon::window_action(&shared, task_gen(&shared).await, &window, false)).await;
                     let pressed = || desk.lock().unwrap().acted.len();
                     const CLOSE: &str = "Fecho a janela «*ata.md»? O que não foi salvo se perde.";
                     const ERASE: &str = "Clico em «Excluir»?";

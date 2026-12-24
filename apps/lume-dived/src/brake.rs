@@ -16,11 +16,12 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use lume_dive_core::safety::is_window_blocked;
-use lume_wm::lume_comp::{DiveFailure, DiveLeaseClient, LumeCompBackend, classify_dive_error};
+use lume_wm::lume_comp::{DiveFailure, DiveLeaseClient, DiveTurnClient, LumeCompBackend, classify_dive_error};
 use lume_wm::{DiveInputOp, WmAction, WmState, WmWindow};
 use serde_json::json;
 use tokio::sync::Mutex;
 
+use crate::accept::NOT_HEARD;
 use crate::actions::{MENU_OPEN, MENU_STAYED, Seen, lists_a_menu, only_moves};
 use crate::confirm::{self, ASKING, Subject, Yes};
 use crate::daemon::{
@@ -124,6 +125,62 @@ pub(crate) struct Admitted {
     pub(crate) closes_menu: bool,
     /// The turn it is of, as it was let through: never one that began since.
     pub(crate) turn: Option<u64>,
+    /// Nobody else makes one: whatever goes out was let through by [`Brake::admit`].
+    comp: LumeCompBackend,
+}
+
+impl Admitted {
+    /// Asks `lume-comp` whether the turn still goes on, for what does not go through it. Call it right before the act, with
+    /// nothing to wait for in between: an Esc after the answer comes too late for that one act.
+    pub(crate) async fn clear(&self) -> Result<Clear, String> {
+        self.brake.check()?;
+        if let Some(turn) = self.turn
+            && let Err(err) = DiveTurnClient::goes_on_at(self.comp.socket_path(), turn).await
+        {
+            trace::emit("turn.unclear", json!({ "error": err.to_string() }));
+            // Whoever stopped it, the daemon hears of it by itself.
+            return Err(if matches!(classify_dive_error(&err), DiveFailure::Refused(_)) { STOPPED } else { NOT_HEARD }.into());
+        }
+        self.brake.check()?;
+        Ok(Clear { brake: self.brake.clone(), at: Instant::now() })
+    }
+
+    /// Asks the compositor for a window action of the turn. It hears of Esc twice before the Dive does, and turns down what
+    /// comes after it by that turn.
+    pub(crate) async fn window(&self, action: WmAction) -> std::io::Result<()> {
+        self.brake.check().map_err(std::io::Error::other)?;
+        self.comp.send_action_of_turn(action, self.turn).await
+    }
+}
+
+/// The turn went on a moment ago: what an app is opened with, and what the accessibility tree is asked for. It is for one act.
+pub(crate) struct Clear {
+    brake: Brake,
+    at: Instant,
+}
+
+impl Clear {
+    /// Starts an app.
+    pub(crate) fn start(self, cmd: &mut tokio::process::Command) -> Result<tokio::process::Child, String> {
+        self.brake.check()?;
+        let gap = self.at.elapsed();
+        let child = cmd.spawn().map_err(|err| err.to_string());
+        self.tell("open", gap);
+        child
+    }
+
+    /// Asks an app for something through the accessibility tree.
+    pub(crate) async fn touch<F: Future>(self, act: F) -> F::Output {
+        let gap = self.at.elapsed();
+        let done = act.await;
+        self.tell("touch", gap);
+        done
+    }
+
+    /// How long an Esc could still come between the answer of `lume-comp` and the act.
+    fn tell(&self, what: &str, gap: Duration) {
+        trace::emit("esc.gap", json!({ "what": what, "us": gap.as_micros() as u64 }));
+    }
 }
 
 /// The window whose menu has the keyboard. No window has it then, so only `popup_window` says where a key goes; a
@@ -163,7 +220,11 @@ impl Brake {
         // asks for them learns whether this lume-comp can do all that the Dive needs.
         crate::daemon::arm_kill_switch(shared).await?;
         // Things may have changed while it asked.
-        Self::rules(shared, action).await
+        let admitted = Self::rules(shared, action).await?;
+        if admitted.turn.is_none() && shared.lock().await.needs_a_turn {
+            return Err(NOT_HEARD.into());
+        }
+        Ok(admitted)
     }
 
     /// The rules alone: whoever takes the controls asks them, and must not take them for that.
@@ -368,7 +429,7 @@ impl Brake {
             Action::Open(..) => st.acts(Brings::Opened { bin: String::new(), site: None }),
         }
         let closes_menu = escapes(&ops) && menu_owner(&st.wm_state).is_some();
-        Ok(Admitted { brake: self.clone(), ops, closes_menu, turn: st.lease_turn() })
+        Ok(Admitted { brake: self.clone(), ops, closes_menu, turn: st.lease_turn(), comp: st.comp.clone() })
     }
 
     /// Call it right before the action, with nothing to wait for in between.
@@ -381,19 +442,6 @@ impl Brake {
         while self.check().is_ok() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    }
-
-    /// Asks the compositor for a window action of `turn`. It hears of Esc twice before the Dive does, and turns down what comes
-    /// after it by that turn.
-    pub(crate) async fn window(&self, comp: &LumeCompBackend, action: WmAction, turn: Option<u64>) -> std::io::Result<()> {
-        self.check().map_err(std::io::Error::other)?;
-        comp.send_action_of_turn(action, turn).await
-    }
-
-    /// Starts an app.
-    pub(crate) fn start(&self, cmd: &mut tokio::process::Command) -> Result<tokio::process::Child, String> {
-        self.check()?;
-        cmd.spawn().map_err(|err| err.to_string())
     }
 }
 
@@ -664,7 +712,7 @@ mod tests {
     use crate::sources::{code_in, without_tests};
 
     /// What may start a process, by file and how many times. Which programs they are is for
-    /// `nothing_else_in_dive_starts_a_model`; the apps the user asks for start here, in `Brake::start`.
+    /// `nothing_else_in_dive_starts_a_model`; the apps the user asks for start here, in `Clear::start`.
     const SPAWNS: [(&str, usize); 9] = [
         ("aim.rs", 1),
         ("brain.rs", 1),
@@ -691,10 +739,8 @@ mod tests {
             if name != "brake.rs" && calls.iter().any(|call| line.contains(call)) {
                 bad("goes around brake.rs");
             }
-            // What the accessibility tree does needs the check on the line before it.
-            if (line.contains("\"GrabFocus\"") || line.contains("\"ScrollTo\""))
-                && !at.checked_sub(1).is_some_and(|before| lines[before].contains("brake.check()"))
-            {
+            // What the accessibility tree does goes through `Clear::touch`, which nobody has without having asked lume-comp.
+            if (line.contains("\"GrabFocus\"") || line.contains("\"ScrollTo\"")) && !line.contains(".touch(call(") {
                 bad("no brake");
             }
         }
@@ -703,6 +749,11 @@ mod tests {
         let spawns = SPAWNS.iter().find(|(file, _)| *file == name).map_or(0, |(_, times)| *times);
         if times(".spawn()") != spawns {
             found.push(format!("{name}: starts {} processes, not {spawns}", times(".spawn()")));
+        }
+        // The turn of a prompt and `ensure_heard` open them for what acts, and two more only listen.
+        let turns = if name == "daemon.rs" { 4 } else { 0 };
+        if times("DiveTurnClient::open_at") != turns {
+            found.push(format!("{name}: opens {} turns, not {turns}", times("DiveTurnClient::open_at")));
         }
         // An app has one way to open, and the controls two: a step takes them, and the Esc waits with them.
         let (apps, leases) = if name == "daemon.rs" { (2, 2) } else { (0, 0) };
@@ -731,6 +782,8 @@ mod tests {
             "Command::spawn(&mut anything)",
             "DiveLeaseClient::acquire_at(&socket)",
             "node.call(\"GrabFocus\", &())",
+            "brake.check()?;\n    call(&conn, &element.obj, COMPONENT, \"GrabFocus\", &()).await",
+            "DiveTurnClient::open_at(&socket, 7, None).await",
         ] {
             let text = format!("#[cfg(test)]\nuse x;\n#[cfg(test)]\nmod tests {{\n    {bad};\n}}\n");
             assert!(around("look.rs", &without_tests(&text)).is_empty(), "a test may: {bad}");

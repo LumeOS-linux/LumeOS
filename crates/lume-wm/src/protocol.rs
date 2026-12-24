@@ -40,6 +40,14 @@ pub enum WmRequest {
     /// closes, and Esc twice stops it from now on, before it has a lease too.
     DiveTurn {
         turn: u64,
+        /// When the request was taken, as CLOCK_MONOTONIC in ms rounded down: refused when Esc twice or the lock screen came at
+        /// that moment or later, or when `lume-comp` was not listening then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_ms: Option<u64>,
+    },
+    /// Whether the turn still goes on: for what does not go through `lume-comp`, asked right before.
+    DiveTurnCheck {
+        turn: u64,
     },
     DiveRelease {
         lease_id: u64,

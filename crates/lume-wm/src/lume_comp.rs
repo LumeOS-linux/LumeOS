@@ -736,17 +736,24 @@ pub struct DiveTurnClient {
 }
 
 impl DiveTurnClient {
-    pub async fn open_at(path: &Path, turn: u64) -> io::Result<Self> {
+    /// `since_ms`: when the request was taken (`WmRequest::DiveTurn`). Without it only what comes from now on stops it.
+    pub async fn open_at(path: &Path, turn: u64, since_ms: Option<u64>) -> io::Result<Self> {
         let stream = tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(path))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp connect timed out"))??;
         let (read_half, mut writer) = stream.into_split();
         let mut reader = BufReader::new(read_half);
-        let resp = roundtrip_persistent(&mut reader, &mut writer, &WmRequest::DiveTurn { turn }).await?;
+        let resp = roundtrip_persistent(&mut reader, &mut writer, &WmRequest::DiveTurn { turn, since_ms }).await?;
         if !resp.ok {
             return Err(io::Error::other(resp.error.unwrap_or_else(|| "lume-comp dive_turn failed".into())));
         }
         Ok(Self { reader, _writer: writer })
+    }
+
+    /// Whether `turn`, which another connection holds, still goes on. An Esc that `lume-comp` did not see yet is not in the answer.
+    pub async fn goes_on_at(path: &Path, turn: u64) -> io::Result<()> {
+        let resp = send_request_at(path, &WmRequest::DiveTurnCheck { turn }).await?;
+        if resp.ok { Ok(()) } else { Err(io::Error::other(resp.error.unwrap_or_else(|| "lume-comp dive_turn_check failed".into()))) }
     }
 
     /// Returns when `lume-comp` is no longer there.
@@ -870,8 +877,10 @@ impl DiveLeaseClient {
 /// What `lume-comp` must be able to do before the Dive acts through it, as its answer to `dive_acquire`
 /// names it: the input stays on the window it is for, Esc twice counts from the request on, a click lands
 /// where the pointer is seen to be, also right after a menu closed, a window keeps its id for as long as it is open,
-/// also while the user drags it, and Esc twice turns down a window action that comes after it.
-pub const NEEDED: [&str; 5] = ["pinned_target", "dive_turn", "pointer_confirmed", "window_id_lives", "action_turn"];
+/// also while the user drags it, Esc twice turns down a window action that comes after it, and counts from when the request was
+/// taken, also before `lume-comp` was told of it.
+pub const NEEDED: [&str; 7] =
+    ["pinned_target", "dive_turn", "pointer_confirmed", "window_id_lives", "action_turn", "dive_turn_since", "dive_turn_check"];
 
 /// Whether `answer`, which gave a lease, names all of [`NEEDED`]. Only the process that runs can tell: a
 /// newer one on disk starts at the next login.
@@ -1234,7 +1243,7 @@ mod tests {
         let stopped: WmEvent =
             serde_json::from_str(r#"{"event":"dive_aborted","lease_id":0,"reason":"double_escape","turn":42}"#).unwrap();
         assert_eq!(stopped, WmEvent::DiveAborted { lease_id: 0, reason: DiveAbortReason::DoubleEscape, turn: Some(42) });
-        let turn = serde_json::to_value(WmRequest::DiveTurn { turn: 42 }).unwrap();
+        let turn = serde_json::to_value(WmRequest::DiveTurn { turn: 42, since_ms: None }).unwrap();
         assert_eq!(turn, serde_json::json!({ "op": "dive_turn", "turn": 42 }));
         let acquire = |turn| serde_json::to_value(WmRequest::DiveAcquire { mode: DiveMode::Act, holder: "x".into(), turn }).unwrap();
         assert_eq!(acquire(Some(42))["turn"], 42);
@@ -1378,6 +1387,7 @@ mod tests {
                         WmRequest::Subscribe
                         | WmRequest::DiveAcquire { .. }
                         | WmRequest::DiveTurn { .. }
+                        | WmRequest::DiveTurnCheck { .. }
                         | WmRequest::DiveRelease { .. }
                         | WmRequest::DiveInput { .. }
                         | WmRequest::LayerGeometry { .. }
@@ -1647,6 +1657,7 @@ mod tests {
                         WmRequest::Action { .. }
                         | WmRequest::DiveAcquire { .. }
                         | WmRequest::DiveTurn { .. }
+                        | WmRequest::DiveTurnCheck { .. }
                         | WmRequest::DiveRelease { .. }
                         | WmRequest::DiveInput { .. }
                         | WmRequest::LayerGeometry { .. }
@@ -1884,7 +1895,7 @@ mod tests {
 
     #[tokio::test]
     async fn what_lume_comp_can_do_is_asked_with_a_lease_that_only_looks() {
-        let all = r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives","action_turn"]}"#;
+        let all = r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives","action_turn","dive_turn_since","dive_turn_check"]}"#;
         let (sock, asked) = comp_answering("can-act", all);
         assert!(DiveLeaseClient::can_act_at(&sock).await.unwrap());
         for _ in 0..200 {
@@ -1920,7 +1931,7 @@ mod tests {
     /// "Turn on" waits for it: 2 s for the way there, 2 s for the answer and 2 s for the way back were 6 s of nothing.
     #[tokio::test]
     async fn what_lume_comp_can_do_is_known_within_the_time_of_one_request() {
-        let all = r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives","action_turn"]}"#;
+        let all = r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives","action_turn","dive_turn_since","dive_turn_check"]}"#;
         // it says all that it can and never answers to the release, or it says nothing at all
         for (name, first, can, most) in [("mute-release", Some(all), Some(true), IO_TIMEOUT / 2), ("mute", None, None, IO_TIMEOUT * 3 / 2)] {
             let sock = temp_sock(&format!("can-act-{name}"));
@@ -1954,16 +1965,19 @@ mod tests {
             r#"{"ok":true,"lease_id":7,"features":"pinned_target dive_turn"}"#,
             r#"{"ok":true,"lease_id":7,"features":["dive_turn"]}"#,
             r#"{"ok":true,"lease_id":7,"features":["pinned_target"]}"#,
-            r#"{"ok":true,"lease_id":7,"features":["Pinned_Target","dive_turn2","pointer_confirmed","window_id_lives","action_turn"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["Pinned_Target","dive_turn2","pointer_confirmed","window_id_lives","action_turn","dive_turn_since","dive_turn_check"]}"#,
             // comp26
             r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn"]}"#,
-            r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","window_id_lives","action_turn"]}"#,
-            r#"{"ok":true,"lease_id":7,"features":["pinned_target","pointer_confirmed","window_id_lives","action_turn"]}"#,
-            r#"{"ok":true,"lease_id":7,"features":["dive_turn","pointer_confirmed","window_id_lives","action_turn"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","window_id_lives","action_turn","dive_turn_since","dive_turn_check"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["pinned_target","pointer_confirmed","window_id_lives","action_turn","dive_turn_since","dive_turn_check"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["dive_turn","pointer_confirmed","window_id_lives","action_turn","dive_turn_since","dive_turn_check"]}"#,
             // it gives a window that was dragged another id
-            r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed","action_turn"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed","action_turn","dive_turn_since","dive_turn_check"]}"#,
             // it does a window action that comes after Esc twice
-            r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives","dive_turn_since","dive_turn_check"]}"#,
+            // nor one that does not hear of Esc from when the request was taken, or cannot be asked again before an app opens
+            r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives","action_turn","dive_turn_check"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed","window_id_lives","action_turn","dive_turn_since"]}"#,
         ];
         for (i, answer) in lacking.into_iter().enumerate() {
             let (sock, asked) = comp_answering(&format!("lacking{i}"), answer);
@@ -1982,7 +1996,7 @@ mod tests {
             let _ = std::fs::remove_file(&sock);
         }
         // one name more does no harm
-        let answer = r#"{"ok":true,"lease_id":7,"features":["of_the_future","action_turn","window_id_lives","pointer_confirmed","dive_turn","pinned_target"]}"#;
+        let answer = r#"{"ok":true,"lease_id":7,"features":["of_the_future","dive_turn_check","dive_turn_since","action_turn","window_id_lives","pointer_confirmed","dive_turn","pinned_target"]}"#;
         let (sock, _) = comp_answering("all", answer);
         assert_eq!(DiveLeaseClient::acquire_at(&sock, DiveMode::Act, "test-dive").await.unwrap().lease_id(), 7);
         // and a refusal stays one, whatever is missing beside it
