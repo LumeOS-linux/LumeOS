@@ -354,22 +354,35 @@ pub fn reach<'a, M: 'a>(content: impl Into<Element<'a, M>>, size: f32) -> Elemen
     Element::new(Reach { content: content.into(), size })
 }
 
+/// Whether [`page`] has a line where it meets the bar: every app's that does
+/// not say, by calling [`page_unlined`].
+const UNDER_BAR: bool = true;
+
 /// The page under the bar: solid, with a line where they meet. `beside`: right
 /// of a sidebar, with the line between the two. It is straight: the sidebar is
 /// of one tone from the top of the window to its foot, and the rest of another.
 pub fn page<'a, M: 'a>(content: impl Into<Element<'a, M>>, beside: bool, p: &Palette) -> Element<'a, M> {
+    paged(content, UNDER_BAR, beside, p)
+}
+
+/// [`page`] of a piece with the bar: it begins where that ends, with no line.
+pub fn page_unlined<'a, M: 'a>(content: impl Into<Element<'a, M>>, beside: bool, p: &Palette) -> Element<'a, M> {
+    paged(content, false, beside, p)
+}
+
+fn paged<'a, M: 'a>(content: impl Into<Element<'a, M>>, lined: bool, beside: bool, p: &Palette) -> Element<'a, M> {
     if !tokens::now().nevoa() {
         return content.into();
     }
     // Laid on the page: on its own the line would show what is behind the window.
     let (page, line) = (p.window.page, atop(p.control.line, p.window.page));
     let content = widget::container(content)
-        .padding(Padding { top: LINE, left: if beside { LINE } else { 0.0 }, ..Padding::ZERO })
+        .padding(Padding { top: if lined { LINE } else { 0.0 }, left: if beside { LINE } else { 0.0 }, ..Padding::ZERO })
         .width(Length::Fill)
         .height(Length::Fill)
         .clip(true)
         .into();
-    Element::new(Plated { content, plates: Box::new(move |of, scale| page_plates(of, scale, beside, page, line)) })
+    Element::new(Plated { content, plates: Box::new(move |of, scale| page_plates(of, scale, [lined, beside], page, line)) })
 }
 
 /// How thick the lines between the plates are.
@@ -389,9 +402,14 @@ fn thick(scale: f32) -> f32 {
     on_grid(LINE, scale).max(physical_px(scale))
 }
 
-fn page_plates(of: Rectangle, scale: f32, beside: bool, page: Color, line: Color) -> Vec<Plate> {
+/// The page, its line under the bar if it is `lined`, and the one `beside` the
+/// sidebar, from its top to its foot.
+fn page_plates(of: Rectangle, scale: f32, [lined, beside]: [bool; 2], page: Color, line: Color) -> Vec<Plate> {
     let whole = between([of.x, of.x + of.width], [of.y, of.y + of.height], scale);
-    let mut plates = vec![(whole, page), (Rectangle { height: thick(scale), ..whole }, line)];
+    let mut plates = vec![(whole, page)];
+    if lined {
+        plates.push((Rectangle { height: thick(scale), ..whole }, line));
+    }
     if beside {
         plates.push((Rectangle { width: thick(scale), ..whole }, line));
     }
@@ -640,7 +658,7 @@ mod tests {
     #[test]
     fn the_bar_and_the_page_meet_on_a_whole_pixel() {
         let [glass, page, line] = [Color::BLACK, Color::WHITE, Color::TRANSPARENT];
-        for (scale, thick) in [(1.0, 1), (16.0 / 15.0, 1), (1.25, 1), (4.0 / 3.0, 1), (1.5, 2), (2.0, 2)] {
+        for (scale, thick) in [(1.0, 1), (16.0 / 15.0, 1), (1.25, 1), (4.0 / 3.0, 1), (1.5, 2), (5.0 / 3.0, 2), (2.0, 2)] {
             for side in [0.0, 0.3, 71.37, 180.0, 215.6, 232.0, 248.0] {
                 let what = format!("at {scale}, {side}");
                 let whole = |v: f32| {
@@ -652,7 +670,13 @@ mod tests {
                 let high = 40.0;
                 let bar = bar_plates(Rectangle { x: 0.0, y: 0.0, width: 900.0, height: high }, scale, side, glass, page, line);
                 let under = Rectangle { x: side, y: high, width: 900.0 - side, height: 560.0 };
-                let under = page_plates(under, scale, side > 0.0, page, line);
+                let unlined = page_plates(under, scale, [false, side > 0.0], page, line);
+                let under = page_plates(under, scale, [true, side > 0.0], page, line);
+                // Without the line: the page from the bar's foot, and the line
+                // by the sidebar from there too. With it: that one as well.
+                let mut rest = under.clone();
+                rest.remove(1);
+                assert_eq!(unlined, rest, "{what}: with no line under the bar");
                 let (paged, below) = (px(&bar[0].0), px(&under[0].0));
                 assert_eq!((bar[0].1, under[0].1), (page, page));
                 assert_eq!([paged[0], paged[1], paged[3]], [below[0], below[1], below[2]], "{what}: the page goes on");
