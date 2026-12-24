@@ -39,6 +39,7 @@ use crate::{Look, Message, glyphs};
 pub(crate) mod glass;
 mod grow;
 mod morph;
+pub(crate) mod said;
 pub(crate) mod trace;
 
 pub use morph::Morph;
@@ -274,6 +275,7 @@ impl Island {
             || shared.sys.transcribing
             || self.pomo_running
             || self.activity.is_some()
+            || said::of_the_bar().0.is_some()
     }
 
     /// The open island's top: level with the pill's.
@@ -1902,7 +1904,6 @@ impl Island {
         } else {
             Color::from_rgb(0.898, 0.224, 0.208)
         };
-        let amber = shared.look.mark.focus;
         // On the island's Liquid Glass (F73), in the colors of its tone.
         let glass = glass::IslandGlass::now(shared.config.island_glass, glass::ISLAND_LENS, shared.look.dark);
         let (dark, fg, fg_muted) = match glass {
@@ -1921,85 +1922,22 @@ impl Island {
             red
         };
 
-        let rec_since = shared.sys.screenrec.or(shared.sys.voice);
-        let inner: Element<'a, Msg> = if let Some(since) = rec_since {
-            let label = if shared.sys.screenrec.is_some() { "REC" } else { "Whisper" };
-            row![
-                dot(7.0, red),
-                ui_text::emphasized(label, TextStyle::Subheadline)
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-                ui_text::subheadline(format_elapsed(since))
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg_muted)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into()
-        } else if shared.sys.transcribing {
-            row![
-                // The accent written with: on the glass, its variant for the glass's tone
-                // (a black accent would be lost on the dark glass).
-                dot(7.0, glass.map_or(shared.look.accent, |g| g.accent_text(shared.look.accent))),
-                ui_text::emphasized("Transcribing…", TextStyle::Subheadline)
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into()
-        } else if let Some(p) = shared.media.current() {
-            let is_compact = shared.config.island_style == IslandStyle::Compact;
-            let raw = if p.title.trim().is_empty() { p.identity.trim() } else { p.title.trim() };
-            let title = truncate_chars(raw, if is_compact { 12 } else { 17 });
-            let artist = if is_compact { String::new() } else { truncate_chars(p.artist.trim(), 12) };
-            let art_side = if is_compact { 16.0 } else { 19.0 };
-            let art_note = if is_compact { 9.0 } else { 10.0 };
-            let art_bg = shared.look.mark.music;
-            let art = container(kit::icon("music_note", art_note, Color::WHITE))
-                .width(art_side)
-                .height(art_side)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(art_bg.into()),
-                    border: Border { radius: 5.5.into(), ..Default::default() },
-                    ..Default::default()
-                })));
-            let mut parts: Vec<Element<'a, Msg>> = vec![
-                ui_text::emphasized(title, TextStyle::Subheadline)
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg))
-                    .into(),
-            ];
-            if !artist.is_empty() {
-                parts.push(
-                    ui_text::subheadline(format!("· {artist}"))
-                        .wrapping(Wrapping::None)
-                        .class(cosmic::style::Text::Color(fg_muted))
-                        .into(),
-                );
-            }
-            let eq_color = media_ink(&shared.look, shared.config.island_skin, glass);
-            // Same phase-locked 60fps GPU Equalizer widget as `topbar.rs` — zero cut/jump!
-            let eq = crate::topbar::equalizer_bars(p.playing, shared.animations, eq_color, 11.0);
-            row![art, row(parts).spacing(5).align_y(Alignment::Center), eq]
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .into()
-        } else if self.pomo_running {
-            row![
-                dot(7.0, amber),
-                ui_text::emphasized("Focus", TextStyle::Subheadline)
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-                ui_text::emphasized(fmt_mmss(self.pomo_secs), TextStyle::Subheadline)
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg_muted)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into()
+        // What the bar says, as it says it: the two are the same pill.
+        let sys = &shared.sys;
+        let has = said::Has {
+            recording: sys.screenrec.map(|since| (true, since)).or(sys.voice.map(|since| (false, since))),
+            transcribing: sys.transcribing,
+            activity: self.activity.as_ref(),
+            shelf: self.shelf.len(),
+            media: shared.media.current(),
+            pomo_running: self.pomo_running,
+            pomo_secs: self.pomo_secs,
+            chosen: said::of_the_bar().0,
+        };
+        let inks = said::Inks::of(&shared.look, media_ink(&shared.look, shared.config.island_skin, glass), glass, dark, fg, fg_muted, red);
+        let how = said::How { compact: shared.config.island_style == IslandStyle::Compact, animated: shared.animations };
+        let inner: Element<'a, Msg> = if let Some(says) = has.said() {
+            said::drawn(says, inks, how)
         } else if self.opened_from_idle_hover && self.morph.get().is_open() {
             ui_text::emphasized("Open Hub", TextStyle::Subheadline)
                 .wrapping(Wrapping::None)
@@ -2318,7 +2256,7 @@ impl Island {
             let pos_s = (pos_us / 1_000_000).max(0) as u32;
             let rem_s = ((dur_us - pos_us) / 1_000_000).max(0) as u32;
             let scrub = row![
-                ui_text::footnote(fmt_mmss(pos_s))
+                said::figures(fmt_mmss(pos_s), TextStyle::Footnote, false)
                     .class(cosmic::style::Text::Color(t.ter)),
                 Element::new(ScrubBar {
                     frac,
@@ -2327,8 +2265,10 @@ impl Island {
                     fill: t.fill,
                     rest: if t.drawn_anew { 5.0 } else { 4.0 },
                 }),
-                ui_text::footnote(
+                said::figures(
                     if dur_us > 0 { format!("-{}", fmt_mmss(rem_s)) } else { "--:--".to_string() },
+                    TextStyle::Footnote,
+                    false,
                 )
                 .class(cosmic::style::Text::Color(t.ter)),
             ]
@@ -2594,7 +2534,7 @@ impl Island {
                 column![
                     ui_text::emphasized("Screen Recording", TextStyle::Callout)
                         .class(cosmic::style::Text::Color(t.fg)),
-                    ui_text::subheadline(format!("{} · Active capture", format_elapsed(since)))
+                    said::figures(format!("{} · Active capture", format_elapsed(since)), TextStyle::Subheadline, false)
                         .class(cosmic::style::Text::Color(t.sec)),
                 ]
                 .spacing(1)
@@ -2654,7 +2594,7 @@ impl Island {
                 dot(7.0, t.p.mark.focus),
                 ui_text::emphasized("Focus Timer", TextStyle::Subheadline)
                     .class(cosmic::style::Text::Color(t.fg)),
-                ui_text::subheadline(format!("· {}", fmt_mmss(self.pomo_secs)))
+                said::figures(format!("· {}", fmt_mmss(self.pomo_secs)), TextStyle::Subheadline, false)
                     .class(cosmic::style::Text::Color(t.sec)),
                 widget::Space::new().width(Length::Fill),
                 lume_btn(
@@ -2994,7 +2934,7 @@ impl Island {
                 ]
                 .align_y(Alignment::Center),
                 container(
-                    ui_text::emphasized(fmt_mmss(self.pomo_secs), TextStyle::LargeTitle)
+                    said::figures(fmt_mmss(self.pomo_secs), TextStyle::LargeTitle, true)
                         .class(cosmic::style::Text::Color(t.fg)),
                 )
                 .width(Length::Fill)
