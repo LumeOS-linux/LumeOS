@@ -52,6 +52,12 @@ fn known(name: &str) -> Option<(&'static [&'static str], bool)> {
     })
 }
 
+/// Whether people call an app this, so that who opens it means no file. In small letters and without accents.
+pub(crate) fn is_an_app(name: &str) -> bool {
+    const SAID: [&str; 12] = ["editor de texto", "calculadora", "arquivos", "ajustes", "configuracoes", "google chrome", "text editor", "visualizador", "terminal", "monitor do sistema", "navegador", "bloco de notas"];
+    known(name).is_some() || SAID.contains(&name)
+}
+
 /// An `http(s)://` address with a host and nothing hidden in it.
 fn web_address(url: &str) -> Result<String, String> {
     let url = url.trim();

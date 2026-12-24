@@ -319,8 +319,26 @@ pub fn still_shareable(wm: &WmState, config: &DiveConfig) -> Result<(), String> 
 thread_local! {
     /// What a test gets for a picture, when it has one to give.
     pub(crate) static PICTURE: std::cell::RefCell<Option<CapturedFrame>> = const { std::cell::RefCell::new(None) };
+    /// What a test gets for each look at one place of the screen, in this order. After the last one all of them are the same.
+    pub(crate) static PATCHES: std::cell::RefCell<Vec<Option<Vec<u8>>>> = const { std::cell::RefCell::new(Vec::new()) };
     /// What happens right after the next one is taken.
     pub(crate) static AFTER_SHOT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What is drawn around `point` of the screen, to tell whether it moved a moment later. It is compared and forgotten: no model gets
+/// it, and it is written nowhere. `None` when it cannot be seen, or may not.
+pub(crate) async fn patch_at(wm_state: &WmState, config: &DiveConfig, (x, y): (f64, f64)) -> Option<Vec<u8>> {
+    still_shareable(wm_state, config).ok()?;
+    #[cfg(test)]
+    if true {
+        return PATCHES.with_borrow_mut(|all| if all.is_empty() { Some(Vec::new()) } else { all.remove(0) });
+    }
+    crate::session::reach("picture of the screen").ok()?;
+    // About a word, and less than two lines.
+    let area = format!("{},{} 120x24", x.round() as i64 - 60, y.round() as i64 - 12);
+    let grim = Command::new("grim").args(["-t", "ppm", "-g", &area, "-"]).stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output();
+    let output = tokio::time::timeout(Duration::from_secs(1), grim).await.ok()?.ok()?;
+    (output.status.success() && !output.stdout.is_empty()).then_some(output.stdout)
 }
 
 /// Captures either a specific window (by `WmWindow::id`) or the focused output as compact JPEG.

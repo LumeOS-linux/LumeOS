@@ -309,16 +309,29 @@ pub(crate) struct SharedState {
 impl SharedState {
     /// What the apps of LumeOS are judged by besides the input, for this task.
     pub(crate) fn typed_now(&self, task: u64) -> crate::lumeos_apps::Typed {
-        self.typed.clone().during(task).asked_with(&self.asked_with)
+        self.typed.clone().during(task).asked_with(&self.asked_with).asked(&self.asked)
     }
 
     fn titles_of_the_editor(&self) -> Vec<&str> {
-        self.wm_state.windows.iter().filter(|w| lumeos_apps::is_editor(w)).map(|w| w.title.as_str()).collect()
+        self.wm_state.windows.iter().filter(|w| is_the_editor(w)).map(|w| w.title.as_str()).collect()
+    }
+
+    /// The title that the editor shows: of the one in front, or of the only one.
+    fn title_of_the_editor(&self) -> Option<String> {
+        let front = in_front(&self.wm_state).filter(|w| is_the_editor(w)).map(|w| w.title.clone());
+        front.or_else(|| if let [title] = self.titles_of_the_editor()[..] { Some(title.into()) } else { None })
+    }
+
+    /// What the user asked is over, or was never for the file that is still to come.
+    fn begins_to_ask(&mut self, text: &str) {
+        let titles: Vec<String> = self.titles_of_the_editor().into_iter().map(Into::into).collect();
+        self.typed.begins(text, &titles.iter().map(String::as_str).collect::<Vec<_>>());
+        self.asked = text.into();
     }
 
     /// The user said something, with this window in front.
     pub(crate) fn heard(&mut self, text: &str) {
-        self.asked = text.into();
+        self.begins_to_ask(text);
         self.asked_here();
     }
 
@@ -334,6 +347,7 @@ impl SharedState {
         let front = self.asked_in.as_deref();
         self.asked_among = self.wm_state.windows.iter().map(|w| crate::risk::Was { app_id: w.app_id.clone(), title: w.title.clone(), in_front: front == Some(w.id.as_str()) }).collect();
         self.asked_with = in_front(&self.wm_state).map(|w| w.title.clone()).unwrap_or_default();
+        self.typed.starts_with(self.title_of_the_editor());
     }
 
     pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
@@ -1023,6 +1037,7 @@ impl SharedState {
         // What stopped the turn before this stays, unless it was only that the lease went: Esc took it.
         let why = self.stopped_by.filter(|before| self.turn_open && *before != LOST).unwrap_or(why);
         self.stopped_by = Some(why);
+        self.typed.stopped();
         if self.active_cancel.is_some() {
             log::warn!("lume-comp stopped the Dive: {reason:?}");
             self.cancel_turn_and_drop_lease(DivePhase::Aborted, Some(why.into()));
@@ -1443,6 +1458,10 @@ pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
         st.typed.window_changed();
     }
     st.wm_state = wm;
+    if st.typed.looks_for_a_file() {
+        let titles: Vec<String> = st.titles_of_the_editor().into_iter().map(Into::into).collect();
+        st.typed.sees(&titles.iter().map(String::as_str).collect::<Vec<_>>());
+    }
     st.windows_news += 1;
 }
 
@@ -2998,6 +3017,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 None => st.stop_pressed = st.stop_pressed.max(Some(asked.map_or_else(Accepted::now, |asked| asked.at))),
             }
             st.stopped_by = Some(ASKED);
+            st.typed.stopped();
             st.cancel_turn_and_drop_lease(DivePhase::Idle, Some(ASKED.into()));
             st.clear_overlays();
             // The voice ends its task too, whichever one runs.
@@ -3347,6 +3367,14 @@ async fn execute_mcp_open(
         Ok(chosen) => chosen,
         Err(err) => {
             trace::emit("open.refused", json!({ "app": app, "error": err }));
+            // The user may have said it in other words, and a model that goes on would write in the text in front.
+            if let Some(file) = app.as_deref().and_then(crate::named::like_a_file) {
+                let mut st = shared.lock().await;
+                if st.may_act(epoch) {
+                    let typed = st.typed.clone().did_not_open(epoch, file, &st.titles_of_the_editor());
+                    st.typed = typed;
+                }
+            }
             return DaemonReply::err(err);
         }
     };
@@ -3402,12 +3430,15 @@ pub(crate) async fn launch(
     }
     // A stop while the app was looked up: it does not open.
     let mut cmd = app_command(bin)?;
-    let in_the_editor = lumeos_apps::opened_in_the_editor(bin, args);
+    let mut in_the_editor = lumeos_apps::opened_in_the_editor(bin, args);
     // Before anything opens: the editor would stay on the text of before, where what comes next would go.
     let reads = match args.last().filter(|_| in_the_editor.is_some()) {
         Some(file) => match crate::named::editor_reads(file).await {
-            Reads::No(why) => return Err(crate::named::not_read(file, why)),
-            reads => reads,
+            (Reads::No(why), _) => return Err(crate::named::not_read(file, why)),
+            (reads, name) => {
+                in_the_editor.iter_mut().for_each(|names| names.extend(name.clone()));
+                reads
+            }
         },
         None => Reads::Unsure,
     };
@@ -3612,6 +3643,11 @@ fn runs_this(pid: u32, exe: &Path) -> bool {
 /// processes, never belong here. Files, the editor and Settings can be led to run something: what they do
 /// goes by the rules of `lumeos_apps.rs`.
 const OF_LUMEOS: [&str; 6] = ["lume-calc", "lume-edit", "lume-files", "lume-player", "lume-settings", "lume-viewer"];
+
+fn is_the_editor(w: &lume_wm::WmWindow) -> bool {
+    // A test shows one with no program behind it.
+    lumeos_apps::is_editor(w) || cfg!(test) && w.pid == 0 && w.app_id == "org.lumeos.Edit"
+}
 
 /// Which app of LumeOS this window is, by the file that runs and never by what the window says. The ones
 /// of a package count too: they run the same code.
@@ -4185,7 +4221,7 @@ pub(crate) async fn start_prompt_turn(
         st.message = asks_to_send(&prompt).then(|| crate::router::normalize_pt(&prompt));
         st.texts.clear();
         st.unsure_text = false;
-        st.asked = prompt.clone();
+        st.begins_to_ask(&prompt);
         st.asked_in = None;
         st.asked_among.clear();
         st.asked_with.clear();
@@ -4634,7 +4670,8 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (lumeos_apps::KEEPS_THE_TEXT, "não seleciono o texto inteiro do editor sem você pedir para trocar, apagar ou copiar tudo"),
     // By how it begins: it is on two lines there, and a test reads only the first.
     ("refused: after that click nobody knows whether the keyboard", "não sei se o teclado está no texto do Editor, então não digitei. É preciso clicar no texto antes"),
-    (lumeos_apps::NOT_OPEN, "o arquivo pedido não apareceu no Editor, então não mexi no texto que está na frente. Veja se o Editor mostra um aviso, abra o arquivo nele e peça de novo"),
+    (lumeos_apps::NOT_OPEN, "o arquivo pedido não está na frente no Editor, então não mexi no texto que está lá. Abra o arquivo e peça de novo ou, se é nesse que está na frente, diga «neste»"),
+    (lumeos_apps::ANOTHER_FILE, "quem está na frente no Editor agora é outro arquivo, que você não pediu, então não mexi nele. Volte ao seu ou, se é nesse, diga «neste»"),
     (lumeos_apps::SAME_NAME, "já havia no Editor um arquivo com esse nome, e não sei se é o mesmo, então não apaguei, não mudei nem salvei. Confira a pasta embaixo do nome e peça de novo, sem pedir para abrir"),
     ("refused: Enter there would replace", "o Enter ali trocaria o que foi achado no texto, e você não pediu isso"),
     (lumeos_apps::TRASH_ALONE, "a foto só é apagada num passo sozinho, e nada foi enviado"),
@@ -4901,6 +4938,9 @@ fn not_done(error: &str, what: Option<&str>) -> String {
     if let Some(said) = confirm::for_the_user(error) {
         return said;
     }
+    if let Some(name) = error.strip_prefix(lumeos_apps::ANOTHER_FILE).map(str::trim).filter(|name| !name.is_empty()) {
+        return format!("Quem está na frente no Editor agora é {name}, e você não pediu esse arquivo, então não mexi nele. Volte ao seu ou, se é nesse, diga «neste».");
+    }
     let why = in_plain_words(error);
     if why == INTERRUPTED {
         return "O pedido foi interrompido.".into();
@@ -5120,7 +5160,7 @@ pub(crate) fn check_plan(plan: &FastVisionPlan, scene: &Scene, prompt: &str, fro
         let step = parse_step(raw).map_err(|err| (err, "seguir com o passo".to_string()))?;
         // The few that an app of LumeOS takes are judged by its rules as they go out.
         if let Step::Keys { keys } = &step
-            && !front.is_some_and(|front| crate::lumeos_apps::knows_shortcut(front, keys))
+            && !front.is_some_and(|front| crate::lumeos_apps::knows_shortcut(front, keys, prompt))
             && let Some(err) = shortcut(keys)
         {
             return Err((err, step_words(&step, scene, prompt)));
@@ -5136,7 +5176,9 @@ const RAN: &str = "all the actions of your last reply ran";
 fn outcome_of(error: &str, ran: bool, in_doubt: bool) -> String {
     // These are fixed as well, and say how to go on: the user's words for them do not. The same at the second try.
     let first = first_reason(error).unwrap_or(error);
-    let why = if [lumeos_apps::WHICH_FIELD, lumeos_apps::REPLACES, lumeos_apps::NOT_OPEN, lumeos_apps::SAME_NAME].contains(&first) { first } else { in_plain_words(error) };
+    // The name of the file that is in front is for the user.
+    let first = if first.starts_with(lumeos_apps::ANOTHER_FILE) { lumeos_apps::ANOTHER_FILE } else { first };
+    let why = if [lumeos_apps::WHICH_FIELD, lumeos_apps::REPLACES, lumeos_apps::NOT_OPEN, lumeos_apps::ANOTHER_FILE, lumeos_apps::SAME_NAME].contains(&first) { first } else { in_plain_words(error) };
     let how = if in_doubt {
         let before = if ran { "the first actions of your last reply ran, and one after them is" } else { "an action of your last reply is" };
         return format!("{before} {}. Nothing after it was tried. Why: {}", proof::MAY_HAVE_HAPPENED, why);
@@ -7962,6 +8004,8 @@ pub(crate) async fn dispatch(
     ops: &[DiveInputOp],
     only: &Pinned,
 ) -> Result<&'static str, NotSent> {
+    // On the heap, as every look: it stands at the bottom of every caller.
+    Box::pin(crate::actions::lets_go_first(shared, ops, only)).await?;
     // The user is waited for between two tries, with the controls given back. Each one starts over.
     let attempt = |yes: Option<Yes>| async move {
         let answered = yes.is_some();
@@ -7971,7 +8015,7 @@ pub(crate) async fn dispatch(
     confirm::until_done(shared, attempt).await
 }
 
-async fn dispatch_once(
+pub(crate) async fn dispatch_once(
     shared: &Arc<Mutex<SharedState>>,
     ops: &[DiveInputOp],
     only: &Pinned,
@@ -8086,7 +8130,7 @@ async fn dispatch_once(
         }
         // Before it goes out: what may have been written counts as written.
         if let Some(front) = st.wm_state.windows.iter().find(|w| w.id == only.id).or_else(|| in_front(&st.wm_state)).cloned() {
-            st.typed = st.typed.clone().pointing_at(&seen.said).and(&front, &ops, task);
+            st.typed = st.typed.clone().asked(&st.asked).pointing_at(&seen.said).and(&front, &ops, task);
         }
         before
     };
@@ -8509,6 +8553,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
                         shared_clone.lock().await.heard(&text);
                         if is_voice_stop_command(&text) {
                             let mut st = shared_clone.lock().await;
+                            st.typed.stopped();
                             st.cancel_turn_and_drop_lease(DivePhase::Idle, Some("Stopped.".into()));
                             st.clear_overlays();
                             trace::emit("voice.stopped_by_user", json!({ "text": text }));
@@ -8618,6 +8663,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
                     }
                     if is_voice_stop_command(&text) {
                         let mut st = shared_clone.lock().await;
+                        st.typed.stopped();
                         st.cancel_turn_and_drop_lease(DivePhase::Idle, Some("Stopped.".into()));
                         st.clear_overlays();
                         trace::emit("voice.stopped_by_user", json!({ "text": text }));
@@ -16821,7 +16867,7 @@ sys.stdin.read()
             assert_eq!(launch(&shared, epoch, (bin, None), &file, (None, None), || Ok(())).await, Ok(()), "{bin}");
             let typed = shared.lock().await.typed_now(epoch);
             assert_eq!((typed.still_comes("notas.txt").is_some(), typed.still_comes("dados.csv")), (waits, None), "{bin}");
-            assert!(shared.lock().await.typed_now(epoch + 1).still_comes("notas.txt").is_none(), "{bin}: another request");
+            assert!(shared.lock().await.typed_now(epoch + 1).still_comes("notas.txt").is_none(), "{bin}: another task");
         }
 
         // With one of the same name in front, a file that the editor reads is waited for a moment and not refused.
@@ -16862,7 +16908,20 @@ sys.stdin.read()
             assert!(!execute_mcp_open(&shared, None, Some("dados.csv".into()), vec![]).await.ok);
             let typed = shared.lock().await.typed_now(epoch);
             assert_eq!((refused(&typed, title), typed.still_comes(title)), (Some(why), None));
-            assert_eq!(refused(&shared.lock().await.typed_now(epoch + 1), title), None, "another request is another");
+            // It goes on for as long as they do not say which file they mean.
+            for (asked, goes) in [("apaga tudo, escreve oi e salva", false), ("apaga tudo neste, escreve oi e salva", true), ("apaga tudo no notas.txt, escreve oi e salva", true)] {
+                let mut next = shared.lock().await.typed_now(epoch);
+                next.begins(asked, &["notas.txt"]);
+                let said = lumeos_apps::judge(lumeos_apps::App::Editor, "notas.txt", asked, "", &next, &ops);
+                assert_eq!(said == lumeos_apps::Say::Never(lumeos_apps::NOT_OPEN), !goes, "{title}, {asked}: {said:?}");
+            }
+        }
+        // The same when the user did not say it as it is written, so that it is no program and nobody looked for it.
+        for named in ["dados.csv", "dados csv", "/x/dados.csv", "dados", "programa que não existe"] {
+            let (shared, epoch) = in_front("notas.txt").await;
+            shared.lock().await.asked = "abre o dados csv, apaga tudo, escreve oi e salva".into();
+            assert!(!execute_mcp_open(&shared, None, Some(named.into()), vec![]).await.ok);
+            assert_eq!(refused(&shared.lock().await.typed_now(epoch), "notas.txt"), Some(lumeos_apps::NOT_OPEN), "{named}");
         }
         HOME.set(None);
     }
@@ -18587,7 +18646,8 @@ sys.stdin.read()
         for (error, reads) in [
             (lumeos_apps::WHICH_FIELD, "não sei se o teclado está no texto do Editor, então não digitei. É preciso clicar no texto antes"),
             (lumeos_apps::REPLACES, "o Enter ali trocaria o que foi achado no texto, e você não pediu isso"),
-            (lumeos_apps::NOT_OPEN, "o arquivo pedido não apareceu no Editor, então não mexi no texto que está na frente. Veja se o Editor mostra um aviso, abra o arquivo nele e peça de novo"),
+            (lumeos_apps::NOT_OPEN, "o arquivo pedido não está na frente no Editor, então não mexi no texto que está lá. Abra o arquivo e peça de novo ou, se é nesse que está na frente, diga «neste»"),
+            (lumeos_apps::ANOTHER_FILE, "quem está na frente no Editor agora é outro arquivo, que você não pediu, então não mexi nele. Volte ao seu ou, se é nesse, diga «neste»"),
             (lumeos_apps::SAME_NAME, "já havia no Editor um arquivo com esse nome, e não sei se é o mesmo, então não apaguei, não mudei nem salvei. Confira a pasta embaixo do nome e peça de novo, sem pedir para abrir"),
         ] {
             assert_eq!(in_plain_words(error), reads);
@@ -18597,11 +18657,21 @@ sys.stdin.read()
                 assert_eq!(outcome_of(&second(error), ran, in_doubt), told, "the second try is told like the first one");
             }
             // Only the very same: what comes with it may be of a page.
+            if error == lumeos_apps::ANOTHER_FILE {
+                continue;
+            }
             let more = format!("{error} «Conta»");
             for more in [second(&more), more] {
                 let told = outcome_of(&more, false, false);
                 assert!(told.ends_with(&format!("Why: {reads}")) && !told.contains("Conta"), "{told}");
             }
+        }
+        // The name of the file that is in front is for the user, and no model reads it.
+        let astray = format!("{} «Conta»", lumeos_apps::ANOTHER_FILE);
+        for error in [second(&astray), astray] {
+            let told = outcome_of(&error, false, false);
+            assert!(told.ends_with(lumeos_apps::ANOTHER_FILE) && !told.contains("Conta"), "{told}");
+            assert!(not_done(&error, None).starts_with("Quem está na frente no Editor agora é «Conta»"), "{}", not_done(&error, None));
         }
         let other = outcome_of(lumeos_apps::TRASH_ALONE, false, false);
         assert!(other.ends_with(in_plain_words(lumeos_apps::TRASH_ALONE)), "{other}");
