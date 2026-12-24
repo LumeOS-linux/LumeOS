@@ -1415,7 +1415,9 @@ fn changes_all(asked: &str) -> bool {
             let rewrites = REWRITES.contains(&words[at]);
             let ends = |word: &&str| ENDS.contains(word) || rewrites && HOW.contains(word);
             let what: Vec<&str> = words[at + 1..].iter().copied().take_while(|word| !ends(word)).collect();
-            what.iter().any(|word| WHOLE.contains(word)) && what.iter().all(|word| WHOLE.contains(word) || BESIDE.contains(word))
+            // "Tudo isso" and "isso tudo", and never "tira isso do texto".
+            let all_this = |i: usize| ["isso", "isto"].contains(&what[i]) && (what.get(i + 1) == Some(&"tudo") || i > 0 && what[i - 1] == "tudo");
+            what.iter().any(|word| WHOLE.contains(word)) && (0..what.len()).all(|i| WHOLE.contains(&what[i]) || BESIDE.contains(&what[i]) || all_this(i))
         })
     })
 }
@@ -1887,6 +1889,7 @@ mod tests {
             "", "escreve oi", "escreve oi e salva", "escreve tudo de novo", "apaga o texto oi", "apaga a última linha do texto",
             "não apaga tudo", "escreve sem apagar o texto", "apaga oi e salva tudo", "troca todo oi por olá", "apaga o texto em negrito", "apaga o arquivo",
             "troca a palavra oi no texto inteiro", "copia o texto todo", "seleciona tudo", "adiciona oi no texto",
+            "apaga isso", "apaga isso aqui", "tira isso do texto", "corrige isso no texto", "apaga isto aqui do documento",
         ] {
             assert_eq!(wants_all(asked), Wants::No, "{asked}");
             for select in ["ctrl+a", "ctrl+shift+a"] {
@@ -1903,7 +1906,7 @@ mod tests {
     #[test]
     fn a_whole_text_is_changed_only_by_a_request_that_nothing_in_it_takes_back() {
         // Nothing that denies or doubts, or one of the few that are known word by word.
-        const DONE: [&str; 36] = [
+        const DONE: [&str; 41] = [
             "apaga tudo", "Dive, apaga tudo, por favor", "troca tudo no texto por oi", "apaga tudo no editor", "traduz o texto para inglês", "corrige o texto todo", "pode apagar tudo", "apaga tudo e escreve oi",
             "não precisa perguntar, apaga tudo", "não precisa me perguntar, apaga tudo", "não precisa me perguntar apaga tudo", "não precisa perguntar, pode apagar tudo", "não precisa perguntar pode apagar tudo",
             "não precisa confirmar, você já pode limpar o texto todo", "não precisa avisar, troca tudo", "não precisa me pedir confirmação, apaga o texto inteiro", "não precisa me perguntar. Apague tudo",
@@ -1914,6 +1917,8 @@ mod tests {
             "poderia, por favor, trocar tudo?",
             // What is to be written.
             "apaga tudo e escreve se cuida", "troca tudo por se cuida", "limpa o texto e escreve: se der, eu vou",
+            // With a hand on it.
+            "apaga tudo isso", "apaga isso tudo", "limpa tudo isto", "Apaga tudo isso aqui", "troca tudo isso por oi",
         ];
         const ASKED: [&str; 133] = [
             // Said against something else than the whole text, which is what goes when it is written over.
