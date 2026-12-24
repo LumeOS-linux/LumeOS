@@ -7,8 +7,8 @@
 //! the user, an empty folder and a minimal environment. At most it reaches Dive's own MCP tools,
 //! which the daemon checks one by one.
 //!
-//! Gemini stays off: `agy` 1.6.1 has no option that lists the tools a session may use, so nothing
-//! guarantees it stays away from the shell and from the user's own MCP servers.
+//! Gemini is another matter: `agy` neither tells nor limits what tools a session has. It runs only in the box of
+//! [`neon`], and only where `neon.rs` lets it.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -93,6 +93,68 @@ pub fn claude(bin: &str, reach: Reach) -> Result<Command, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    Ok(cmd)
+}
+
+/// The home of the box of Neon, and where its agent is, as it sees them.
+pub const NEON_HOME: &str = "/casa";
+pub const NEON_WORK: &str = "/casa/work";
+
+/// How `lume-dived` is told to stand in the box, before `--` and what to start there.
+pub const NEON_INSIDE: &str = "--neon-inside";
+#[cfg(not(test))]
+const INSIDE: &[&str] = &["/dive", NEON_INSIDE, "--"];
+#[cfg(test)]
+const INSIDE: &[&str] = &["/dive", "--ignored", "--exact", "--nocapture", "neon_door::tests::stands_in_the_box", "--"];
+
+/// The `agy` of the settings, by its whole path: the box has no folder of the user to look for it in.
+pub fn neon_bin(config: &DiveConfig) -> String {
+    let bin = config.resolved_bin(DiveEngine::Gemini);
+    if bin.contains('/') {
+        return bin;
+    }
+    let own = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin"));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = own.into_iter().chain(std::env::split_paths(&path)).map(|dir| dir.join(&bin)).find(|at| at.is_file());
+    found.map_or(bin, |at| at.to_string_lossy().into_owned())
+}
+
+/// The folder with the homes of the boxes, in memory.
+pub fn neon_homes() -> Result<PathBuf, String> {
+    own_dir("lume-dive-neon")
+}
+
+/// `agy acp` in its box: the programs of the system to read, and `home`, which is all it may write. It has no network; the
+/// socket in `home` is its only way out (`neon_door.rs`). It has processes of its own, and all of them end with the box.
+pub fn neon(bin: &str, home: &Path) -> Result<Command, String> {
+    crate::session::program(bin)?;
+    let bin = std::fs::canonicalize(bin).map_err(|_| "agy is not installed")?;
+    let own = crate::peer::own_exe().ok_or("this program was not found")?;
+    let walls = crate::session::neon_box();
+    let mut cmd = Command::new(walls);
+    cmd.args(["--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv"]);
+    let env = [
+        ("HOME", NEON_HOME),
+        ("GEMINI_HOME", NEON_HOME),
+        ("PATH", "/usr/bin"),
+        ("LANG", "C.UTF-8"),
+        (MARK, "none"),
+        // It looks for the login in the keyring first, and reads the file when there is no way to that.
+        ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent"),
+        ("AGY_CLI_DISABLE_AUTO_UPDATE", "1"),
+    ];
+    for (name, value) in env {
+        cmd.args(["--setenv", name, value]);
+    }
+    cmd.args(["--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64"])
+        .args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/etc"]);
+    for file in ["/etc/ssl", "/etc/ca-certificates", "/etc/localtime"] {
+        cmd.args(["--ro-bind-try", file, file]);
+    }
+    cmd.arg("--ro-bind").arg(bin).arg("/agy").arg("--ro-bind").arg(own).arg("/dive");
+    cmd.arg("--bind").arg(home).args([NEON_HOME, "--chdir", NEON_WORK, "--"]).args(INSIDE).args(["/agy", "acp", "--disable-telemetry", "--agent", "dive"]);
+    // What the box itself has, for `peer.rs` to know it by.
+    cmd.env_clear().envs([("PATH", "/usr/bin"), (MARK, "none")]).current_dir("/").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     Ok(cmd)
 }
 
@@ -407,8 +469,10 @@ pub(crate) mod tests {
     }
 
     /// Every program Dive starts, by file; a new one must be looked at before it is added here.
-    const PROGRAMS: [(&str, &str); 12] = [
+    const PROGRAMS: [(&str, &str); 14] = [
         ("model_cli.rs", "bin"),
+        ("model_cli.rs", "walls"), // the box of Neon
+        ("neon_door.rs", "agy"), // in that box, and nowhere else
         ("a11y.rs", "\"gsettings\""), // reads two settings, and takes one back
         ("capture.rs", "\"grim\""),
         ("daemon.rs", "bin"), // an app, chosen by `open::plan`

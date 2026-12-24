@@ -24,6 +24,8 @@ mod lumeos_apps;
 mod mcp_server;
 mod model_cli;
 mod named;
+mod neon;
+mod neon_door;
 mod open;
 mod peer;
 mod proof;
@@ -71,6 +73,17 @@ async fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,zbus=warn,tracing=warn")).init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // In the box of Neon, where its first program is this one.
+    if let [first, dashes, program @ ..] = args.as_slice()
+        && first == model_cli::NEON_INSIDE
+        && dashes == "--"
+    {
+        if neon_door::inside(std::path::Path::new(model_cli::NEON_HOME), program).await.is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let number_after = |flag: &str, default: usize| {
         let at = args.iter().position(|a| a == flag)?;

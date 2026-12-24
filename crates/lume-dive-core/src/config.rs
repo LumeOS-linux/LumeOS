@@ -43,6 +43,9 @@ pub const REALTIME_MODELS: &[(&str, &str)] =
 /// Why Gemini does not answer (`lume-dived/src/model_cli.rs`), for the user.
 pub const GEMINI_OFF: &str = "Gemini is off: it can't be kept from running commands on your computer. Claude answers.";
 
+/// What is lost with Neon on, for the user.
+pub const NEON_NOTE: &str = "Gemini Neon is a test: a tool it should not have is only noticed when it is used, and by then the picture of your screen has been sent.";
+
 /// Subscription-backed AI engine driven persistently over `stream-json`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,6 +121,10 @@ pub const SAFETY_VERSION: u32 = 1;
 pub struct DiveConfig {
     #[serde(default)]
     pub engine: DiveEngine,
+    /// Gemini 4 Neon answers when Gemini is chosen. By itself it is not enough: `lume-dived` turns it down outside a virtual
+    /// machine that is thrown away (`neon.rs`). What is lost with it is in [`NEON_NOTE`].
+    #[serde(default)]
+    pub neon: bool,
     #[serde(default = "default_mode")]
     pub default_mode: DiveMode,
     /// Optional explicit fast model for Tier 1 direct actions on Gemini (`agy --model`).
@@ -257,6 +264,7 @@ impl Default for DiveConfig {
     fn default() -> Self {
         Self {
             engine: DiveEngine::default(),
+            neon: false,
             default_mode: default_mode(),
             gemini_model: default_gemini_model(),
             gemini_smart_model: default_gemini_smart_model(),
@@ -433,6 +441,20 @@ impl DiveConfig {
             fs::create_dir_all(parent)?;
         }
         write_whole(path, &serde_json::to_vec_pretty(self)?)
+    }
+
+    /// See [`DiveEngine::answering`]. With Neon on nobody answers in its place.
+    pub const fn answers(&self, engine: DiveEngine) -> (DiveEngine, Option<&'static str>) {
+        if self.neon && matches!(engine, DiveEngine::Gemini) { (engine, None) } else { engine.answering() }
+    }
+
+    /// What to tell the user beside the choice of the engine.
+    pub const fn engine_note(&self) -> Option<&'static str> {
+        if self.uses_neon() { Some(NEON_NOTE) } else { self.engine.answering().1 }
+    }
+
+    pub const fn uses_neon(&self) -> bool {
+        self.neon && matches!(self.engine, DiveEngine::Gemini)
     }
 
     pub fn resolved_bin(&self, engine: DiveEngine) -> String {
@@ -645,6 +667,11 @@ mod tests {
         // R2-D5: a new account, an empty or old file, all mean off
         assert!(!DiveConfig::default().enabled);
         assert_eq!(DiveConfig::default().engine, DiveEngine::Claude, "nobody starts with an engine that is off");
+        let gemini = |neon| DiveConfig { engine: DiveEngine::Gemini, neon, ..DiveConfig::default() };
+        assert!(!DiveConfig::default().neon && gemini(true).uses_neon() && !gemini(false).uses_neon());
+        assert_eq!((gemini(true).answers(DiveEngine::Gemini), gemini(false).answers(DiveEngine::Gemini)), ((DiveEngine::Gemini, None), (DiveEngine::Claude, Some(GEMINI_OFF))));
+        assert_eq!((gemini(true).engine_note(), gemini(false).engine_note(), DiveConfig::default().engine_note()), (Some(NEON_NOTE), Some(GEMINI_OFF), None));
+        assert_eq!(gemini(true).answers(DiveEngine::Claude), (DiveEngine::Claude, None));
         let saved: DiveConfig = serde_json::from_str(r#"{"engine": "gemini"}"#).unwrap();
         assert_eq!(saved.engine, DiveEngine::Gemini, "a saved choice stays");
         let old: DiveConfig = serde_json::from_str("{}").unwrap();

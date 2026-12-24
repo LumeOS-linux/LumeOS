@@ -1491,7 +1491,7 @@ impl Application for DiveApp {
             }
             Msg::SelectEngine(engine) => {
                 self.config.engine = engine;
-                self.status.engine = engine.answering().0;
+                self.status.engine = self.config.answers(engine).0;
                 return self.push_config_update();
             }
             Msg::SelectMode(mode) => {
@@ -2181,7 +2181,7 @@ impl DiveApp {
         .align_y(Alignment::Center);
 
         // The chosen engine may not be the one that answers.
-        let engine_note = self.config.engine.answering().1.map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
+        let engine_note = self.config.engine_note().map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
 
         // Mode row
         let mode_row = row![

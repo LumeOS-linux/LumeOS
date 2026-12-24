@@ -353,7 +353,7 @@ impl SharedState {
     pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
         let status = DiveStatus {
             phase: DivePhase::Idle,
-            engine: config.engine.answering().0,
+            engine: config.answers(config.engine).0,
             mode: config.default_mode,
             compositor_connected: false,
             lease_active: false,
@@ -2692,7 +2692,7 @@ fn read_again(st: &mut SharedState) -> bool {
     }
     st.config = DiveConfig { enabled: false, ..config };
     st.status.mode = st.config.default_mode;
-    st.status.engine = st.config.engine.answering().0;
+    st.status.engine = st.config.answers(st.config.engine).0;
     st.status.voice_reply = st.config.voice_reply;
     st.status.off_notice = notice;
     st.broadcast_status();
@@ -2881,11 +2881,11 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 return DaemonReply::err(why);
             }
             config.keep_switch_of(&st.config);
-            let worker_changed = st.config.claude_model != config.claude_model || st.config.claude_bin != config.claude_bin;
+            let worker_changed = st.config.claude_model != config.claude_model || st.config.claude_bin != config.claude_bin || st.config.uses_neon() != config.uses_neon() || config.uses_neon() && st.config.agy_bin != config.agy_bin;
             if st.config.engine != config.engine {
                 st.engine_notice_given = false;
             }
-            st.status.engine = config.engine.answering().0;
+            st.status.engine = config.answers(config.engine).0;
             st.status.voice_reply = config.voice_reply;
             st.allow(config.default_mode, config.enabled);
             if !config.voice_reply
@@ -2925,10 +2925,13 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         }
         ClientRequest::SetEngine { engine } => {
             let mut st = shared.lock().await;
-            let (answers, why) = engine.answering();
+            let (answers, why) = st.config.answers(engine);
             st.status.engine = answers;
             st.config.engine = engine;
             st.engine_notice_given = false;
+            if st.config.neon {
+                st.worker_pool.recycle_and_prewarm(st.config.clone());
+            }
             st.save_settings();
             if let Some(why) = why {
                 st.status.last_message = Some(why.into());
@@ -4189,7 +4192,7 @@ pub(crate) async fn start_prompt_turn(
         let (prompt, is_other) = (other.clone().unwrap_or(prompt), other.is_some());
         // The one before, when it did not end.
         tell_times(&mut st, End::Replaced);
-        let engine = st.config.engine.answering().0;
+        let engine = st.config.answers(st.config.engine).0;
         st.times.start(entered, engine);
         // What the turn before still does ends here, before this one is allowed anything.
         st.halt_motion();
@@ -4511,7 +4514,7 @@ pub(crate) async fn start_prompt_turn(
                 detail: prompt.clone(),
             },
         });
-        let why = st.config.engine.answering().1.or(engine_override.and_then(|e| e.answering().1));
+        let why = st.config.answers(st.config.engine).1.or(engine_override.and_then(|e| st.config.answers(e).1));
         if let Some(why) = why
             && !std::mem::replace(&mut st.engine_notice_given, true)
         {
@@ -4543,7 +4546,9 @@ pub(crate) async fn start_prompt_turn(
             return;
         }
         // Fast: one plan per look at the screen, from the warm worker.
-        if tier == ExecutionTier::Fast {
+        // Neon has no tools, so a long request goes the same way there, with more looks.
+        if tier == ExecutionTier::Fast || config.uses_neon() {
+            let worker_pool = if tier == ExecutionTier::Fast { worker_pool } else { worker_pool.for_long() };
             let climb = run_claude_skydive_loop(
                 Arc::clone(&shared_clone),
                 worker_pool,
@@ -5190,6 +5195,9 @@ fn outcome_of(error: &str, ran: bool, in_doubt: bool) -> String {
 fn why_no_answer(error: &str) -> String {
     if error == crate::engine::NO_ANSWER {
         return in_plain_words(error).into();
+    }
+    if let Some(words) = crate::neon::in_words(error) {
+        return words.into();
     }
     crate::refusal::of_the_account(error).unwrap_or_else(|| CLAUDE_FAILED.into())
 }
@@ -6984,7 +6992,8 @@ async fn run_claude_skydive_loop(
 
     // The last click had no picture to go by.
     let mut aims_again = false;
-    for step_idx in 0..MAX_LOOKS {
+    let most_looks = worker_pool.looks(config, MAX_LOOKS);
+    for step_idx in 0..most_looks {
         // A stop during the last batch or before a new try: the model is not even asked.
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
             stopped = true;
@@ -7174,7 +7183,7 @@ async fn run_claude_skydive_loop(
 
         if !acts {
             if mode == DiveMode::Act && plan.continue_loop {
-                if step_idx + 1 == MAX_LOOKS {
+                if step_idx + 1 == most_looks {
                     log.trouble = Some(if log.done.is_empty() { in_plain_words(OUT_OF_LOOKS) } else { TOO_MANY_LOOKS });
                     gave_up = true;
                 }
@@ -7285,7 +7294,7 @@ async fn run_claude_skydive_loop(
             }
             Err(Halted::Retry { error, left, changed }) => {
                 aims_again = error == PICTURE_OLD;
-                if !log.goes_on_after(&error, &left, changed.as_deref()) || step_idx + 1 == MAX_LOOKS {
+                if !log.goes_on_after(&error, &left, changed.as_deref()) || step_idx + 1 == most_looks {
                     gave_up = ![REPEATED, REPEATED_LATER, BROKEN_PLAN].contains(&error.as_str());
                     break;
                 }
@@ -7298,7 +7307,7 @@ async fn run_claude_skydive_loop(
                 log.goes_on(changed.as_deref());
                 if let Some(open) = log.menu_unused().filter(|_| !plan.continue_loop) {
                     // One more look, and then what is on the screen is told.
-                    if std::mem::replace(&mut log.told_of_menu, true) || step_idx + 1 == MAX_LOOKS {
+                    if std::mem::replace(&mut log.told_of_menu, true) || step_idx + 1 == most_looks {
                         end = Some(log.with_menu(open, &shared.lock().await.proof));
                         break;
                     }
@@ -7319,7 +7328,7 @@ async fn run_claude_skydive_loop(
                         }
                         log.looks_closer(changed.as_deref());
                     }
-                } else if step_idx + 1 == MAX_LOOKS {
+                } else if step_idx + 1 == most_looks {
                     log.trouble = Some(TOO_MANY_LOOKS);
                     gave_up = true;
                 } else if !seen {

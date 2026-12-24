@@ -105,6 +105,41 @@ pub(crate) fn keyper_key() -> Result<Key, NoKey> {
     crate::keyper::load(&lume_dive_core::paths::keyper_key_path())
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NEON_PLACE: std::cell::RefCell<Result<(), String>> = const { std::cell::RefCell::new(Err(String::new())) };
+    pub(crate) static NEON_BOX: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Whether Neon may run on this machine. A test says so itself.
+pub(crate) fn neon_place() -> Result<(), String> {
+    #[cfg(test)]
+    return NEON_PLACE.with(|place| place.borrow().clone());
+    #[cfg(not(test))]
+    {
+        let machine = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+        crate::neon::place(&lume_dive_core::paths::config_path().with_file_name("dive-neon-em-vm"), &machine)
+    }
+}
+
+/// What puts Neon in its box. A test brings its own, or there is none.
+pub(crate) fn neon_box() -> String {
+    #[cfg(test)]
+    return NEON_BOX.with(|at| at.borrow().clone());
+    #[cfg(not(test))]
+    "/usr/bin/bwrap".into()
+}
+
+/// An account of Google. A test never asks the Keyper of the user.
+pub(crate) async fn neon_login(spent: Option<&str>) -> Result<crate::neon::Login, String> {
+    let key = keyper_key().map_err(NoKey::error)?;
+    if cfg!(test) {
+        #[cfg(test)]
+        return Ok(crate::neon::Login::invented());
+    }
+    crate::neon::lease(crate::keyper::ADDRESS, &key, spent).await
+}
+
 /// Whether somebody takes calls at the port of Keyper. A test never calls the one of the user.
 pub(crate) async fn keyper_takes_calls() -> bool {
     #[cfg(test)]
