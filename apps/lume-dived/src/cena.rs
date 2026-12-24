@@ -145,6 +145,8 @@ pub(crate) struct Cena {
     over: bool,
     missed_in_a_row: usize,
     drawn: usize,
+    /// The last of the plan is not as it should be, and something else came to its place.
+    came_odd: bool,
     /// The model was asked for what is missing. Once is all.
     asked: bool,
 }
@@ -159,7 +161,7 @@ impl Cena {
         }
         let before = Photo::of(now.clone()).await;
         Some(Self {
-            hand, area, before, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
+            hand, area, before, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, came_odd: false, asked: false,
         })
     }
 
@@ -215,9 +217,11 @@ impl Cena {
         if self.background && !is_wide {
             self.background = false;
             // What stands on the background cannot be put on it again later.
-            if !self.plan.is_empty() {
+            for _ in 0..if self.plan.is_empty() { 0 } else { 2 } {
                 self.looks(shared).await;
-                self.draws_again(shared).await?;
+                if !self.draws_again(shared, true).await? {
+                    break;
+                }
             }
         }
         let line = self.lines.len();
@@ -323,6 +327,7 @@ impl Cena {
     /// Takes a picture and holds the plan against it.
     async fn looks(&mut self, shared: &Arc<Mutex<SharedState>>) {
         let photo = photo(shared).await;
+        self.came_odd = false;
         let (Some(before), Some(now)) = (&self.before, &photo) else {
             for planned in &mut self.plan {
                 planned.sight = Sight::Unknown;
@@ -332,22 +337,29 @@ impl Cena {
         let there: Vec<_> = self.plan.iter().map(|planned| planned.there.clone()).collect();
         let letter = |size| self.hand.letter(size);
         let sights: Vec<_> = (0..there.len()).map(|at| sight(&there, at, before, now, &letter)).collect();
+        self.came_odd = sights.last() == Some(&Sight::Wrong) && last_came(&there, &sights, before, now, &letter);
         for (planned, sight) in self.plan.iter_mut().zip(sights) {
             // The hands know when nothing went out at all.
             planned.sight = if planned.went || sight == Sight::Right { sight } else { Sight::Wrong };
         }
     }
 
-    /// Draws what is not there once more, where nothing that came after it touches it: it comes out on top of all. Whether there was
-    /// something to draw.
-    async fn draws_again(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<bool, String> {
+    /// Draws what is not there once more, where nothing that came after it touches it: it comes out on top of all. In the background, what
+    /// touches it is drawn again too. Whether there was something to draw.
+    async fn draws_again(&mut self, shared: &Arc<Mutex<SharedState>>, in_background: bool) -> Result<bool, String> {
         let mut any = false;
+        let mut again: Vec<bool> = self.plan.iter().map(|planned| planned.sight == Sight::Wrong).collect();
         for at in 0..self.plan.len() {
-            if self.plan[at].sight != Sight::Wrong || self.plan[at + 1..].iter().any(|later| touches(&self.plan[at].there, &later.there, &|size| self.hand.letter(size))) {
+            if !again[at] {
                 continue;
             }
-            // It said that it went out, and it is not there as it should be: the last one can be taken back first, and no other.
-            if self.plan[at].went && at + 1 == self.plan.len() && !any {
+            let on_it = self.on_it(at);
+            if !in_background && !on_it.is_empty() {
+                continue;
+            }
+            on_it.into_iter().for_each(|later| again[later] = true);
+            // That it went out does not tell that the app got it: then the one before is the last there, and an undo would take that one.
+            if self.came_odd && at + 1 == self.plan.len() && !any {
                 let _ = self.hand.undo(shared).await;
             }
             let shape = self.plan[at].shape.clone();
@@ -357,11 +369,22 @@ impl Cena {
         Ok(any)
     }
 
+    /// What came after the shape `at` and touches it.
+    fn on_it(&self, at: usize) -> Vec<usize> {
+        (at + 1..self.plan.len()).filter(|later| touches(&self.plan[at].there, &self.plan[*later].there, &|size| self.hand.letter(size))).collect()
+    }
+
+    /// Whether this line would cover the drawing if it came now, at the end of it.
+    fn would_cover(&self, line: usize) -> bool {
+        let is_wide = |planned: &Planned| matches!(planned.shape, Shape::Ellipse { .. } | Shape::Rectangle { .. } | Shape::Polygon { .. }) && around(&planned.there, &|_| 0.0).w >= WIDE * self.area.w;
+        self.plan.iter().enumerate().any(|(at, planned)| planned.line == line && is_wide(planned) && !self.on_it(at).is_empty())
+    }
+
     /// After the last line: looks, repairs what can be repaired without a model, and looks again. What is still missing goes to the
     /// model once, as the text that comes back.
     pub(crate) async fn ends(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<Option<String>, String> {
         self.looks(shared).await;
-        if self.draws_again(shared).await? {
+        if self.draws_again(shared, false).await? {
             self.looks(shared).await;
         }
         let count = |sight| self.plan.iter().filter(|planned| planned.sight == sight).count();
@@ -373,7 +396,10 @@ impl Cena {
                 "skipped": self.skipped,
             }),
         );
-        let missing: Vec<&str> = self.missing().map(|line| line.said.as_str()).collect();
+        // A background that is missing now would cover all that stands on it. The user reads that it is.
+        let gone: Vec<usize> = self.wrong_lines().into_iter().filter(|line| !self.would_cover(*line)).collect();
+        let owed: Vec<Line> = gone.iter().map(|line| &self.lines[*line]).chain(&self.lost).cloned().collect();
+        let missing: Vec<&str> = owed.iter().map(|line| line.said.as_str()).collect();
         if missing.is_empty() || self.asked || !self.over {
             return Ok(None);
         }
@@ -383,10 +409,9 @@ impl Cena {
             missing.join("\n")
         );
         self.asked = true;
-        self.owed = self.missing().cloned().collect();
+        self.owed = owed;
         self.lost.clear();
         // What it writes now stands for them.
-        let gone: Vec<usize> = self.wrong_lines();
         self.plan.retain(|planned| !gone.contains(&planned.line));
         Ok(Some(told))
     }
@@ -664,6 +689,39 @@ fn sight(plan: &[Shape], at: usize, before: &Photo, now: &Photo, letter: &impl F
     }
 }
 
+/// Whether something new is in the place of the last shape of the plan, which is not as it should be there. Only what is sure counts: a
+/// place where the one below is right, or where none is.
+fn last_came(plan: &[Shape], sights: &[Sight], before: &Photo, now: &Photo, letter: &impl Fn(Size) -> f64) -> bool {
+    const ACROSS: usize = 15;
+    let Some((shape, below)) = plan.split_last() else { return false };
+    let (points, near) = match shape {
+        Shape::Ellipse { .. } | Shape::Rectangle { .. } | Shape::Polygon { .. } => {
+            let rect = around(shape, letter);
+            let step = |i: usize, from: f64, size: f64| from + size * (i as f64 + 0.5) / ACROSS as f64;
+            let all = (0..ACROSS * ACROSS).map(|i| (step(i % ACROSS, rect.x, rect.w), step(i / ACROSS, rect.y, rect.h)));
+            (all.filter(|point| depth(shape, *point, letter) > EDGE).collect(), 1)
+        }
+        Shape::Line { .. } | Shape::Arrow { .. } => (outline(shape), 0),
+        Shape::Text { .. } => (Vec::new(), 0),
+    };
+    let was = |point: Point| {
+        for (other, sight) in below.iter().zip(sights).rev() {
+            let deep = depth(other, point, letter);
+            if deep > EDGE && *sight == Sight::Right {
+                return match other {
+                    Shape::Ellipse { paint, .. } | Shape::Rectangle { paint, .. } | Shape::Polygon { paint, .. } => Some(paint.fill.rgb()),
+                    _ => None,
+                };
+            } else if deep > -EDGE {
+                return None;
+            }
+        }
+        before.pixel(point).and_then(|(x, y)| before.get(x, y))
+    };
+    let new: Vec<bool> = points.into_iter().filter_map(|point| now.near(point, was(point)?, near)).map(|away| away > ALIKE).collect();
+    new.len() >= 3 && new.iter().filter(|new| **new).count() * 2 >= new.len()
+}
+
 /// A picture of the screen, by the logical points of it.
 struct Photo {
     pixels: RgbImage,
@@ -749,7 +807,8 @@ pub(crate) mod tests {
     /// Hands with a paper of their own, which is what a picture of the screen shows.
     pub(crate) struct Fake {
         paper: RgbImage,
-        last: Option<RgbImage>,
+        /// The paper before each shape that is on it.
+        undos: Vec<RgbImage>,
         /// What becomes of each shape that is drawn, from the first on. After these all is well.
         fate: std::collections::VecDeque<Fate>,
     }
@@ -757,6 +816,8 @@ pub(crate) mod tests {
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub(crate) enum Fate {
         Fine,
+        /// It says so, and it is there in another colour.
+        Odd,
         /// It says so, and nothing is there.
         Lost,
         /// It says that nothing went out.
@@ -767,7 +828,7 @@ pub(crate) mod tests {
 
     impl Fake {
         pub(crate) fn new(fate: &[Fate]) -> Self {
-            let fake = Self { paper: RgbImage::from_pixel(800, 600, image::Rgb([255; 3])), last: None, fate: fate.iter().copied().collect() };
+            let fake = Self { paper: RgbImage::from_pixel(800, 600, image::Rgb([255; 3])), undos: Vec::new(), fate: fate.iter().copied().collect() };
             fake.shows();
             fake
         }
@@ -796,9 +857,13 @@ pub(crate) mod tests {
                 return Err(Missed { nothing: true, why: "a cor não apareceu".into() });
             }
             DREW.with_borrow_mut(|drew| drew.push(word));
-            self.last = Some(self.paper.clone());
-            if fate == Fate::Fine {
-                paint(&mut self.paper, &on_screen(shape, area));
+            if fate != Fate::Lost {
+                self.undos.push(self.paper.clone());
+                let mut shape = on_screen(shape, area);
+                if let (Fate::Odd, Shape::Polygon { paint, .. }) = (fate, &mut shape) {
+                    *paint = Paint::plain(Color::new(Hue::Purple, 5));
+                }
+                paint(&mut self.paper, &shape);
             }
             self.shows();
             Ok(())
@@ -806,7 +871,7 @@ pub(crate) mod tests {
 
         pub(super) fn undo(&mut self) -> Result<(), Missed> {
             DREW.with_borrow_mut(|drew| drew.push("undo".into()));
-            if let Some(last) = self.last.take() {
+            if let Some(last) = self.undos.pop() {
                 self.paper = last;
             }
             self.shows();
@@ -880,7 +945,7 @@ pub(crate) mod tests {
     #[test]
     fn the_name_of_an_arrow_is_beside_its_middle() {
         let cena = Cena {
-            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
+            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, came_odd: false, asked: false,
         };
         for (from, to) in [((200.0, 300.0), (600.0, 300.0)), ((600.0, 300.0), (200.0, 300.0)), ((400.0, 100.0), (400.0, 600.0)), ((400.0, 600.0), (400.0, 100.0)), ((200.0, 200.0), (600.0, 500.0)), ((200.0, 500.0), (600.0, 200.0))] {
             let shapes = cena.shapes(Part::Arrow { from, to, text: Some("sobe devagar".into()) }, Kind::Illustration).unwrap();
@@ -929,19 +994,36 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn what_is_not_there_is_drawn_again_without_a_model() {
-        use Fate::{Fine, Lost, Refused};
-        // the ground, before anything stands on it
-        let (ok, says, drew, asked) = drawn("scene-ground", &[&[PLACE, THINGS, END]], &[Fine, Lost]).await;
-        assert!(ok && asked.len() == 1, "{says}");
-        assert_eq!(drew[..5], ["polygon", "polygon", "undo", "polygon", "polygon"]);
-        // one of the things, which nothing else touches: no other is taken back for it
-        let (ok, says, drew, asked) = drawn("scene-thing", &[&[PLACE, THINGS, END]], &[Fine, Fine, Lost]).await;
-        assert!(ok && asked.len() == 1, "{says}");
-        assert!(drew.len() == 9 && drew[7..] == ["polygon", "left"] && !drew.contains(&"undo".into()), "{drew:?}");
-        // one that did not go out is tried again in its turn
-        let (ok, says, drew, asked) = drawn("scene-refused", &[&[PLACE, THINGS, END]], &[Fine, Fine, Refused]).await;
-        assert!(ok && asked.len() == 1, "{says}");
-        assert_eq!(drew[2..5], ["no polygon", "polygon", "line"]);
+        use Fate::{Fine, Lost, Odd, Refused};
+        let paper = || crate::capture::PICTURE.with_borrow(|shows| shows.as_ref().unwrap().base64.clone());
+        drawn("scene-clean", &[&[PLACE, THINGS, END]], &[]).await;
+        let clean = paper();
+        for (name, fate, begins) in [
+            // The ground, before anything stands on it. An undo would take the sky, for that is the last one there.
+            ("ground", &[Fine, Lost][..], &["polygon", "polygon", "polygon", "polygon", "line"][..]),
+            // It came, but not as it should be.
+            ("ground-odd", &[Fine, Odd], &["polygon", "polygon", "undo", "polygon", "polygon", "line"]),
+            // The sky, and the ground that touches it once more.
+            ("sky", &[Lost], &["polygon", "polygon", "polygon", "polygon", "polygon", "line"]),
+            ("both", &[Lost, Lost], &["polygon", "polygon", "polygon", "polygon", "polygon", "line"]),
+            // One of the things, which nothing else touches: no other is taken back for it.
+            ("thing", &[Fine, Fine, Lost], &["polygon", "polygon", "polygon", "line", "arrow", "text", "text", "polygon", "left"]),
+            // One that did not go out is tried again in its turn.
+            ("refused", &[Fine, Fine, Refused], &["polygon", "polygon", "no polygon", "polygon", "line"]),
+        ] {
+            let (ok, says, drew, asked) = drawn(&format!("scene-{name}"), &[&[PLACE, THINGS, END]], fate).await;
+            assert!(ok && asked.len() == 1, "{name}: {says}");
+            assert_eq!(drew[..begins.len()], *begins, "{name}: {drew:?}");
+            assert!(paper() == clean, "{name}: all of it is there, and nothing else");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_background_that_is_missing_at_the_end_is_told_and_covers_nothing() {
+        use Fate::{Fine, Lost};
+        let (ok, says, drew, asked) = drawn("scene-no-sky", &[&[PLACE, THINGS, END]], &[Lost, Fine, Lost, Fine, Lost, Fine]).await;
+        assert!(!ok && says.contains("faltou uma figura") && asked.len() == 1, "{says}");
+        assert_eq!(drew[6..], ["polygon", "line", "arrow", "text", "text", "left"], "{drew:?}");
     }
 
     #[tokio::test]
@@ -995,7 +1077,7 @@ pub(crate) mod tests {
         let dot = Shape::Ellipse { at: Rect { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }, paint: Paint::plain(INK) };
         let large = Shape::Ellipse { at: Rect { x: 10.0, y: 10.0, w: 90.0, h: 90.0 }, paint: Paint::plain(INK) };
         let mut cena = Cena {
-            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
+            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, came_odd: false, asked: false,
         };
         assert_eq!(cena.fitting(vec![large.clone(), dot.clone()], "sol", true), Some(vec![large.clone()]));
         assert_eq!(cena.skipped, [("sol".to_string(), 1)]);
