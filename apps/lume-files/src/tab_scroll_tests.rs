@@ -1050,6 +1050,80 @@ fn a_search_opens_over_the_bar_of_a_small_window() {
     assert!(wide.0.iter().any(|(text, _)| text == "tmp") && sim.app.bar_fit().more, "{:?}", wide.0);
 }
 
+/// However narrow the window and large the letters, there is what a file is
+/// called: the columns give way, their titles with them. And what the folder
+/// is called ends before what is told of it.
+#[test]
+fn names_are_read_in_a_narrow_window() {
+    /// The words of the page, and where they are.
+    #[derive(Default)]
+    struct Words(Vec<(String, Rectangle)>);
+    impl Operation for Words {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            self.0.push((text.to_string(), bounds));
+        }
+    }
+    fn words(sim: &mut Sim, w: f32) -> Vec<(String, Rectangle)> {
+        sim.app.window_w = w;
+        let mut words = Words::default();
+        let size = Size::new(w, SIZE.height);
+        let mut ui = UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);
+        ui.operate(&sim.renderer, &mut words);
+        sim.cache = ui.into_cache();
+        words.0
+    }
+    let mut sim = sim(View::List);
+    let was = lume_ui::text::scale();
+    let long = "A folder of a name so long that it does not fit under the files in any of these";
+    sim.app.tab_mut().location = Location::Path(PathBuf::from("/tmp/some/where").join(long));
+    for searching in [false, true] {
+        if searching {
+            let tab = sim.app.tab_mut();
+            assert!(tab.start_search("item".into(), cosmic_files::config::IconSizes::default()));
+            let items = (0..30).map(|i| {
+                let name = format!("Item {i:04}.txt");
+                (tab::tests::fake_item(&format!("/tmp/some/{name}"), &name, false, 1, "text/plain"), String::new())
+            });
+            let (scan_gen, items) = (tab.scan_gen, items.collect());
+            tab.append_search_items(scan_gen, items, viewprefs::Columns::default());
+        }
+        for size in [12.5_f32, 18.0] {
+            lume_ui::text::set_scale(size / 13.0);
+            let mut before = usize::MAX;
+            for w in (520..=1000).rev().step_by(40).map(|w| w as f32) {
+                let what = format!("search {searching}, letters of {size}, {w} wide");
+                let words = words(&mut sim, w);
+                let names: Vec<_> = words.iter().filter(|(text, _)| text.starts_with("Item ")).collect();
+                assert!(names.len() >= 30, "{what}: {} names", names.len());
+                for (name, at) in &names {
+                    assert!(at.width >= 9.6 * size - 0.5, "{what}: {name} is {} wide", at.width);
+                }
+                // The titles are those of the columns there are.
+                let place = view::place_of(sim.app.tab());
+                let shown = sim.app.columns_seen().shown(place);
+                let titles = |label: &str| words.iter().filter(|(text, _)| text == label).count();
+                for col in viewprefs::Columns::default().shown(place) {
+                    assert_eq!(titles(col.label()), usize::from(shown.contains(&col)), "{what}: {}", col.label());
+                }
+                assert!(shown.len() <= before, "{what}: {shown:?} comes back");
+                before = shown.len();
+                // The folder under them.
+                let (_, folder) = words.iter().find(|(text, _)| text == long).expect("the folder");
+                let (_, told) = words
+                    .iter()
+                    .find(|(text, _)| !text.starts_with('“') && (text.ends_with(" selected") || text.ends_with(" items")))
+                    .expect("how many there are");
+                assert!(folder.width >= 60.0 && folder.x + folder.width <= told.x, "{what}: {folder:?}, {told:?}");
+            }
+        }
+    }
+    lume_ui::text::set_scale(was);
+}
+
 /// The bar has room for all there is in it down to the smallest window, and
 /// gives way in order: the field, the title, the field for a button, the views.
 #[test]
