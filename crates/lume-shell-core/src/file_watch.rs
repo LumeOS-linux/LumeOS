@@ -43,7 +43,8 @@ fn classify_event(events: ReadFlags, file_name: Option<&[u8]>, target_name: &[u8
         ReadFlags::IGNORED | ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF | ReadFlags::UNMOUNT,
     );
     let overflow = events.contains(ReadFlags::QUEUE_OVERFLOW);
-    let matched = file_name.is_some_and(|n| n == target_name);
+    // No name of its own: any file there.
+    let matched = target_name.is_empty() || file_name.is_some_and(|n| n == target_name);
     EventAction {
         hit: overflow || rearm || matched,
         rearm,
@@ -138,13 +139,22 @@ async fn wait_for_dir(dir: &Path) -> io::Result<()> {
 /// directory is removed, recreated, or swapped.
 ///
 /// Stops cleanly when `on_change` returns `false` or when the future is dropped.
-pub async fn watch_file(path: PathBuf, mut on_change: impl FnMut() -> bool) -> io::Result<()> {
+pub async fn watch_file(path: PathBuf, on_change: impl FnMut() -> bool) -> io::Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     let name = path.file_name().map(OsStr::to_owned).unwrap_or_default();
+    watch_named(dir, &name, on_change).await
+}
+
+/// [`watch_file`] for every file right in `dir`.
+pub async fn watch_dir(dir: PathBuf, on_change: impl FnMut() -> bool) -> io::Result<()> {
+    watch_named(dir, OsStr::new(""), on_change).await
+}
+
+async fn watch_named(dir: PathBuf, name: &OsStr, mut on_change: impl FnMut() -> bool) -> io::Result<()> {
     std::fs::create_dir_all(&dir)?;
 
     let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
@@ -219,6 +229,24 @@ pub async fn watch_to_channel<T>(
     };
     if let Err(e) = res {
         log::warn!("{tag}: watching {}: {e}", path.display());
+        tx.closed().await;
+    }
+}
+
+/// [`watch_to_channel`] for every file right in `dir`.
+pub async fn watch_dir_to_channel<T>(
+    tag: &'static str,
+    dir: PathBuf,
+    tx: tokio::sync::mpsc::UnboundedSender<T>,
+    mut make: impl FnMut() -> T,
+) {
+    let send_tx = tx.clone();
+    let res = tokio::select! {
+        _ = tx.closed() => return,
+        r = watch_dir(dir.clone(), move || send_tx.send(make()).is_ok()) => r,
+    };
+    if let Err(e) = res {
+        log::warn!("{tag}: watching {}: {e}", dir.display());
         tx.closed().await;
     }
 }
