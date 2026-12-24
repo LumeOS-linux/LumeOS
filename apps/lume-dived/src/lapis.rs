@@ -132,6 +132,11 @@ impl Lapis {
         Area { x, y, w, h }
     }
 
+    /// Whether the board has nothing on it yet, by the welcome that it shows then.
+    pub(crate) fn welcomes(&self, area: &Area) -> bool {
+        self.board.welcomes(&self.scene, area)
+    }
+
     /// The height of a letter, in points of the screen.
     pub(crate) fn letter(&self, size: Size) -> f64 {
         self.board.letters[size as usize]
@@ -547,6 +552,48 @@ mod tests {
         // one undo is of that shape, and there is none for what was there before
         daemon::as_task(&shared, lapis.undo(&shared)).await.unwrap();
         assert!(daemon::as_task(&shared, lapis.undo(&shared)).await.is_err_and(|missed| missed.nothing));
+    }
+
+    /// What the user has out of sight is not seen before a scene, and would come under it if the view went on.
+    #[tokio::test]
+    async fn no_shape_scrolls_zooms_or_moves_the_board() {
+        let (shared, seen, mut lapis) = taken("view").await;
+        let (at, ink) = (Rect { x: 400.0, y: 300.0, w: 200.0, h: 150.0 }, Color::new(Hue::Black, 3));
+        let ends = || vec![(400.0, 300.0), (600.0, 300.0), (500.0, 420.0)];
+        for shape in [
+            Shape::Ellipse { at, paint: BLUE },
+            Shape::Rectangle { at, paint: BLUE },
+            Shape::Polygon { points: ends(), paint: BLUE },
+            Shape::Line { points: ends(), color: ink, smooth: true },
+            Shape::Line { points: ends(), color: ink, smooth: false },
+            Shape::Arrow { from: (400.0, 300.0), to: (600.0, 400.0), color: ink },
+            Shape::Text { at: (600.0, 400.0), text: "nome".into(), color: ink, size: Size::Title },
+        ] {
+            daemon::as_task(&shared, lapis.draw(&shared, &shape, &AREA)).await.unwrap();
+        }
+        daemon::as_task(&shared, async {
+            lapis.undo(&shared).await.unwrap();
+            lapis.ends(&shared).await;
+        })
+        .await;
+        let mut tool = String::new();
+        for op in ops(&seen) {
+            match op["type"].as_str().unwrap() {
+                "key_combo" => {
+                    let keys: Vec<String> = op["keys"].as_array().unwrap().iter().map(|key| key.as_str().unwrap().to_lowercase()).collect();
+                    let keys = keys.join("+");
+                    let is_known = ["escape", "enter", "return", "ctrl+z", "control_l+z"].contains(&keys.as_str()) || keys.starts_with("shift") || keys.len() == 1 && keys != "h";
+                    assert!(is_known, "{keys}");
+                    if ["r", "o", "a", "l", "p", "t", "v"].contains(&keys.as_str()) {
+                        tool = keys;
+                    }
+                }
+                "pointer_button" => assert!(op["button"] != "middle" && op["button"] != "right" && tool != "v", "a drag with nothing chosen: {op}"),
+                "pointer_click" => assert!(op["button"] != "middle" && op["button"] != "right", "{op}"),
+                "pointer_move_abs" | "type_text" => {}
+                other => panic!("{other}"),
+            }
+        }
     }
 
     #[tokio::test]

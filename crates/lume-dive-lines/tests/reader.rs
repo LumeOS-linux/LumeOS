@@ -243,7 +243,7 @@ fn what_is_held_is_let_go_newest_first() {
 fn a_drawing_is_read_line_by_line() {
     use lume_dive_lines::scene::{Color, Hue, Kind, Part, Rect};
     let answer = "say \"Desenhando\"\nscene ilustracao\nfig Casa 100 200 150 120 red2 brown\nfree green 0 400 500 300 1000 400 0 400\nline blue4 0 0 50 50\n\
-        arrow 10 10 200 50 \"sobe devagar\"\nfig casa 1 2\nlabel 300 900 \"Rio\"\ntitle \"O vale\"\nend\nline of prose\ndone \"Pronto.\"";
+        arrow 10 10 200 50 \"sobe devagar\"\nfig casa 1 2\nfig sol 10 10 50 0\nfig sol 10 10 0 50\nlabel 300 900 \"Rio\"\ntitle \"O vale\"\nend\nline of prose\ndone \"Pronto.\"";
     // in pieces that end anywhere
     for size in [1, 7, 1000] {
         let mut reader = Reader::pixels(1920, 1080);
@@ -259,7 +259,7 @@ fn a_drawing_is_read_line_by_line() {
         assert_eq!(parts[4], Part::Arrow { from: (10.0, 10.0), to: (200.0, 50.0), text: Some("sobe devagar".into()) });
         assert!(parts.len() == 7 && parts[6] == Part::End, "{parts:?}");
         let bad: Vec<_> = out.iter().filter_map(|read| if let Read::Bad(bad) = read { Some(bad.said.as_str()) } else { None }).collect();
-        assert_eq!(bad, ["fig casa 1 2", "label 300 900 \"Rio\""], "one is missing something, the other is outside");
+        assert_eq!(bad, ["fig casa 1 2", "fig sol 10 10 50 0", "fig sol 10 10 0 50", "label 300 900 \"Rio\""], "missing something, flat, or outside");
         assert_eq!(reader.prose(), ["line of prose"], "after its end the words are words again");
         assert!(matches!(&out[0], Read::Act(line) if matches!(line.act, Act::Say { .. })) && matches!(out.last(), Some(Read::Act(line)) if matches!(line.act, Act::Done { .. })));
         let order: Vec<usize> = out.iter().map(|read| match read { Read::Act(line) => line.index, Read::Bad(bad) => bad.index }).collect();

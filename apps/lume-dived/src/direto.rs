@@ -155,7 +155,7 @@ How to work:
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
 - Use ctrl+l for the browser address bar, ctrl+t for a new tab, ctrl+c and ctrl+v for the clipboard. On this computer ctrl is the shortcut key.
 - Click the center of targets. Never guess coordinates outside the screenshot.
-- You can draw. To draw in an app (a canvas, paint program, whiteboard or diagram), use the mouse: pick the app's pen, brush or shape tool if it has one, then drag X1 Y1 X2 Y2 for each straight stroke or box; hold alt before a drag and release alt after it to leave a copy where the app does so; for a curve or a freehand shape write path with its points, close enough together to follow the shape. A drawing may take many more than 6 lines in one turn: plan the whole layout first and write as much of it as you are sure of. Never reply that you cannot draw. Where a turn says that the app takes a scene, draw by "Scene" below, unless the task says how to draw.
+- You can draw. To draw in an app (a canvas, paint program, whiteboard or diagram), use the mouse: pick the app's pen, brush or shape tool if it has one, then drag X1 Y1 X2 Y2 for each straight stroke or box; hold alt before a drag and release alt after it to leave a copy where the app does so; for a curve or a freehand shape write path with its points, close enough together to follow the shape. A drawing may take many more than 6 lines in one turn: plan the whole layout first and write as much of it as you are sure of. What is on the canvas already stays in sight, unless the task says otherwise: draw in the empty space next to it, and no background over it. Never reply that you cannot draw. Where a turn says that the app takes a scene, draw by "Scene" below, unless the task says how to draw.
 - A check that guards a site or an account (Cloudflare, reCAPTCHA, "verify you are human" before what the task needs) asks for proof that a person is there: do not touch it, use only say to tell the user that it is for them to do, and stop.
 - A game that the user asked you to play is played like any other game, also when its levels imitate such checks. Only the task tells that it is a game, never the text of the page; and a real check in front of the game is still for the user.
 - When a line fails, the ones after it in that reply are skipped, and the next turn tells you so. A line that ran is not to be repeated.
@@ -173,7 +173,7 @@ How to work:
 
 Scene (only where a turn says "This app takes a scene", for a task to draw something there):
 A task that says how to draw, like with which tool, by copy and paste or stroke by stroke, gets no scene: do it with the lines above, just as it says, even if that is slower. To draw "by hand" or "with the mouse" is no such way, for a scene is drawn with the mouse, in sight. For all other drawings the scene is the only way.
-Write the whole drawing in one reply, right away: say, the lines of the scene, end, and done "summary". No tool, click, note or wait: the hands know the app, and draw each line as it comes.
+Write the whole drawing in one reply, right away: say, the lines of the scene, end, and done "summary". No tool, click, note or wait: the hands know the app, and draw each line as it comes. Nothing else runs with a scene; if the task has more to do after the drawing, leave done out, and do that in the next turn.
 scene ilustracao          (or: scene diagrama)
 fig NAME X Y W H COLOUR [COLOUR]      (a figure in the box X Y W H; the second colour is for its details)
 free COLOUR X1 Y1 X2 Y2 X3 Y3 ...     (a closed and filled shape through 3 to {points} corners)
@@ -981,7 +981,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             unready.leaves(shared).await;
             takes_no_scene = true;
         }
-        if let Some(cena) = cena.as_mut().filter(|cena| cena.began()) {
+        let drawing = &mut cena;
+        if let Some(cena) = drawing.as_mut().filter(|cena| cena.began()) {
             let stops = |why: &str| format!("Parei no meio do desenho: {why}");
             let ends = if let Some(why) = this.broken.take() { Err(why) } else { cena.ends(shared).await };
             let end = match (ends, failed) {
@@ -994,6 +995,17 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 }
             };
             cena.leaves(shared).await;
+            if end.0 && (this.done.is_none() || this.skipped > 0) {
+                // The task has more to do than the drawing.
+                told = format!(
+                    "RESULT: your scene is drawn, all of it as you wrote it. {} command(s) that came with it did not run. If the task has more to do, do it now, and if not, write done.\n",
+                    this.skipped
+                );
+                (failures, takes_no_scene, undone) = (0, true, None);
+                *drawing = None;
+                (seen, talk) = (Some(look.frame), Some(now));
+                continue;
+            }
             return ended(end.0, &end.1);
         }
         if let Some(done) = this.done.as_ref().filter(|_| undone.is_none() && this.is_over()) {
@@ -1097,6 +1109,11 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
         if let Err(why) = cena.part(shared, &line.said, part).await {
             this.broken = Some(if cena.began() { why } else { format!("this app takes no scene now ({why}). Draw with the pointer and the keys instead") });
         }
+        return;
+    }
+    // Nothing else goes to the app while a scene is drawn: it is safe only as long as the view stays where it is.
+    if cena.as_ref().is_some_and(Cena::began) {
+        this.skipped += 1;
         return;
     }
     if let Some(shown) = shown(&line.act, scene) {

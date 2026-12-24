@@ -2,7 +2,7 @@
 //! Where a drawing app keeps its tools and its colours, and nothing of how the pointer moves: `lapis.rs` does that. Excalidraw is the
 //! first one. Its keys, names and colours are after its public source (`Tools.tsx`, `keyboardNavHandlers.ts`, `colors.ts`, MIT).
 
-use lume_dive_lines::scene::{Color, Hue};
+use lume_dive_lines::scene::{Area, Color, Hue};
 
 use crate::scene::{Element, Scene};
 
@@ -45,6 +45,8 @@ pub(crate) struct Board {
     pub(crate) middle: Names,
     /// The one at the bottom, which the free area ends above.
     zoom: Names,
+    /// What stands in the middle of a board that has nothing on it, and never on another: it goes away with the first tool.
+    welcome: Names,
     /// Two clicks closer than this, in pixels, are one place.
     pub(crate) one_place: f64,
     /// A stroke that is shorter is none.
@@ -72,6 +74,7 @@ const EXCALIDRAW: Board = Board {
     solid: &["Solid", "Sólido"],
     middle: &["Center", "Centralizar"],
     zoom: &["Zoom in", "Aumentar zoom"],
+    welcome: &["Open", "Abrir", "Help", "Ajuda", "Live collaboration", "Colaboração ao vivo"],
     one_place: 9.0,
     shortest: 21.0,
     letters: [20.0, 28.0],
@@ -117,6 +120,15 @@ impl Board {
         };
         let shade = (!matches!(color.hue, Hue::White | Hue::Black)).then(|| format!("shift+{}", color.shade.clamp(1, 5)));
         std::iter::once(family.to_string()).chain(shade).collect()
+    }
+
+    /// Whether `area` of the screen has the welcome of an empty board.
+    pub(crate) fn welcomes(&self, scene: &Scene, area: &Area) -> bool {
+        scene.elements.iter().filter(|e| !e.offscreen).any(|e| {
+            let ((x, y), name) = (e.rect.center(), e.name.trim().to_lowercase());
+            let is_in = x > area.x && x < area.x + area.w && y > area.y && y < area.y + area.h;
+            is_in && self.welcome.iter().any(|wanted| name.strip_prefix(&wanted.to_lowercase()).is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '.', '…'])))
+        })
     }
 
     /// What no bar and no panel covers, in points of the screen: x, y, width and height. `window` is the whole of it.

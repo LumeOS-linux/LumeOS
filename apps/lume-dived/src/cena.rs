@@ -27,6 +27,8 @@ const ALIKE: f64 = 48.0;
 const EDGE: f64 = 6.0;
 /// A thing as wide as this part of the area belongs to the background, as long as nothing smaller came before it.
 const WIDE: f64 = 0.6;
+/// Under its bar an app may show a line of help, this high, until a tool is chosen.
+const HELP: f64 = 40.0;
 const INK: Color = Color::new(Hue::Black, 3);
 
 /// Who draws.
@@ -59,6 +61,14 @@ impl Hand {
             Self::Lapis(lapis) => lapis.area(shared).await,
             #[cfg(test)]
             Self::Fake(fake) => fake.area(),
+        }
+    }
+
+    fn welcomes(&self, area: &Area) -> bool {
+        match self {
+            Self::Lapis(lapis) => lapis.welcomes(area),
+            #[cfg(test)]
+            Self::Fake(fake) => fake.welcome,
         }
     }
 
@@ -152,7 +162,8 @@ pub(crate) struct Cena {
 }
 
 impl Cena {
-    /// `None` where the hands do not know the app in front.
+    /// `None` where the hands do not know the app in front, and where something is on its board already: a scene fills all of it, and
+    /// would cover that.
     pub(crate) async fn take(shared: &Arc<Mutex<SharedState>>, now: &CapturedFrame, scene: Option<Arc<Scene>>) -> Option<Self> {
         let hand = Hand::sees(shared, scene).await?;
         let area = hand.area(shared).await;
@@ -160,6 +171,11 @@ impl Cena {
             return None;
         }
         let before = Photo::of(now.clone()).await;
+        let (is_empty, welcome) = (before.as_ref().is_some_and(|before| before.is_blank(&Area { y: area.y + HELP, h: area.h - HELP, ..area })), hand.welcomes(&area));
+        trace::emit("direct.board", json!({ "empty": is_empty, "welcome": welcome }));
+        if !is_empty && !welcome {
+            return None;
+        }
         Some(Self {
             hand, area, before, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, came_odd: false, asked: false,
         })
@@ -191,6 +207,10 @@ impl Cena {
                 if self.kind.is_none() {
                     // The model still writes meanwhile.
                     self.hand.ready(shared).await.map_err(|missed| missed.why)?;
+                    self.before = self.blank(shared).await;
+                    if self.before.is_none() {
+                        return Err("something is on the board already, and it must stay in sight".into());
+                    }
                 }
                 self.kind.get_or_insert(kind);
                 self.over = false;
@@ -232,6 +252,20 @@ impl Cena {
             self.plan.push(Planned { shape, there, line, went, sight: Sight::Unknown });
         }
         Ok(())
+    }
+
+    /// The board without a welcome or a line of help, for these go away with the first tool. `None`: something is on it, or nobody sees.
+    async fn blank(&self, shared: &Arc<Mutex<SharedState>>) -> Option<Photo> {
+        const TRIES: usize = 4;
+        for nth in 0..TRIES {
+            if nth > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+            if let Some(photo) = photo(shared).await.filter(|photo| photo.is_blank(&self.area)) {
+                return Some(photo);
+            }
+        }
+        None
     }
 
     /// One shape, and once more at once when surely nothing of it is there: it is still its turn.
@@ -374,10 +408,15 @@ impl Cena {
         (at + 1..self.plan.len()).filter(|later| touches(&self.plan[at].there, &self.plan[*later].there, &|size| self.hand.letter(size))).collect()
     }
 
-    /// Whether this line would cover the drawing if it came now, at the end of it.
+    /// Whether this line would cover something of the drawing if it came now, at the end of it.
     fn would_cover(&self, line: usize) -> bool {
-        let is_wide = |planned: &Planned| matches!(planned.shape, Shape::Ellipse { .. } | Shape::Rectangle { .. } | Shape::Polygon { .. }) && around(&planned.there, &|_| 0.0).w >= WIDE * self.area.w;
-        self.plan.iter().enumerate().any(|(at, planned)| planned.line == line && is_wide(planned) && !self.on_it(at).is_empty())
+        let letter = |size| self.hand.letter(size);
+        let covers = |shape: &Shape, later: &Shape| {
+            let points = if let Shape::Text { at, .. } = later { vec![*at] } else { outline(later) };
+            points.into_iter().any(|point| depth(shape, point, &letter) > 0.0)
+        };
+        let of_line = |planned: &&Planned| planned.line == line && matches!(planned.shape, Shape::Ellipse { .. } | Shape::Rectangle { .. } | Shape::Polygon { .. });
+        self.plan.iter().filter(of_line).any(|planned| self.plan.iter().filter(|later| later.line > line).any(|later| covers(&planned.there, &later.there)))
     }
 
     /// After the last line: looks, repairs what can be repaired without a model, and looks again. What is still missing goes to the
@@ -396,7 +435,7 @@ impl Cena {
                 "skipped": self.skipped,
             }),
         );
-        // A background that is missing now would cover all that stands on it. The user reads that it is.
+        // What is missing now and has something on it would cover that. The user reads that it is missing.
         let gone: Vec<usize> = self.wrong_lines().into_iter().filter(|line| !self.would_cover(*line)).collect();
         let owed: Vec<Line> = gone.iter().map(|line| &self.lines[*line]).chain(&self.lost).cloned().collect();
         let missing: Vec<&str> = owed.iter().map(|line| line.said.as_str()).collect();
@@ -769,6 +808,18 @@ impl Photo {
         Some((top..=low).flat_map(|y| (left..=right).map(move |x| (x, y))).filter_map(|(x, y)| self.get(x, y)).filter(|is| far(*is, color) < 2.5 * ALIKE).count())
     }
 
+    /// Whether all of `area` has one colour. A grid, a paper with a pattern or one small stroke is not that.
+    fn is_blank(&self, area: &Area) -> bool {
+        /// The noise of a JPEG on a plain colour is far below this, and a pale grid is not.
+        const OTHER: f64 = 14.0;
+        let (Some((left, top)), Some((right, low))) = (self.pixel((area.x, area.y)), self.pixel((area.x + area.w - 1.0, area.y + area.h - 1.0))) else { return false };
+        let all = || (top..=low).flat_map(|y| (left..=right).map(move |x| (x, y))).filter_map(|(x, y)| self.get(x, y));
+        let mut each = std::collections::HashMap::new();
+        all().for_each(|pixel| *each.entry(pixel).or_insert(0_usize) += 1);
+        let Some((paper, _)) = each.into_iter().max_by_key(|(_, count)| *count) else { return false };
+        all().filter(|pixel| far(*pixel, paper) > OTHER).take(3).count() < 3
+    }
+
     /// Whether the paper around `shape` is white.
     fn is_on_white(&self, shape: &Shape, letter: &impl Fn(Size) -> f64) -> bool {
         let rect = around(shape, letter);
@@ -809,6 +860,8 @@ pub(crate) mod tests {
         paper: RgbImage,
         /// The paper before each shape that is on it.
         undos: Vec<RgbImage>,
+        /// The app says that its board is empty. What it shows for that goes away when the app gets ready.
+        pub(super) welcome: bool,
         /// What becomes of each shape that is drawn, from the first on. After these all is well.
         fate: std::collections::VecDeque<Fate>,
     }
@@ -828,7 +881,7 @@ pub(crate) mod tests {
 
     impl Fake {
         pub(crate) fn new(fate: &[Fate]) -> Self {
-            let fake = Self { paper: RgbImage::from_pixel(800, 600, image::Rgb([255; 3])), undos: Vec::new(), fate: fate.iter().copied().collect() };
+            let fake = Self { paper: RgbImage::from_pixel(800, 600, image::Rgb([255; 3])), undos: Vec::new(), welcome: false, fate: fate.iter().copied().collect() };
             fake.shows();
             fake
         }
@@ -841,7 +894,23 @@ pub(crate) mod tests {
             crate::capture::PICTURE.set(Some(CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, base64, ..CapturedFrame::default() }));
         }
 
-        pub(super) fn ready(&self) -> Result<(), Missed> {
+        /// With this on the paper, as a picture before the request shows it.
+        fn with(mut self, shapes: &[Shape]) -> Self {
+            shapes.iter().for_each(|shape| paint(&mut self.paper, &on_screen(shape, &AREA)));
+            self.shows();
+            self
+        }
+
+        fn with_welcome(self) -> Self {
+            let text = Shape::Text { at: (500.0, 300.0), text: "Tudo fica salvo no navegador".into(), color: Color::new(Hue::Gray, 4), size: Size::Title };
+            Self { welcome: true, ..self.with(&[text]) }
+        }
+
+        pub(super) fn ready(&mut self) -> Result<(), Missed> {
+            if std::mem::take(&mut self.welcome) {
+                self.paper = RgbImage::from_pixel(800, 600, image::Rgb([255; 3]));
+                self.shows();
+            }
             if self.fate.front() == Some(&Fate::Unready) { Err(Missed { nothing: true, why: "the tools do not stay".into() }) } else { Ok(()) }
         }
 
@@ -1083,6 +1152,63 @@ pub(crate) mod tests {
         assert_eq!(cena.skipped, [("sol".to_string(), 1)]);
         assert_eq!(cena.fitting(vec![dot.clone()], "sol", true), None);
         assert_eq!(cena.fitting(vec![large, dot], "uma caixa", false), None);
+    }
+
+    #[tokio::test]
+    async fn a_scene_is_only_for_a_board_that_is_empty() {
+        let pale = Color::new(Hue::Gray, 2);
+        let stroke = Shape::Line { points: vec![(960.0, 700.0), (985.0, 720.0)], color: INK, smooth: false };
+        let grid: Vec<Shape> = (1..10).map(|n| Shape::Line { points: vec![(100.0 * f64::from(n), 0.0), (100.0 * f64::from(n), 750.0)], color: pale, smooth: false }).collect();
+        for (name, fake, takes) in [
+            ("board-empty", Fake::new(&[]), true),
+            ("board-welcome", Fake::new(&[]).with_welcome(), true),
+            ("board-help", Fake::new(&[]).with(&[Shape::Text { at: (500.0, 25.0), text: "Para mover o quadro".into(), color: Color::new(Hue::Gray, 3), size: Size::Name }]), true),
+            ("board-stroke", Fake::new(&[]).with(std::slice::from_ref(&stroke)), false),
+            ("board-grid", Fake::new(&[]).with(&grid), false),
+        ] {
+            let (cli, mind) = crate::direct::tests::writes(name, &[&["done \"Pronto.\"\n"]], false);
+            let (shared, _seen, task) = crate::direct::tests::turn_of(name, "desenha", mind).await;
+            fake.shows();
+            FAKE.set(Some(fake));
+            let (_, ok, _) = crate::direto::tests::ends(&shared, task).await;
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert!(ok && asked.contains("This app takes a scene") == takes, "{name}");
+        }
+        // The welcome is gone when the app is ready, and only then is it sure what the board has.
+        let (_cli, mind) = crate::direct::tests::writes("board-both", &[&[PLACE, THINGS, END], &["done \"Feito à mão.\"\n"]], false);
+        let (shared, _seen, task) = crate::direct::tests::turn_of("board-both", "desenha", mind).await;
+        DREW.take();
+        let fake = Fake::new(&[]).with(&[Shape::Text { at: (500.0, 25.0), text: "algo no alto".into(), color: INK, size: Size::Name }]);
+        fake.shows();
+        FAKE.set(Some(fake));
+        let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+        assert!(ok && summary == "Feito à mão.", "{summary}");
+        assert_eq!(DREW.take(), ["left"], "nothing is drawn over it");
+        // And with the welcome gone all of the scene is held against the empty board.
+        let (cli, mind) = crate::direct::tests::writes("board-drawn", &[&[PLACE, THINGS, END]], false);
+        let (shared, _seen, task) = crate::direct::tests::turn_of("board-drawn", "desenha", mind).await;
+        let fake = Fake::new(&[]).with_welcome();
+        FAKE.set(Some(fake));
+        let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+        assert!(ok && summary == "Desenhei o lugar." && std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap().lines().count() == 1, "{summary}");
+    }
+
+    /// What the user has out of sight would come under the scene.
+    #[tokio::test]
+    async fn nothing_moves_the_view_while_a_scene_is_drawn_and_the_rest_of_the_task_comes_after_it() {
+        let moves = "scroll 100 100 0 300\npress ctrl+0\ndrag 10 10 200 200\nclick 50 50\n";
+        let (cli, mind) = crate::direct::tests::writes("scene-moves", &[&[PLACE, moves, THINGS, END], &["press ctrl+s\n"], &["done \"Desenhado e salvo.\"\n"]], false);
+        let (shared, seen, task) = crate::direct::tests::turn_of("scene-moves", "desenha e salva", mind).await;
+        DREW.take();
+        FAKE.set(Some(Fake::new(&[])));
+        let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+        assert!(ok && summary == "Desenhado e salvo.", "{summary}");
+        let sent: Vec<_> = seen.lock().unwrap().iter().flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).collect();
+        assert!(sent.len() == 1 && sent[0]["type"] == "key_combo", "only what came after it: {sent:?}");
+        assert_eq!(DREW.take().len(), 8);
+        let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+        let second = asked.lines().nth(1).unwrap();
+        assert!(second.contains("your scene is drawn") && second.contains("4 command(s)"), "{second}");
     }
 
     #[tokio::test]
