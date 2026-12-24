@@ -58,6 +58,8 @@ def fill(step, text, size=None):
     step = dict(step)
     if share := step.pop("share", None):
         wide, high = size or (1000, 1000)
+        if to := step.pop("share_to", None):  # where a drag ends
+            step |= {"to_x": round(to[0] * wide), "to_y": round(to[1] * high)}
         return step | {"x": round(share[0] * wide), "y": round(share[1] * high)}
     name = step.pop("name", None)
     if name is None:
