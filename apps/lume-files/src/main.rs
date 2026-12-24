@@ -4922,7 +4922,8 @@ impl App {
     }
 
     /// The title in the bar, where it fits: a file chooser's says the folder
-    /// alone if it is too long with the rest, and a search open over it none.
+    /// alone if it is too long with the rest, and a search open over it none,
+    /// nor where there is room for less than three of its letters.
     fn bar_title(&self) -> String {
         let fit = self.bar_fit();
         if !fit.title {
@@ -4930,10 +4931,11 @@ impl App {
         }
         let title = self.toolbar_title();
         let room = self.bar_room() - fit.tools(self.search_w());
-        if self.chooser.is_some() && view::label_w(&title, lume_ui::text::Style::Title3, true) > room {
-            return self.tab().title.clone();
-        }
-        title
+        let width = |title: &str| view::label_w(title, lume_ui::text::Style::Title3, true);
+        let title = if self.chooser.is_some() && width(&title) > room { self.tab().title.clone() } else { title };
+        // The folder is under the list too: one or two letters of it say nothing.
+        let least: String = title.chars().take(3).chain(['…']).collect();
+        if width(&title) > room && width(&least) > room { String::new() } else { title }
     }
 
     /// The bar of the new look, along the whole of the window: the first title
@@ -5482,7 +5484,7 @@ impl Application for App {
             view::content_bg,
         );
         let mut item_layers = vec![items];
-        item_layers.extend(view::selection_bar(tab));
+        item_layers.extend(view::selection_bar(tab, self.content_w()));
         item_layers.push(header_col.width(Length::Fill).into());
         let items = iced::widget::Stack::with_children(item_layers).width(Length::Fill).height(Length::Fill);
         let mut main = widget::column::with_capacity(3).push(items);
