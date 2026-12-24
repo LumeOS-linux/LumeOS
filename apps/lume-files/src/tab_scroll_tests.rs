@@ -1233,7 +1233,7 @@ fn a_search_says_where_with_no_room_for_the_column() {
             let titled = !at("Location").is_empty();
             let layout = sim.app.effective_layout();
             let pitch = layout.row_h.max(Body.line_height() + Subheadline.line_height() + 12.0 + layout.row_gap);
-            let mut last = None;
+            let mut last: Option<f32> = None;
             for i in 0..30 {
                 let (names, folders) = (at(&format!("Item {i:04}.txt")), at(&format!("Plans {i}")));
                 assert_eq!((names.len(), folders.len()), (1, 1), "{what}: the item {i}");
