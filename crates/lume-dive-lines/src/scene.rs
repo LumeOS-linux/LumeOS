@@ -191,6 +191,15 @@ pub(crate) fn begins(line: &str) -> Option<Result<Part, String>> {
     })
 }
 
+/// A line of a drawing with a word that is none here, like `circle 50 50 20`. It was meant to be drawn, so nobody may pass it over in
+/// silence. A sentence has no two numbers right after its first word.
+pub(crate) fn invented(line: &str) -> Option<Result<Part, String>> {
+    let mut words = line.split_whitespace();
+    let is_verb = words.next()?.chars().all(|c| c.is_ascii_lowercase());
+    let numbers = words.filter(|word| word.parse::<f64>().is_ok()).count();
+    (is_verb && numbers >= 2).then(|| Err("there is no such line in a scene".into()))
+}
+
 /// One line between `scene` and `end`. `None` for what is no line of a drawing. The places may be a little outside: they are brought in.
 pub(crate) fn part(line: &str, height: f64) -> Option<Result<Part, String>> {
     let (verb, _) = scan::verb(line)?;

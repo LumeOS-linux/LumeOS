@@ -265,6 +265,12 @@ fn a_drawing_is_read_line_by_line() {
         let order: Vec<usize> = out.iter().map(|read| match read { Read::Act(line) => line.index, Read::Bad(bad) => bad.index }).collect();
         assert_eq!(order, (0..order.len()).collect::<Vec<_>>());
     }
+    // A word that is none in a scene was meant to be drawn, and a remark was not.
+    let mut reader = Reader::pixels(1920, 1080);
+    reader.draws(500.0);
+    let out = reader.feed("scene ilustracao\ncircle 50 50 20 red\nnow the roof\nend\ncircle 50 50 20 red\n");
+    assert!(out.len() == 3 && matches!(&out[1], Read::Bad(bad) if bad.said == "circle 50 50 20 red"), "{out:?}");
+    assert_eq!(reader.prose(), ["now the roof", "circle 50 50 20 red"]);
     // where nothing can be drawn it is no command
     assert!(read("scene ilustracao\nend").is_empty());
 }

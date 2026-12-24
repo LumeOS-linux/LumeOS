@@ -1117,7 +1117,7 @@ pub(crate) mod tests {
         let (ok, says, drew, asked) = drawn("scene-asks", &[&[PLACE, odd, THINGS, END], &["scene ilustracao\nfree red4 700 100 800 100 750 200\nend\ndone \"Agora sim.\"\n"]], &[]).await;
         assert_eq!((ok, says.as_str()), (true, "Agora sim."));
         assert!(drew.len() == 9 && drew.iter().position(|what| what == "left") == Some(8), "the app is left as it was after all of it: {drew:?}");
-        assert!(asked.len() == 2 && asked[1].contains("fig xyzzy 700 100 100 100 red") && asked[1].contains("wobble 3 4") && !asked[1].contains("free green3"), "{asked:?}");
+        assert!(asked.len() == 2 && asked[1].contains("fig xyzzy 700 100 100 100 red") && asked[1].contains("wobble 3 4") && !asked[1].contains("free green3"), "asked {} times", asked.len());
         // and what is still missing the user reads, also when the model says that all is well
         let (ok, says, _, asked) = drawn("scene-asks-once", &[&[PLACE, odd, THINGS, END], &["scene ilustracao\nfig xyzzy 700 100 100 100 red\nend\ndone \"Pronto.\"\n"]], &[]).await;
         assert!(!ok && says.contains("faltou xyzzy") && asked.len() == 2, "{says}");
@@ -1191,7 +1191,7 @@ pub(crate) mod tests {
             assert!(ok && asked.contains("This app takes a scene") == takes, "{name}");
         }
         // The welcome is gone when the app is ready, and only then is it sure what the board has.
-        let (_cli, mind) = crate::direct::tests::writes("board-both", &[&[PLACE, THINGS, END], &["done \"Feito à mão.\"\n"]], false);
+        let (_cli, mind) = crate::direct::tests::writes("board-both", &[&[PLACE, THINGS, END], &["press a"], &["done \"Feito à mão.\"\n"]], false);
         let (shared, _seen, task) = crate::direct::tests::turn_of("board-both", "desenha", mind).await;
         DREW.take();
         let fake = Fake::new(&[]).with(&[Shape::Text { at: (500.0, 25.0), text: "algo no alto".into(), color: INK, size: Size::Name }]);

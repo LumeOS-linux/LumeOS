@@ -137,7 +137,7 @@ impl Reader {
     fn drawn(&mut self, before: usize) -> Option<Read> {
         let height = self.height?;
         let said = self.lines.prose.get(before)?.replace(['“', '”', '„'], "\"");
-        let found = if self.draws { scene::part(&said, height).or_else(|| scene::begins(&said)) } else { scene::begins(&said) }?;
+        let found = if self.draws { scene::part(&said, height).or_else(|| scene::begins(&said)).or_else(|| scene::invented(&said)) } else { scene::begins(&said) }?;
         self.lines.prose.pop();
         let index = index(self.lines.count);
         self.lines.count += 1;
