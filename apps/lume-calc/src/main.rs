@@ -309,6 +309,8 @@ enum Message {
     ToggleHistory,
     /// A window has this size now.
     Sized(iced::window::Id, Size),
+    /// The window is there: before it is, nothing in it takes the keyboard.
+    Opened(iced::window::Id),
     /// What the compositor said to this ask for a size.
     Resized(u64, Resize),
     /// The compositor put the window in full screen, or took it out.
@@ -962,6 +964,11 @@ impl cosmic::Application for App {
                 lume_ui::sidebar::reload();
             }
             Message::Fullscreen(on) => lume_ui::sidebar::set_fullscreen(on),
+            Message::Opened(id) => {
+                if self.core.main_window_id() == Some(id) {
+                    return Self::focus();
+                }
+            }
             Message::Sized(id, size) => {
                 // The field's menu is a window, too.
                 if self.core.main_window_id() != Some(id) {
@@ -1119,7 +1126,8 @@ impl cosmic::Application for App {
                 }
                 return Self::focus();
             }
-            Message::Drag => return self.core.drag(None),
+            // A press on the bar takes the keyboard from the entry.
+            Message::Drag => return Task::batch([self.core.drag(None), Self::focus()]),
             Message::Lights(event) => match self.lights.update(event) {
                 Some(lume_ui::lights::Light::Close) => {
                     if let Some(id) = self.core.main_window_id() {
@@ -1185,6 +1193,7 @@ impl cosmic::Application for App {
             lume_ui::theme::subscription().map(Message::Look),
             event::listen_with(keys),
             event::listen_with(|event, _, id| match event {
+                IcedEvent::Window(iced::window::Event::Opened { .. }) => Some(Message::Opened(id)),
                 IcedEvent::Window(iced::window::Event::Resized(size)) => Some(Message::Sized(id, size)),
                 _ => lume_ui::sidebar::fullscreen_event(&event).map(Message::Fullscreen),
             }),
@@ -1213,7 +1222,7 @@ fn keys(event: IcedEvent, status: event::Status, _: iced::window::Id) -> Option<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1252,7 +1261,7 @@ mod tests {
         }
     }
 
-    fn app() -> App {
+    pub(crate) fn app() -> App {
         let prefs = Prefs { decimals: 9, degrees: true, grouping: false, advanced: false, decimal_comma: true };
         let mut app = <App as cosmic::Application>::init(Core::default(), (prefs, String::new())).0;
         app.history.clear();
@@ -1284,6 +1293,13 @@ mod tests {
         let epoch = app.epoch;
         tell(&mut app, Message::Evaluated(epoch, "7".into(), Outcome::Error("No".into())));
         assert!(app.on_key && app.error.is_some());
+        tell(&mut app, Message::Space(Key_::Equals));
+        let epoch = app.epoch;
+        tell(&mut app, Message::Evaluated(epoch, "7×4".into(), Outcome::Value(Answer { shown: "28".into(), exact: "28".into() })));
+        assert_eq!((app.expression.as_str(), app.fresh, app.on_key), ("28", true, true));
+        // Pressed again it has nothing new to work out.
+        tell(&mut app, Message::Space(Key_::Equals));
+        assert_eq!((app.expression.as_str(), app.history.len(), app.on_key), ("28", 1, true));
     }
 
     #[test]

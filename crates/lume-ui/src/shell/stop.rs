@@ -63,7 +63,13 @@ pub(crate) fn along<'a, M: 'a>(content: impl Into<Element<'a, M>>, along: Along,
     held(content, if p.nevoa { Role::Stop(along) } else { Role::Nothing })
 }
 
-pub(crate) fn chosen<'a, M: 'a>(content: impl Into<Element<'a, M>>, chosen: bool) -> Element<'a, M> {
+/// Marks where Tab comes in to the [`stop`] this is in; outside of one it does
+/// nothing. The first marked counts, and only while no place has the keyboard;
+/// with none marked it is the first place.
+///
+/// Round every place, with `true` for one, and not round the chosen alone: the
+/// tree keeps its shape when another is chosen.
+pub fn chosen<'a, M: 'a>(content: impl Into<Element<'a, M>>, chosen: bool) -> Element<'a, M> {
     held(content, if chosen { Role::Chosen } else { Role::Nothing })
 }
 
