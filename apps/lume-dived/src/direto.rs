@@ -1120,6 +1120,7 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
         doing::now(shared, shown).await;
     }
     this.first_act.get_or_insert_with(|| asked.elapsed());
+    crate::lapis::closes_what_was_left(shared).await;
     hands.since = Some(Instant::now());
     let tugs = hands.leash.as_ref().and_then(Leash::tugs);
     let went = {
