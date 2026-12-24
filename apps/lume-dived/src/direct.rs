@@ -285,6 +285,8 @@ pub(crate) fn words(ask: &Ask<'_>, places: &str) -> (String, String) {
          {{\"type\":\"keys\",\"keys\":\"l\"}},{{\"type\":\"drag\",\"points\":[[300,400],[300,200]]}}],\"done\":false,\"say\":null}}\n\
          Set \"done\" true only when the picture shows the whole request carried out, with \"say\" as one short sentence of the outcome \
          in the user's language. If it cannot be done, set it too and say why.\n\
+         If a page asks for proof that a person is there (a captcha, \"verify you are human\"), do not touch it: tell the user in \"say\" that \
+         it is for them to do, with \"done\" true and no acts.\n\
          An act that went well is not to be done again. One that changed nothing needs another way.\n\
          A typing race (TypeRacer): always Practice, never a race against other people; if you are in one, leave it for Practice. Use wait \
          until its field takes text. Then send the whole text in ONE type act, with the wpm that was asked for, letter by letter as it is \
@@ -1136,6 +1138,14 @@ mod tests {
             matches!(event, lume_dive_core::protocol::DaemonEvent::TurnFinished { ok: false, summary } if summary.starts_with("Parei:"))
         });
         assert!(ended);
+    }
+
+    #[test]
+    fn proof_of_a_person_is_left_to_the_person() {
+        let ask = Ask { request: "corre", photo: None, so_far: "", windows: "", page: "" };
+        for rules in [words(&ask, PIXELS).0, crate::direto::rules(crate::direto::PIXELS)] {
+            assert!(rules.contains("proof that a person is there") && rules.contains("do not touch it") && rules.contains("it is for them to do"), "{rules}");
+        }
     }
 
     #[test]
