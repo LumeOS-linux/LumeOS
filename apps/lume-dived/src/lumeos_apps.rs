@@ -210,6 +210,8 @@ pub(crate) struct Typed {
     may_lose: bool,
     /// The title in front when the user asked.
     asked_with: String,
+    /// What they asked.
+    asked: String,
     /// When the last input went out, to any window.
     last: Option<std::time::Instant>,
 }
@@ -334,8 +336,12 @@ fn is_a_tab_beside(said: &str) -> bool {
 }
 
 /// Whether this is known in the editor and is no file: its text, a field, a folder or a button. Whatever else is clicked on may
-/// be a file that says nothing of it, as "README": a refusal more is a click, and a wrong file is lost.
+/// be a file that says nothing of it, as "README", see [`Typed::asks_for_a_file`].
 fn is_no_file(said: &str) -> bool {
+    is_known(said) || is_a_place_of_the_text(said)
+}
+
+fn is_known(said: &str) -> bool {
     let words = words_of_button(said);
     let name = words.join(" ");
     let left: Vec<&str> = words.iter().map(String::as_str).filter(|word| !LISTED.contains(word)).collect();
@@ -343,7 +349,6 @@ fn is_no_file(said: &str) -> bool {
     left.is_empty() || left.iter().all(|word| word.chars().all(|c| c.is_ascii_digit())) || known(&name) || saves(said) || is_a_tab_beside(said) || search_field(said).is_some()
         || left.iter().all(|word| OF_THE_TEXT.contains(word))
         || has_word(said, &["pasta", "folder", "titulo", "title"])
-        || is_a_place_of_the_text(said)
 }
 
 /// The button that saves, and not one that asks for a name first.
@@ -471,6 +476,8 @@ struct Opens {
     doubt: bool,
     /// The title was the same before, but the file is one that the editor reads: it is there a moment later.
     settles: bool,
+    /// The last click of the Dive there was the one on that file.
+    clicked: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -501,6 +508,16 @@ pub(crate) fn opened_in_the_editor(bin: &str, args: &[String]) -> Option<Vec<Str
     let Some(path) = file.map(std::path::Path::new) else { return Some(Vec::new()) };
     let name = |path: &std::path::Path| path.file_name().map(|name| name.to_string_lossy().into_owned());
     Some([name(path), std::fs::canonicalize(path).ok().as_deref().and_then(name)].into_iter().flatten().collect())
+}
+
+/// Whether the last of `ops` presses where the sidebar of the editor has its files, when it is open: that is not known.
+fn is_in_the_sidebar(front: &WmWindow, ops: &[DiveInputOp]) -> bool {
+    // The width of the sidebar, and less than the height of the bar with the first row, in `lume-edit` of 24/12/2026.
+    const SIDE: (f64, f64) = (224.0, 40.0);
+    crate::actions::press_point(ops).is_some_and(|(x, y)| {
+        let (x, y) = (x - f64::from(front.x), y - f64::from(front.y));
+        (0.0..SIDE.0).contains(&x) && (SIDE.1..f64::from(front.height)).contains(&y)
+    })
 }
 
 impl Opens {
@@ -541,19 +558,65 @@ fn around_files(said: &str) -> String {
 }
 
 /// Whether what the model clicks on is a file: one of the sidebar, of the recent ones or a tab. Not the × of one, nor its name
-/// at the top. Whatever is not known counts as one.
+/// at the top. A name that is not known counts where the words say that it is in a list.
 fn names_a_file(said: &str) -> bool {
-    let closes = has_word(&around_files(said), &["fechar", "fecha", "close", "x"]) || said.contains('\u{d7}');
-    says_a_file(said) || !closes && !is_no_file(said)
+    says_a_file(said) || has_word(&around_files(said), &LISTS) && may_be_a_file(said)
+}
+
+/// Whether `said` is something that is not known here, and no button by its own words.
+fn may_be_a_file(said: &str) -> bool {
+    !is_no_file(said) && !is_a_button(said)
+}
+
+fn is_a_button(said: &str) -> bool {
+    closes(&around_files(said)) || has_word(said, &["botao", "button", "icone", "icon", "menu", "painel"])
+}
+
+fn closes(said: &str) -> bool {
+    has_word(said, &["fechar", "fecha", "close", "x"]) || said.contains('\u{d7}')
+}
+
+/// Whether the user calls `said` a file in `asked`, without its ending: "abre README", "o arquivo plano de aula". In "troca erro
+/// por acerto" the word is not one, and in "abre a tela cheia" it is a part of the program.
+fn is_a_file_of_the_request(asked: &str, said: &str) -> bool {
+    const OPENS: [&str; 10] = ["abre", "abra", "abrir", "open", "opens", "mostra", "mostre", "show", "edita", "edit"];
+    const CALLED: [&str; 11] = ["arquivo", "file", "documento", "document", "nota", "note", "chamado", "chamada", "called", "named", "planilha"];
+    const OF_THE_PROGRAM: [&str; 15] = [
+        "tela", "screen", "barra", "bar", "janela", "window", "zoom", "ferramentas", "tools", "configuracoes", "settings", "preferencias", "preferences", "opcoes", "options",
+    ];
+    let words = |text: &str| -> Vec<String> {
+        let parts = low(text);
+        parts.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(String::from).collect()
+    };
+    let is = |list: &[&str], word: Option<&String>| word.is_some_and(|word| list.contains(&word.as_str()));
+    let mut name: Vec<String> = words(said).into_iter().skip_while(|word| ["o", "a", "the", "item", "arquivo", "file"].contains(&word.as_str())).filter(|word| !LISTED.contains(&word.as_str())).collect();
+    while name.last().is_some_and(|word| ["da", "do", "de", "of", "in"].contains(&word.as_str())) {
+        name.pop();
+    }
+    // The step may give the same name twice.
+    if let (one, true) = (name.len() / 2, name.len() % 2 == 0)
+        && name[..one] == name[one..]
+    {
+        name.truncate(one);
+    }
+    // "A nota compras" is one, and "o final do texto" is not.
+    let is_text = is_a_piece_of_text(said) || is_a_place_of_the_text(said) && !is(&CALLED, name.first());
+    if name.is_empty() || is_text || is_known(said) || is_a_button(said) || has_word(said, &OF_THE_PROGRAM) {
+        return false;
+    }
+    let asked = words(asked);
+    (0..asked.len()).filter(|at| asked[*at..].starts_with(&name)).any(|at| {
+        let before: Vec<&String> = asked[..at].iter().rev().skip_while(|word| ["o", "a", "the", "um", "uma", "meu", "minha", "my"].contains(&word.as_str())).collect();
+        is(&CALLED, before.first().copied()) || is(&OPENS, before.first().copied())
+    })
 }
 
 /// The same, by an ending or by the word itself.
 fn says_a_file(said: &str) -> bool {
     let around = around_files(said);
-    let closes = has_word(&around, &["fechar", "fecha", "close", "x"]) || said.contains('\u{d7}');
     let words = words_of_button(said);
     let called = words.len() > 1 && words[0] == "arquivo";
-    !closes && !has_word(&around, &["titulo", "title"]) && (files_in(said).next().is_some() || called)
+    !closes(&around) && !said.contains('\u{d7}') && !has_word(&around, &["titulo", "title"]) && (files_in(said).next().is_some() || called)
 }
 
 /// Whether it is the text that they mean, and not a file in a list: "o texto de notas.txt".
@@ -565,8 +628,8 @@ fn means_the_text(said: &str) -> bool {
 
 /// Whether `said` is of the file `name`, by the whole of it: "velhas notas.txt" is another than "notas.txt".
 fn says_the_file(said: &str, name: &str) -> bool {
-    const AROUND: [&str; 35] = [
-        "arquivo", "file", "documento", "document", "texto", "text", "nome", "name", "lateral", "barra", "sidebar", "side", "bar", "lista", "list", "recente", "recentes", "recent", "recents", "aba",
+    const AROUND: [&str; 37] = [
+        "arquivo", "file", "nota", "note", "documento", "document", "texto", "text", "nome", "name", "lateral", "barra", "sidebar", "side", "bar", "lista", "list", "recente", "recentes", "recent", "recents", "aba",
         "tab", "guia", "chamado", "named", "called", "em", "editor", "pasta", "folder", "dos", "das", "nos",
         "nas", "on", "from",
     ];
@@ -703,7 +766,7 @@ fn keeps(title: &str, focused: bool, ops: Vec<DiveInputOp>, asked: &str, before:
     let presses = |op: &DiveInputOp| Combo::of(op).is_some_and(|c| matches!(c.key, "Return" | "KP_Enter" | "space"));
     let changes = orders(asked, &CHANGES);
     let mut selected = before.selected(title);
-    let mut keyboard = before.keyboard();
+    let mut keyboard = before.keyboard(title);
     // Where nobody knows whether they want all of it changed, Ctrl+A only goes out after their yes, and that one is for the
     // first thing that writes after it.
     let mut agreed = wants == Wants::Unsure && before.has_all(title);
@@ -770,7 +833,7 @@ impl std::fmt::Debug for Typed {
 
 impl Typed {
     fn of(&self, front: &WmWindow) -> Self {
-        if self.window == front.id { self.clone() } else { Self { trashed: self.trashed, asked_with: self.asked_with.clone(), may_lose: self.may_lose, last: self.last, said: self.said.clone(), opens: self.opens.clone(), ..Self::default() } }
+        if self.window == front.id { self.clone() } else { Self { trashed: self.trashed, asked_with: self.asked_with.clone(), asked: self.asked.clone(), may_lose: self.may_lose, last: self.last, said: self.said.clone(), opens: self.opens.clone(), ..Self::default() } }
     }
 
     pub(crate) fn may_lose(self, yes: bool) -> Self {
@@ -782,13 +845,28 @@ impl Typed {
         self
     }
 
+    /// With the words of the request.
+    pub(crate) fn asked(self, asked: &str) -> Self {
+        Self { asked: asked.into(), ..self }
+    }
+
     /// With what the model calls the target of the batch that comes now.
     pub(crate) fn pointing_at(self, said: &str) -> Self {
         Self { said: said.into(), ..self }
     }
 
-    fn keyboard(&self) -> Keyboard {
-        self.keyboard.map_or(Keyboard::Text, |(_, at)| at)
+    /// The file that was clicked on, and that nobody knew for one, is in front: the editor gave the keyboard to its text.
+    fn keyboard(&self, title: &str) -> Keyboard {
+        let came = self.opens.as_ref().is_some_and(|opens| opens.clicked && opens.what != Awaited::Maybe && opens.is_there(title));
+        self.keyboard.map(|(_, at)| at).filter(|at| *at != Keyboard::Unsure || !came).unwrap_or(Keyboard::Text)
+    }
+
+    /// Whether the click that `said` tells of is on a file, `at` being where the keyboard was: by its name, by the request, or by
+    /// where it is, which is `in_a_list`. A button that is not known opens nothing.
+    fn asks_for_a_file(&self, at: Keyboard, in_a_list: bool) -> bool {
+        let said = &self.said;
+        let listed = in_a_list || at == Keyboard::Recent || self.opens.as_ref().is_some_and(|opens| opens.what == Awaited::Maybe);
+        names_a_file(said) || is_a_file_of_the_request(&self.asked, said) || listed && may_be_a_file(said)
     }
 
     /// Whether the keyboard is back in the text, after a button that gives it back. With another title the button closed a
@@ -797,15 +875,15 @@ impl Typed {
         self.back.as_ref().is_some_and(|back| back.of == name_of(title) && !(back.saves && is_unsaved(title)))
     }
 
-    /// What `op` is to bring to the front of the editor, pressed where the keyboard is `at`.
-    fn awaits(&self, op: &DiveInputOp, at: Keyboard, title: &str) -> Option<Awaited> {
+    /// What `op` is to bring to the front of the editor, pressed where the keyboard is `at`, and maybe `in_a_list` of files.
+    fn awaits(&self, op: &DiveInputOp, at: Keyboard, title: &str, in_a_list: bool) -> Option<Awaited> {
         let (said, was) = (&self.said, name_of(title));
         // Another tab does not bring the file that is still to come.
         let waits = self.opens.as_ref().is_some_and(|opens| matches!(opens.what, Awaited::Said(_) | Awaited::Named(_)) && !opens.is_there(title));
         let new = || waits.then(|| Awaited::Named(vec!["Untitled".into()]));
         match op {
             DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } => {
-                if names_a_file(said) {
+                if self.asks_for_a_file(at, in_a_list) {
                     // A click in its text opens nothing.
                     return (!(means_the_text(said) && says_the_file(said, was))).then(|| Awaited::Said(said.clone()));
                 }
@@ -840,12 +918,12 @@ impl Typed {
     /// Whether nothing of `ops` changes another text than the one that was asked for. In the batch that opens one nobody knows yet.
     fn may_change(&self, title: &str, ops: &[DiveInputOp]) -> bool {
         let mut waits = self.opens.as_ref().is_some_and(|opens| !opens.is_there(title));
-        let mut keyboard = self.keyboard();
+        let mut keyboard = self.keyboard(title);
         ops.iter().all(|op| {
             // The words that find the file in the list of the recent ones.
             let looks = keyboard == Keyboard::Recent && (matches!(op, DiveInputOp::TypeText { .. }) || Combo::of(op).is_some_and(|c| c.plain()));
             let fine = !waits || looks || !touches(op, &self.said);
-            waits |= self.awaits(op, keyboard, title).is_some_and(|what| what != Awaited::Maybe);
+            waits |= self.awaits(op, keyboard, title, false).is_some_and(|what| what != Awaited::Maybe);
             keyboard = keyboard.after(op, &self.said);
             fine
         })
@@ -858,6 +936,11 @@ impl Typed {
             return None;
         }
         self.still_comes(&front.title)
+    }
+
+    /// Whether a file was clicked on, and another is in front.
+    fn is_without_its_file(&self, title: &str) -> bool {
+        self.opens.as_ref().is_some_and(|opens| matches!(opens.what, Awaited::Said(_)) && !opens.is_there(title))
     }
 
     /// Whether what is in front may be of another folder than the file that was asked for.
@@ -879,7 +962,7 @@ impl Typed {
             return self;
         }
         let what = Awaited::Named(if new { vec!["Untitled".into()] } else { names });
-        let opens = Opens { task, at: std::time::Instant::now(), takes: PROGRAM_OPENS, what, doubt: false, settles: false };
+        let opens = Opens { task, at: std::time::Instant::now(), takes: PROGRAM_OPENS, what, doubt: false, settles: false, clicked: false };
         let same = !new && there.iter().any(|title| opens.is_there(title));
         self.opens = Some(Opens { doubt: same && !reads, settles: same && reads, ..opens });
         self
@@ -966,17 +1049,20 @@ impl Typed {
         let asked = self.leaves.as_deref() == Some(front.title.trim());
         self.leaves = leaves_with(front, ops, self.leaves);
         let at = |from: Keyboard, ops: &[DiveInputOp]| ops.iter().fold(from, |at, op| at.after(op, &self.said));
-        let from = self.keyboard();
+        let from = self.keyboard(&front.title);
         // What was to come is there: from here on the user, or the request, may go to another.
         let mut opens = self.opens.clone().filter(|opens| opens.doubt || opens.what == Awaited::Maybe || !opens.is_there(&front.title) || opens.settling(&front.title).is_some());
         for (n, op) in ops.iter().enumerate() {
-            if let Some(what) = self.awaits(op, at(from, &ops[..n]), &front.title) {
+            if clicks(op) && let Some(opens) = &mut opens {
+                opens.clicked = false;
+            }
+            if let Some(what) = self.awaits(op, at(from, &ops[..n]), &front.title, is_in_the_sidebar(front, &ops[..=n])) {
                 // A click on that same name proves nothing more.
                 let doubted = opens.as_ref().is_some_and(|opens| opens.doubt && opens.is_there(&front.title));
                 let settles = opens.is_some_and(|opens| opens.settling(&front.title).is_some());
-                let now = Opens { task, at: std::time::Instant::now(), takes: FILE_OPENS, what, doubt: false, settles: false };
+                let now = Opens { task, at: std::time::Instant::now(), takes: FILE_OPENS, what, doubt: false, settles: false, clicked: false };
                 let same = now.is_there(&front.title);
-                opens = Some(Opens { doubt: doubted && same, settles: settles && same, ..now });
+                opens = Some(Opens { doubt: doubted && same, settles: settles && same, clicked: clicks(op), ..now });
             }
         }
         // Nothing that began or ended in a field is a piece of the text.
@@ -1085,7 +1171,7 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
     // Also when all of a text may be changed: here nobody knows which one that would be, nor what is selected.
     if app == App::Editor {
         let asks = before.leaves.as_deref() == Some(title);
-        let mut keyboard = before.keyboard();
+        let mut keyboard = before.keyboard(title);
         // The button that gives the keyboard back is of this same batch, and it may not be there yet.
         let mut just = false;
         for op in ops {
@@ -1094,7 +1180,7 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
             let answers = asks && (presses || !goes_up(op) && Combo::of(op).is_some_and(|c| c.key == "space"));
             let enters = presses || matches!(op, DiveInputOp::TypeText { text } if text.contains(['\n', '\r']));
             match keyboard {
-                Keyboard::Unsure if writes_over(op) && !answers => return Say::Never(WHICH_FIELD),
+                Keyboard::Unsure if writes_over(op) && !answers => return Say::Never(if before.is_without_its_file(title) { NOT_OPEN } else { WHICH_FIELD }),
                 // With this title there is no file and no text to lose. With any other it may be the one that zooms, whose
                 // menu takes the Escape that would let go of what is selected.
                 Keyboard::NewTab if title != "Untitled" && writes_over(op) && !answers => return Say::Never(WHICH_FIELD),
@@ -2283,7 +2369,7 @@ mod tests {
         // Another task knows nothing of that click, and the whole text is as safe as before.
         let front = WmWindow { id: "1".into(), title: NOTES.into(), ..WmWindow::default() };
         let clicked = Typed { window: "1".into(), ..Typed::default() }.pointing_at("Find").in_the_editor(&front, &[click()], 7);
-        assert_eq!((clicked.clone().during(7).keyboard(), clicked.during(8).keyboard()), (Keyboard::Search, Keyboard::Text));
+        assert_eq!((clicked.clone().during(7).keyboard(NOTES), clicked.during(8).keyboard(NOTES)), (Keyboard::Search, Keyboard::Text));
         for place in ["Find", "Done", "Save", "o texto"] {
             assert_eq!(run(ASKED, &[(place, &[click()]), ("", &[keys("ctrl+a"), oi()])]), Err(KEEPS_THE_TEXT), "{place}");
         }
@@ -2294,14 +2380,19 @@ mod tests {
     #[test]
     fn nothing_goes_in_the_text_in_front_before_the_file_that_was_asked_for_is_there() {
         const ASKED: &str = "abre dados.csv, apaga tudo, escreve oi e salva";
-        let step = |before: Typed, title: &str, said: &str, ops: &[DiveInputOp]| {
-            let front = WmWindow { id: "1".into(), title: title.into(), ..WmWindow::default() };
-            let before = before.of(&front).during(7).pointing_at(said);
-            if let Say::Never(why) = super::judge(App::Editor, title, ASKED, said, &before, ops) {
+        let step_for = |asked: &str, before: Typed, title: &str, said: &str, ops: &[DiveInputOp]| {
+            let front = WmWindow { id: "1".into(), title: title.into(), width: 1000, height: 800, ..WmWindow::default() };
+            let before = before.of(&front).during(7).asked(asked).pointing_at(said);
+            if let Say::Never(why) = super::judge(App::Editor, title, asked, said, &before, ops) {
                 return Err(why);
             }
-            let kept = keeps(title, true, ops.to_vec(), ASKED, &before);
+            let kept = keeps(title, true, ops.to_vec(), asked, &before);
             Ok(Typed { window: "1".into(), ..before.in_the_editor(&front, &kept, 7) })
+        };
+        let step = |before: Typed, title: &str, said: &str, ops: &[DiveInputOp]| step_for(ASKED, before, title, said, ops);
+        let run_for = |asked: &str, batches: &[(&str, &str, &[DiveInputOp])]| {
+            let begins = Typed { window: "1".into(), ..Typed::default() };
+            batches.iter().try_fold(begins, |before, (title, said, ops)| step_for(asked, before, title, said, ops)).map(drop)
         };
         let run = |begins: &Typed, batches: &[(&str, &str, &[DiveInputOp])]| batches.iter().try_fold(begins.clone(), |before, (title, said, ops)| step(before, title, said, ops)).map(drop);
         let fresh = || Typed { window: "1".into(), ..Typed::default() };
@@ -2335,15 +2426,36 @@ mod tests {
             assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, "notas.txt", &on), (NOTES, "", &[text("oi")])]), Ok(()), "{file}");
             assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, "", &[keys("ctrl+Tab")]), ("contas.txt", "", &[text("oi")])]), Err(NOT_OPEN), "{file}: another tab is not that file");
         }
-        // A file that says nothing of it: whatever is no part of the editor that is known.
-        for file in ["README", "Makefile", "o item README", "README da barra lateral", "LICENSE dos recentes", "a aba README", "plano de aula", "o botão README"] {
-            let there = ["README", "Makefile", "LICENSE", "plano de aula"].into_iter().find(|name| file.contains(name)).unwrap();
+        // A file that says nothing of it: the request calls it so.
+        for (asks, file) in [
+            ("abre README", "README"), ("abre o Makefile", "o item Makefile"), ("abre o arquivo LICENSE", "LICENSE LICENSE"), ("abre o meu plano de aula", "plano de aula"), ("mostra a nota compras", "a nota compras"),
+            ("abre README", "README da barra lateral"),
+        ] {
+            let there = ["README", "Makefile", "LICENSE", "plano de aula", "compras"].into_iter().find(|name| file.contains(name)).unwrap();
+            let asked = format!("{asks}, apaga tudo, escreve oi e salva");
             for change in changes() {
                 let change = std::slice::from_ref(&change);
-                assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, "", change)]), Err(NOT_OPEN), "{file}: {change:?}");
-                assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, "o texto", &on), (NOTES, "", change)]), Err(NOT_OPEN), "{file}: a click in the other text, {change:?}");
-                assert_eq!(run(&fresh(), &[(NOTES, file, &on), (there, "", change)]), Ok(()), "{file}: {change:?}");
+                assert_eq!(run_for(&asked, &[(NOTES, file, &on), (NOTES, "", change)]), Err(NOT_OPEN), "{file}: {change:?}");
+                assert_eq!(run_for(&asked, &[(NOTES, file, &on), (NOTES, "o texto", &on), (NOTES, "", change)]), Err(NOT_OPEN), "{file}: a click in the other text, {change:?}");
+                assert_eq!(run_for(&asked, &[(NOTES, file, &on), (there, "", change), (there, "", change)]), Ok(()), "{file}: {change:?}");
             }
+        }
+        // Or it is where the files are: by the words, by the list that is open or by the place in the window.
+        let (side, page) = ([DiveInputOp::PointerClick { x: Some(100.0), y: Some(60.0), button: LEFT, count: 1 }], [DiveInputOp::PointerClick { x: Some(600.0), y: Some(60.0), button: LEFT, count: 1 }]);
+        let oi = [text("oi")];
+        let lists: [(&str, &[(&str, &str, &[DiveInputOp])]); 6] = [
+            ("README", &[(NOTES, "README na lateral", &on)]), ("README", &[(NOTES, "a aba README", &on)]), ("LICENSE", &[(NOTES, "LICENSE dos recentes", &on)]), ("README", &[(NOTES, "README", &side)]),
+            ("README", &[(NOTES, "Open", &on), (NOTES, "README", &page)]), ("README", &[(NOTES, "Open", &on), (NOTES, "Search documents", &on), (NOTES, "README", &page)]),
+        ];
+        for (there, clicks) in lists {
+            let then = |title: &str| run_for("abre o leia-me e escreve oi", &[clicks, &[(title, "", &oi[..])]].concat());
+            assert_eq!((then(NOTES), then(there)), (Err(NOT_OPEN), Ok(())), "{there}: {}", clicks.last().unwrap().1);
+        }
+        // With another click in between nobody knows where the keyboard is, and a button that is not known brings no file.
+        assert_eq!(run_for("escreve oi", &[(NOTES, "README", &side), ("README", "três pontos", &page), ("README", "", &oi)]), Err(WHICH_FIELD));
+        for button in ["três pontos", "menu hambúrguer", "tela cheia", "barra de ferramentas", "Go", "Regular Expression", "Copiar tudo", "LF", "o botão README"] {
+            assert_eq!(run_for("abre a tela cheia, abre o menu hambúrguer e escreve oi", &[(NOTES, button, &page), (NOTES, "", &oi)]), Err(WHICH_FIELD), "{button}");
+            assert_eq!(run_for("abre a tela cheia, abre o menu hambúrguer e escreve oi", &[(NOTES, button, &page), (NOTES, "o texto", &page), (NOTES, "", &oi)]), Ok(()), "{button}: and then in the text");
         }
         for tab in ["a aba ao lado", "a outra aba", "a próxima aba", "a aba da direita"] {
             assert_eq!(run(&fresh(), &[(NOTES, tab, &on), (NOTES, "", &[text("oi")])]), Err(NOT_OPEN), "{tab}");

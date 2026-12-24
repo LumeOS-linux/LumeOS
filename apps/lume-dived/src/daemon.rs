@@ -305,7 +305,7 @@ pub(crate) struct SharedState {
 impl SharedState {
     /// What the apps of LumeOS are judged by besides the input, for this task.
     pub(crate) fn typed_now(&self, task: u64) -> crate::lumeos_apps::Typed {
-        self.typed.clone().during(task).asked_with(&self.asked_with)
+        self.typed.clone().during(task).asked_with(&self.asked_with).asked(&self.asked)
     }
 
     fn titles_of_the_editor(&self) -> Vec<&str> {
@@ -7935,7 +7935,7 @@ async fn dispatch_once(
         }
         // Before it goes out: what may have been written counts as written.
         if let Some(front) = st.wm_state.windows.iter().find(|w| w.id == only.id).or_else(|| in_front(&st.wm_state)).cloned() {
-            st.typed = st.typed.clone().pointing_at(&seen.said).and(&front, &ops, task);
+            st.typed = st.typed.clone().asked(&st.asked).pointing_at(&seen.said).and(&front, &ops, task);
         }
         before
     };
