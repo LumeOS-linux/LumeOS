@@ -528,11 +528,13 @@ mod tests {
     #[ignore = "needs a phone on Lume Connect"]
     fn the_picture_comes_without_a_cable() {
         use crate::phone::{Pick, Wanted, find};
+        env_logger::init();
         let id = std::env::var("LUME_PROOF_DEVICE").expect("LUME_PROOF_DEVICE");
         let found = find(&Wanted::Device(id.clone()), &Pick::Usual);
         let Some(out) = std::env::var_os("LUME_PROOF_OUT") else {
-            assert_eq!(found, Err(Trouble::NoKey));
-            println!("REFUSED");
+            // Away: a `lumed` that does not seal, which is said in the log.
+            assert!(matches!(found, Err(Trouble::NoKey | Trouble::Away)), "{found:?}");
+            println!("REFUSED {found:?}");
             return;
         };
         let phone = found.unwrap();
