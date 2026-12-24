@@ -941,6 +941,9 @@ fn not_ended(said: &str, undone: &[Undone]) -> String {
 /// After a question about the name of a file, whose answer opens that file and does nothing else.
 pub(crate) const REST_IS_LEFT: &str = ". Eu só abro: o resto do pedido, peça de novo depois.";
 
+/// To ask for it again might do it twice.
+const IN_PART: &str = "Não terminei: o último passo pode ter saído em parte. Confira na tela antes de pedir de novo.";
+
 const NOTHING_SINCE: &str = "done does not count: nothing ran since the command that failed. Do what it was for in another way. If it cannot be done, say why with say \"...\" and stop.\n";
 const OTHER_SINCE: &str = "This does not end it yet: a command failed earlier, and none like it ran since. Look at the new picture for what that one was for. \
     If it is there, or the task does not need it, write done again. If it is missing, do it now. If it cannot be done, or you need the user, use only say \"...\" and stop.\n";
@@ -1272,6 +1275,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         told = this.told();
         if let (Some(worst), true) = (undone.iter().map(|undone| undone.since).max(), this.done.is_some()) {
             match worst {
+                Since::Insists if undone.iter().any(|undone| undone.in_doubt) => return ended(false, IN_PART),
                 Since::Insists => return ended(false, "Não terminei: o último passo não saiu."),
                 Since::Nothing => {
                     told.push_str(NOTHING_SINCE);
