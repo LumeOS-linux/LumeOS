@@ -1021,14 +1021,15 @@ impl SharedState {
     }
 
     /// The one place where a turn lets go of what lume-comp has open for it. However it ended, the program outside that
-    /// asked for it may ask again, so lume-comp goes on listening, with no moment in between.
+    /// asked for it may ask again, so lume-comp goes on listening, with no moment in between. With a request of the direct Dive
+    /// nothing goes on, a question either: the next Esc of the user is for the app, and lume-comp keeps it from there while it listens.
     fn let_go_of_turn(&mut self) {
         let acted = self.outside_acted();
         self.turn_of_outside = None;
         let Some(turn) = self.comp_turn.take().filter(|_| self.config.enabled) else { return };
         if acted && self.outside_may_act && !self.status.outside_shut {
             self.hear_outside(turn);
-        } else if let Some(until) = self.name_asked.until().filter(|until| *until > Instant::now()) {
+        } else if let Some(until) = self.name_asked.until().filter(|until| !self.is_direct() && *until > Instant::now()) {
             // The request ended with a question: Esc twice takes that back too, and only a turn has lume-comp say so.
             let until = self.ear.as_ref().map_or(until, |ear| ear.until.max(until));
             self.ear = Some(Ear { turn, until });
@@ -9204,6 +9205,8 @@ pub(crate) mod tests {
     mod stop_button;
 
     mod since_accepted;
+
+    mod direct_ends;
 
     mod outside;
 

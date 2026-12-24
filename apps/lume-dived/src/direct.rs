@@ -626,12 +626,12 @@ pub(crate) async fn drag(shared: &Arc<Mutex<SharedState>>, points: &[(f64, f64)]
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     thread_local! {
         /// A test stands in for the marked machine.
-        pub(super) static STANDS_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static STANDS_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[test]
@@ -741,7 +741,7 @@ mod tests {
 
     /// A `claude` that writes each of `replies` to one question, in parts, and says that it is over. The last one never ends when it
     /// `hangs`.
-    fn writes(name: &str, replies: &[&[&str]], hangs: bool) -> (crate::model_cli::tests::FakeCli, Mind) {
+    pub(crate) fn writes(name: &str, replies: &[&[&str]], hangs: bool) -> (crate::model_cli::tests::FakeCli, Mind) {
         let mut script = String::new();
         for (i, parts) in replies.iter().enumerate() {
             script.push_str("read -r l\n");
