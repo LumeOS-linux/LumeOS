@@ -4,6 +4,9 @@
 //! What a device publishes on the `bus` ([`TOPIC`]) is only shown: a relay could make it up, and
 //! nothing runs because of it. What this computer asks for goes sealed ([`crate::sealed`]), and
 //! says how the routine is to be, never «the other way».
+//!
+//! Without the device's key nothing could be asked of it, and its file says so ([`NO_KEY`])
+//! before anybody tries.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -22,6 +25,9 @@ const MAX_WAITING: usize = 8;
 
 /// Why a change didn't happen, by the `code` for the one who asked.
 pub type Refused = (&'static str, &'static str);
+
+/// The file's `why` while the device has no key in use, ahead of the device's own.
+const NO_KEY: &str = "no_pair_key";
 
 pub const TIMEOUT: Refused = ("timeout", "the device didn't answer in time: it may have changed");
 
@@ -91,15 +97,38 @@ pub fn answer(said: &Value) -> Result<(), Refused> {
     })
 }
 
+/// One device: what it said, whatever its key.
+struct Device {
+    state: Map<String, Value>,
+    /// Whether it had a key when its file was written.
+    keyed: bool,
+}
+
 /// The files, and what they say.
 pub struct Book {
     dir: PathBuf,
-    devices: Mutex<HashMap<String, Map<String, Value>>>,
+    /// Whether a device has a key in use now.
+    has_key: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    devices: Mutex<HashMap<String, Device>>,
+}
+
+/// `state` as the programs are to see it.
+fn shown(state: &Map<String, Value>, keyed: bool) -> Map<String, Value> {
+    let mut state = state.clone();
+    if !keyed {
+        state.insert("available".into(), false.into());
+        state.insert("why".into(), NO_KEY.into());
+        for r in state.get_mut("routines").and_then(Value::as_array_mut).into_iter().flatten() {
+            r["active"] = false.into();
+            r["waiting"] = json!([]);
+        }
+    }
+    state
 }
 
 impl Book {
-    pub fn new(runtime_dir: &Path) -> Self {
-        Self { dir: runtime_dir.join("lume-routines"), devices: Mutex::default() }
+    pub fn new(runtime_dir: &Path, has_key: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+        Self { dir: runtime_dir.join("lume-routines"), has_key: Box::new(has_key), devices: Mutex::default() }
     }
 
     /// What the last run left is what is known of each device, and none is within reach yet.
@@ -117,8 +146,8 @@ impl Book {
                 continue;
             }
             state.insert("reachable".into(), false.into());
-            self.write(id, &state);
-            devices.insert(id.to_string(), state);
+            let keyed = self.write(id, &state);
+            devices.insert(id.to_string(), Device { state, keyed });
         }
     }
 
@@ -135,21 +164,21 @@ impl Book {
         };
         let mut devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
         let before = devices.get(id);
-        if before.is_some_and(|b| age(&state) < age(b)) {
+        if before.is_some_and(|b| age(&state) < age(&b.state)) {
             return false;
         }
         for (k, v) in [("device", json!(id)), ("name", json!(name)), ("reachable", json!(true)), ("seen_ms", json!(now_ms))] {
             state.insert(k.into(), v);
         }
-        self.write(id, &state);
-        devices.insert(id.to_string(), state);
+        let keyed = self.write(id, &state);
+        devices.insert(id.to_string(), Device { state, keyed });
         true
     }
 
     /// Who is there now, by id and name.
     pub fn reach(&self, online: &[(&str, &str)], now_ms: i64) {
         let mut devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
-        for (id, state) in devices.iter_mut() {
+        for (id, Device { state, keyed }) in devices.iter_mut() {
             let there = online.iter().find(|(o, _)| o == id);
             if state["reachable"] == there.is_some() {
                 continue;
@@ -159,27 +188,42 @@ impl Book {
             if let Some((_, name)) = there {
                 state.insert("name".into(), json!(name));
             }
-            self.write(id, state);
+            *keyed = self.write(id, state);
+        }
+    }
+
+    /// A key came or went.
+    pub fn keys_changed(&self) {
+        let mut devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
+        for (id, Device { state, keyed }) in devices.iter_mut() {
+            if (self.has_key)(id) != *keyed {
+                *keyed = self.write(id, state);
+            }
         }
     }
 
     pub fn of(&self, id: &str) -> Option<Value> {
-        self.devices.lock().unwrap_or_else(PoisonError::into_inner).get(id).cloned().map(Value::Object)
+        let devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
+        devices.get(id).map(|d| Value::Object(shown(&d.state, d.keyed)))
     }
 
-    fn write(&self, id: &str, state: &Map<String, Value>) {
+    /// Whether it had a key as it was written.
+    fn write(&self, id: &str, state: &Map<String, Value>) -> bool {
+        let keyed = (self.has_key)(id);
+        let state = shown(state, keyed);
         let path = self.dir.join(format!("{id}.json"));
         let whole = || -> std::io::Result<()> {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)?;
             let tmp = self.dir.join(format!(".{id}.tmp"));
             let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            f.write_all(&serde_json::to_vec(state)?)?;
+            f.write_all(&serde_json::to_vec(&state)?)?;
             std::fs::rename(&tmp, &path)
         };
         if let Err(e) = whole() {
             warn!(device = id, error = %e, "its routines could not be written down");
         }
+        keyed
     }
 }
 
@@ -221,7 +265,7 @@ mod tests {
     #[test]
     fn a_file_is_as_the_contract_has_it() {
         let d = dir();
-        let book = Book::new(&d.0);
+        let book = Book::new(&d.0, |_| true);
         assert!(book.heard("s22", "S22 Ultra", &phone(1_798_140_000_000, 12, true), 1_798_146_120_000));
         let got = file(&d, "s22");
         let routine = |id: &str, enabled: bool, active: bool, waiting: Value| {
@@ -245,7 +289,7 @@ mod tests {
     #[test]
     fn the_later_one_counts_and_a_restart_of_the_app_is_later() {
         let d = dir();
-        let book = Book::new(&d.0);
+        let book = Book::new(&d.0, |_| true);
         let on = |b: &Book| b.of("s22").unwrap()["routines"][0]["enabled"].clone();
         assert!(book.heard("s22", "S22", &phone(5, 9, true), 1));
         assert!(!book.heard("s22", "S22", &phone(5, 8, false), 2), "it took the longer way");
@@ -259,7 +303,7 @@ mod tests {
     #[test]
     fn out_of_reach_it_stays_as_it_was_and_so_after_a_restart() {
         let d = dir();
-        let book = Book::new(&d.0);
+        let book = Book::new(&d.0, |_| true);
         book.heard("s22", "S22", &phone(5, 9, true), 10);
         book.reach(&[("s22", "S22")], 20);
         assert_eq!(file(&d, "s22")["seen_ms"], 10, "nothing changed");
@@ -270,7 +314,7 @@ mod tests {
         assert_eq!((&file(&d, "s22")["reachable"], &file(&d, "s22")["name"]), (&json!(true), &json!("S22 Ultra")));
         // This one ends without a word, and another begins.
         std::fs::write(d.0.join("lume-routines/bad.json"), "{").unwrap();
-        let next = Book::new(&d.0);
+        let next = Book::new(&d.0, |_| true);
         next.open();
         assert_eq!(file(&d, "s22")["reachable"], false);
         assert_eq!(next.of("s22").unwrap()["seq"], 9);
@@ -279,9 +323,44 @@ mod tests {
     }
 
     #[test]
+    fn without_a_key_the_file_says_so_and_with_one_it_is_as_it_was() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let d = dir();
+        let key = Arc::new(AtomicBool::new(false));
+        let has = key.clone();
+        let book = Book::new(&d.0, move |_| has.load(Relaxed));
+        book.keys_changed();
+        assert!(!d.0.exists(), "it never said a thing");
+        book.heard("s22", "S22", &phone(5, 9, true), 10);
+        let without = file(&d, "s22");
+        assert_eq!((&without["available"], &without["why"], &without["reachable"]), (&json!(false), &json!("no_pair_key"), &json!(true)));
+        for r in without["routines"].as_array().unwrap() {
+            assert_eq!((&r["active"], &r["waiting"]), (&json!(false), &json!([])));
+        }
+        assert_eq!((&without["routines"][0]["enabled"], &without["routines"][3]["enabled"]), (&json!(true), &json!(false)));
+        assert_eq!(book.of("s22"), Some(without));
+        key.store(true, Relaxed);
+        book.keys_changed();
+        let with = file(&d, "s22");
+        assert_eq!((&with["available"], &with["why"]), (&json!(true), &json!(null)));
+        assert_eq!((&with["routines"][0]["waiting"], &with["routines"][2]["active"]), (&json!(["mirror"]), &json!(true)));
+        key.store(false, Relaxed);
+        book.reach(&[], 20);
+        assert_eq!((&file(&d, "s22")["why"], &file(&d, "s22")["reachable"]), (&json!("no_pair_key"), &json!(false)));
+        // The device lost its own: it says so.
+        key.store(true, Relaxed);
+        let mut lost = phone(5, 10, true);
+        lost["available"] = json!(false);
+        lost["why"] = json!("no_pair_key");
+        assert!(book.heard("s22", "S22", &lost, 30));
+        assert_eq!(file(&d, "s22")["why"], "no_pair_key");
+    }
+
+    #[test]
     fn what_is_not_a_list_of_routines_changes_nothing() {
         let d = dir();
-        let book = Book::new(&d.0);
+        let book = Book::new(&d.0, |_| true);
         let with = |f: fn(&mut Value)| {
             let mut v = phone(5, 9, true);
             f(&mut v);

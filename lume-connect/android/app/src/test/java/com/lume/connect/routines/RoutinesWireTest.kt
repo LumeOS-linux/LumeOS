@@ -44,7 +44,8 @@ class RoutinesWireTest {
     private val moment = RoutinesMoment()
     private var handover = HandoverState.entries.first { it != HandoverState.WAITING }
     private var shell = true
-    private val wire = RoutinesWire(RoutinesBoard(store, moment) { handover }, 1798140000000) { moment.shell.value = shell }
+    private var keyed = true
+    private val wire = RoutinesWire(RoutinesBoard(store, moment) { handover }, 1798140000000, { keyed }) { moment.shell.value = shell }
 
     private fun ask(json: String) = runBlocking { wire.answer(JSONObject(json)) }
     private fun set(id: String, on: String = "true") = ask("""{"type":"routine_set","v":1,"id":"$id","on":$on}""")!!
@@ -90,6 +91,20 @@ class RoutinesWireTest {
         assertFalse(refused.getBoolean("ok"))
         assertFalse(store.state.value.autoAnimationsInApp)
         assertNull("a command is for the shell", ask("""{"type":"exec","command":"id"}"""))
+    }
+
+    @Test
+    fun withoutItsKeyItSaysThatBeforeAllElse() {
+        store.setAirplaneOnScreenOff(true)
+        moment.screenOn.value = false
+        moment.held.value = setOf(Holder.MIRROR)
+        moment.shell.value = false
+        keyed = false
+        val said = wire.body()
+        assertEquals("no_pair_key", said.getString("why"))
+        assertFalse(said.getBoolean("available"))
+        val airplane = said.routine("screen_off_airplane")
+        assertTrue(airplane.getBoolean("enabled") && airplane.getJSONArray("waiting").length() == 0)
     }
 
     @Test

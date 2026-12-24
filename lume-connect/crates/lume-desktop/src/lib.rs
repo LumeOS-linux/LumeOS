@@ -108,7 +108,10 @@ impl DaemonState {
             relay_tx: Arc::new(RwLock::new(None)),
             pending_rpc: Arc::new(RwLock::new(HashMap::new())),
             next_conn_id: Arc::new(AtomicU64::new(1)),
-            routines: Arc::new(routines::Book::new(&rt_dir)),
+            routines: Arc::new(routines::Book::new(&rt_dir, {
+                let keys = keys.clone();
+                move |device| keys.standing(device) == Standing::Keyed
+            })),
             clipboard: Arc::new(ClipboardManager::new(rt_dir, self_device_id)),
             hosts: Arc::new(RwLock::new(HashMap::new())),
             pairing: pairing::Pairing::new(&pc, keys.clone()),
@@ -896,7 +899,16 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), Box<dyn std::error::Err
     }
 
     // Only now: a second lumed ends at the port above, before it touches the first one's files.
-    state.routines.open();
+    {
+        // Before they are read: no change is missed.
+        let (routines, mut changed) = (state.routines.clone(), lume_universal::net::Keys::changed(&*state.keys));
+        state.routines.open();
+        tokio::spawn(async move {
+            while changed.changed().await.is_ok() {
+                routines.keys_changed();
+            }
+        });
+    }
     if cfg.enable_clipboard_watcher {
         state.clipboard.forget_last_run().await;
         spawn_wayland_watcher(state.clone(), state.clipboard.clone());

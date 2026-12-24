@@ -8,6 +8,7 @@ import com.lume.connect.connection.LumeConnectionManager
 import com.lume.connect.connection.LumeSettings
 import com.lume.connect.health.SystemHealthChecker
 import com.lume.connect.inuse.InUse
+import com.lume.connect.pair.PairFormat
 import com.lume.connect.pair.PairRecord
 import com.lume.connect.remote.UniversalLink
 import com.lume.connect.routines.RoutinesWire
@@ -21,6 +22,7 @@ import com.lume.routines.RoutinesRuntime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
@@ -73,7 +75,10 @@ class LumeApp : Application(), RoutinesHost {
         connectionManager = LumeConnectionManager(this, settings, shizukuManager, universal)
         inUse = InUse(this).also { it.start(appScope, universal, connectionManager) }
         routines = RoutinesRuntime(this, if (runsRoutines) ShizukuShell(shizukuManager) else NoShell)
-        routinesWire = RoutinesWire(routines.board, System.currentTimeMillis()) {
+        routinesWire = RoutinesWire(
+            routines.board, System.currentTimeMillis(),
+            hasKey = { PairRecord.of(this).forUse(PairFormat.Use.EXEC) != null },
+        ) {
             routines.moment.shell.value = routines.controller.isReady()
         }
         healthChecker = SystemHealthChecker(this, shizukuManager, connectionManager, routines.handover)
@@ -88,7 +93,8 @@ class LumeApp : Application(), RoutinesHost {
                 val computers = connectionManager.connectionState.map { st ->
                     if (st.connected) st.onlineDevices.filter { it.role == "desktop" }.map { it.deviceId }.toSet() else emptySet()
                 }
-                routinesWire.publish(routines.board.changes(routines.handover.state), computers) { to, body ->
+                val changes = combine(routines.board.changes(routines.handover.state), PairRecord.of(this@LumeApp).changes) { _, _ -> }
+                routinesWire.publish(changes, computers) { to, body ->
                     connectionManager.publishBus(to, RoutinesWire.TOPIC, body.toString())
                 }
             }

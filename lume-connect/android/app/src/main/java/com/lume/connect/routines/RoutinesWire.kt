@@ -17,6 +17,8 @@ class RoutinesWire(
     private val board: RoutinesBoard,
     /** When this process began: what it says is newer than what another one said. */
     private val epoch: Long,
+    /** Whether this device has the pair's key: without it nothing sealed comes, and the computer is told why. */
+    private val hasKey: () -> Boolean,
     /** Asks the shell whether it answers, for the board to know. */
     private val refresh: suspend () -> Unit,
 ) {
@@ -26,15 +28,17 @@ class RoutinesWire(
     @Synchronized
     fun body(): JSONObject {
         val now = board.now()
+        val keyed = hasKey()
+        val why = if (keyed) now.why?.id else NO_KEY
         val routines = JSONArray()
         for (r in now.routines) {
             routines.put(
-                JSONObject().put("id", r.routine.id).put("enabled", r.enabled).put("active", r.active)
-                    .put("waiting", JSONArray(r.waiting.map { it.id }.sorted()))
+                JSONObject().put("id", r.routine.id).put("enabled", r.enabled).put("active", keyed && r.active)
+                    .put("waiting", JSONArray(if (keyed) r.waiting.map { it.id }.sorted() else emptyList<String>()))
             )
         }
         return JSONObject().put("v", V).put("epoch", epoch).put("seq", ++seq)
-            .put("available", now.why == null).put("why", now.why?.id ?: JSONObject.NULL)
+            .put("available", why == null).put("why", why ?: JSONObject.NULL)
             .put("routines", routines)
     }
 
@@ -69,6 +73,7 @@ class RoutinesWire(
     companion object {
         const val V = 1
         const val TOPIC = "routines"
+        private const val NO_KEY = "no_pair_key"
         private const val READ = "routines"
         private const val SET = "routine_set"
 
