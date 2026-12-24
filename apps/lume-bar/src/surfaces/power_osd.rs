@@ -1,6 +1,6 @@
 //! The power picker (`PowerOsd.qml`): Lock · Suspend · Hibernate · Log Out · Restart ·
 //! Shut Down in the middle of the focused screen, with exclusive keyboard focus while
-//! open and ONE accent plate that slides between the tiles.
+//! open and ONE plate (the accent's, a grey one in the new look) that slides between the tiles.
 //!
 //! Super+Shift+E opens it with Log Out chosen (`lume-bar msg leave menu`): lume-comp asks for it,
 //! logs out if the shortcut is pressed again, or if no menu shows up within a second.
@@ -18,11 +18,11 @@ use cosmic::iced::widget::{column, pin, row, stack};
 use cosmic::iced::{Border, Color, Event, Padding, Subscription, event, mouse, window};
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_shell_core::power::{self, PowerAction};
-use lume_ui::relief::{Relief, relief};
-use lume_ui::shell::button;
+use lume_ui::shell::sheet;
 use lume_ui::text::Style as TextStyle;
 use lume_ui::{anim, palette, tokens};
 
+use super::cc::nevoa::{tile_ground, tile_radius, tile_veils};
 use super::kit;
 use super::logout::{Way, leave, log_out_now};
 use super::system_menu::LOCK_CMD;
@@ -47,6 +47,12 @@ pub(super) const CARD_H: f32 = PAD + HEAD_H + TILE_H + PAD - 2.0;
 const PLATE_RADIUS: f32 = 14.0;
 const PLATE_INSET_X: f32 = (TILE_W - PLATE_W) / 2.0;
 const ICON_SIZE: f32 = 26.0;
+/// In the new look.
+const NEVOA_ICON_SIZE: f32 = 24.0;
+/// Around the chosen plate of the new look, in its ink: the grey alone is next
+/// to that of a plate under the pointer.
+const CHOSEN_LINE: f32 = 1.5;
+const CHOSEN_LINE_A: f32 = 0.30;
 
 /// Navigation and confirmation commands decoded from keyboard events while open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,9 +130,9 @@ pub(super) struct PickerColors {
     pub fg_subtle: Color,
     pub disabled_ink: Color,
     pub disabled_label: Color,
-    /// What is drawn on the accent plate.
+    /// What is drawn on the chosen plate.
     pub on_sel: Color,
-    /// The new look, whose plates are buttons: see [`PlateOf::relief`].
+    /// The new look, whose plates are [`PlateOf::face`]'s.
     pub nevoa: Option<Look>,
 }
 
@@ -140,20 +146,34 @@ enum PlateOf {
     ChosenHover,
 }
 
+/// A plate of the new look: whether it is on the card that a tile of the
+/// Control Center is on, and what it has over it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Face {
+    card: bool,
+    veil: Color,
+    /// Around it; none if clear.
+    line: Color,
+}
+
 impl PlateOf {
-    /// It as a button of the new look: a neutral one, the primary, or one
-    /// that is off, which casts nothing.
-    fn relief(self, set: &tokens::Set, p: &Look) -> Relief {
-        let kind = if matches!(self, PlateOf::Chosen | PlateOf::ChosenHover) { button::Kind::Primary } else { button::Kind::Neutral };
-        let (look, t) = (button::Look::new(kind, p), &set.control);
-        let ends = match self {
-            PlateOf::Hover | PlateOf::ChosenHover => look.hover,
-            PlateOf::Off => look.rest.map(|c| Color { a: c.a * t.disabled, ..c }),
-            PlateOf::Rest | PlateOf::Chosen => look.rest,
-        };
-        let plate = button::raised(set, p, ends);
-        // Off, it has the button's hairline where there is no glass under it.
-        if self == PlateOf::Off { Relief { fill: plate.fill, ..button::around_off(set, p) } } else { plate }
+    /// It in the new look: a tile of the Control Center's, or the grey veil of
+    /// a chosen row, which lies over the tile it is on.
+    fn face(self, p: &Look) -> Face {
+        let c = &p.control;
+        let tile = |veil| Face { card: true, veil, line: Color::TRANSPARENT };
+        let chosen = |veil| Face { card: false, veil, line: Color { a: p.fg.a * CHOSEN_LINE_A, ..p.fg } };
+        match self {
+            PlateOf::Rest => tile(Color::TRANSPARENT),
+            PlateOf::Hover => tile(tile_veils(p)[0]),
+            // A card has no fainter one: what it is of, faded.
+            PlateOf::Off => {
+                let ground = tile_ground(p);
+                Face { card: false, veil: Color { a: ground.a * tokens::now().control.disabled, ..ground }, line: Color::TRANSPARENT }
+            }
+            PlateOf::Chosen => chosen(c.row_on),
+            PlateOf::ChosenHover => chosen(c.row_on_hover),
+        }
     }
 }
 
@@ -165,7 +185,7 @@ impl PickerColors {
         Self::of_today(look)
     }
 
-    /// The new look's inks; its plates are [`PlateOf::relief`]'s.
+    /// The new look's inks; its plates are [`PlateOf::face`]'s.
     fn of_nevoa(look: &Look) -> Self {
         let t = &tokens::now().control;
         Self {
@@ -173,7 +193,7 @@ impl PickerColors {
             fg_subtle: look.fg_subtle,
             disabled_ink: look.off(look.fg, t.disabled),
             disabled_label: Color { a: look.fg_subtle.a * t.dimmed, ..look.fg_subtle },
-            on_sel: look.control.on_accent,
+            on_sel: look.fg,
             nevoa: Some(*look),
             ..Self::of_today(look)
         }
@@ -208,24 +228,29 @@ impl PickerColors {
     }
 
     fn plate<'a, M: 'static>(&self, of: PlateOf) -> Element<'a, M> {
-        let empty = widget::Space::new().width(PLATE_W).height(PLATE_H);
+        let flat = |bg: Color, border: Border| {
+            container(widget::Space::new().width(PLATE_W).height(PLATE_H)).class(cosmic::style::Container::Custom(Box::new(move |_| {
+                container::Style { background: Some(bg.into()), border, ..Default::default() }
+            })))
+        };
         if let Some(look) = &self.nevoa {
-            let set = tokens::now();
-            return relief(empty, of.relief(set, look), set.control.radius).into();
+            let face = of.face(look);
+            // A border is drawn in place of what is under it.
+            let border = Border {
+                radius: tile_radius().into(),
+                width: if face.line.a > 0.0 { CHOSEN_LINE } else { 0.0 },
+                color: palette::atop(face.line, face.veil),
+            };
+            let veil = flat(face.veil, border);
+            return if face.card { sheet::card(*look, |_| veil).into() } else { veil.into() };
         }
-        let (bg, border) = match of {
+        let (bg, color) = match of {
             PlateOf::Rest => (self.plate_bg, self.plate_border),
             PlateOf::Hover => (self.plate_hover, self.plate_border),
             PlateOf::Off => (self.disabled_bg, self.disabled_border),
             PlateOf::Chosen | PlateOf::ChosenHover => (self.sel_bg, self.sel_border),
         };
-        container(empty)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(bg.into()),
-                border: Border { radius: PLATE_RADIUS.into(), width: 1.0, color: border },
-                ..Default::default()
-            })))
-            .into()
+        flat(bg, Border { radius: PLATE_RADIUS.into(), width: 1.0, color }).into()
     }
 }
 
@@ -394,12 +419,10 @@ pub(super) fn picker_card<'a, M: Clone + 'static>(
 
     let mut resting = Vec::with_capacity(tiles.len());
     for (i, tile) in tiles.iter().enumerate() {
-        let hovered = picker.hovered == Some(i) && tile.usable;
-        // In the new look a plate casts a shadow: none under the chosen one.
-        let covered = colors.nevoa.is_some() && picker.selected == i && !picker.moving();
-        let plate: Element<'a, M> = if covered {
-            widget::Space::new().width(PLATE_W).height(PLATE_H).into()
-        } else if !tile.usable {
+        // The chosen plate of the new look shows what is under it, and has the pointer's veil itself.
+        let under_chosen = colors.nevoa.is_some() && picker.selected == i;
+        let hovered = picker.hovered == Some(i) && tile.usable && !under_chosen;
+        let plate: Element<'a, M> = if !tile.usable {
             colors.plate(PlateOf::Off)
         } else if hovered {
             colors.plate(PlateOf::Hover)
@@ -640,6 +663,7 @@ impl Surface for PowerOsd {
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let colors = PickerColors::from_look(&shared.look);
+        let icon = if colors.nevoa.is_some() { NEVOA_ICON_SIZE } else { ICON_SIZE };
         let tiles = OPTIONS
             .iter()
             .enumerate()
@@ -652,7 +676,7 @@ impl Surface for PowerOsd {
                 } else {
                     colors.fg
                 };
-                Tile { label: opt.label, usable, graphic: kit::icon(opt.icon, ICON_SIZE, ink) }
+                Tile { label: opt.label, usable, graphic: kit::icon(opt.icon, icon, ink) }
             })
             .collect();
         picker_card("Power", &self.picker, colors, tiles, Msg::Hover, Msg::Press, Some(Msg::Release), Msg::Frame)
@@ -684,26 +708,20 @@ mod tests {
     }
 
     #[test]
-    fn a_plate_of_the_new_look_is_the_button_of_what_it_is() {
-        let (set, p) = (tokens::now(), Look::new(true, lume_ui::theme::accent(None, true), 1.0));
-        let relief = |of: PlateOf| of.relief(set, &p);
-        let [neutral, primary] = [button::Kind::Neutral, button::Kind::Primary].map(|kind| button::Look::new(kind, &p));
-        let ends = |r: Relief| [r.fill[0], r.fill[2]];
-        assert_eq!(ends(relief(PlateOf::Rest)), neutral.rest);
-        assert_eq!(ends(relief(PlateOf::Hover)), neutral.hover);
-        assert_eq!(ends(relief(PlateOf::Chosen)), primary.rest);
-        assert_eq!(ends(relief(PlateOf::ChosenHover)), primary.hover);
-        // off, it fades and is no longer raised
-        let off = relief(PlateOf::Off);
-        assert!((off.fill[0].a - neutral.rest[0].a * set.control.disabled).abs() < 1e-6);
-        assert_eq!(off.shadows, <[cosmic::iced::Shadow; 2]>::default());
-        // and has an off button's line, which the new look draws where there is no glass
-        let solid = Look { glass: None, ..p };
-        let bare = PlateOf::Off.relief(set, &solid);
-        assert_eq!(bare.wire, button::around_off(set, &solid).wire);
-        assert_eq!(bare.wire.a > 0.0, set.nevoa());
-        assert_eq!(bare.fill, off.fill);
-        assert_eq!(relief(PlateOf::Rest).shadows[0].color, p.control.shadow);
+    fn a_plate_of_the_new_look_is_a_tile_and_the_chosen_one_is_grey() {
+        for dark in [true, false] {
+            let p = Look::new(dark, lume_ui::theme::accent(None, dark), 1.0);
+            let rest = PlateOf::Rest.face(&p);
+            assert_eq!(rest, Face { card: true, veil: Color::TRANSPARENT, line: Color::TRANSPARENT });
+            assert_eq!(PlateOf::Hover.face(&p), Face { veil: tile_veils(&p)[0], ..rest });
+            let off = PlateOf::Off.face(&p);
+            assert!(!off.card && off.veil.a < tile_ground(&p).a);
+            let chosen = PlateOf::Chosen.face(&p);
+            assert_eq!((chosen.veil, PlateOf::ChosenHover.face(&p).veil), (p.control.row_on, p.control.row_on_hover));
+            assert!(!chosen.card && chosen.line.a > 0.0, "it lies over a tile");
+            assert_eq!(Color { a: p.fg.a, ..chosen.line }, p.fg, "the ink, not the accent");
+            assert_eq!(PickerColors::of_nevoa(&p).on_sel, p.fg);
+        }
     }
 
     #[test]

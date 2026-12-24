@@ -34,7 +34,7 @@ const LONE_SYMBOL: f32 = 22.0 / F7_SCALE;
 const CHIP_SYMBOL: f32 = 14.0 / F7_SCALE;
 
 /// The corners of a tile: those of the cards under the tiles.
-fn tile_radius() -> f32 {
+pub(in crate::surfaces) fn tile_radius() -> f32 {
     tokens::now().sheet.card_radius
 }
 
@@ -74,12 +74,12 @@ pub(in crate::surfaces) struct Plate {
 
 /// What a tile takes over its plate under the pointer, and pressed. On the dark
 /// theme both are of one ink, and the two are no more than a button's.
-fn tile_veils(look: &Look) -> [Color; 2] {
+pub(in crate::surfaces) fn tile_veils(look: &Look) -> [Color; 2] {
     [look.control.hover, look.control.pressed].map(|veil| if look.dark { kit::more(veil, tile_ground(look)) } else { veil })
 }
 
 /// A tile's plate: that of the cards under it (`sheet::card`).
-fn tile_ground(look: &Look) -> Color {
+pub(in crate::surfaces) fn tile_ground(look: &Look) -> Color {
     if look.place == Place::Solid { look.sheet.card_solid } else { look.sheet.card }
 }
 
