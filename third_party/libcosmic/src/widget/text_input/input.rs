@@ -665,6 +665,8 @@ where
             return;
         };
         let asked = state.paste_asked.take();
+        // As with the keyboard: a field that is only read is not written in.
+        let written = !state.is_read_only && (self.on_input.is_some() || self.manage_value);
         match action {
             TextCtxAction::Copy => {
                 #[cfg(all(wayland_platform, feature = "winit"))]
@@ -677,6 +679,9 @@ where
                 if let Some(message) = self.copy_message(state) {
                     shell.publish(message);
                 }
+                if !written {
+                    return;
+                }
                 let contents = state.delete_selection();
                 // Another event may come before the next view.
                 self.value = state.tracked_value.clone();
@@ -685,7 +690,10 @@ where
                 }
             }
             TextCtxAction::Paste => {
-                if asked.is_some() && !state.is_focused() {
+                // The time is looked at first: a window that was away has no frames, and comes
+                // back to another clipboard.
+                let late = asked.is_some_and(|asked| asked.elapsed() >= PASTE_WAIT);
+                if !written || late || asked.is_some() && !state.is_focused() {
                     return;
                 }
                 let content = clipboard
@@ -699,8 +707,8 @@ where
                             | Event::Mouse(mouse::Event::ButtonPressed(_))
                             | Event::Touch(touch::Event::FingerPressed { .. })
                     );
-                    if !goes_on && since.elapsed() < PASTE_WAIT {
-                        state.paste_from_menu();
+                    if !goes_on {
+                        state.choose_in_menu(TextCtxAction::Paste);
                         state.paste_asked = Some(since);
                         shell.request_redraw();
                     }
@@ -3482,11 +3490,11 @@ impl State {
         editor.contents()
     }
 
-    /// Asks for what Paste in the context menu's popup asks for: the field does it at its next
-    /// event.
-    pub fn paste_from_menu(&self) {
+    /// Asks for `action` as the context menu's popup does: the field does it at its next event.
+    #[doc(hidden)]
+    pub fn choose_in_menu(&self, action: crate::widget::text_context_menu::TextCtxAction) {
         if let Ok(mut pending) = self.pending_action.lock() {
-            *pending = Some(crate::widget::text_context_menu::TextCtxAction::Paste);
+            *pending = Some(action);
         }
     }
 

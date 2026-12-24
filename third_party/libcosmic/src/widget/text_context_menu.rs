@@ -280,8 +280,9 @@ where
     })))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TextCtxAction {
+/// What there is to choose in the context menu of a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextCtxAction {
     Copy,
     Cut,
     Paste,
