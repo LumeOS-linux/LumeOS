@@ -2697,12 +2697,22 @@ mod tests {
         let width = |text: &str| label_w(text, lume_ui::text::Style::Body, false);
         let mut tab = drag_tab(View::List);
         let long = "01 Garden notes of the whole of the last year.txt";
-        for (pos, name) in [(0, "A folder whose name is about as long as that"), (1, long)] {
+        let at = |tab: &Tab, dir: bool| tab.visible.iter().position(|&i| tab.items[i].metadata.is_dir() == dir).expect("one");
+        let (folder, file) = (at(&tab, true), at(&tab, false));
+        // Of ones that are there, for them to have what is told: `fake_item`'s do not.
+        let metadata = std::fs::metadata(std::env::current_exe().expect("this one")).expect("its size");
+        let bytes = format!(" ({})", crate::units::size(metadata.len()));
+        let inside = std::fs::metadata(std::env::temp_dir()).expect("a folder");
+        for (pos, metadata, children_opt) in [(file, metadata, None), (folder, inside, Some(12))] {
+            let i = tab.visible[pos];
+            tab.items[i].metadata = cosmic_files::item::ItemMetadata::Path { metadata, children_opt };
+        }
+        for (pos, name, told) in [(folder, "A folder whose name is about as long as that", " (containing 12 items)"), (file, long, bytes.as_str())] {
             let i = tab.visible[pos];
             tab.items[i].display_name = name.into();
             tab.click(pos, false, false);
             let all = selection_text(&tab, f32::INFINITY).expect("one");
-            assert!(all.starts_with(&format!("“{name}” selected")), "{all}");
+            assert_eq!(all, format!("“{name}” selected{told}"));
             let mut kept = usize::MAX;
             for room in (120..=900).rev().map(|r| r as f32) {
                 let said = selection_text(&tab, room).expect("one");
@@ -2716,8 +2726,10 @@ mod tests {
             }
             assert!(kept < 20, "{name}: it was never cut");
         }
-        tab.click(0, false, false);
-        tab.click(1, true, false);
+        tab.click(folder, false, false);
+        tab.click(file, true, false);
+        let all = selection_text(&tab, f32::INFINITY).expect("two");
+        assert!(all.contains("(containing 12 items)") && all.ends_with(&bytes), "{all}");
         for room in [900.0, 250.0, 150.0] {
             let said = selection_text(&tab, room).expect("two");
             assert!(said.contains(" selected") && !said.contains('…') && width(&said) <= room, "{room}: {said}");
