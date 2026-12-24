@@ -6,6 +6,7 @@
 //! The rules for the model and the way of a line are after Freefall (`src/freefall/brain/prompt.py`), and the size of the picture
 //! after `computer-use-best-practices/computer_use/image.py` of Anthropic's quickstarts. Both are MIT: their notices are in `apps/lume-dived/THIRD_PARTY.md`.
 
+use std::collections::HashSet;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,6 +40,8 @@ const LOOKS: usize = 4;
 /// Reading the elements of the window holds the picture up no longer than this.
 const LISTS_IN: Duration = Duration::from_millis(900);
 const MOST_LISTED: usize = 120;
+/// How long a window that listed something before is asked again when it lists nothing.
+const LISTS_LATE: Duration = Duration::from_millis(300);
 const LONGEST_WAIT: u64 = 10_000;
 /// What a line holds down is let go when no other line came for this long.
 const HOLDS: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(6) };
@@ -599,6 +602,30 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
     }
 }
 
+/// What the window in front lists, asked again for a moment when it lists nothing and its app did list something in this request: a
+/// page that is changing has another title for the app than for lume-comp, and then it is not found. An app that never listed
+/// anything costs no wait. `had` are the apps that did.
+pub(crate) async fn list_again(shared: &Arc<Mutex<SharedState>>, had: &mut HashSet<String>, scene: Arc<Scene>) -> Arc<Scene> {
+    let (began, mut scene, mut tries) = (Instant::now(), scene, 0);
+    let why = if scene.no_tree { "no window with this title" } else { "nothing listed" };
+    while scene.elements.is_empty() && !scene.loading && had.contains(&scene.app_id) && began.elapsed() < LISTS_LATE {
+        tokio::time::sleep(LISTS_LATE / 8).await;
+        tries += 1;
+        // With the windows of then: the title may have come meanwhile.
+        match tokio::time::timeout(LISTS_IN, crate::actions::refresh_scene(shared, "list_again")).await {
+            Ok(now) => scene = now,
+            Err(_) => break,
+        }
+    }
+    if tries > 0 {
+        trace::emit("scene.again", json!({ "app": scene.app_id, "why": why, "tries": tries, "ms": began.elapsed().as_millis() as u64, "elements": scene.elements.len() }));
+    }
+    if !scene.elements.is_empty() {
+        had.insert(scene.app_id.clone());
+    }
+    scene
+}
+
 /// The elements that a line may name by a number: those of which the place is known.
 fn listed(scene: &Scene) -> impl Iterator<Item = &crate::scene::Element> {
     scene.elements.iter().filter(|e| !e.offscreen && !e.menu && e.rect.w >= 1.0 && e.rect.h >= 1.0).take(MOST_LISTED)
@@ -683,6 +710,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let (mut history, mut told): (Vec<String>, String) = (Vec::new(), String::new());
     let (mut empty, mut failures) = (0, 0);
     let mut undone: Option<Undone> = None;
+    let mut listed_before = HashSet::new();
     let earlier = shared.lock().await.before.tells();
     // An act of this request of which nobody knows whether it went out: from then on no question is asked twice.
     let mut in_doubt = false;
@@ -702,10 +730,13 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             seen = None;
         }
         let looked = Instant::now();
-        let look = match look(shared, seen.as_ref()).await {
+        let mut look = match look(shared, seen.as_ref()).await {
             Ok(look) => look,
             Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
         };
+        if let Some(scene) = look.scene.take() {
+            look.scene = Some(list_again(shared, &mut listed_before, scene).await);
+        }
         let picture_ms = looked.elapsed().as_millis() as u64;
         let scale = Scale::of(&look.frame);
         hands.volta.sees(&shared.lock().await.wm_state, look.scene.clone());
