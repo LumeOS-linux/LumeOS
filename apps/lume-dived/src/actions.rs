@@ -8027,6 +8027,35 @@ pub(crate) mod tests {
                 assert!(refused(&[combo("ctrl+s")]).await.starts_with(ONLY_THE_USER));
                 let _ = (editor.kill(), editor.wait());
 
+                // Whether all of the text goes is asked where the request may mean either, and the yes lasts until one thing is written.
+                let mut editor = open("lume-edit", "notas.txt", "não quero mas apagar tudo").await;
+                for yes in [false, true] {
+                    {
+                        let mut st = shared.lock().await;
+                        (st.turn_guard, st.agent_guard) = (TurnGuard::default(), TurnGuard::for_agent());
+                        st.halt.fetch_add(1, Ordering::AcqRel);
+                    }
+                    let mut hud = crate::confirm::tests::cards(&*shared.lock().await);
+                    let user = async {
+                        let (question, answer) = tokio::time::timeout(Duration::from_secs(8), hud.recv()).await.expect("a question").unwrap();
+                        assert_eq!((question.line().as_str(), sent()), ("Você quer que eu apague ou troque o texto todo de «notas.txt»?", 0));
+                        tokio::time::sleep(Duration::from_millis(260)).await;
+                        answer.send(yes).unwrap();
+                    };
+                    let select = [combo("ctrl+a")];
+                    let (done, ()) = tokio::join!(dispatch_ops(&shared, &select), user);
+                    assert_eq!((done.is_ok(), sent()), (yes, usize::from(yes)), "{done:?}");
+                    drop(hud);
+                }
+                assert_eq!((dispatch_ops(&shared, &[combo("Delete")]).await.err(), sent()), (None, 2), "no Escape lets go of what they said yes to");
+                assert_eq!((dispatch_ops(&shared, &[combo("Delete")]).await.err(), sent()), (None, 4), "and one goes before the next");
+                {
+                    let desk = desk.lock().unwrap();
+                    let all: Vec<String> = desk.sent.iter().map(|op| format!("{op:?}")).collect();
+                    assert!(all[1].contains("Delete") && all[2].contains("Escape") && all[3].contains("Delete"), "{all:?}");
+                }
+                let _ = (editor.kill(), editor.wait());
+
                 // The question of the editor about what is not saved, whose buttons nobody sees.
                 let mut editor = open("lume-edit", "\u{2022} notas.txt", "").await;
                 for (asked, goes) in [("fecha a aba", false), ("fecha a ata.md sem salvar", false), ("fecha a aba, mas não fecha sem salvar", false), ("fecha a aba sem salvar", true)] {
