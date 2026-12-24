@@ -256,7 +256,9 @@ impl Watch {
             let since = *kept.gone.get_or_insert(now);
             let asked = kept.ending.is_some();
             // Out of reach is not turned off: that is known when it was done.
-            let is_over = if asked { kept.done } else { seen.contains_key(&kind) || now.duration_since(since) >= GONE };
+            // The window of a phone says «Reconnect» once its connection is gone.
+            let is_told = kind == Kind::Mirror || seen.contains_key(&kind);
+            let is_over = if asked { kept.done } else { is_told || now.duration_since(since) >= GONE };
             if !is_over {
                 continue;
             }
@@ -639,6 +641,10 @@ mod tests {
         assert!(w.shown().is_empty());
         w.see(&seen(Kind::Universal, &s22), t + after(30));
         assert!(w.shown()[0].quiet);
+        // And a phone that no longer shows here is that.
+        w.see(&seen(Kind::Mirror, &s22), t + after(40));
+        w.see(&Seen::new(), t + after(41));
+        assert!(w.shown().iter().all(|u| u.kind != Kind::Mirror));
         let state = |state: &str, detail: &str| -> universal::DevState { serde_json::from_str(&format!(r#"{{"serial":"A","state":"{state}","detail":"{detail}"}}"#)).unwrap() };
         assert!(paused_there(&state("idle", "paused on the device")));
         assert!(!paused_there(&state("idle", "not reachable")) && !paused_there(&state("off", "")));
