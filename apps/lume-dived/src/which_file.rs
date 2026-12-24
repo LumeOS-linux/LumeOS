@@ -267,6 +267,8 @@ pub(crate) struct Request {
     cited: Vec<Range<usize>>,
     /// Something is taken from the last of these: "copia tudo de dados.csv", "pega tudo de dados.csv".
     taken: bool,
+    /// Something is pasted "aqui", and a file is cited too.
+    lands_here: bool,
     acts: Vec<(Act, usize)>,
     strays: Vec<Stray>,
 }
@@ -893,7 +895,7 @@ impl Request {
             _ => verb.acts().iter().any(|act| !matches!(act, Act::Copy | Act::Undo)),
         };
         let loses = (0..words.len()).any(|n| verb_at(&words, n).is_some_and(|verb| changes(n, verb)) && !is_denied(&words, n, &DENIES));
-        let mut now = Self { parts: Vec::new(), here: false, moves: false, saves: false, called: Vec::new(), cited: Vec::new(), taken: false, acts: Vec::new(), strays: Vec::new() };
+        let mut now = Self { parts: Vec::new(), here: false, moves: false, saves: false, called: Vec::new(), cited: Vec::new(), taken: false, lands_here: false, acts: Vec::new(), strays: Vec::new() };
         for (n, range) in ranges.iter().enumerate() {
             let from = if n == 0 { 0 } else { words[range.start].at.start };
             let to = ranges.get(n + 1).map_or(asked.len(), |next| words[next.start].at.start);
@@ -909,6 +911,9 @@ impl Request {
         // What is after "escreve:" is only written.
         let written = range.clone().find(|n| words[*n].colon && verb_at(words, *n) == Some(Verb::Write)).map_or(range.end, |n| n + 1);
         let reader = Reader { words, part: range.start..written, written: written..range.end, loses };
+        // Where "cola aqui" says it, and how many files are cited in this part before that.
+        let here = range.clone().rev().find(|n| words[*n].is(&["aqui", "here", "neste", "nesse"]));
+        let mut early = None;
         let mut n = range.start;
         let mut denied = false;
         while n < reader.written.start {
@@ -922,6 +927,9 @@ impl Request {
                 denied |= words[n].is(&NOT);
             }
             self.here |= words[n].is(&HERE) && !denied;
+            if here == Some(n) {
+                early = Some(part.files.len());
+            }
             match reader.file_at(n, !part.files.is_empty()) {
                 Some((file, role, said)) => {
                     if role.is_some() && matches!(file, File::Named(_)) {
@@ -930,6 +938,14 @@ impl Request {
                         part.names.push(words[from].at.start..words[said.end - 1].at.end);
                     }
                     let is_a_name = reader.before(reader.from_kind(n)).is_some_and(|n| words[n].is(&["como", "as"]));
+                    let after = here.filter(|here| *here < said.start && part.acts.contains(&Act::Paste));
+                    let role = match (role, after) {
+                        // "Cola neste arquivo dados.csv".
+                        (Some(Role::From), Some(here)) if words[here].is(&THIS) && reader.from_kind(said.start) == here + 1 => Some(Role::At),
+                        // "Cola aqui o que está em dados.csv".
+                        (Some(Role::At), Some(here)) if (here + 1..said.start).any(|n| words[n].is(&["que", "what", "that"]) && words[n + 1].is(&["esta", "ta", "estiver", "tem", "ha", "is"])) => Some(Role::From),
+                        _ => role,
+                    };
                     match (file, role) {
                         (File::Named(names), None) if is_a_name => self.called.extend(names),
                         (file, Some(role)) if !denied => {
@@ -961,20 +977,54 @@ impl Request {
                 None => n += 1,
             }
         }
-        // "Copia tudo de dados.csv e cola aqui" and "abre dados.csv, copia tudo e cola aqui" are for the file of before: what is pasted
-        // comes from the last one that they said. Else that one is "aqui": "copia isso, abre dados.csv e cola aqui".
-        let here = range.clone().rev().find(|n| words[*n].is(&["aqui", "here", "neste", "nesse"])).filter(|_| part.acts.contains(&Act::Paste));
-        if let Some((here, last)) = here.and_then(|here| Some((here, self.cited.last().filter(|file| file.end <= here)?.end))) {
-            let copies = |from: usize| self.acts.iter().any(|(act, at)| matches!(act, Act::Copy | Act::Cut) && (from..here).contains(at));
-            // "Abre dados.csv e copia tudo cola aqui apaga tudo", with no pause: were that of the file of before, all of it could go.
-            if (self.taken || copies(last)) && !part.acts.contains(&Act::Erase) {
-                part.files.push((Role::At, File::Start));
-            } else if part.files.iter().all(|(role, _)| *role == Role::From) {
-                let last = part.files.last().map(|(_, file)| file).or(self.files().last()).cloned();
-                part.files.extend(last.map(|file| (Role::At, file)));
-            }
+        if let (Some(here), Some(early), true) = (here, early, part.acts.contains(&Act::Paste)) {
+            self.pastes_here(words, here, early, &mut part);
         }
         part
+    }
+
+    /// Which file is "aqui" in "cola aqui", the first `early` files of this part being said before it. The last one of those, as in
+    /// "copia isso, abre dados.csv e cola aqui", unless what is pasted comes from there: then it is the one that was in front.
+    fn pastes_here(&mut self, words: &[Token], here: usize, early: usize, part: &mut Part) {
+        // "Cola aqui em dados.csv".
+        if part.files[early..].iter().any(|(role, _)| *role != Role::From) {
+            return;
+        }
+        let source = part.files.get(early).map(|(_, file)| file.clone());
+        let last = part.files[..early].last().map(|(_, file)| file).or(self.files().last()).cloned();
+        // "Volta para onde eu estava e cola aqui" is known.
+        self.lands_here = last != Some(File::Start) && (last.is_some() || source.is_some());
+        if let Some(source) = source {
+            // "Copia e cola aqui o conteúdo de dados.csv": it is copied there.
+            if let Some(copies) = self.parts.last_mut().filter(|part| part.files.is_empty() && !part.acts.is_empty() && part.acts.iter().all(|act| matches!(act, Act::Copy | Act::Cut))) {
+                copies.files.push((Role::From, source));
+            }
+            self.taken = true;
+            part.files.push((Role::At, last.unwrap_or(File::Start)));
+            return;
+        }
+        let (Some(last), Some(ends)) = (last, self.cited.last().map(|file| file.end)) else { return };
+        let copies = self.acts.iter().any(|(act, at)| matches!(act, Act::Copy | Act::Cut) && (ends..here).contains(at));
+        // "Abre dados.csv, pega tudo e cola aqui", and not "pega o que copiei".
+        let has = |list: &[&str]| words[ends.min(here)..here].iter().any(|word| word.is(list));
+        let takes = has(&["pega", "pegue", "pegar"]) && !has(&["copiei", "copiado", "copiada", "recortei"]);
+        if !(self.taken || copies || takes) {
+            if part.files.iter().all(|(role, _)| *role == Role::From) {
+                part.files.push((Role::At, last));
+            }
+        } else if part.acts.iter().any(|act| matches!(act, Act::Write | Act::Erase)) {
+            // "Abre dados.csv escreve oi copia tudo cola aqui", with no pause: only what is pasted is for the file of before.
+            part.files.insert(0, (Role::At, File::Start));
+            part.files.push((Role::From, last));
+        } else {
+            part.files.push((Role::At, File::Start));
+        }
+    }
+
+    /// Whether they went somewhere that nobody here knows after the last file, and paste "aqui": "copia tudo de dados.csv, vai para a
+    /// lista de compras e cola aqui".
+    pub(crate) fn lands_in_doubt(&self) -> bool {
+        self.lands_here && self.stray_for(Act::Paste).is_some_and(|stray| stray.goes && stray.words != ["ca"])
     }
 
     fn verb(&mut self, reader: &Reader, n: usize, verb: Verb, part: &mut Part) {
@@ -1092,7 +1142,7 @@ impl Request {
     pub(crate) fn files_for(&self, act: Act, tried: bool) -> Vec<&File> {
         let Some(last) = self.files().last() else { return Vec::new() };
         let mut files = Vec::new();
-        for (n, _) in self.parts.iter().enumerate().filter(|(_, part)| part.acts.contains(&act)) {
+        for (n, _) in self.parts.iter().enumerate().filter(|(_, part)| part.acts.contains(&act) || act == Act::Copy && part.acts.contains(&Act::Cut)) {
             match self.file_of(n, act) {
                 Some(file) => files.push(file),
                 None if !tried || act == Act::Copy => return Vec::new(),

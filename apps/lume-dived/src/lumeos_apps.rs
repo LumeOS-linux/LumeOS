@@ -1057,6 +1057,9 @@ impl Typed {
                 if self.misses(title, asked, act) || tried && request.has_files() && !request.files_for(act, true).is_empty() {
                     return Some(NOT_OPEN);
                 }
+                if act == Act::Paste && request.lands_in_doubt() && self.may_be_elsewhere(title, &request, act) {
+                    return Some(NOT_OPEN);
+                }
                 if act != Act::Copy && self.is_astray(title, asked, act) {
                     return Some(ANOTHER_FILE);
                 }
@@ -3073,6 +3076,26 @@ mod tests {
             ("copia tudo de dados.csv cola aqui", TWO, &[
                 ("dados.csv", Brings("dados.csv")), ("", Key("ctrl+a")), ("", Key("ctrl+c")), ("notas.txt", Brings("notas.txt")), ("", Key("ctrl+v")),
             ], &[("notas.txt", "1;2minhas notas"), ("dados.csv", "1;2")]),
+            ("copia tudo de dados.csv, volta para onde eu estava e cola aqui", TWO, &[
+                ("dados.csv", Brings("dados.csv")), ("", Key("ctrl+a")), ("", Key("ctrl+c")), ("notas.txt", Brings("notas.txt")), ("", Key("ctrl+v")),
+            ], &[("notas.txt", "1;2minhas notas"), ("dados.csv", "1;2")]),
+            ("copia tudo de dados.csv, vem para cá e cola aqui", TWO, &[
+                ("dados.csv", Brings("dados.csv")), ("", Key("ctrl+a")), ("", Key("ctrl+c")), ("notas.txt", Brings("notas.txt")), ("", Key("ctrl+v")),
+            ], &[("notas.txt", "1;2minhas notas"), ("dados.csv", "1;2")]),
+            // The file is said after "aqui".
+            ("copia e cola aqui o conteúdo de dados.csv", TWO, &[
+                ("dados.csv", Brings("dados.csv")), ("", Key("ctrl+a")), ("", Key("ctrl+c")), ("notas.txt", Brings("notas.txt")), ("", Key("ctrl+v")),
+            ], &[("notas.txt", "1;2minhas notas"), ("dados.csv", "1;2")]),
+            ("copia e cola aqui tudo de dados.csv", TWO, &[
+                ("dados.csv", Brings("dados.csv")), ("", Key("ctrl+a")), ("", Key("ctrl+c")), ("notas.txt", Brings("notas.txt")), ("", Key("ctrl+v")),
+            ], &[("notas.txt", "1;2minhas notas"), ("dados.csv", "1;2")]),
+            ("copia e cola aqui o que está em dados.csv", TWO, &[
+                ("dados.csv", Brings("dados.csv")), ("", Key("ctrl+a")), ("", Key("ctrl+c")), ("notas.txt", Brings("notas.txt")), ("", Key("ctrl+v")),
+            ], &[("notas.txt", "1;2minhas notas"), ("dados.csv", "1;2")]),
+            ("copia e cola aqui em dados.csv", TWO, &[("", Key("ctrl+c")), ("dados.csv", Brings("dados.csv")), ("", Key("ctrl+v"))], &[("notas.txt", "minhas notas"), ("dados.csv", "minhas notas1;2")]),
+            ("abre contas.csv, copia e cola aqui o conteúdo de dados.csv", THREE, &[
+                ("dados.csv", Brings("dados.csv")), ("", Key("ctrl+a")), ("", Key("ctrl+c")), ("contas.csv", Brings("contas.csv")), ("", Key("ctrl+v")),
+            ], &[("notas.txt", "minhas notas"), ("dados.csv", "1;2"), ("contas.csv", "1;23;4")]),
             // What is copied before a file opens goes in that one.
             ("copia tudo, abre dados.csv e cola aqui", TWO, &[("", Key("ctrl+a")), ("", Key("ctrl+c")), ("dados.csv", Brings("dados.csv")), ("", Key("ctrl+v"))], &[("notas.txt", "minhas notas"), ("dados.csv", "minhas notas1;2")]),
             ("copia isso, abre dados.csv e cola aqui", TWO, &[("", Key("ctrl+c")), ("dados.csv", Brings("dados.csv")), ("", Key("ctrl+v"))], &[("notas.txt", "minhas notas"), ("dados.csv", "minhas notas1;2")]),
@@ -3365,6 +3388,16 @@ mod tests {
             ("copia tudo de dados.csv, abre contas.txt e cola aqui", &[("dados.csv", Brings("dados.csv")), ("", Key("ctrl+a")), ("", Key("ctrl+c")), ("notas.txt", Brings("notas.txt")), ("", Key("ctrl+v"))], NOT_OPEN),
             ("recorta isso, abre dados.csv e cola aqui", &[("", Key("ctrl+x"))], OFF),
             ("move a linha de dados.csv para aqui", &[("dados.csv", Brings("dados.csv")), ("", Key("ctrl+x"))], OFF),
+            ("abre dados.csv escreve oi copia tudo cola aqui", &[("", Types("oi"))], NOT_OPEN),
+            ("abre dados.csv escreve oi copia tudo cola aqui", &[("dados.csv", Nothing), ("", Types("oi"))], NOT_OPEN),
+            ("abre dados.csv e escreve oi copia tudo cola aqui", &[("dados.csv", Nothing), ("", Types("oi"))], NOT_OPEN),
+            ("copia tudo de dados.csv, vai para a lista de compras e cola aqui", &[
+                ("dados.csv", Brings("dados.csv")), ("", Key("ctrl+a")), ("", Key("ctrl+c")), ("a lista de compras", Nothing), ("notas.txt", Brings("notas.txt")), ("", Key("ctrl+v")),
+            ], NOT_OPEN),
+            ("copia e cola aqui em dados.csv", &[("", Key("ctrl+c")), ("dados.csv", Nothing), ("", Key("ctrl+v"))], NOT_OPEN),
+            ("copia isso e cola neste arquivo dados.csv", &[("", Key("ctrl+c")), ("dados.csv", Nothing), ("", Key("ctrl+v"))], NOT_OPEN),
+            ("abre dados.csv e cola aqui o conteúdo de contas.txt", &[("dados.csv", Nothing), ("", Key("ctrl+v"))], NOT_OPEN),
+            ("abre dados.csv e cola aqui o conteúdo de contas.txt", &[("contas.txt", Brings("contas.txt")), ("", Key("ctrl+v"))], NOT_OPEN),
             ("copia isso para dados.csv e cola aqui", &[("", Key("ctrl+c")), ("dados.csv", Nothing), ("", Key("ctrl+v"))], NOT_OPEN),
             ("pega tudo de dados.csv e cola aqui", &[("dados.csv", Brings("dados.csv")), ("", Key("ctrl+v"))], NOT_OPEN),
             // No pause, and something is erased: nothing of that is for the file of before.
@@ -3401,6 +3434,64 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "requests that are not refused as they should:\n{}", wrong.join("\n"));
+    }
+
+    /// The file before or after "aqui", each verb that takes something from it, with and without a pause, and the file opens or not.
+    #[test]
+    fn what_is_taken_from_another_file_is_pasted_in_the_one_of_before() {
+        use Move::*;
+        const TWO: &[(&str, &str)] = &[("notas.txt", "minhas notas"), ("dados.csv", "1;2")];
+        const OF_IT: [&str; 10] = [
+            "V tudo de dados.csv e cola aqui", "V tudo de dados.csv, cola aqui", "V tudo de dados.csv cola aqui", "V e cola aqui o conteúdo de dados.csv", "V cola aqui o conteúdo de dados.csv",
+            "V e cola aqui tudo de dados.csv", "V cola aqui tudo de dados.csv", "V e cola aqui o que está em dados.csv", "V cola aqui o que está em dados.csv", "V, cola aqui o texto do dados.csv",
+        ];
+        const OPENS: [&str; 4] = ["abre dados.csv, V tudo e cola aqui", "abre dados.csv e V tudo cola aqui", "abre dados.csv V tudo cola aqui", "abre dados.csv, V a linha e cola aqui"];
+        let mut wrong = Vec::new();
+        for (verb, this) in ["copia", "recorta", "pega", "seleciona", ""].into_iter().flat_map(|verb| [(verb, "aqui"), (verb, "neste arquivo")]) {
+            let fits = |asked: &&&str| match verb {
+                // With no word for it, only the file says so.
+                "" => asked.starts_with("V cola"),
+                // "Seleciona tudo e cola aqui" may as well be over what is selected in dados.csv.
+                "seleciona" => !asked.starts_with("abre"),
+                _ => true,
+            };
+            for asked in OF_IT.iter().chain(&OPENS).filter(fits) {
+                let asked = &asked.replace('V', verb).replace("aqui", this).trim().to_string();
+                let copies = ["copia", "recorta"].contains(&verb);
+                let run = |steps: &[Step<'_>]| {
+                    let mut pages = Pages { copied: "x".into(), ..Pages::of(TWO) };
+                    let ends = run_on(&mut pages, asked, steps);
+                    (ends, pages.files[0].1.clone(), pages.files[1].1.clone())
+                };
+                let as_they_were = |why| (Err(why), "minhas notas".to_string(), "1;2".to_string());
+                let there = ("dados.csv", Brings("dados.csv"));
+                let back = ("notas.txt", Brings("notas.txt"));
+                let mut is = |what: &str, got: (Result<(), &'static str>, String, String), want| if got != want { wrong.push(format!("{asked}, {what}: {got:?}")) };
+                is("pasted in dados.csv", run(&[there, ("", Key("ctrl+v"))]), as_they_were(NOT_OPEN));
+                is("pasted in notas.txt", run(&[there, back, ("", Key("ctrl+v"))]), (Ok(()), "xminhas notas".into(), "1;2".into()));
+                is("copied in notas.txt", run(&[("dados.csv", Nothing), ("", Key("ctrl+c"))]), as_they_were(if copies { NOT_OPEN } else { OFF }));
+                is("copied before it opens", run(&[("", Key("ctrl+c"))]), as_they_were(if copies { NOT_OPEN } else { OFF }));
+                is("cut", run(&[there, ("", Key("ctrl+x"))]), as_they_were(OFF));
+                if copies {
+                    let steps = [there, ("", Key("Home")), ("", Key("shift+End")), ("", Key("ctrl+c")), back, ("", Key("ctrl+v"))];
+                    is("all of it", run(&steps), (Ok(()), "1;2minhas notas".into(), "1;2".into()));
+                }
+            }
+        }
+        // And from the file in front to the one that is opened.
+        for asked in ["V isso, abre dados.csv e cola aqui", "V isso abre dados.csv cola aqui", "V tudo, abre dados.csv e cola aqui"] {
+            for verb in ["copia", "recorta", "pega", "seleciona"] {
+                let asked = &asked.replace('V', verb);
+                for (opens, want) in [(Nothing, (Err(NOT_OPEN), "1;2")), (Brings("dados.csv"), (Ok(()), "x1;2"))] {
+                    let mut pages = Pages { copied: "x".into(), ..Pages::of(TWO) };
+                    let ends = run_on(&mut pages, asked, &[("dados.csv", opens), ("", Key("ctrl+v"))]);
+                    if (ends, pages.files[1].1.as_str(), pages.files[0].1.as_str()) != (want.0, want.1, "minhas notas") {
+                        wrong.push(format!("{asked}: {ends:?} {:?}", pages.texts()));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "what is not pasted where it should:\n{}", wrong.join("\n"));
     }
 
     #[test]
