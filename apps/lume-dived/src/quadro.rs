@@ -138,7 +138,8 @@ impl Board {
         // The panel shows while a tool is chosen, and it is at the left. As wide as it was measured, when it says nothing of itself.
         let panel = named(scene, self.line.1).filter(|e| e.rect.x < left + window.2 / 4.0).map_or(left + 211.0, |e| (e.rect.x + 183.0).max(left + 211.0));
         let foot = named(scene, self.zoom).filter(|e| e.rect.y > top + window.3 / 2.0).map_or(bottom - 52.0, |e| e.rect.y);
-        let (x, y) = (panel + 19.0, bar + 16.0);
+        // Under the bar the app writes a line of help for the line, the arrow, the pencil and the text (`HintViewer`). The rectangle has none.
+        let (x, y) = (panel + 19.0, bar + 44.0);
         (x, y, right - 20.0 - x, foot - 14.0 - y)
     }
 }
