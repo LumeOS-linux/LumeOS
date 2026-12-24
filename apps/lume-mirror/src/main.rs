@@ -631,6 +631,8 @@ impl App {
                     }
                     Trouble::Away => Why::Away,
                     Trouble::Shizuku => Why::Shizuku,
+                    Trouble::NoKey => Why::NoKey,
+                    Trouble::Unproven => Why::Unproven,
                     Trouble::Stopped => Why::Stopped,
                     Trouble::Failed(_) => Why::Failed,
                 })
