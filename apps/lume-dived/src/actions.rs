@@ -116,6 +116,10 @@ enum Escape {
     Gone,
 }
 
+/// What stands around the reason of a try that failed, when the same one comes again.
+pub(crate) const FAILED_BEFORE: &str = "NOT done: this exact action failed a moment ago (";
+pub(crate) const ON_THE_SAME_SCREEN: &str = ") and the screen is the same";
+
 #[derive(Debug)]
 struct LastBatch {
     /// The steps by what they mean: element ids change with every scene.
@@ -286,8 +290,7 @@ impl TurnGuard {
                 // An answer of the user is not something to try another way.
                 Some(error) if confirm::is_final(error) => error.to_string(),
                 Some(error) => format!(
-                    "NOT done: this exact action failed a moment ago ({error}) and the screen is the same. \
-                     Try a different way, or tell the user it did not work and why"
+                    "{FAILED_BEFORE}{error}{ON_THE_SAME_SCREEN}. Try a different way, or tell the user it did not work and why"
                 ),
             });
         }
