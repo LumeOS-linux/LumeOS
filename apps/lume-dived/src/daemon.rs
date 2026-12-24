@@ -4499,6 +4499,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("no text field has the keyboard, so ", "nenhum campo de texto estava em uso"),
     ("refused: a click or a key before it in the same batch may move the keyboard", "nenhum campo de texto estava em uso"),
     ("the window did not say in time which field has the keyboard", "a janela não disse a tempo qual campo estava em uso"),
+    ("nothing showed which field or cell the Tab went on to", "não consegui confirmar em que campo ou célula o Tab parou, então não escrevi nem apertei mais nada"),
     ("what is typed here cannot be read back", "ali não dá para conferir o que se digita, então o Dive não enviou"),
     ("refused: the editor of LumeOS does not say where the cursor is", "ainda não consigo escrever várias linhas no Editor com segurança"),
     (lumeos_apps::LOSES, "esse botão do Editor joga fora o que não foi salvo, e você não pediu isso. Clique nele você, se quiser"),
@@ -4884,12 +4885,32 @@ fn step_words(step: &Step, scene: &Scene, prompt: &str) -> String {
 
 /// Whether the user's own words have `name` in them, as whole words.
 fn was_said(name: &str, prompt: &str) -> bool {
+    name.trim().chars().count() > 1 && has_the_words(name, prompt)
+}
+
+/// The same for a text of one letter too, as the number for a cell.
+fn has_the_words(name: &str, prompt: &str) -> bool {
     let words = |text: &str| {
         let words: Vec<String> = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
         format!(" {} ", words.join(" "))
     };
     let name = words(name);
-    name.trim().chars().count() > 1 && words(prompt).contains(&name)
+    !name.trim().is_empty() && words(prompt).contains(&name)
+}
+
+/// What is told of a text that took the place of another.
+const INSTEAD: &str = "troquei o que estava escrito";
+
+/// `said` of a text that was written and read back, with the text itself, for whoever has to find out in which cell the Dive stopped.
+/// Only the user's own words, and none where a password is about.
+fn with_the_text(said: String, step: &Step, saw: Option<&Saw>, prompt: &str, title: &str) -> String {
+    match step {
+        Step::Type { text, .. } if saw.is_some_and(|saw| saw.read) && has_the_words(text, prompt) && !crate::risk::tells_of_a_password(prompt, "", title) => {
+            let text = quoted(text);
+            if said == INSTEAD { format!("{said} por {text}") } else { said.replacen("o texto", &text, 1) }
+        }
+        _ => said,
+    }
 }
 
 /// The keys, when all of them are known: the model may write anything there.
@@ -5086,7 +5107,7 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
         let enter = if line.starts_with("typed the text and pressed Enter") { " e apertei Enter" } else { "" };
         format!("acrescentei o texto ao que já estava escrito{enter}")
     } else if line.ends_with(crate::actions::REPLACED) {
-        "troquei o que estava escrito".into()
+        INSTEAD.into()
     } else if line.starts_with("typed the text") {
         match (line.starts_with("typed the text and pressed Enter"), read) {
             (true, true) => "digitei o texto e apertei Enter".into(),
@@ -6275,13 +6296,15 @@ async fn run_plan(
             astray |= nowhere;
             let sent = i + 1 == report.done.len() && line.starts_with("typed the text and pressed Enter") && report.changed.as_deref() == Some(proof::GIVEN);
             let message = matches!(&steps[steps_behind(i, &steps)], Step::Type { text, .. } if asks_to_send(prompt) && !is_an_address(text));
-            log.done.push(match (nowhere, sent && message) {
+            let said = match (nowhere, sent && message) {
                 (true, _) => format!("mandei o texto, mas {NOWHERE}"),
                 (_, true) if line.ends_with(crate::actions::ADDED) => "enviei o texto junto com o que já estava escrito".into(),
                 (_, true) => "enviei o texto".into(),
                 _ if report.saw.get(i).is_some_and(|saw| saw.idle) => format!("{}, mas não vi nada aparecer", told(line, read, prompt)),
                 _ => told(line, read, prompt),
-            });
+            };
+            let stopped = report.error.as_deref() == Some(crate::actions::TAB_UNSEEN);
+            log.done.push(if stopped { with_the_text(said, &steps[steps_behind(i, &steps)], report.saw.get(i), prompt, &scene.title) } else { said });
             log.done_raw.push(line.clone());
         }
         if report.made_a_folder() {
@@ -18732,17 +18755,18 @@ sys.stdin.read()
         async fn turn_on(shared: &Arc<Mutex<SharedState>>, script: &Script, staged: Vec<Report>, cancel: watch::Receiver<bool>) {
             STAGED.with(|s| *s.borrow_mut() = staged.into());
             CLIMBED.with(|c| c.borrow_mut().clear());
-            let (config, turn) = {
+            let (config, turn, asked) = {
                 let mut st = shared.lock().await;
                 st.turn_open = true;
+                let asked = Some(st.asked.clone()).filter(|asked| !asked.is_empty()).unwrap_or_else(|| "salva o rascunho".into());
                 st.wm_state.windows.iter_mut().filter(|w| w.title.is_empty()).for_each(|w| w.title = "Início".into());
                 st.config.claude_bin = Some(script.0.join("cli").to_string_lossy().into_owned());
-                (st.config.clone(), st.turns)
+                (st.config.clone(), st.turns, asked)
             };
             // Never the real model, whatever is installed here.
             assert_eq!(crate::model_cli::claude_bin(&config), script.0.join("cli").to_string_lossy());
             let work = run_claude_skydive_loop(
-                Arc::clone(shared), WarmWorkerPool::new(crate::switch::Switch::new(true)), ScreenCache::new(), &config, DiveMode::Act, "salva o rascunho", turn, cancel,
+                Arc::clone(shared), WarmWorkerPool::new(crate::switch::Switch::new(true)), ScreenCache::new(), &config, DiveMode::Act, &asked, turn, cancel,
             );
             // Off the stack of the test, which joins it with other work by value. In the daemon a turn is a
             // task of its own, on the heap. Either way it has to stay far from the 2 MB of a thread.
@@ -18885,6 +18909,32 @@ sys.stdin.read()
                 let turn = run(&format!("fixed{i}"), &[CLICK, GIVES_UP], vec![failed(&error)]).await;
                 assert_eq!(turn.asked.len(), if proof::fate_of_failure(&error, false) == Fate::Nothing { 2 } else { 1 }, "{error}");
                 assert!(!turn.ok && turn.answer.to_lowercase().contains(&words.to_lowercase()), "{error}: {}", turn.answer);
+            }
+        }
+
+        /// The user has to know in which cell to look, and what is there by now. No text where a password is about, nor one that the
+        /// user did not say.
+        #[tokio::test]
+        async fn a_tab_that_nobody_saw_tells_what_was_written_until_then() {
+            let ops = r#"{"ops":[{"type":"type_text","text":"10"},{"type":"key","key":"Tab"},{"type":"type_text","text":"5"},{"type":"key","key":"Tab"},{"type":"type_text","text":"30"}]}"#;
+            let half = || Report {
+                done: ["typed the text", "pressed Tab", "typed the text", "pressed Tab"].map(String::from).into(),
+                saw: [true, false, true, false, false].map(|read| Saw { read, ..Saw::default() }).into(),
+                fates: vec![Fate::Seen, Fate::Ran, Fate::Seen, Fate::Ran, Fate::Nothing],
+                ..failed(crate::actions::TAB_UNSEEN)
+            };
+            for (i, (prompt, first, second)) in [("escreve 10, tab, 5, tab, 30", "\"10\"", "\"5\""), ("preenche as células", "o texto", "o texto")].into_iter().enumerate() {
+                let turn = run_with(&format!("cells{i}"), &[ops, GIVES_UP], vec![half()], |st| st.asked = prompt.into()).await;
+                assert!(!turn.ok && turn.answer.contains("não consegui confirmar em que campo ou célula o Tab parou"), "{}", turn.answer);
+                assert!(turn.answer.contains(&format!("digitei {first}; apertei \"Tab\"; digitei {second}; apertei \"Tab\"")), "{prompt}: {}", turn.answer);
+                assert!(!turn.answer.contains("30") && turn.asked[1].contains("SO FAR"), "{}", turn.answer);
+            }
+            let step = parse_step(&serde_json::json!({ "type": "type_text", "text": "10" })).unwrap();
+            assert_eq!(with_the_text(INSTEAD.into(), &step, Some(&Saw { read: true, ..Saw::default() }), "escreve 10", ""), "troquei o que estava escrito por \"10\"");
+            let says = |read: bool, prompt: &str, title: &str| with_the_text("digitei o texto".into(), &step, Some(&Saw { read, ..Saw::default() }), prompt, title);
+            assert_eq!(says(true, "escreve 10", "Planilha"), "digitei \"10\"");
+            for (read, prompt, title) in [(true, "a senha é 10", "Planilha"), (true, "escreve 10", "Entrar"), (false, "escreve 10", "Planilha"), (true, "escreve 100", "Planilha")] {
+                assert_eq!(says(read, prompt, title), "digitei o texto", "{prompt} {title}");
             }
         }
 

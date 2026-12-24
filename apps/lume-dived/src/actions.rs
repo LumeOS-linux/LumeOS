@@ -2697,6 +2697,11 @@ pub const NO_FIELD_FOR_ENTER: &str = "no text field has the keyboard, so Enter w
      the button itself";
 pub const FOCUS_UNKNOWN: &str = "the window did not say in time which field has the keyboard, so nothing was typed or pressed. \
      Look again and give the step its `element`";
+/// The same after a Tab, where the field may be right and the cell of it is what nobody knows. No word of the `element` of the field:
+/// all cells have the same.
+pub const TAB_UNSEEN: &str = "nothing showed which field or cell the Tab went on to, so nothing was typed or pressed after it. The steps \
+     before it ran, and what they wrote is not taken back: do not write it again. Look again, and go on only if the screen shows which \
+     one has the keyboard";
 pub const NO_TREE: &str = "this app does not say what has the keyboard, so nothing was typed or pressed. Tell the user that the \
      Dive cannot type here";
 pub const ONE_FIELD_PER_STEP: &str = "a line break here is an Enter and a tab leaves the field, so nothing was typed. Use one step \
@@ -2733,8 +2738,10 @@ enum Keyboard {
     Untold,
     /// The app should know and did not answer.
     Unknown,
-    /// Another field was clicked, or a Tab was pressed, and the app goes on naming the one that had the keyboard before.
+    /// Another field was clicked, and the app goes on naming the one that had the keyboard before.
     Stale,
+    /// The same after a Tab.
+    Stayed,
 }
 
 impl Keyboard {
@@ -2744,6 +2751,7 @@ impl Keyboard {
             Self::Field(_) | Self::Elsewhere | Self::Unlisted => elsewhere,
             Self::Untold => NO_TREE,
             Self::Unknown | Self::Stale => FOCUS_UNKNOWN,
+            Self::Stayed => TAB_UNSEEN,
         }
     }
 
@@ -2867,7 +2875,13 @@ impl Clicked {
         if risk::tells_of_a_password(text, "", "") || scene.loading || scene.elements.iter().any(|e| risk::is_secret(e.role, &e.name)) {
             return true;
         }
-        client.read_text(field).await.is_none_or(|shows| !shows.trim().is_empty()) || client.password_in(scene).await != Some(false)
+        if client.read_text(field).await.is_none_or(|shows| !shows.trim().is_empty()) {
+            return true;
+        }
+        let began = Instant::now();
+        let password = client.password_in(scene).await;
+        trace::emit("tab.searched", json!({ "ms": began.elapsed().as_millis() as u64, "since_tab_ms": self.at.elapsed().as_millis() as u64, "password": password }));
+        password != Some(false)
     }
 
     /// Waits until the app names another field than the one before, and gives that one when it does not. Whether nothing may go
@@ -2930,7 +2944,12 @@ async fn field_after_click(shared: &Arc<Mutex<SharedState>>, want: Option<&str>,
             }
             if Instant::now() >= deadline {
                 let lost = clicked.is_lost(shared, field, &scene, text).await;
-                return (window, if lost { Keyboard::Stale } else { Keyboard::Field(field.clone()) });
+                let keyboard = match clicked.point {
+                    _ if !lost => Keyboard::Field(field.clone()),
+                    Some(_) => Keyboard::Stale,
+                    None => Keyboard::Stayed,
+                };
+                return (window, keyboard);
             }
         } else if Instant::now() >= deadline {
             return (window, Keyboard::of(&scene));
@@ -5333,7 +5352,7 @@ async fn run_step(
                 // may be taken back.
                 let goes = clicked.point.is_none() && (tabs || !lost && key_names(keys).is_some_and(|names| names == ["backspace"]));
                 if !goes {
-                    return Err(left(FOCUS_UNKNOWN.into()));
+                    return Err(left(if clicked.point.is_none() { TAB_UNSEEN } else { FOCUS_UNKNOWN }.into()));
                 }
             }
             // What the app says now, or the field that it leaves would be taken for the one it goes to.
@@ -8860,7 +8879,7 @@ pub(crate) mod tests {
             on("a_password_after_a_tab_is_judged_by_its_own_field", desk, async |shared, desk| {
                 let steps = [types_in("E-mail", "ana@a.com"), key("Tab"), types("hunter2")];
                 // the second time the e-mail is there already, and the app never tells
-                for (late, focus, steps, why) in [(LATE, None, &steps[..], "typing a password"), (NEVER, Some(0), &steps[1..], FOCUS_UNKNOWN)] {
+                for (late, focus, steps, why) in [(LATE, None, &steps[..], "typing a password"), (NEVER, Some(0), &steps[1..], TAB_UNSEEN)] {
                     {
                         let mut desk = desk.lock().unwrap();
                         (desk.late, desk.stale, desk.focus) = (late, None, focus);
@@ -8920,6 +8939,19 @@ pub(crate) mod tests {
             });
         }
 
+        /// The next cell has the same text, or one that begins as it: nothing tells the two apart. What was written stays, and is told.
+        #[test]
+        fn a_cell_with_the_same_text_is_no_sign_of_a_tab() {
+            for next in ["10", "100"] {
+                on("a_cell_with_the_same_text_is_no_sign_of_a_tab", sheet(vec![next]), async |shared, desk| {
+                    let report = run_at(&shared, &[types("10"), key("Tab"), types("20")]).await;
+                    assert_eq!((report.error.as_deref(), report.done.len(), report.fates.last()), (Some(TAB_UNSEEN), 2, Some(&Fate::Nothing)), "{next}");
+                    let desk = desk.lock().unwrap();
+                    assert_eq!((desk.acted.clone(), desk.widgets[0].text.as_str(), desk.texts()), (vec!["cell 10".to_string()], next, 1));
+                });
+            }
+        }
+
         fn sheet(cells: Vec<&'static str>) -> Desk {
             let mut desk = Desk::new(Some(0), vec![widget("Buscar célula", ENTRY, ""), widget("Caixa de nome", ENTRY, "A1")]);
             desk.cells = Some(cells);
@@ -8932,7 +8964,7 @@ pub(crate) mod tests {
             on("a_text_goes_from_an_empty_cell_to_an_empty_one", sheet(vec![]), async |shared, desk| {
                 for next in [key("Return"), key("BackSpace"), json!({ "type": "key_combo", "keys": ["ctrl", "a"] })] {
                     later(&shared).await;
-                    assert_eq!(run_at(&shared, &[key("Tab"), next.clone()]).await.error.as_deref(), Some(FOCUS_UNKNOWN), "{next}");
+                    assert_eq!(run_at(&shared, &[key("Tab"), next.clone()]).await.error.as_deref(), Some(TAB_UNSEEN), "{next}");
                 }
                 later(&shared).await;
                 let report = run_at(&shared, &[key("Tab"), sends("5")]).await;
@@ -8962,7 +8994,7 @@ pub(crate) mod tests {
                     shared.lock().await.asked = if what == "asked" { "aperta tab e escreve a minha senha" } else { "aperta tab e escreve isto" }.into();
                     later(&shared).await;
                     let report = run_at(&shared, &[key("Tab"), types(if what == "said" { "minha senha é 5" } else { "5" })]).await;
-                    assert_eq!(report.error.as_deref(), Some(FOCUS_UNKNOWN), "{what}");
+                    assert_eq!(report.error.as_deref(), Some(TAB_UNSEEN), "{what}");
                     assert_eq!(desk.lock().unwrap().texts(), 0, "{what}");
                 }
             });
@@ -8981,7 +9013,7 @@ pub(crate) mod tests {
                         desk.widgets[0].text = mail.into();
                     }
                     later(&shared).await;
-                    assert_eq!(run_at(&shared, &[key("Tab"), types("hunter2")]).await.error.as_deref(), Some(FOCUS_UNKNOWN), "«{mail}»");
+                    assert_eq!(run_at(&shared, &[key("Tab"), types("hunter2")]).await.error.as_deref(), Some(TAB_UNSEEN), "«{mail}»");
                     let desk = desk.lock().unwrap();
                     assert_eq!((desk.widgets[0].text.as_str(), desk.widgets[1].text.as_str(), desk.texts()), (mail, "", 0));
                 }
@@ -8996,7 +9028,7 @@ pub(crate) mod tests {
             on("after_a_tab_that_stays_backspace_goes_and_enter_does_not", desk, async |shared, desk| {
                 assert_eq!(run_at(&shared, &[key("Tab"), key("BackSpace")]).await.error, None);
                 later(&shared).await;
-                assert_eq!(run_at(&shared, &[key("Tab"), json!({ "type": "key_combo", "keys": ["ctrl", "a"] })]).await.error.as_deref(), Some(FOCUS_UNKNOWN));
+                assert_eq!(run_at(&shared, &[key("Tab"), json!({ "type": "key_combo", "keys": ["ctrl", "a"] })]).await.error.as_deref(), Some(TAB_UNSEEN));
                 desk.lock().unwrap().acted.clear();
                 for steps in [vec![key("Tab"), sends("oi")], vec![key("Tab"), types("oi"), key("Return")]] {
                     later(&shared).await;
@@ -9016,7 +9048,7 @@ pub(crate) mod tests {
                 for next in [types("oi"), key("Return"), key("BackSpace")] {
                     later(&shared).await;
                     let report = run_at(&shared, &[key("Tab"), next.clone()]).await;
-                    assert_eq!(report.error.as_deref(), Some(FOCUS_UNKNOWN), "{next}");
+                    assert_eq!((report.error.as_deref(), report.fates.last()), (Some(TAB_UNSEEN), Some(&Fate::Nothing)), "{next}");
                     let desk = desk.lock().unwrap();
                     assert_eq!((desk.widgets[0].text.as_str(), desk.texts(), desk.acted.len()), ("Ana", 0, 0), "{next}");
                 }
