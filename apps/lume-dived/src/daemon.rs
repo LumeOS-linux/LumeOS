@@ -252,8 +252,8 @@ pub(crate) struct SharedState {
     outside_at_work: usize,
     /// The number of the lease a task has now (`HeldLease`), and the generation of that task: see `lent`.
     lent_to: Option<(u64, u64)>,
-    /// The window where a line that goes corner by corner may be open still: see `lapis::closes_what_was_left`.
-    pub(crate) open_line: Option<String>,
+    /// See `lapis::closes_what_was_left`.
+    pub(crate) open_line: Option<crate::lapis::OpenLine>,
     /// The last turn that had a lease: it gets no other.
     leased_turn: Option<u64>,
     /// The last turn that the direct Dive took: see `direct.rs`.

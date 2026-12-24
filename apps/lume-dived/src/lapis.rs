@@ -39,21 +39,46 @@ pub(crate) struct Missed {
     pub(crate) why: String,
 }
 
+/// Where a line that goes corner by corner may be open still.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenLine {
+    window: String,
+    /// What the window was called then: a browser shows other pages in the same one.
+    title: String,
+}
+
 /// A stop lets nothing more go out, so a line that was in the middle of its corners stays open in the app. There no key chooses another
 /// tool, and what comes next would be one more corner of it. The first act after it, of whatever kind, closes the line before it goes.
-pub(crate) async fn closes_what_was_left(shared: &Arc<Mutex<SharedState>>) {
+/// With the board out of sight, behind another window or another page of the same one, the line waits and the act goes. An `Err` tells that
+/// the board is there and its line may be open still: then the act must not go.
+///
+/// Two ways are left. An act that brings the board to the front by a click on it is a corner of the line, as the board is not in front before.
+/// And a line that the model opened by clicks of its own, not by [`Lapis`], is not known here.
+pub(crate) async fn closes_what_was_left(shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+    if shared.lock().await.open_line.is_none() {
+        return Ok(());
+    }
+    let is_fresh = daemon::refresh_windows(shared).await;
     let window = {
         let st = shared.lock().await;
-        let Some(window) = &st.open_line else { return };
-        // Behind another one it waits: a key would take it to the front.
-        let Some(front) = daemon::in_front(&st.wm_state).filter(|front| front.id == *window) else { return };
+        let Some(open) = &st.open_line else { return Ok(()) };
+        let Some(front) = daemon::in_front(&st.wm_state).filter(|front| front.id == open.window) else { return Ok(()) };
+        if front.title != open.title && !Board::is_titled(&front.title) {
+            return Ok(());
+        }
         front.id.clone()
     };
-    let ops = crate::actions::with_key_names(&[DiveInputOp::KeyCombo { keys: vec!["escape".into()] }]);
-    if direct::send_to(shared, ops, vec![window]).await.is_ok() {
-        shared.lock().await.open_line = None;
+    if !is_fresh {
+        return Err(format!("{STAYS_OPEN} (the windows do not answer)"));
     }
+    let ops = crate::actions::with_key_names(&[DiveInputOp::KeyCombo { keys: vec!["escape".into()] }]);
+    direct::send_to(shared, ops, vec![window]).await.map_err(|why| format!("{STAYS_OPEN} ({why})"))?;
+    shared.lock().await.open_line = None;
+    Ok(())
 }
+
+/// Begins as all that surely did nothing: see `direto::surely_nothing`.
+const STAYS_OPEN: &str = "não foi feito: a line of the drawing before is still open in this app, and the escape that closes it did not go out";
 
 fn before(why: impl Into<String>) -> Missed {
     Missed { nothing: true, why: why.into() }
@@ -123,7 +148,7 @@ impl Lapis {
 
     async fn gets_ready(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
         self.keys(shared, "escape").await?;
-        shared.lock().await.open_line = None;
+        shared.lock().await.open_line.take_if(|open| open.window == self.window);
         self.takes(shared, Tool::Rectangle).await?;
         let (key, names) = self.board.lock;
         if !self.is(shared, Sign::Is(names)).await {
@@ -212,7 +237,7 @@ impl Lapis {
             return Err(before("the shape is too small to be seen"));
         }
         // One whose corners did not all go out.
-        closes_what_was_left(shared).await;
+        closes_what_was_left(shared).await.map_err(before)?;
         let at = |points: &[Point]| points.iter().map(|point| area.screen(*point)).collect::<Vec<_>>();
         match shape {
             Shape::Ellipse { at: rect, paint } | Shape::Rectangle { at: rect, paint } => {
@@ -292,7 +317,9 @@ impl Lapis {
 
     /// Closes a text that is open, and leaves the app with the tool that harms nothing.
     pub(crate) async fn ends(&mut self, shared: &Arc<Mutex<SharedState>>) {
-        closes_what_was_left(shared).await;
+        if closes_what_was_left(shared).await.is_err() {
+            return;
+        }
         if self.is(shared, Sign::Writes).await {
             let _ = self.keys(shared, "escape").await;
             if !self.becomes(shared, Sign::Writes, false).await {
@@ -427,7 +454,11 @@ impl Lapis {
     /// One click for each corner, and the last one on `closes`, or a key that ends the line.
     async fn clicks(&mut self, shared: &Arc<Mutex<SharedState>>, corners: &[(f64, f64)], closes: Option<(f64, f64)>) -> Result<(), Missed> {
         self.by_corners = true;
-        shared.lock().await.open_line = Some(self.window.clone());
+        {
+            let mut st = shared.lock().await;
+            let title = st.wm_state.windows.iter().find(|w| w.id == self.window).map(|w| w.title.clone()).unwrap_or_default();
+            st.open_line = Some(OpenLine { window: self.window.clone(), title });
+        }
         let all: Vec<DiveInputOp> = corners.iter().chain(closes.iter()).map(|at| click(*at)).collect();
         for (i, some) in all.chunks(TOGETHER).enumerate() {
             self.send(shared, some.to_vec()).await.map_err(|why| if i == 0 { before(why) } else { after(why) })?;
@@ -481,7 +512,7 @@ fn thin(points: &[(f64, f64)], one_place: f64, is_closed: bool) -> Option<Vec<(f
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex as Shut;
 
     use lume_dive_lines::scene::{Hue, Rect};
@@ -594,26 +625,72 @@ mod tests {
         assert!(daemon::as_task(&shared, lapis.undo(&shared)).await.is_err_and(|missed| missed.nothing));
     }
 
+    /// The line that a stop left open in `window`, as the hands write it down.
+    pub(crate) async fn left_open(shared: &Arc<Mutex<SharedState>>, window: &str) {
+        let mut st = shared.lock().await;
+        let title = st.wm_state.windows[0].title.clone();
+        st.open_line = Some(OpenLine { window: window.into(), title });
+    }
+
     /// The board is not empty after a stop, so the next request draws with the lines of the model and never makes the app ready.
     #[tokio::test]
     async fn the_first_act_after_a_stop_closes_the_line_once_and_only_in_its_window() {
         let (shared, seen, lapis) = taken("left-open").await;
         let closes = || daemon::as_task(&shared, closes_what_was_left(&shared));
         let from = ops(&seen).len();
-        closes().await;
+        closes().await.unwrap();
         assert!(told(&seen, from).is_empty(), "nothing is open");
-        shared.lock().await.open_line = Some("another".into());
-        closes().await;
+        left_open(&shared, "another").await;
+        closes().await.unwrap();
         assert!(told(&seen, from).is_empty() && shared.lock().await.open_line.is_some(), "it is not in front");
-        shared.lock().await.open_line = Some(lapis.window.clone());
-        closes().await;
-        closes().await;
+        left_open(&shared, &lapis.window).await;
+        closes().await.unwrap();
+        closes().await.unwrap();
         assert_eq!(told(&seen, from), ["escape"]);
         // and a polygon that was closed leaves nothing to close
         let mut lapis = lapis;
         let triangle = Shape::Polygon { points: vec![(400.0, 300.0), (500.0, 300.0), (450.0, 380.0)], paint: BLUE };
         daemon::as_task(&shared, lapis.draw(&shared, &triangle, &AREA)).await.unwrap();
         assert!(shared.lock().await.open_line.is_none());
+    }
+
+    /// The escape would close something of the user there, and the line would count as closed.
+    #[tokio::test]
+    async fn another_page_of_the_same_window_gets_no_escape_and_the_line_is_still_known() {
+        let (shared, seen, lapis) = taken("other-page").await;
+        let closes = || daemon::as_task(&shared, closes_what_was_left(&shared));
+        let calls = async |title: &str| shared.lock().await.wm_state.windows[0].title = title.into();
+        calls("Excalidraw Whiteboard - Chromium").await;
+        left_open(&shared, &lapis.window).await;
+        let from = ops(&seen).len();
+        calls("Planilha de custos - Chromium").await;
+        closes().await.unwrap();
+        assert!(told(&seen, from).is_empty(), "{:?}", told(&seen, from));
+        assert!(shared.lock().await.open_line.is_some(), "it is open still");
+        // the same board, which got a name meanwhile
+        calls("Casa - Excalidraw - Chromium").await;
+        closes().await.unwrap();
+        assert_eq!(told(&seen, from), ["escape"]);
+        assert!(shared.lock().await.open_line.is_none());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_drawn_while_the_line_before_does_not_close() {
+        let (shared, seen, mut lapis) = taken("does-not-close").await;
+        {
+            // this one turns down all that is sent to it
+            let mut st = shared.lock().await;
+            st.wm_state.windows[0].id = "half".into();
+            st.wm_state.focused_window = Some("half".into());
+        }
+        lapis.window = "half".into();
+        left_open(&shared, "half").await;
+        let from = ops(&seen).len();
+        let missed = daemon::as_task(&shared, lapis.draw(&shared, &box_at(300.0, BLUE), &AREA)).await.unwrap_err();
+        assert!(missed.nothing && missed.why.starts_with(STAYS_OPEN), "{missed:?}");
+        daemon::as_task(&shared, lapis.ends(&shared)).await;
+        assert_eq!(told(&seen, from), ["escape", "escape"], "and nothing after it, not even to tidy up");
+        assert!(shared.lock().await.open_line.is_some());
     }
 
     /// Its corners are undone one by one, and the rest of it would stay on the board.

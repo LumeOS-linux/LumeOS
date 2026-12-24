@@ -88,6 +88,12 @@ impl Board {
         [&EXCALIDRAW].into_iter().find(|board| title.contains(board.title) && board.tools.iter().all(|(_, _, names)| named(scene, names).is_some()))
     }
 
+    /// Whether a window of this title shows one of them, by the title alone.
+    pub(crate) fn is_titled(title: &str) -> bool {
+        let title = title.to_lowercase();
+        [&EXCALIDRAW].into_iter().any(|board| title.contains(board.title))
+    }
+
     pub(crate) fn tool(&self, tool: Tool) -> (&'static str, Names) {
         let (_, key, names) = self.tools.iter().find(|(this, ..)| *this == tool).expect("every tool is in the table");
         (key, names)

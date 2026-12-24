@@ -1120,7 +1120,10 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
         doing::now(shared, shown).await;
     }
     this.first_act.get_or_insert_with(|| asked.elapsed());
-    crate::lapis::closes_what_was_left(shared).await;
+    if let Err(why) = crate::lapis::closes_what_was_left(shared).await {
+        this.broken = Some(format!("{:?} failed: {why}", line.said));
+        return;
+    }
     hands.since = Some(Instant::now());
     let tugs = hands.leash.as_ref().and_then(Leash::tugs);
     let went = {
@@ -1300,6 +1303,31 @@ pub(crate) mod tests {
         hands.button = Some((DiveMouseButton::Left, "1".into()));
         assert!(hands.drag(&shared, &[(10.0, 10.0), (200.0, 100.0)]).await.unwrap_err().contains("release mouse first"));
         assert!(hands.button.is_some(), "it is still held");
+    }
+
+    /// A line that a stop left open would take whatever comes next as one more corner.
+    #[tokio::test]
+    async fn no_act_goes_out_while_a_line_of_the_drawing_before_does_not_close() {
+        for (id, title, goes) in [("half", "Excalidraw", vec!["Escape"]), ("1", "Excalidraw", vec!["Escape", "b"]), ("1", "Planilha", vec!["b"])] {
+            let (sock, seen) = daemon::tests::fake_comp(&format!("direto-open-line-{id}-{title}"), "ok");
+            let shared = daemon::tests::acting(&sock);
+            {
+                let mut st = shared.lock().await;
+                (st.wm_state.windows[0].id, st.wm_state.windows[0].title) = (id.into(), "Excalidraw".into());
+                st.wm_state.focused_window = Some(id.into());
+            }
+            crate::lapis::tests::left_open(&shared, id).await;
+            shared.lock().await.wm_state.windows[0].title = title.into();
+            let line = Read::Act(lume_dive_lines::Line { act: Act::Press { keys: vec!["b".into()] }, said: "press b".into(), index: 0 });
+            let (mut this, mut hands, mut cena) = (Round::default(), Hands::default(), None);
+            let scale = Scale::of(&CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
+            daemon::as_task(&shared, carry_out(&shared, line, &mut this, &mut hands, &mut cena, scale, None, 0, Instant::now())).await;
+            let sent: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).collect();
+            let keys: Vec<String> = sent.iter().map(|op| op["keys"][0].as_str().unwrap_or_default().to_lowercase()).collect();
+            assert_eq!(keys, goes.iter().map(|key| key.to_lowercase()).collect::<Vec<_>>(), "{id} {title}: {sent:?}");
+            assert_eq!((this.ran.len(), this.broken.is_some()), if id == "half" { (0, true) } else { (1, false) }, "{:?}", this.broken);
+            assert!(!this.in_doubt && this.broken.is_none_or(|why| why.contains("still open")));
+        }
     }
 
     #[test]
