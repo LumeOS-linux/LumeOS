@@ -13,6 +13,7 @@ use lume_ui::palette::{Palette, accent_text, contrast, mix, over};
 use lume_ui::shell::button::{self, Kind, Look};
 use lume_ui::shell::focus;
 use lume_ui::shell::segmented::segmented;
+use lume_ui::shell::stop::{chosen, stop};
 use lume_ui::shell::window;
 use lume_ui::symbol::{Symbol, sym, symbol};
 use lume_ui::text::{self, Style};
@@ -386,9 +387,12 @@ impl App {
                     .padding([7.5, 10.0])
                     .width(Length::Fill)
                     .class(crate::flat(p.control.fill, p.control.pressed, tokens::now().control.radius));
-                plate::spaced(focus::ring(row, tokens::now().control.radius, &p).inside(), Message::Pick(i))
+                let row = plate::spaced(focus::ring(row, tokens::now().control.radius, &p).inside(), Message::Pick(i));
+                chosen(row, i + 1 == self.history.len())
             });
-            self.tape_of(rows.collect(), p.window.page)
+            // One stop of Tab, on the newest; the arrows go along it, and it
+            // scrolls to the one they are on.
+            stop(self.tape_of(rows.collect(), p.window.page), &p)
         };
         let list = container(list).width(HISTORY_W).height(Length::Fill);
         cosmic::iced::widget::stack![list, plate::rule(p.control.line)].width(HISTORY_W).into()
@@ -588,5 +592,104 @@ mod tests {
         assert_eq!(run(Box::new(focusable::focus_next())), entry);
         assert_eq!(run(Box::new(focusable::focus_previous())), over[2]);
         assert_eq!(run(Box::new(focusable::focus_previous())), over[1]);
+    }
+
+    /// Tab stops once in the history, on the newest; the arrows, Home and End
+    /// go to the others, and the one with the keyboard is seen whole.
+    #[test]
+    fn the_history_is_one_stop_and_scrolls_to_the_place() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::advanced::renderer::Headless;
+        use cosmic::iced::advanced::widget::operation::{Outcome, Scrollable, focusable};
+        use cosmic::iced::keyboard::key::{Named, NativeCode, Physical};
+        use cosmic::iced::keyboard::{self, Key, Location, Modifiers};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        use cosmic::iced::{Event, Vector, mouse};
+
+        /// The place with the keyboard, and what the history is seen through.
+        #[derive(Default)]
+        struct Seen {
+            at: Option<Rectangle>,
+            through: Option<(Rectangle, f32)>,
+        }
+        impl Operation for Seen {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+                if state.is_focused() {
+                    self.at = Some(bounds);
+                }
+            }
+            fn scrollable(&mut self, _: Option<&Id>, bounds: Rectangle, content: Rectangle, by: Vector, _: &mut dyn Scrollable) {
+                if content.height > bounds.height {
+                    self.through = Some((bounds, by.y));
+                }
+            }
+        }
+
+        if !on() {
+            return;
+        }
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+        let mut app = crate::tests::app();
+        app.history = (0..30).map(|i| crate::engine::Entry { expression: format!("{i}+1"), result: (i + 1).to_string(), exact: String::new() }).collect();
+        app.drawn.1 = true;
+        app.size = Size::new(320.0 + HISTORY_W, window_height());
+        assert!(app.history_w() > 0.0);
+        type Ui<'a> = UserInterface<'a, Message, cosmic::Theme, cosmic::Renderer>;
+        let mut ui: Ui<'_> = UserInterface::build(app.nevoa(), app.size, Cache::default(), &mut renderer);
+        let run = |ui: &mut Ui<'_>, renderer: &cosmic::Renderer, mut op: Box<dyn Operation<()>>| {
+            loop {
+                ui.operate(renderer, op.as_mut());
+                match op.finish() {
+                    Outcome::Chain(next) => op = next,
+                    Outcome::None | Outcome::Some(()) => break,
+                }
+            }
+        };
+        let press = |ui: &mut Ui<'_>, renderer: &mut cosmic::Renderer, key: Named| {
+            let event = Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(key),
+                modified_key: Key::Named(key),
+                physical_key: Physical::Unidentified(NativeCode::Unidentified),
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: None,
+                repeat: false,
+            });
+            let _ = ui.update(&[event], mouse::Cursor::Unavailable, renderer, &mut clipboard::Null, &mut Vec::new());
+        };
+        // Whole in what is seen of the history; where it is in all of it.
+        let whole = |ui: &mut Ui<'_>, renderer: &cosmic::Renderer| {
+            let mut seen = Seen::default();
+            ui.operate(renderer, &mut seen);
+            let (at, (through, by)) = (seen.at.expect("nothing has the keyboard"), seen.through.expect("all of it is seen"));
+            let top = at.y - through.y - by;
+            assert!(at.x >= through.x && top > -0.5 && top + at.height < through.height + 0.5, "{at:?} by {by} in {through:?}");
+            at.y
+        };
+        run(&mut ui, &renderer, Box::new(focusable::focus(App::entry_id())));
+        // Along the keys, and one more.
+        for _ in 0..=BASIC.len() {
+            run(&mut ui, &renderer, Box::new(focusable::focus_next()));
+        }
+        let newest = whole(&mut ui, &renderer);
+        press(&mut ui, &mut renderer, Named::ArrowDown);
+        assert_eq!(whole(&mut ui, &renderer), newest, "it came in on the newest");
+        press(&mut ui, &mut renderer, Named::ArrowUp);
+        assert!(whole(&mut ui, &renderer) < newest);
+        press(&mut ui, &mut renderer, Named::Home);
+        let oldest = whole(&mut ui, &renderer);
+        press(&mut ui, &mut renderer, Named::ArrowUp);
+        assert_eq!(whole(&mut ui, &renderer), oldest);
+        press(&mut ui, &mut renderer, Named::End);
+        assert_eq!(whole(&mut ui, &renderer), newest);
+        // The next one is out of it: the modes, in the bar.
+        run(&mut ui, &renderer, Box::new(focusable::focus_next()));
+        let mut seen = Seen::default();
+        ui.operate(&renderer, &mut seen);
+        assert!(seen.at.is_some_and(|at| at.y < window::height()), "{:?}", seen.at);
     }
 }
