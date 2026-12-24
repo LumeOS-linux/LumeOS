@@ -200,7 +200,7 @@ pub(crate) struct SharedState {
     sends: bool,
     /// The last text of the turn may not be whole where it went: no Enter follows it.
     unsure_text: bool,
-    /// The windows that got a right click which the app did not confirm, and the generation of the request it was for:
+    /// The windows that got a right click which nobody knows the end of, and the generation of the request it was for:
     /// see [`Self::menu_in_doubt`].
     menus_in_doubt: Vec<(u64, String)>,
     /// What may have happened in the request before, which lost the controls. The next one begins with it.
@@ -995,7 +995,8 @@ impl SharedState {
         self.unsure_text = unsure && self.turn_open;
     }
 
-    /// Whether the request of `epoch` sent the window `id` a right click that the app did not confirm. Its menu may open
+    /// Whether the request of `epoch` sent the window `id` a right click that the app did not confirm, or that lume-comp
+    /// never answered to. Its menu may open
     /// at any time, and where the mouse of the user is by then, so nobody knows what a click or a key would choose. It
     /// holds to the end of the request, whatever is on the screen: a menu that is not there may still come.
     pub(crate) fn menu_in_doubt(&self, id: &str, epoch: u64) -> bool {
@@ -1009,6 +1010,11 @@ impl SharedState {
         if own_task() == Some(now) && !self.menu_in_doubt(id, now) {
             self.menus_in_doubt.push((now, id.into()));
         }
+    }
+
+    /// The answer came. A window in doubt gets no other right click, so what goes away here is of this one.
+    fn knows_the_menu_of(&mut self, id: &str) {
+        self.menus_in_doubt.retain(|(of, window)| own_task() != Some(*of) || window != id);
     }
 
     pub(crate) fn holds_enter(&self) -> bool {
@@ -7092,6 +7098,14 @@ pub(crate) async fn dispatch(
             return Err(format!("lume-comp refused the input: {err}").into());
         }
     };
+    let right = |op: &DiveInputOp| {
+        matches!(op, DiveInputOp::PointerClick { button: lume_wm::DiveMouseButton::Right, .. } | DiveInputOp::PointerButton { button: lume_wm::DiveMouseButton::Right, .. })
+    };
+    let opens_a_menu = ops.iter().any(right);
+    if opens_a_menu {
+        // Until the answer says otherwise: none may come, and whoever waits for it may be gone by then.
+        shared.lock().await.doubts_the_menu_of(&only.id);
+    }
     // The last look at a stop before it goes out: from here on, one may come too late.
     if let Err(stopped) = brake.check() {
         settle_lease(shared, lease, &Err(io::Error::other(stopped.clone()))).await;
@@ -7111,12 +7125,13 @@ pub(crate) async fn dispatch(
     if !nothing {
         shared.lock().await.escaped = if closes_menu { crate::brake::Escaped::Just } else { crate::brake::Escaped::No };
     }
-    let right = |op: &DiveInputOp| {
-        matches!(op, DiveInputOp::PointerClick { button: lume_wm::DiveMouseButton::Right, .. } | DiveInputOp::PointerButton { button: lume_wm::DiveMouseButton::Right, .. })
+    // As [`Went::Unknown`] is told below.
+    let unknown = match refused {
+        None => result.is_err(),
+        Some(r) => r.reason == Some(DiveReason::NotConfirmed) || !counts(r) && r.ops_done + r.typed == 0,
     };
-    if refused.is_some_and(|r| r.reason == Some(DiveReason::NotConfirmed)) && ops.iter().any(right) {
-        // Before the controls are given back: whoever is next in line is held by it already.
-        shared.lock().await.doubts_the_menu_of(&only.id);
+    if opens_a_menu && (nothing || !unknown) {
+        shared.lock().await.knows_the_menu_of(&only.id);
     }
     if result.is_ok() {
         marks.acted(sent_at);
@@ -7966,6 +7981,7 @@ pub(crate) mod tests {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
                             }
                             Some("dive_input") if req["target_window_id"] == "hangs-up" => return,
+                            Some("dive_input") if req["target_window_id"] == "silent" => std::future::pending().await,
                             // it never answers
                             Some("dive_input") if req["ops"].to_string().contains("mute") => std::future::pending().await,
                             // the user held a key all along

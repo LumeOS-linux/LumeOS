@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A right click that the app did not confirm ([`SharedState::menu_in_doubt`]). With the program stuck, its menu opens
+//! A right click that the app did not confirm, or that got no answer ([`SharedState::menu_in_doubt`]). With the program stuck, its menu opens
 //! where the mouse of the user is once it goes on, so until the request ends nothing but Escape goes to that window.
 
 use super::*;
@@ -116,6 +116,40 @@ async fn after_a_right_click_that_was_confirmed_the_entry_is_chosen() {
         assert_eq!(in_task(request, dispatch_to(&shared, &ops, &on("1", &ops))).await, Ok("lume-comp"));
     }
     assert_eq!(inputs(&seen), 2);
+}
+
+/// lume-comp went away in the middle, or says nothing and whoever waited is gone: the menu may open all the same.
+#[tokio::test]
+async fn a_right_click_without_any_answer_holds_the_window_as_well() {
+    for id in ["hangs-up", "silent"] {
+        let (sock, seen) = fake_comp_showing(&format!("doubt-{id}"), "ok", vec![Some(alone(id, "gimp", PLACE))]);
+        let shared = acting(&sock);
+        let request = now_is(&shared).await;
+        let (ops, pin) = (right(), on(id, &right()));
+        let sends = in_task(request, dispatch_to(&shared, &ops, &pin));
+        let said = tokio::time::timeout(Duration::from_millis(500), sends).await;
+        assert!(!matches!(said, Ok(Ok(_))), "{id}: {said:?}");
+        assert_eq!(inputs(&seen), 1, "{id}");
+        assert!(shared.lock().await.menu_in_doubt(id, request), "{id}");
+        // the request may be over as well, for the controls are lost
+        let next = in_task(request, dispatch_to(&shared, &left(), &on(id, &left()))).await;
+        assert!(next.as_ref().is_err_and(|why| [MENU_IN_DOUBT, STOPPED].contains(&why.as_str())), "{id}: {next:?}");
+        assert_eq!(inputs(&seen), 1, "{id}");
+    }
+}
+
+/// lume-comp says for sure that it did not go out: there is no menu to wait for, and it may be tried again.
+#[tokio::test]
+async fn a_right_click_that_was_turned_down_leaves_nothing_in_doubt() {
+    let (sock, seen) = fake_comp_showing("doubt-astray", "ok", vec![Some(alone("astray", "gimp", PLACE))]);
+    let shared = acting(&sock);
+    let request = now_is(&shared).await;
+    for sent in [1, 2] {
+        let said = in_task(request, dispatch_to(&shared, &right(), &on("astray", &right()))).await;
+        assert!(said.as_ref().is_err_and(|why| why != MENU_IN_DOUBT), "{said:?}");
+        assert_eq!(inputs(&seen), sent);
+        assert!(shared.lock().await.menus_in_doubt.is_empty());
+    }
 }
 
 fn act(steps: Vec<Value>) -> ClientRequest {
