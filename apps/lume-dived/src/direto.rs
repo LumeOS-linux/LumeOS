@@ -22,7 +22,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::capture::{CapturedFrame, capture_screen};
 use crate::daemon::{self, SharedState, refresh_windows};
-use crate::direct::{Allowed, Ended, Scale, aims, drag, open_eyed, send, send_to, typing, windows_of};
+use crate::direct::{self, Allowed, Ended, Scale, aims, drag, open_eyed, send, send_to, windows_of};
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::scene::Scene;
@@ -448,19 +448,6 @@ impl Hands {
         self.at = Some(at);
         Ok(())
     }
-
-    async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Option<u16>) -> Result<(), String> {
-        daemon::will_type(shared, text).await;
-        // Five letters are a word. Without a speed several go out together.
-        let (together, each) = wpm.map_or((12, Duration::from_millis(25)), |wpm| (1, Duration::from_secs_f64(12.0 / f64::from(wpm.max(10)))));
-        let began = tokio::time::Instant::now();
-        for (i, ops) in typing(text, together).into_iter().enumerate() {
-            // From the beginning, so that what the sending takes does not add up.
-            tokio::time::sleep_until(began + each * i as u32).await;
-            send(shared, ops, None).await?;
-        }
-        Ok(())
-    }
 }
 
 fn mouse(button: Button) -> DiveMouseButton {
@@ -834,11 +821,11 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             hands.at = Some(at);
             Ok(())
         }
-        Act::Type { text, wpm } => Hands::write(shared, text, *wpm).await,
+        Act::Type { text, wpm } => Box::pin(direct::write(shared, text, *wpm)).await,
         Act::TypeItem { item: n, text, wpm } => {
             hands.click(shared, item(*n)?, DiveMouseButton::Left, 1).await?;
             tokio::time::sleep(Duration::from_millis(80)).await;
-            Hands::write(shared, text, *wpm).await
+            Box::pin(direct::write(shared, text, *wpm)).await
         }
         Act::Press { keys } => send(shared, combo(keys.clone()), None).await,
         Act::Hold { key } => {

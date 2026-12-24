@@ -1296,6 +1296,32 @@ impl SceneClient {
         (!text.contains('\u{fffc}')).then_some(text)
     }
 
+    /// The words of the page in the window in front, in their order. `None` when the app does not tell. It is read by nobody but the
+    /// direct Dive, which gives it to the model.
+    pub(crate) async fn page_says(&self, wm: &WmState) -> Option<String> {
+        const MOST: usize = 200;
+        const LETTERS: usize = 4000;
+        #[cfg(test)]
+        if !self.has_app().await {
+            return None;
+        }
+        let win = crate::daemon::in_front(wm)?;
+        let conn = self.connection().await.ok()?;
+        let frame = find_frame(&conn, win, wm).await.ok()??;
+        let page = matches(&conn, &frame, DOCUMENT_ROLES.iter().copied(), STATE_SHOWING).await?.into_iter().next()?;
+        let words = matches(&conn, &page, WORD_ROLES.iter().copied(), STATE_SHOWING).await?;
+        let said = join_all(words.iter().take(MOST).map(|obj| said_by(&conn, obj))).await;
+        let mut all: Vec<String> = Vec::new();
+        for said in said.into_iter().flatten() {
+            // One that holds others has a mark in the place of each, and they are listed by themselves.
+            let said = said.split('\u{fffc}').map(str::trim).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+            if !said.is_empty() && all.last() != Some(&said) {
+                all.push(said);
+            }
+        }
+        Some(all.join("\n").chars().take(LETTERS).collect())
+    }
+
     /// An element as it is right now: its name, role and state may have changed since it was listed.
     /// `None` when it is gone or does not answer.
     pub async fn read_again(&self, scene: &Scene, element: &Element) -> Option<Element> {

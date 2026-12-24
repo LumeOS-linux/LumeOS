@@ -226,6 +226,8 @@ impl Trip {
             "picture_bytes": self.picture,
             "pictures": self.pictures,
             "all_pictures_bytes": self.picture_bytes,
+            // From when a process was wanted until it said its first word.
+            "worker_wait_ms": self.asked.zip(self.first_line).map(|(asked, line)| ms(self.keyper + asked.duration_since(self.began) + line)),
             "first_line_ms": self.first_line.map(ms),
             "first_byte_ms": self.first_byte.map(ms),
             "answer_ms": self.asked.map(|at| ms(at.elapsed())),
@@ -447,7 +449,8 @@ impl WarmWorkerPool {
 
     /// One question to a process that was asked nothing yet, and its answer as it came. The next process comes up meanwhile, so no
     /// conversation holds more than one picture. Dropped half way, the process goes with it.
-    pub(crate) async fn ask_once(&self, config: &DiveConfig, text: &str, picture: Option<(&str, &str)>, spent: &mut Spent) -> Result<String, String> {
+    /// The picture goes between the two texts.
+    pub(crate) async fn ask_once(&self, config: &DiveConfig, [rules, now]: [&str; 2], picture: Option<(&str, &str)>, spent: &mut Spent) -> Result<String, String> {
         let looked = Instant::now();
         keyper::is_there().await?;
         let keyper = looked.elapsed();
@@ -475,7 +478,7 @@ impl WarmWorkerPool {
             },
             age: worker.started.elapsed(),
             keyper,
-            text: text.len(),
+            text: rules.len() + now.len(),
             picture: bytes,
             pictures: u32::from(picture.is_some()),
             picture_bytes: bytes,
@@ -487,7 +490,7 @@ impl WarmWorkerPool {
             told: Arc::clone(&self.told),
         };
         let image = picture.map(|(mime, data)| json!({ "type": "image", "source": { "type": "base64", "media_type": mime, "data": data } }));
-        let content: Vec<Value> = image.into_iter().chain([json!({ "type": "text", "text": text })]).collect();
+        let content: Vec<Value> = [json!({ "type": "text", "text": rules })].into_iter().chain(image).chain([json!({ "type": "text", "text": now })]).collect();
         let line = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": content } }));
         let talk = async {
             worker.stdin.write_all(line.as_bytes()).await.map_err(|err| format!("warm Claude stdin write failed: {err}"))?;

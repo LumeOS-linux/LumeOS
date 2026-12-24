@@ -11,6 +11,7 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::lume_comp::InputRefused;
 use crate::{DiveInputOp, DiveLeaseClient, DiveMouseButton};
 
 /// What is held from right after the press until after the release.
@@ -36,7 +37,7 @@ impl Hold {
 pub enum Broke {
     /// The points are so close to each other that it would be a click. Nothing was pressed.
     Nowhere,
-    /// Turned down at the press: nothing of it went out.
+    /// Turned down before the press: at most the pointer moved. Without the word of `lume-comp` for that it is [`Self::Failed`].
     NotBegun(io::Error),
     Stopped,
     /// It took longer than [`MOST`].
@@ -75,7 +76,10 @@ pub async fn drag(
             if at > 0 {
                 tokio::time::sleep(if at == 1 || at == last { SETTLES } else { EVERY }).await;
             }
-            lease.send_input_to(part, window).await.map_err(if at == 0 { Broke::NotBegun } else { Broke::Failed })?;
+            lease.send_input_to(part, window).await.map_err(|err| {
+                let only_moved = at == 0 && InputRefused::of(&err).is_some_and(|refused| refused.counted && refused.ops_done <= 1);
+                if only_moved { Broke::NotBegun(err) } else { Broke::Failed(err) }
+            })?;
         }
         Ok(())
     };
@@ -229,6 +233,8 @@ mod tests {
     enum Does {
         Answers,
         Refuses,
+        /// The first batch is turned down, after so many of its operations.
+        RefusesFirst(u64),
         Hangs,
         /// Each answer takes this long.
         Slow(u64),
@@ -278,6 +284,9 @@ mod tests {
         }
         if let Does::Slow(ms) = does {
             std::thread::sleep(Duration::from_millis(ms));
+        }
+        if let Does::RefusesFirst(done) = does {
+            return Some(json!({ "ok": false, "error": "refused: elsewhere", "reason": "pointer_elsewhere", "ops_done": done, "typed": 0 }));
         }
         let mut seen = seen.lock().unwrap();
         if seen.moves > 6 {
@@ -393,6 +402,16 @@ mod tests {
         let (path, state) = comp("before", Does::Answers);
         assert!(matches!(drag(lease(&path).await, "7", &WAY, None, async {}).await, Err(Broke::Stopped)));
         assert_eq!(state.lock().unwrap().presses, 0);
+    }
+
+    #[tokio::test]
+    async fn it_has_not_begun_only_when_nothing_was_pressed() {
+        for (name, done, not_begun) in [("first-0", 0, true), ("first-1", 1, true), ("first-2", 2, false)] {
+            let (path, _) = comp(name, Does::RefusesFirst(done));
+            let ended = drag(lease(&path).await, "7", &WAY, Some(Hold::Alt), std::future::pending()).await;
+            assert_eq!(matches!(ended, Err(Broke::NotBegun(_))), not_begun, "{name}: {ended:?}");
+            assert_eq!(matches!(ended, Err(Broke::Failed(_))), !not_begun, "{name}");
+        }
     }
 
     #[tokio::test]
