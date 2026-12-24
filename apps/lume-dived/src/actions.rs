@@ -3563,6 +3563,13 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
         wait_unless_stopped(shared, task, early).await?;
         (wm, ops, menu_over) = look().await?;
     }
+    // Nor does a file that another program opens in the editor, or a key there, show at once.
+    loop {
+        let left = focused_window(&wm).and_then(|front| before.comes_in(front, &ops, &meant.said));
+        let Some(left) = left else { break };
+        wait_unless_stopped(shared, task, left.min(Duration::from_millis(50))).await?;
+        (wm, ops, menu_over) = look().await?;
+    }
     if before.waits_for_a_name() && ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { .. })) {
         wait_unless_stopped(shared, task, FOLDER_COMES).await?;
         (wm, ops, menu_over) = look().await?;
@@ -8060,6 +8067,36 @@ pub(crate) mod tests {
                     let all: Vec<String> = desk.sent.iter().map(|op| format!("{op:?}")).collect();
                     assert!(all[1].contains("Delete") && all[2].contains("Escape") && all[3].contains("Delete"), "{all:?}");
                 }
+                let _ = (editor.kill(), editor.wait());
+
+                // A file that a program opens there: nothing goes out before its title comes, nor when the time for it is over.
+                let mut editor = open("lume-edit", "notas.txt", "abre dados.csv, apaga tudo, escreve oi e salva").await;
+                let opens = async || {
+                    let mut st = shared.lock().await;
+                    let task = st.halt.load(Ordering::Acquire);
+                    st.typed = crate::lumeos_apps::Typed::default().opening(task, vec!["dados.csv".into()], &["notas.txt"], true);
+                };
+                let takes = crate::lumeos_apps::PROGRAM_OPENS;
+                opens().await;
+                let at = Instant::now();
+                assert!(refused(&[text("oi")]).await.contains(crate::lumeos_apps::NOT_OPEN));
+                assert!(at.elapsed() + Duration::from_millis(50) >= takes, "it waited {:?}", at.elapsed());
+                for op in [text("oi"), combo("Delete"), combo("ctrl+s")] {
+                    let at = Instant::now();
+                    assert!(refused(std::slice::from_ref(&op)).await.contains(crate::lumeos_apps::NOT_OPEN), "{op:?}");
+                    assert!(at.elapsed() < takes / 2, "it is over, and nobody waits again: {op:?}");
+                }
+                opens().await;
+                shared.lock().await.turn_guard = TurnGuard::default();
+                let comes = async {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    assert_eq!(sent(), 0, "it is not there yet");
+                    desk.lock().unwrap().title = "dados.csv";
+                };
+                let goes = [text("oi")];
+                let (done, ()) = tokio::join!(dispatch_ops(&shared, &goes), comes);
+                assert_eq!((done.err(), sent()), (None, 1));
+                shared.lock().await.typed = crate::lumeos_apps::Typed::default();
                 let _ = (editor.kill(), editor.wait());
 
                 // The question of the editor about what is not saved, whose buttons nobody sees.

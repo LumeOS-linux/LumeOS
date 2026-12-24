@@ -104,6 +104,10 @@ pub(crate) const KEEPS_THE_TEXT: &str = "refused: the user did not ask to replac
 /// After a click on neither the text of the editor nor a field of its search.
 pub(crate) const WHICH_FIELD: &str = "refused: after that click nobody knows whether the keyboard writes in the text of the editor or somewhere else, and it could go over what is selected. \
      Nothing was typed. Click in the text, or in the field, with a `name` that says which one it is, and then type";
+/// The file that was to come to the front of the editor is not there, as its title says.
+pub(crate) const NOT_OPEN: &str = "refused: the title of the editor is not the one of the file that was to open, and what is in front may be another text of the user. Nothing went there. A file that cannot be read never opens: look at the title again, and if it is still another, tell the user that the file did not open. If the file is in front already, click on it by its name";
+/// A file that another program opened, where a text of that name was in front before.
+pub(crate) const SAME_NAME: &str = "refused: a file of this same name was in front of the editor before the one that was asked for was opened, and nothing tells which of the two this is. It was not erased, changed or saved. Do not try it another way: ask the user to look at the folder under the name";
 /// Enter in the field that replaces.
 pub(crate) const REPLACES: &str = "refused: Enter there would replace what was found in the text, and the user did not ask for a change";
 
@@ -196,6 +200,10 @@ pub(crate) struct Typed {
     whole: Option<(u64, String)>,
     /// Where the keyboard of the editor is since the last click of `task` there.
     keyboard: Option<(u64, Keyboard)>,
+    /// What the title has to say for the keyboard to be back in the text, after [`Keyboard::Back`].
+    back: Option<Back>,
+    /// The file that is to come to the front of the editor. It holds for whatever window that turns out to be.
+    opens: Option<Opens>,
     /// What the model calls the target of the batch that is looked at now.
     said: String,
     /// The user said that what the window in front has not saved may go: see `SharedState::lets_go`.
@@ -216,12 +224,17 @@ enum Keyboard {
     Search,
     /// The same, where Enter changes the text.
     Replace,
-    /// The same, where Enter goes to the text: the number of a line, or a file of the recent ones.
+    /// The same, where Enter goes to the text, at the line of that number.
     Leads,
+    /// The same, where Enter opens the first of the recent files that has those words.
+    Recent,
     /// On the × of a tab: in the text of the next one, or nowhere while the editor asks about what is not saved.
     Closed,
     /// On a "+": in the text of a new tab, when the title says that one is there. In the menu there is one that zooms.
     NewTab,
+    /// On the button that saves, or on the one of the sidebar: the editor gives it back a moment later to where it was, which
+    /// is the text as far as anyone knows. See `Typed::is_back`.
+    Back,
     /// The Dive clicked on something that leaves it nowhere, or nobody knows where.
     Unsure,
 }
@@ -232,6 +245,8 @@ impl Keyboard {
             DiveInputOp::PointerClick { button: DiveMouseButton::Left, count, .. } => match (after_button(said), search_field(said)) {
                 // The menu may be open, and this the one in it.
                 (Some(Self::NewTab), _) if self == Self::Unsure => self,
+                // To where it was, and that is known only of the text: a menu or a question may be over the button.
+                (Some(Self::Back), _) if !matches!(self, Self::Text | Self::Back) => Self::Unsure,
                 (Some(to), _) => to,
                 // A double click selects a word, in whichever of the two it is.
                 (None, Some(_)) if *count > 1 && is_in_the_text(said) => Self::Unsure,
@@ -246,15 +261,16 @@ impl Keyboard {
                 Some(c) if c.ctrl("f") => Self::Search,
                 Some(c) if c.ctrl("i") => Self::Leads,
                 Some(c) if c.ctrl("h") => Self::Replace,
-                Some(c) if c.plain() && c.key == "Escape" => Self::Text,
-                Some(c) if c.plain() && matches!(c.key, "Return" | "KP_Enter") && self == Self::Leads => Self::Text,
+                // It says nothing of whether the keyboard is back.
+                Some(c) if c.plain() && c.key == "Escape" && self != Self::Back => Self::Text,
+                Some(c) if c.plain() && matches!(c.key, "Return" | "KP_Enter") && matches!(self, Self::Leads | Self::Recent) => Self::Text,
                 // To the other field.
                 Some(c) if c.plain() && c.key == "Tab" && self == Self::Search => Self::Replace,
                 // These bring another tab, and the keyboard with it. The last may ask about what is not saved.
-                Some(c) if self == Self::Unsure && c.brings_a_tab() => Self::Text,
-                Some(c) if self == Self::Unsure && c.ctrl("w") => Self::Closed,
+                Some(c) if matches!(self, Self::Unsure | Self::Back) && c.brings_a_tab() => Self::Text,
+                Some(c) if matches!(self, Self::Unsure | Self::Back) && c.ctrl("w") => Self::Closed,
                 // Saving, zooming or opening a file does not close the menu, nor give the keyboard back.
-                _ if self == Self::Unsure => self,
+                _ if matches!(self, Self::Unsure | Self::Back) => self,
                 // Whatever else it is, the menu may still be there.
                 _ if self == Self::NewTab => if writes_over(op) { Self::Text } else { self },
                 Some(c) if c.plain() || c.goes_in_text() || ["a", "c", "g", "v", "x", "z", "y"].iter().any(|key| c.ctrl(key)) => self,
@@ -267,12 +283,12 @@ impl Keyboard {
     }
 
     fn in_a_field(self) -> bool {
-        matches!(self, Self::Search | Self::Replace | Self::Leads)
+        matches!(self, Self::Search | Self::Replace | Self::Leads | Self::Recent)
     }
 
     /// Whether a text that is typed goes in the document, over what is selected there.
     fn in_text(self) -> bool {
-        matches!(self, Self::Text | Self::Closed)
+        matches!(self, Self::Text | Self::Closed | Self::Back)
     }
 }
 
@@ -282,37 +298,95 @@ fn has_word(said: &str, list: &[&str]) -> bool {
     low(said).split(|c: char| !c.is_alphanumeric()).any(|word| list.contains(&word))
 }
 
-/// Where a press on a button of the editor leaves the keyboard, by the code of `lume-edit`: these give it to the
-/// text, with whatever was selected there. The one that saves, those of the search and those that open something
-/// do not, and are not told of here.
-fn after_button(said: &str) -> Option<Keyboard> {
+const SIDEBAR: [&str; 9] = [
+    "sidebar", "toggle sidebar", "show sidebar", "hide sidebar", "barra lateral", "lateral", "mostrar barra lateral", "esconder barra lateral", "abrir barra lateral",
+];
+/// These give the keyboard to the text.
+const BACK: [&str; 41] = [
+    "novo", "nova", "new", "novo arquivo", "new file", "novo documento", "new document", "novo texto", "nova nota", "done", "concluir", "concluido", "pronto", "cancel",
+    "cancelar", "ok", "reload", "recarregar", "ignore", "ignorar", "save anyway", "salvar mesmo assim", "discard", "descartar", "nao salvar", "don t save", "dont save",
+    "discard copy", "open copy", "undo", "desfazer", "redo", "refazer", "cut", "recortar", "copy", "copiar", "paste", "colar", "select all", "selecionar tudo",
+];
+/// And these do not, or the Dive does not know: the rest of what the editor has, and of the window that chooses a file.
+const OTHERS: [&str; 78] = [
+    "save", "salvar", "open", "abrir", "abrir copia", "open recent", "abrir recente", "abrir recentes", "browse", "browse files", "procurar arquivos", "new tab", "nova aba", "save as", "salvar como", "more", "more options",
+    "mais", "mais opcoes", "opcoes", "options", "menu", "aa", "match case", "case sensitive", "diferenciar maiusculas", "maiusculas", "regex", "expressao regular", "next", "proximo", "proxima", "previous",
+    "anterior", "all", "todos", "zoom", "zoom in", "zoom out", "reset zoom", "aumentar zoom", "diminuir zoom", "aumentar", "diminuir", "plus", "minus", "wrap text", "quebrar texto", "quebra linha",
+    "show line numbers", "line numbers", "mostrar numeros linha", "numeros linha", "highlight current line", "destacar linha atual", "minimize", "minimizar", "maximize", "maximizar", "restaurar", "restore",
+    "quit", "quit now", "sair", "sair agora", "sair sem salvar", "footer", "rodape", "utf 8", "select", "selecionar", "choose", "escolher", "confirm", "confirmar", "utf8", "nome", "name",
+];
+/// Where a file is listed, which is no part of its name.
+const LISTED: [&str; 21] = [
+    "lateral", "barra", "sidebar", "side", "bar", "lista", "list", "recente", "recentes", "recent", "recents", "em", "dos", "das", "nos", "nas", "on", "from", "aba", "tab", "guia",
+];
+/// A tab by where it is, and not by its name.
+const TAB_PLACES: [&str; 22] = [
+    "ao lado", "outra", "other", "seguinte", "proxima", "next", "anterior", "previous", "primeira", "first", "segunda", "second", "terceira", "third", "ultima", "last", "esquerda", "left", "direita", "right",
+    "meio", "outro",
+];
+
+/// Whether it is a tab that the model tells by its place.
+fn is_a_tab_beside(said: &str) -> bool {
+    const TABS: [&str; 3] = ["aba", "tab", "guia"];
+    let words: Vec<String> = words_of_button(said).into_iter().filter(|word| !TABS.contains(&word.as_str())).collect();
+    has_word(said, &TABS) && TAB_PLACES.contains(&words.join(" ").as_str())
+}
+
+/// Whether this is known in the editor and is no file: its text, a field, a folder or a button. Whatever else is clicked on may
+/// be a file that says nothing of it, as "README": a refusal more is a click, and a wrong file is lost.
+fn is_no_file(said: &str) -> bool {
+    let words = words_of_button(said);
+    let name = words.join(" ");
+    let left: Vec<&str> = words.iter().map(String::as_str).filter(|word| !LISTED.contains(word)).collect();
+    let known = |name: &str| SIDEBAR.contains(&name) || BACK.contains(&name) || OTHERS.contains(&name);
+    left.is_empty() || left.iter().all(|word| word.chars().all(|c| c.is_ascii_digit())) || known(&name) || saves(said) || is_a_tab_beside(said) || search_field(said).is_some()
+        || left.iter().all(|word| OF_THE_TEXT.contains(word))
+        || has_word(said, &["pasta", "folder", "titulo", "title"])
+}
+
+/// The button that saves, and not one that asks for a name first.
+fn saves(said: &str) -> bool {
+    const SAVES: [&str; 8] = ["save", "save file", "save document", "salvar", "salva", "salvar arquivo", "salvar documento", "gravar"];
+    // "Save As" loses its "as" there, which is an article too.
+    SAVES.contains(&words_of_button(said).join(" ").as_str()) && !has_word(said, &["as", "como"])
+}
+
+/// What a button is called, without what is said around it. The step may give the same name twice.
+fn words_of_button(said: &str) -> Vec<String> {
     const FILL: [&str; 22] = [
         "o", "a", "os", "as", "um", "uma", "de", "da", "do", "no", "na", "the", "of", "in", "to", "botao", "button", "icone", "icon", "item", "opcao", "option",
     ];
-    const BACK: [&str; 41] = [
-        "novo", "nova", "new", "novo arquivo", "new file", "novo documento", "new document", "novo texto", "nova nota", "done", "concluir", "concluido", "pronto", "cancel",
-        "cancelar", "ok", "reload", "recarregar", "ignore", "ignorar", "save anyway", "salvar mesmo assim", "discard", "descartar", "nao salvar", "don t save", "dont save",
-        "discard copy", "open copy", "undo", "desfazer", "redo", "refazer", "cut", "recortar", "copy", "copiar", "paste", "colar", "select all", "selecionar tudo",
-    ];
+    let mut words: Vec<String> = Vec::new();
+    for word in low(said).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !FILL.contains(w)) {
+        if !words.iter().any(|w| w == word) {
+            words.push(word.into());
+        }
+    }
+    words
+}
+
+/// Where a press on a button of the editor leaves the keyboard, by the code of `lume-edit`: these give it to the
+/// text, with whatever was selected there. The one that saves and the one of the sidebar give it back to where it was
+/// ([`Keyboard::Back`]), since the editor of 24/12/2026: before that they left it nowhere, and what was typed was lost. Those
+/// of the search and those that open something keep it, or give it back to a field, and are not told of here.
+fn after_button(said: &str) -> Option<Keyboard> {
     let plain = low(said);
     let closes = has_word(said, &["fechar", "fecha", "close", "x"]) || plain.contains('\u{d7}');
     if has_word(said, &["aba", "tab", "guia"]) {
         return Some(if closes { Keyboard::Closed } else { Keyboard::Text });
     }
-    let mut words: Vec<&str> = Vec::new();
-    // The step may give the same name twice.
-    for word in plain.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !FILL.contains(w)) {
-        if !words.contains(&word) {
-            words.push(word);
-        }
-    }
+    let words = words_of_button(said);
     // It is all that is drawn on the button of a new tab.
     if !closes && (words.is_empty() && plain.contains('+') || words == ["plus"]) {
         return Some(Keyboard::NewTab);
     }
     // A file of the sidebar or of the recent ones opens, or is there already.
-    let file = !closes && crate::named::has_known_end(said) && !has_word(said, &["titulo", "title"]);
-    (file || BACK.contains(&words.join(" ").as_str())).then_some(Keyboard::Text)
+    let name = words.join(" ");
+    if saves(said) || SIDEBAR.contains(&name.as_str()) {
+        return Some(Keyboard::Back);
+    }
+    // Whether it did is told by the title, see [`Opens`].
+    (BACK.contains(&name.as_str()) || names_a_file(said)).then_some(Keyboard::Text)
 }
 
 /// The field of the editor that the model says it clicks in.
@@ -321,12 +395,20 @@ fn search_field(said: &str) -> Option<Keyboard> {
     let searches = has(&["busca", "buscar", "procura", "procurar", "pesquisa", "pesquisar", "localizar", "encontrar", "search", "find", "lupa", "magnifier"]);
     if has(&["replace", "replacement", "substituir", "substitui", "substituicao", "trocar", "troca"]) {
         Some(Keyboard::Replace)
-    } else if searches && has(&["documents", "documentos", "recent", "recents", "recentes"]) || has(&["go", "ir", "numero", "number"]) && has(&["linha", "line"]) {
+    } else if searches && has(&["documents", "documentos", "recent", "recents", "recentes"]) {
+        Some(Keyboard::Recent)
+    } else if has(&["go", "ir", "numero", "number"]) && has(&["linha", "line"]) {
         Some(Keyboard::Leads)
     } else {
         searches.then_some(Keyboard::Search)
     }
 }
+
+/// What is said of the text itself, and of a place in it.
+const OF_THE_TEXT: [&str; 34] = [
+    "texto", "text", "linha", "line", "area", "editor", "edicao", "editing", "corpo", "body", "conteudo", "content", "pagina", "page", "cursor", "documento", "document", "janela", "campo", "field",
+    "palavra", "word", "paragrafo", "paragraph", "primeira", "segunda", "ultima", "fim", "inicio", "comeco", "meio", "principal", "main", "folha",
+];
 
 /// Whether the model calls what it clicks on the page of the editor, where the text is.
 fn is_the_page(said: &str) -> bool {
@@ -341,6 +423,172 @@ struct Piece {
     task: u64,
     of: String,
     steps: u8,
+}
+
+/// The file that was in front when the Dive pressed a button that gives the keyboard back.
+#[derive(Clone, PartialEq, Eq)]
+struct Back {
+    of: String,
+    /// It was the one that saves: until the mark goes nobody knows that it did, nor whether the editor asks something.
+    saves: bool,
+}
+
+/// What was asked to come to the front of the editor, which shows a notice and stays on the text of before when it cannot read a
+/// file. Until the title tells that it came, nothing that changes a text goes out.
+#[derive(Clone, PartialEq, Eq)]
+struct Opens {
+    task: u64,
+    at: std::time::Instant,
+    /// How long it may take to come.
+    takes: std::time::Duration,
+    what: Awaited,
+    /// The title cannot tell: it was the same before, and that may be a file of another folder.
+    doubt: bool,
+    /// The title was the same before, but the file is one that the editor reads: it is there a moment later.
+    settles: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Awaited {
+    /// The file that the model said it clicks on, in its words.
+    Said(String),
+    /// Any of these names: a link has the one of its file too.
+    Named(Vec<String>),
+    /// Nobody knows which one: another than this.
+    Other(String),
+    /// Maybe none: a list or a window to choose from is open.
+    Maybe,
+}
+
+/// How long what would change a text waits for the title: for a file that is opened in the editor, and for one that a program
+/// opens there. Nobody measured these. When the time is over it is refused, and never goes on.
+const FILE_OPENS: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const PROGRAM_OPENS: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The names that the editor may show when `bin` opens with `args`, if that opens the editor: none when it gets no file.
+pub(crate) fn opened_in_the_editor(bin: &str, args: &[String]) -> Option<Vec<String>> {
+    let is_editor = |path: &str| matches!(low(path).rsplit('/').next(), Some("lume-edit" | "org.lumeos.edit.desktop"));
+    let file = match args {
+        [launch, entry, file] if bin.rsplit('/').next() == Some("gio") && launch == "launch" && is_editor(entry) => Some(file),
+        _ if is_editor(bin) => args.last(),
+        _ => return None,
+    };
+    let Some(path) = file.map(std::path::Path::new) else { return Some(Vec::new()) };
+    let name = |path: &std::path::Path| path.file_name().map(|name| name.to_string_lossy().into_owned());
+    Some([name(path), std::fs::canonicalize(path).ok().as_deref().and_then(name)].into_iter().flatten().collect())
+}
+
+impl Opens {
+    fn left(&self) -> Option<std::time::Duration> {
+        self.takes.checked_sub(self.at.elapsed()).filter(|left| !left.is_zero())
+    }
+
+    /// How long the text of before, of the same name, may still be the one in front.
+    fn settling(&self, title: &str) -> Option<std::time::Duration> {
+        let left = FILE_OPENS.checked_sub(self.at.elapsed()).filter(|left| !left.is_zero())?;
+        (self.settles && self.is_there(title)).then_some(left)
+    }
+
+    /// Whether the text in front is the one that was to come, or none was.
+    fn is_there(&self, title: &str) -> bool {
+        let title = name_of(title);
+        match &self.what {
+            Awaited::Said(said) => says_the_file(said, title),
+            Awaited::Named(names) => names.iter().any(|name| low(name) == low(title)),
+            Awaited::Other(was) => title != was,
+            Awaited::Maybe => true,
+        }
+    }
+}
+
+/// The names of files in `said`: words with an ending.
+fn files_in(said: &str) -> impl Iterator<Item = &str> {
+    let bare = said.split_whitespace().map(|word| word.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '_' | '-')).trim_end_matches('.'));
+    bare.filter(|word| {
+        let end = word.rsplit_once('.').map_or("", |(_, end)| end);
+        end.len() <= 10 && end.chars().all(char::is_alphanumeric) && end.chars().any(char::is_alphabetic)
+    })
+}
+
+/// `said` without the files that it names.
+fn around_files(said: &str) -> String {
+    said.split_whitespace().filter(|word| files_in(word).next().is_none()).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether what the model clicks on is a file: one of the sidebar, of the recent ones or a tab. Not the × of one, nor its name
+/// at the top. Whatever is not known counts as one.
+fn names_a_file(said: &str) -> bool {
+    let closes = has_word(&around_files(said), &["fechar", "fecha", "close", "x"]) || said.contains('\u{d7}');
+    says_a_file(said) || !closes && !is_no_file(said)
+}
+
+/// The same, by an ending or by the word itself.
+fn says_a_file(said: &str) -> bool {
+    let around = around_files(said);
+    let closes = has_word(&around, &["fechar", "fecha", "close", "x"]) || said.contains('\u{d7}');
+    let words = words_of_button(said);
+    let called = words.len() > 1 && words[0] == "arquivo";
+    !closes && !has_word(&around, &["titulo", "title"]) && (files_in(said).next().is_some() || called)
+}
+
+/// Whether it is the text that they mean, and not a file in a list: "o texto de notas.txt".
+fn means_the_text(said: &str) -> bool {
+    let around = around_files(said);
+    let listed = has_word(&around, &["lateral", "sidebar", "barra", "lista", "list", "recente", "recentes", "recent", "recents", "aba", "tab", "guia", "arquivo", "file"]);
+    !listed && has_word(&around, &["texto", "text", "linha", "line", "area", "editor", "edicao", "corpo", "body", "conteudo", "content", "pagina", "page", "cursor"])
+}
+
+/// Whether `said` is of the file `name`, by the whole of it: "velhas notas.txt" is another than "notas.txt".
+fn says_the_file(said: &str, name: &str) -> bool {
+    const AROUND: [&str; 35] = [
+        "arquivo", "file", "documento", "document", "texto", "text", "nome", "name", "lateral", "barra", "sidebar", "side", "bar", "lista", "list", "recente", "recentes", "recent", "recents", "aba",
+        "tab", "guia", "chamado", "named", "called", "em", "editor", "pasta", "folder", "dos", "das", "nos",
+        "nas", "on", "from",
+    ];
+    let (said, name) = (low(said), low(name));
+    if name.is_empty() {
+        return false;
+    }
+    let of_a_name = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'));
+    let mut rest = said.trim_end_matches('.');
+    let (mut around, mut found) = (String::new(), false);
+    while let Some(at) = rest.find(&name) {
+        let (left, right) = (&rest[..at], &rest[at + name.len()..]);
+        if of_a_name(left.chars().last()) || of_a_name(right.chars().next()) {
+            return false;
+        }
+        (around, found, rest) = (format!("{around} {left}"), true, right);
+    }
+    let around = format!("{around} {rest}");
+    found && (means_the_text(&said) || words_of_button(&around).iter().all(|word| AROUND.contains(&word.as_str())))
+}
+
+/// Whether `op` saves the text in front.
+fn writes_the_file(op: &DiveInputOp, said: &str) -> bool {
+    match op {
+        DiveInputOp::PointerClick { .. } => !says_a_file(said) && has_word(said, &["save", "salvar", "salva", "gravar"]),
+        _ => !goes_up(op) && Combo::of(op).is_some_and(|c| c.ctrl && c.key == "s"),
+    }
+}
+
+/// Whether `op` changes, saves or closes the text in front, when that may be another than the one that was asked for. What only
+/// moves there, looks for something or opens another one does not.
+fn touches(op: &DiveInputOp, said: &str) -> bool {
+    const PRESSED: [&str; 24] = [
+        "save", "salvar", "salva", "gravar", "undo", "desfazer", "redo", "refazer", "cut", "recortar", "paste", "colar", "discard", "descartar", "reload", "recarregar", "replace", "substituir",
+        "fechar", "fecha", "close", "x", "duplicar", "duplicate",
+    ];
+    const WITH_CTRL: [&str; 16] = ["a", "c", "f", "g", "h", "i", "l", "n", "o", "t", "0", "plus", "minus", "equal", "Page_Up", "Page_Down"];
+    match op {
+        DiveInputOp::TypeText { text } => !text.is_empty(),
+        DiveInputOp::PointerClick { .. } => !says_a_file(said) && (has_word(said, &PRESSED) || said.contains('\u{d7}')),
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if !goes_up(op) => Combo::of(op).is_none_or(|c| {
+            let moves = c.moves() && c.key != "Tab" || c.goes_in_text() || c.key.is_empty() || c.plain() && c.key.len() > 1 && c.key.starts_with('F');
+            let goes = c.ctrl && !c.alt && !c.superkey && (WITH_CTRL.contains(&c.key) || c.key == "Tab") || c.brings_the_tab_of_a_number();
+            !moves && !goes
+        }),
+        _ => false,
+    }
 }
 
 /// What is selected in the editor, as far as the Dive knows.
@@ -462,9 +710,21 @@ fn keeps(title: &str, focused: bool, ops: Vec<DiveInputOp>, asked: &str, before:
     kept
 }
 
+fn clicks(op: &DiveInputOp) -> bool {
+    matches!(op, DiveInputOp::PointerClick { .. })
+}
+
+/// Whether `op` does something where nothing has the keyboard: Tab goes to a button, for the next Enter to press, and a paste
+/// goes over what is selected. What is undone would be of the user, since what the Dive typed may be lost.
+fn acts_without_the_keyboard(op: &DiveInputOp) -> bool {
+    let tab = |c: &Combo| c.key == "Tab" && !c.ctrl && !c.alt && !c.superkey;
+    let pastes = |c: &Combo| (c.ctrl || c.alt || c.superkey) && (writes_over(op) || matches!(c.key, "z" | "y"));
+    matches!(op, DiveInputOp::TypeText { text } if text.contains('\t')) || !goes_up(op) && Combo::of(op).is_some_and(|c| tab(&c) || pastes(&c))
+}
+
 /// Whether `op` clicks somewhere else than in the text, where a second click selects a word.
 fn clicks_beside(op: &DiveInputOp, said: &str) -> bool {
-    matches!(op, DiveInputOp::PointerClick { .. }) && !said.trim().is_empty() && !is_in_the_text(said) && !is_the_page(said)
+    clicks(op) && !said.trim().is_empty() && !is_in_the_text(said) && !is_the_page(said)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,7 +745,7 @@ impl std::fmt::Debug for Typed {
 
 impl Typed {
     fn of(&self, front: &WmWindow) -> Self {
-        if self.window == front.id { self.clone() } else { Self { trashed: self.trashed, asked_with: self.asked_with.clone(), may_lose: self.may_lose, last: self.last, said: self.said.clone(), ..Self::default() } }
+        if self.window == front.id { self.clone() } else { Self { trashed: self.trashed, asked_with: self.asked_with.clone(), may_lose: self.may_lose, last: self.last, said: self.said.clone(), opens: self.opens.clone(), ..Self::default() } }
     }
 
     pub(crate) fn may_lose(self, yes: bool) -> Self {
@@ -504,6 +764,125 @@ impl Typed {
 
     fn keyboard(&self) -> Keyboard {
         self.keyboard.map_or(Keyboard::Text, |(_, at)| at)
+    }
+
+    /// Whether the keyboard is back in the text, after a button that gives it back. With another title the button closed a
+    /// tab, or gave the file a name, and then it is not.
+    fn is_back(&self, title: &str) -> bool {
+        self.back.as_ref().is_some_and(|back| back.of == name_of(title) && !(back.saves && is_unsaved(title)))
+    }
+
+    /// What `op` is to bring to the front of the editor, pressed where the keyboard is `at`.
+    fn awaits(&self, op: &DiveInputOp, at: Keyboard, title: &str) -> Option<Awaited> {
+        let (said, was) = (&self.said, name_of(title));
+        // Another tab does not bring the file that is still to come.
+        let waits = self.opens.as_ref().is_some_and(|opens| matches!(opens.what, Awaited::Said(_) | Awaited::Named(_)) && !opens.is_there(title));
+        let new = || waits.then(|| Awaited::Named(vec!["Untitled".into()]));
+        match op {
+            DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } => {
+                if names_a_file(said) {
+                    // A click in its text opens nothing.
+                    return (!(means_the_text(said) && says_the_file(said, was))).then(|| Awaited::Said(said.clone()));
+                }
+                if is_a_tab_beside(said) {
+                    return (!waits).then(|| Awaited::Other(was.into()));
+                }
+                match words_of_button(said).join(" ").as_str() {
+                    "open copy" | "abrir copia" => Some(Awaited::Named(vec!["Untitled".into()])),
+                    "browse files" | "browse" | "procurar arquivos" => Some(Awaited::Other(was.into())),
+                    "open" | "abrir" | "open recent" | "abrir recente" | "abrir recentes" if !waits => Some(Awaited::Maybe),
+                    "novo" | "nova" | "new" | "new tab" | "nova aba" | "new file" | "novo arquivo" => new(),
+                    _ if after_button(said) == Some(Keyboard::NewTab) => new(),
+                    _ => None,
+                }
+            }
+            DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if !goes_up(op) => {
+                let combo = Combo::of(op)?;
+                let reopens = combo.ctrl && combo.shift && !combo.alt && !combo.superkey && combo.key == "t";
+                let picks = at == Keyboard::Recent && combo.plain() && matches!(combo.key, "Return" | "KP_Enter");
+                // On the last tab, and with only one, these go nowhere.
+                let beside = combo.brings_a_tab() && !combo.ctrl("t") || combo.ctrl("Page_Down") || combo.brings_the_tab_of_a_number();
+                if combo.ctrl("t") {
+                    new()
+                } else {
+                    (combo.ctrl("o") || reopens || picks || beside && !waits).then(|| Awaited::Other(was.into()))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether nothing of `ops` changes another text than the one that was asked for. In the batch that opens one nobody knows yet.
+    fn may_change(&self, title: &str, ops: &[DiveInputOp]) -> bool {
+        let mut waits = self.opens.as_ref().is_some_and(|opens| !opens.is_there(title));
+        let mut keyboard = self.keyboard();
+        ops.iter().all(|op| {
+            // The words that find the file in the list of the recent ones.
+            let looks = keyboard == Keyboard::Recent && (matches!(op, DiveInputOp::TypeText { .. }) || Combo::of(op).is_some_and(|c| c.plain()));
+            let fine = !waits || looks || !touches(op, &self.said);
+            waits |= self.awaits(op, keyboard, title).is_some_and(|what| what != Awaited::Maybe);
+            keyboard = keyboard.after(op, &self.said);
+            fine
+        })
+    }
+
+    /// How long the file that was asked for may still take to show in `front`, for what would change the text there.
+    pub(crate) fn comes_in(&self, front: &WmWindow, ops: &[DiveInputOp], said: &str) -> Option<std::time::Duration> {
+        // What is selected before it comes is of the text of before.
+        if !ops.iter().any(|op| touches(op, said) || selects_all(op)) || !is_editor(front) {
+            return None;
+        }
+        self.still_comes(&front.title)
+    }
+
+    /// Whether what is in front may be of another folder than the file that was asked for.
+    fn doubts(&self, title: &str) -> bool {
+        self.opens.as_ref().is_some_and(|opens| opens.doubt && opens.is_there(title))
+    }
+
+    pub(crate) fn still_comes(&self, title: &str) -> Option<std::time::Duration> {
+        let opens = self.opens.as_ref()?;
+        if opens.is_there(title) { opens.settling(title) } else { opens.left() }
+    }
+
+    /// A program opened a file in the editor for `task`, by one of these `names`. With none it opens a new text where the editor
+    /// is open already, and else the ones of before. `there` are the titles that the editor has now. `reads`: the file was looked
+    /// at, and the editor does open it.
+    pub(crate) fn opening(mut self, task: u64, names: Vec<String>, there: &[&str], reads: bool) -> Self {
+        let new = names.is_empty();
+        if new && there.is_empty() {
+            return self;
+        }
+        let what = Awaited::Named(if new { vec!["Untitled".into()] } else { names });
+        let opens = Opens { task, at: std::time::Instant::now(), takes: PROGRAM_OPENS, what, doubt: false, settles: false };
+        let same = !new && there.iter().any(|title| opens.is_there(title));
+        self.opens = Some(Opens { doubt: same && !reads, settles: same && reads, ..opens });
+        self
+    }
+
+    /// The file called `name` did not open for `task`, and nothing is on its way.
+    pub(crate) fn did_not_open(self, task: u64, name: String, there: &[&str]) -> Self {
+        let mut typed = self.opening(task, vec![name], there, false);
+        typed.opens.iter_mut().for_each(|opens| opens.takes = std::time::Duration::ZERO);
+        typed
+    }
+
+    /// What was done in the window that chooses a file for another program.
+    fn in_the_chooser(mut self, ops: &[DiveInputOp]) -> Self {
+        let Some(opens) = self.opens.take() else { return self };
+        let cancels = |op: &DiveInputOp| match op {
+            DiveInputOp::PointerClick { .. } => has_word(&self.said, &["cancel", "cancelar"]),
+            _ => !goes_up(op) && Combo::of(op).is_some_and(|c| c.plain() && c.key == "Escape"),
+        };
+        if ops.iter().any(cancels) && matches!(opens.what, Awaited::Other(_) | Awaited::Maybe) {
+            return self;
+        }
+        // The path that is written, or the file that is clicked on.
+        let written = self.text.rsplit('/').next().filter(|name| files_in(name).next().is_some()).map(|name| Awaited::Named(vec![name.into()]));
+        let clicked = ops.iter().any(clicks) && names_a_file(&self.said);
+        let what = if clicked { Some(Awaited::Said(self.said.clone())) } else { written }.unwrap_or_else(|| opens.what.clone());
+        self.opens = Some(Opens { what, at: std::time::Instant::now(), ..opens });
+        self
     }
 
     /// Whether the last thing that the Dive did here was to select all of this text.
@@ -550,20 +929,48 @@ impl Typed {
         self.piece = self.piece.filter(|piece| piece.task == task);
         self.whole = self.whole.filter(|(of, _)| *of == task);
         self.keyboard = self.keyboard.filter(|(of, _)| *of == task);
+        self.opens = self.opens.filter(|opens| opens.task == task);
         self
     }
 
     /// What only the editor needs to be told of `ops`.
     fn in_the_editor(mut self, front: &WmWindow, ops: &[DiveInputOp], task: u64) -> Self {
         self = self.during(task);
+        // The editor may be asking already. The button that saves is then the one of its question, which closes the tab, and the
+        // next one may have the same name.
+        let asked = self.leaves.as_deref() == Some(front.title.trim());
         self.leaves = leaves_with(front, ops, self.leaves);
         let at = |from: Keyboard, ops: &[DiveInputOp]| ops.iter().fold(from, |at, op| at.after(op, &self.said));
         let from = self.keyboard();
+        // What was to come is there: from here on the user, or the request, may go to another.
+        let mut opens = self.opens.clone().filter(|opens| opens.doubt || opens.what == Awaited::Maybe || !opens.is_there(&front.title) || opens.settling(&front.title).is_some());
+        for (n, op) in ops.iter().enumerate() {
+            if let Some(what) = self.awaits(op, at(from, &ops[..n]), &front.title) {
+                // A click on that same name proves nothing more.
+                let doubted = opens.as_ref().is_some_and(|opens| opens.doubt && opens.is_there(&front.title));
+                let settles = opens.is_some_and(|opens| opens.settling(&front.title).is_some());
+                let now = Opens { task, at: std::time::Instant::now(), takes: FILE_OPENS, what, doubt: false, settles: false };
+                let same = now.is_there(&front.title);
+                opens = Some(Opens { doubt: doubted && same, settles: settles && same, ..now });
+            }
+        }
         // Nothing that began or ended in a field is a piece of the text.
         let in_text = (0..=ops.len()).all(|n| at(from, &ops[..n]).in_text()) && !ops.iter().any(|op| clicks_beside(op, &self.said));
         let to = at(from, ops);
         self.piece = self.piece_after(&front.title, ops, task).filter(|_| in_text);
         self.keyboard = Some((task, to));
+        self.opens = opens;
+        self.back = match self.back.take() {
+            _ if to != Keyboard::Back => None,
+            _ if ops.iter().any(clicks) => {
+                let (of, saves) = (name_of(&front.title).to_string(), saves(&self.said));
+                // One without a file asks for its name, and comes back without the keyboard.
+                let gives = !asked && !(saves && (of.is_empty() || of == "Untitled"));
+                gives.then_some(Back { of, saves })
+            }
+            // The mark comes with what is written.
+            back => back.map(|back| Back { saves: back.saves && !ops.iter().any(writes_over), ..back }),
+        };
         self.whole = matches!(ops, [op] if selects_all(op)).then(|| (task, front.title.trim().into()));
         self
     }
@@ -608,6 +1015,9 @@ impl Typed {
                 DiveInputOp::TypeText { text } => now.text.push_str(text),
             }
         }
+        if App::of(front) == Some(App::Chooser) {
+            now = now.in_the_chooser(ops);
+        }
         if now.text.len() > MOST {
             (now.text, now.moved) = (String::new(), true);
         }
@@ -651,6 +1061,8 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
     if app == App::Editor {
         let asks = before.leaves.as_deref() == Some(title);
         let mut keyboard = before.keyboard();
+        // The button that gives the keyboard back is of this same batch, and it may not be there yet.
+        let mut just = false;
         for op in ops {
             let presses = !goes_up(op) && Combo::of(op).is_some_and(|c| matches!(c.key, "Return" | "KP_Enter"));
             // Those press a button of its question, which has a rule of its own.
@@ -662,11 +1074,23 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
                 // menu takes the Escape that would let go of what is selected.
                 Keyboard::NewTab if title != "Untitled" && writes_over(op) && !answers => return Say::Never(WHICH_FIELD),
                 // The editor asks whether to save, over the text.
-                Keyboard::Closed if asks && writes_over(op) && !answers => return Say::Never(WHICH_FIELD),
+                // It may do so of a tab that was not in front, and brings that one, with its mark.
+                Keyboard::Closed if (asks || is_unsaved(title)) && writes_over(op) && !answers => return Say::Never(WHICH_FIELD),
                 Keyboard::Replace if enters && !answers && !orders(asked, &CHANGES) => return Say::Never(REPLACES),
-                _ => keyboard = keyboard.after(op, said),
+                // An editor of before 24/12/2026 gives nothing back. What is typed there is lost, and touches nothing: only that goes out.
+                Keyboard::Back if !answers && (acts_without_the_keyboard(op) || writes_over(op) && (just || !before.is_back(title))) => return Say::Never(WHICH_FIELD),
+                _ => {
+                    keyboard = keyboard.after(op, said);
+                    just = keyboard == Keyboard::Back && (just || clicks(op));
+                }
             }
         }
+    }
+    if app == App::Editor && !before.clone().pointing_at(said).may_change(title, ops) {
+        return Say::Never(NOT_OPEN);
+    }
+    if app == App::Editor && before.doubts(title) && ops.iter().any(|op| writes_the_file(op, said) || wants != Wants::No && (selects_all(op) || touches(op, said))) {
+        return Say::Never(SAME_NAME);
     }
     if asks_first {
         return ask(Does::InApp(InApp::ChangeAll), name);
@@ -765,6 +1189,11 @@ impl Combo {
     /// keyboard stays where it was.
     fn brings_a_tab(&self) -> bool {
         self.ctrl("t") || self.ctrl("Page_Up") || self.ctrl && !self.alt && !self.superkey && self.key == "Tab"
+    }
+
+    /// Alt+1 to Alt+9, in the editor.
+    fn brings_the_tab_of_a_number(&self) -> bool {
+        self.alt && !self.ctrl && !self.shift && !self.superkey && matches!(self.key.as_bytes(), [b'1'..=b'9'])
     }
 
     fn makes_a_folder(&self) -> bool {
@@ -1579,7 +2008,7 @@ mod tests {
         assert_eq!(on(&clicks), Say::Never(WHICH_FIELD));
         assert_eq!(super::judge(App::Editor, "notas.txt", "salva", "o texto", &Typed::default(), &clicks), Say::Other);
         for ops in [vec![keys("ctrl+Tab"), text("x")], vec![keys("ctrl+Page_Down"), keys("ctrl+s")], vec![keys("ctrl+o"), text("x")]] {
-            assert_eq!(on(&ops), Say::Other, "{ops:?}");
+            assert_eq!(on(&ops), Say::Never(NOT_OPEN), "{ops:?}: nobody knows yet whether another file came");
         }
         assert_eq!(on(&[keys("ctrl+End"), text("x"), keys("ctrl+s")]), Say::Go);
         assert_eq!(on(&[keys("ctrl+a"), text("x"), keys("ctrl+s")]), Say::Never(KEEPS_THE_TEXT));
@@ -1761,7 +2190,7 @@ mod tests {
             assert_eq!(run(ASKED, &[("", &[keys(key)]), ("", &[oi()])]).unwrap(), out);
         }
         // Enter there goes to the text.
-        for begins in [("o campo Go to Line", [click()]), ("Search documents", [click()]), ("", [keys("ctrl+i")])] {
+        for begins in [("o campo Go to Line", [click()]), ("", [keys("ctrl+i")])] {
             let out = run(ASKED, &[(begins.0, &begins.1), ("", &[text("12")]), ("", &[keys("Return")]), ("", &[oi()])]).unwrap();
             assert!(out.ends_with(" '12 Return - 'oi"), "{}: {out}", begins.0);
         }
@@ -1779,7 +2208,7 @@ mod tests {
         }
         // Of any other place nobody knows, and nothing goes out over what may be selected.
         for place in [
-            "", "um botão no texto", "Aa", "a barra do editor", "Save", "Salvar", "o botão Salvar", "Open", "Abrir", "More", "⋯", "Sidebar", "Next", "Previous", "All", "Fechar", "o título notas.txt",
+            "", "um botão no texto", "Aa", "a barra do editor", "Save As", "Salvar como", "Open", "Abrir", "More", "⋯", "a pasta src da barra lateral", "Next", "Previous", "All", "Fechar", "o título notas.txt",
             "Wrap Text", "Show Line Numbers", "Save As…", "Minimizar", "Zoom +", "mais", "mais opções", "o botão ⋯",
         ] {
             for write in [oi(), keys("Delete"), keys("ctrl+v"), keys("Return")] {
@@ -1789,18 +2218,22 @@ mod tests {
             assert_eq!(run("escreve oi", &[(place, &[click()]), ("o texto", &[click()]), ("", &[oi()])]).unwrap(), "click click - 'oi", "{place}: then in the text");
         }
         // Nor after a shortcut that leaves the menu where it is.
-        for place in ["mais opções", "Salvar"] {
+        for place in ["mais opções", "Salvar como"] {
             // Ctrl+Page_Down does nothing when there is no tab after this one, and no title tells.
             for between in ["ctrl+s", "ctrl+shift+s", "ctrl+o", "ctrl+plus", "ctrl+minus", "ctrl+0", "ctrl+c", "ctrl+Down", "ctrl+Page_Down", "Down", "Tab"] {
                 assert_eq!(run("escreve oi", &[(place, &[click()]), ("", &[keys(between)]), ("", &[oi()])]), Err(WHICH_FIELD), "{place}, {between}");
             }
-            for tab in ["ctrl+t", "ctrl+Tab", "ctrl+shift+Tab", "ctrl+Page_Up", "ctrl+w"] {
+            for tab in ["ctrl+t", "ctrl+w"] {
                 assert_eq!(run("escreve oi", &[(place, &[click()]), ("", &[keys(tab)]), ("", &[oi()])]).unwrap(), format!("click {tab} - 'oi"), "{place}, {tab}");
+            }
+            // These bring the tab beside, and with the title of before none came.
+            for tab in ["ctrl+Tab", "ctrl+shift+Tab", "ctrl+Page_Up"] {
+                assert_eq!(run("escreve oi", &[(place, &[click()]), ("", &[keys(tab)]), ("", &[oi()])]), Err(NOT_OPEN), "{place}, {tab}");
             }
         }
         // These give the keyboard back to the text, by the code of the editor, with what was selected there.
         for place in [
-            "Novo", "o botão Novo", "New Tab", "New Tab New Tab", "Nova aba", "a aba notas.txt", "outro.txt", "o × da aba", "fechar a aba", "Done", "Cancel", "OK", "Reload", "Ignorar",
+            "Novo", "o botão Novo", "New Tab", "New Tab New Tab", "Nova aba", "a aba notas.txt", "notas.txt", "o × da aba", "fechar a aba", "Done", "Cancel", "OK", "Reload", "Ignorar",
             "Discard Copy", "Desfazer", "Select All",
         ] {
             assert_eq!(run("clica em Novo e escreve oi", &[(place, &[click()]), ("", &[oi()])]).unwrap(), "click - 'oi", "{place}");
@@ -1830,6 +2263,261 @@ mod tests {
             assert_eq!(run(ASKED, &[(place, &[click()]), ("", &[keys("ctrl+a"), oi()])]), Err(KEEPS_THE_TEXT), "{place}");
         }
         assert_eq!(run("apaga tudo e escreve oi", &[("o texto", &[click()]), ("", &[keys("ctrl+a"), oi()])]).unwrap(), "click ctrl+a 'oi");
+    }
+
+    /// A file that cannot be read never comes to the front, and the text that is there is another one of the user.
+    #[test]
+    fn nothing_goes_in_the_text_in_front_before_the_file_that_was_asked_for_is_there() {
+        const ASKED: &str = "abre dados.csv, apaga tudo, escreve oi e salva";
+        let step = |before: Typed, title: &str, said: &str, ops: &[DiveInputOp]| {
+            let front = WmWindow { id: "1".into(), title: title.into(), ..WmWindow::default() };
+            let before = before.of(&front).during(7).pointing_at(said);
+            if let Say::Never(why) = super::judge(App::Editor, title, ASKED, said, &before, ops) {
+                return Err(why);
+            }
+            let kept = keeps(title, true, ops.to_vec(), ASKED, &before);
+            Ok(Typed { window: "1".into(), ..before.in_the_editor(&front, &kept, 7) })
+        };
+        let run = |begins: &Typed, batches: &[(&str, &str, &[DiveInputOp])]| batches.iter().try_fold(begins.clone(), |before, (title, said, ops)| step(before, title, said, ops)).map(drop);
+        let fresh = || Typed { window: "1".into(), ..Typed::default() };
+        let on = [press(LEFT, 1)];
+        let changes = || [text("oi"), keys("Delete"), keys("Return"), keys("Tab"), keys("ctrl+v"), keys("ctrl+x"), keys("ctrl+z"), keys("ctrl+y"), keys("ctrl+s"), keys("ctrl+w"), keys("alt+Up")];
+        for file in ["dados.csv", "o arquivo dados.csv", "dados.csv na lateral", "a aba dados.csv", "«dados.csv» dos recentes", "dados.csv dados.csv", "o texto de dados.csv", "o arquivo dados"] {
+            let there = if file.contains(".csv") { "dados.csv" } else { "dados" };
+            for change in changes() {
+                let change = std::slice::from_ref(&change);
+                // The case of the laudo: the other file is still in front.
+                assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, "", change)]), Err(NOT_OPEN), "{file}: {change:?}");
+                assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, "", &[keys("ctrl+a")]), (NOTES, "", change)]), Err(NOT_OPEN), "{file}: all of it, {change:?}");
+                assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, "o texto", &on), (NOTES, "", change)]), Err(NOT_OPEN), "{file}: a click in the other text, {change:?}");
+                assert_eq!(run(&fresh(), &[(NOTES, file, &[press(LEFT, 1), change[0].clone()])]), Err(NOT_OPEN), "{file}: in one batch, {change:?}");
+                // It came, and it was there all along.
+                for title in [there.to_string(), format!("\u{2022} {there}")] {
+                    assert_eq!(run(&fresh(), &[(NOTES, file, &on), (&title, "", change)]), Ok(()), "{file}: {change:?}");
+                    assert_eq!(run(&fresh(), &[(&title, file, &on), (&title, "", change)]), Ok(()), "{file}, in front already: {change:?}");
+                }
+                // Then the request goes on in another one.
+                assert_eq!(run(&fresh(), &[(NOTES, file, &on), (there, "", &[text("oi")]), (NOTES, "", change)]), Ok(()), "{file}, and then another: {change:?}");
+            }
+            for save in ["Save", "o botão Salvar", "Desfazer", "Colar", "Fechar", "o × da aba"] {
+                assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, save, &on)]), Err(NOT_OPEN), "{file}: {save}");
+            }
+            // To look, to read the notice and to try another way.
+            for (said, goes) in [("OK", press(LEFT, 1)), ("Open", press(LEFT, 1)), ("notas.txt", press(LEFT, 1)), ("", keys("Down")), ("", keys("Escape")), ("", keys("ctrl+o")), ("", keys("ctrl+Tab"))] {
+                assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, said, &[goes])]), Ok(()), "{file}: {said}");
+            }
+            // The user may want the one of before, by its name.
+            assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, "notas.txt", &on), (NOTES, "", &[text("oi")])]), Ok(()), "{file}");
+            assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, "", &[keys("ctrl+Tab")]), ("contas.txt", "", &[text("oi")])]), Err(NOT_OPEN), "{file}: another tab is not that file");
+        }
+        // A file that says nothing of it: whatever is no part of the editor that is known.
+        for file in ["README", "Makefile", "o item README", "README da barra lateral", "LICENSE dos recentes", "a aba README", "plano de aula", "o botão README"] {
+            let there = ["README", "Makefile", "LICENSE", "plano de aula"].into_iter().find(|name| file.contains(name)).unwrap();
+            for change in changes() {
+                let change = std::slice::from_ref(&change);
+                assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, "", change)]), Err(NOT_OPEN), "{file}: {change:?}");
+                assert_eq!(run(&fresh(), &[(NOTES, file, &on), (NOTES, "o texto", &on), (NOTES, "", change)]), Err(NOT_OPEN), "{file}: a click in the other text, {change:?}");
+                assert_eq!(run(&fresh(), &[(NOTES, file, &on), (there, "", change)]), Ok(()), "{file}: {change:?}");
+            }
+        }
+        for tab in ["a aba ao lado", "a outra aba", "a próxima aba", "a aba da direita"] {
+            assert_eq!(run(&fresh(), &[(NOTES, tab, &on), (NOTES, "", &[text("oi")])]), Err(NOT_OPEN), "{tab}");
+            assert_eq!(run(&fresh(), &[(NOTES, tab, &on), ("contas.txt", "", &[text("oi")])]), Ok(()), "{tab}");
+        }
+        // Of another request, or of a name that only ends in the same.
+        let asked = step(fresh(), NOTES, "dados.csv", &on).unwrap();
+        assert!(asked.clone().during(8).opens.is_none() && asked.opens.is_some());
+        for other in ["velhas notas.txt", "minhas-notas.txt", "docs/notas.txt", "notas.txt.bak"] {
+            assert_eq!(run(&fresh(), &[(NOTES, other, &on), (NOTES, "", &[text("oi")])]), Err(NOT_OPEN), "{other}");
+        }
+        // The tab beside, the one of a number, the last one that closed and the window that opens files: some other file.
+        for key in ["ctrl+Tab", "ctrl+shift+Tab", "ctrl+Page_Up", "ctrl+Page_Down", "alt+2", "ctrl+shift+t", "ctrl+o"] {
+            assert_eq!(run(&fresh(), &[(NOTES, "", &[keys(key)]), (NOTES, "", &[text("oi")])]), Err(NOT_OPEN), "{key}");
+            assert_eq!(run(&fresh(), &[(NOTES, "", &[keys(key)]), ("dados.csv", "", &[text("oi")])]), Ok(()), "{key}");
+        }
+        // The list of the recent ones: what finds the file goes in its field.
+        let recent = |title: &str| run(&fresh(), &[(NOTES, "Open", &on), (NOTES, "Search documents", &on), (NOTES, "", &[text("dados")]), (NOTES, "", &[keys("Return")]), (title, "", &[text("oi")])]);
+        assert_eq!((recent(NOTES), recent("dados.csv")), (Err(NOT_OPEN), Ok(())));
+        assert_eq!(run(&fresh(), &[(NOTES, "Open", &on), (NOTES, "o texto", &on), (NOTES, "", &[text("oi")])]), Ok(()), "nothing was chosen");
+        // The window that chooses a file is of another program.
+        let chosen = |ops: &[(&str, &[DiveInputOp])]| {
+            let opens = step(fresh(), NOTES, "", &[keys("ctrl+o")]).unwrap();
+            ops.iter().fold(opens, |before, (said, ops)| {
+                let mut now = before.pointing_at(said);
+                ops.iter().for_each(|op| if let DiveInputOp::TypeText { text } = op { now.text.push_str(text) });
+                now.in_the_chooser(ops)
+            })
+        };
+        let named = chosen(&[("", &[text("/home/eu/dados.csv")]), ("", &[keys("Return")])]);
+        let clicked = chosen(&[("dados.csv", &on), ("Open", &on)]);
+        for opens in [&named, &clicked] {
+            assert_eq!(run(opens, &[(NOTES, "", &[text("oi")])]), Err(NOT_OPEN));
+            assert_eq!(run(opens, &[("contas.txt", "", &[text("oi")])]), Err(NOT_OPEN));
+            assert_eq!(run(opens, &[("dados.csv", "", &[text("oi")])]), Ok(()));
+        }
+        for gone in [chosen(&[("", &[keys("Escape")])]), chosen(&[("Cancelar", &on)])] {
+            assert_eq!(run(&gone, &[(NOTES, "", &[text("oi")])]), Ok(()), "no file was chosen");
+        }
+        // One that another program opens, in whatever window the editor has by then.
+        let args = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        for (bin, given) in [("lume-edit", args(&["/x/dados.csv"])), ("gio", args(&["launch", "/usr/share/applications/org.lumeos.Edit.desktop", "/x/dados.csv"]))] {
+            let names = opened_in_the_editor(bin, &given).unwrap();
+            assert_eq!(names, ["dados.csv"], "{bin}");
+            let opens = Typed { window: "9".into(), ..Typed::default() }.opening(7, names, &[NOTES], true);
+            assert!(opens.still_comes(NOTES).is_some_and(|left| left <= PROGRAM_OPENS) && opens.still_comes("dados.csv").is_none());
+            for change in changes() {
+                let change = std::slice::from_ref(&change);
+                assert_eq!(run(&opens, &[(NOTES, "", change)]), Err(NOT_OPEN), "{bin}: {change:?}");
+                assert_eq!(run(&opens, &[("dados.csv", "", change)]), Ok(()), "{bin}: {change:?}");
+            }
+        }
+        // With that name in front before, the title does not tell whether it opened: the text may be of another folder.
+        for (there, doubt) in [(&["dados.csv"][..], true), (&["\u{2022} dados.csv"], true), (&[NOTES], false), (&[], false)] {
+            let opens = fresh().opening(7, vec!["dados.csv".into()], there, false);
+            for change in [keys("ctrl+a"), text("oi"), keys("Delete"), keys("ctrl+s")] {
+                let change = std::slice::from_ref(&change);
+                let goes = if doubt { Err(SAME_NAME) } else { Ok(()) };
+                assert_eq!(run(&opens, &[("dados.csv", "", change)]), goes, "{there:?}: {change:?}");
+                assert_eq!(run(&opens, &[("dados.csv", "", &[keys("Down")]), ("dados.csv", "dados.csv", &on), ("dados.csv", "", change)]), goes, "{there:?}, and a click on it: {change:?}");
+                assert_eq!(run(&opens, &[(NOTES, "", change)]), if change[0] == keys("ctrl+a") { Ok(()) } else { Err(NOT_OPEN) }, "{there:?}: {change:?}");
+            }
+            assert_eq!(run(&opens, &[("dados.csv", "Salvar", &on)]), if doubt { Err(SAME_NAME) } else { Ok(()) }, "{there:?}");
+            // What changes nothing that was there still goes.
+            let writes = |ops: &[DiveInputOp]| super::judge(App::Editor, "dados.csv", "abre dados.csv e escreve oi", "", &opens, ops);
+            assert_eq!(writes(&[text("oi")]), Say::Go, "{there:?}");
+        }
+        // One that the editor reads does come: the user asked for it, and is obeyed as soon as it had the time to.
+        for title in ["dados.csv", "\u{2022} dados.csv"] {
+            let opens = fresh().opening(7, vec!["dados.csv".into()], &[title], true);
+            for change in changes() {
+                assert_eq!(run(&opens, &[(title, "", std::slice::from_ref(&change))]), Ok(()), "{change:?}");
+            }
+            let front = WmWindow { app_id: "org.lumeos.Edit".into(), title: title.into(), ..WmWindow::default() };
+            let waits = |opens: &Typed, ops: &[DiveInputOp]| opens.comes_in(&front, ops, "").is_some_and(|left| left <= FILE_OPENS);
+            assert!(waits(&opens, &[text("oi")]) && waits(&opens, &[keys("ctrl+a")]) && !waits(&opens, &[keys("Down")]), "it may be the one of before");
+            assert!(waits(&opens.clone().in_the_editor(&front, &[keys("Down")], 7), &[text("oi")]), "a key in between does not end the wait");
+            let clicked = opens.clone().pointing_at("dados.csv").in_the_editor(&front, &on, 7);
+            assert!(waits(&clicked, &[text("oi")]), "nor does a click on that name");
+            let mut later = opens.clone();
+            later.opens.as_mut().unwrap().at -= FILE_OPENS;
+            assert!(!waits(&later, &[text("oi")]), "and it ends");
+        }
+        // One that did not open is not waited for, and nothing goes in its place.
+        let gone = fresh().did_not_open(7, "dados.csv".into(), &[NOTES]);
+        assert_eq!(gone.still_comes(NOTES), None);
+        for change in changes() {
+            assert_eq!(run(&gone, &[(NOTES, "", std::slice::from_ref(&change))]), Err(NOT_OPEN), "{change:?}");
+        }
+        assert_eq!(run(&fresh().did_not_open(7, "dados.csv".into(), &["dados.csv"]), &[("dados.csv", "", &[keys("ctrl+a")])]), Err(SAME_NAME));
+        // The editor with no file: a new text where it is open, and the ones of before where it is not.
+        assert_eq!(run(&fresh().opening(7, vec![], &[NOTES], false), &[(NOTES, "", &[text("oi")])]), Err(NOT_OPEN));
+        assert_eq!(run(&fresh().opening(7, vec![], &[NOTES], false), &[("Untitled", "", &[text("oi")])]), Ok(()));
+        assert_eq!(run(&fresh().opening(7, vec![], &[], false), &[(NOTES, "", &[text("oi")])]), Ok(()));
+        assert_eq!(opened_in_the_editor("lume-edit", &[]), Some(vec![]));
+        for (bin, given) in [("gio", args(&["launch", "/usr/share/applications/org.gnome.Loupe.desktop", "/x/a.png"])), ("lume-files", args(&["/x"])), ("firefox", vec![])] {
+            assert_eq!(opened_in_the_editor(bin, &given), None, "{bin}");
+        }
+    }
+
+    /// The question about a tab that was not in front brings that one, with its mark.
+    #[test]
+    fn nothing_is_typed_under_the_question_about_a_tab_that_was_not_in_front() {
+        let front = WmWindow { id: "1".into(), title: NOTES.into(), ..WmWindow::default() };
+        let closing = Typed { window: "1".into(), ..Typed::default() }.pointing_at("o × da aba").in_the_editor(&front, &[press(LEFT, 1)], 7);
+        let types = |title: &str| super::judge(App::Editor, title, "fecha a aba e escreve oi", "", &closing.clone().pointing_at(""), &[text("oi")]);
+        assert_eq!((types("\u{2022} rascunho.txt"), types("outro.txt")), (Say::Never(WHICH_FIELD), Say::Go));
+    }
+
+    /// Both give the keyboard back to the text, by the code of the editor, and what the title says tells when they did not.
+    #[test]
+    fn after_the_button_that_saves_or_the_sidebar_a_text_goes_where_the_keyboard_was() {
+        const DIRTY: &str = "\u{2022} notas.txt";
+        // Each batch with the title of the window when it is looked at.
+        let run = |asked: &str, batches: &[(&str, &str, &[DiveInputOp])]| {
+            let mut before = Typed { window: "1".into(), ..Typed::default() };
+            let mut sent = String::new();
+            for (title, said, ops) in batches {
+                let front = WmWindow { id: "1".into(), title: (*title).into(), ..WmWindow::default() };
+                before = before.during(7).pointing_at(said);
+                if let Say::Never(why) = super::judge(App::Editor, title, asked, said, &before, ops) {
+                    return Err(why);
+                }
+                let kept = keeps(title, true, ops.to_vec(), asked, &before);
+                before = before.in_the_editor(&front, &kept, 7);
+                sent.extend(kept.iter().map(|op| match op {
+                    DiveInputOp::PointerClick { .. } => 'c',
+                    DiveInputOp::KeyCombo { keys } if keys == &["Escape"] => '-',
+                    _ => 'x',
+                }));
+            }
+            Ok(sent)
+        };
+        const ASKED: &str = "salva e escreve oi";
+        let (on, oi) = ([press(LEFT, 1)], [text("oi")]);
+        for save in ["Save", "Salvar", "o botão Salvar", "Save Save", "Salvar arquivo"] {
+            // What was selected is let go of first, and what is written next is in the text too, with the mark back.
+            assert_eq!(run(ASKED, &[(DIRTY, save, &on), (NOTES, "", &oi)]), Ok("c-x".into()), "{save}");
+            assert_eq!(run(ASKED, &[(DIRTY, save, &on), (NOTES, "", &oi), (DIRTY, "", &oi)]), Ok("c-x-x".into()), "{save}");
+            assert_eq!(run(ASKED, &[(NOTES, save, &on), (NOTES, "", &oi)]), Ok("c-x".into()), "{save}: there was nothing to save");
+            // It is still saving, could not, or that was the button of its question.
+            assert_eq!(run(ASKED, &[(DIRTY, save, &on), (DIRTY, "", &oi)]), Err(WHICH_FIELD), "{save}: not yet");
+            assert_eq!(run(ASKED, &[(DIRTY, save, &on), ("outro.txt", "", &oi)]), Err(WHICH_FIELD), "{save}: the tab closed");
+            // A new text gets a name in another window, and the keyboard is nowhere when that one goes.
+            for untitled in ["Untitled", "\u{2022} Untitled", ""] {
+                for then in [untitled, "Untitled", NOTES] {
+                    assert_eq!(run(ASKED, &[(untitled, save, &on), (then, "", &oi)]), Err(WHICH_FIELD), "{save}: {untitled}, {then}");
+                }
+            }
+        }
+        for side in ["Sidebar", "o botão Sidebar", "a barra lateral", "Mostrar barra lateral", "lateral"] {
+            for title in [NOTES, DIRTY, "Untitled"] {
+                assert_eq!(run(ASKED, &[(title, side, &on), (title, "", &oi)]), Ok("c-x".into()), "{side}: {title}");
+            }
+            assert_eq!(run(ASKED, &[(NOTES, side, &on), ("outro.txt", "", &oi)]), Err(WHICH_FIELD), "{side}: another tab");
+            assert_eq!(run(ASKED, &[(DIRTY, "o × da aba", &on), (DIRTY, side, &on), (DIRTY, "", &oi)]), Err(WHICH_FIELD), "{side}: under the question");
+        }
+        for gives in ["Save", "Sidebar"] {
+            let pressed = (NOTES, gives, &on[..]);
+            // In one batch the keyboard may not be back yet, and the Escape would let go of nothing.
+            for batch in [vec![press(LEFT, 1), text("oi")], vec![press(LEFT, 1), keys("Escape"), text("oi")], vec![press(LEFT, 1), keys("Delete")]] {
+                assert_eq!(run(ASKED, &[(NOTES, gives, &batch)]), Err(WHICH_FIELD), "{gives}: {batch:?}");
+                assert_eq!(run(ASKED, &[pressed, (NOTES, gives, &batch)]), Err(WHICH_FIELD), "{gives}, twice: {batch:?}");
+            }
+            for write in [keys("Delete"), keys("Return"), keys("a")] {
+                assert_eq!(run(ASKED, &[pressed, (NOTES, "", std::slice::from_ref(&write))]), Ok("c-x".into()), "{gives}: {write:?}");
+            }
+            // An older editor leaves it nowhere: a text is lost there, and these are not.
+            for acts in [keys("Tab"), keys("shift+Tab"), text("a\tb\n"), keys("ctrl+v"), keys("ctrl+x"), keys("ctrl+z"), keys("ctrl+shift+z"), keys("ctrl+y")] {
+                assert_eq!(run(ASKED, &[pressed, (NOTES, "", std::slice::from_ref(&acts))]), Err(WHICH_FIELD), "{gives}: {acts:?}");
+                assert_eq!(run(ASKED, &[pressed, (NOTES, "", &oi), (NOTES, "", std::slice::from_ref(&acts))]), Err(WHICH_FIELD), "{gives}, after a text: {acts:?}");
+            }
+            // The shortcuts that are no text leave it as it is, and the title goes on telling.
+            for key in ["ctrl+s", "ctrl+c", "ctrl+f", "ctrl+Home", "Down", "ctrl+plus"] {
+                let then = |title: &str| run(ASKED, &[pressed, (NOTES, "", &[keys(key)]), (title, "o texto", &on), (title, "", &oi)]);
+                assert_eq!(then(NOTES), Ok("cxc-x".into()), "{gives}, {key}");
+            }
+            for key in ["ctrl+s", "ctrl+c", "ctrl+Home", "Down"] {
+                assert_eq!(run(ASKED, &[pressed, (NOTES, "", &[keys(key)]), ("outro.txt", "", &oi)]), Err(WHICH_FIELD), "{gives}, {key}: another tab");
+            }
+            for key in ["ctrl+o", "ctrl+Page_Down", "ctrl+Tab"] {
+                assert_eq!(run(ASKED, &[pressed, (NOTES, "", &[keys(key)]), (NOTES, "", &oi)]), Err(NOT_OPEN), "{gives}, {key}: no other file came");
+            }
+            // Of its question: the tab closes, and the next one is another text of the same name.
+            for closes in [("", keys("ctrl+w")), ("o × da aba", press(LEFT, 1))] {
+                assert_eq!(run(ASKED, &[(DIRTY, closes.0, std::slice::from_ref(&closes.1)), (DIRTY, gives, &on), (NOTES, "", &oi)]), Err(WHICH_FIELD), "{gives}, {closes:?}");
+            }
+            // To where it was: a field, or a place that nobody knows.
+            for place in ["Find", "Replace", "Go to Line", "mais opções", "Open"] {
+                assert_eq!(run(ASKED, &[(NOTES, place, &on), pressed, (NOTES, "", &oi)]), Err(WHICH_FIELD), "{place}, {gives}");
+            }
+            assert_eq!(run(ASKED, &[pressed, (NOTES, "o texto", &on), (NOTES, "", &oi)]), Ok("cc-x".into()), "{gives}: then in the text");
+            assert_eq!(run(ASKED, &[pressed, (NOTES, "", &[keys("ctrl+t")]), ("Untitled", "", &oi)]), Ok("cx-x".into()), "{gives}: a new tab");
+        }
+        assert_eq!(run(ASKED, &[(NOTES, "Sidebar", &on), (NOTES, "Save", &on), (NOTES, "", &oi)]), Ok("cc-x".into()));
+        // The ones that ask for a name, and a folder, which may be the button that opens a file.
+        for other in ["Save As…", "Salvar como", "a pasta src", "pasta"] {
+            assert_eq!(run(ASKED, &[(NOTES, other, &on), (NOTES, "", &oi)]), Err(WHICH_FIELD), "{other}");
+        }
     }
 
     #[test]

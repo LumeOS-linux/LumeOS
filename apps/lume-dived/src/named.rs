@@ -83,6 +83,8 @@ pub(crate) struct Search {
     alike: Vec<Found>,
     /// The parts that were seen whole.
     whole: [bool; 2],
+    /// There is a file of exactly that name, which the user may not read.
+    locked: bool,
 }
 
 impl Search {
@@ -169,7 +171,7 @@ fn is_closed(name: &str) -> bool {
 pub(crate) fn search(name: &str, wanted: Wanted, roots: Vec<PathBuf>, home: PathBuf, shown: &str) -> Search {
     let until = Instant::now() + PATIENCE;
     let name = name.to_string();
-    let mut seen = timed(until, move |seen| find(&name, wanted, &roots, &home, until, seen));
+    let mut seen: Search = timed(until, move |seen| find(&name, wanted, &roots, &home, until, seen));
     seen.sort(shown);
     seen
 }
@@ -205,9 +207,9 @@ fn enter(path: &Path) -> bool {
 
 /// What `look` has seen when it ends or when the time is over, on a thread of its own. Nothing was seen
 /// whole when it could not even begin, and the user reads that the search did not end.
-fn timed(until: Instant, look: impl FnOnce(&Mutex<Search>) + Send + 'static) -> Search {
+fn timed<T: Clone + Default + Send + 'static>(until: Instant, look: impl FnOnce(&Mutex<T>) + Send + 'static) -> T {
     if reading().len() >= AT_ONCE {
-        return Search::default();
+        return T::default();
     }
     struct Done;
     impl Drop for Done {
@@ -216,7 +218,7 @@ fn timed(until: Instant, look: impl FnOnce(&Mutex<Search>) + Send + 'static) -> 
             reading().retain(|one| one.who != me);
         }
     }
-    let seen = Arc::new(Mutex::new(Search::default()));
+    let seen = Arc::new(Mutex::new(T::default()));
     let (tx, rx) = mpsc::sync_channel(1);
     let for_thread = Arc::clone(&seen);
     let thread = std::thread::Builder::new().name("dive-named".into()).spawn(move || {
@@ -246,12 +248,11 @@ pub(crate) fn at(path: &str, home: &Path) -> Search {
     timed(Instant::now() + PATIENCE, move |seen| {
         // Another search hangs there: nothing is known of it.
         let Some(found) = at_now(&whole, &homes) else { return };
-        let exact = found.into_iter().map(|found| (COMMON, found)).collect();
-        *seen.lock().unwrap_or_else(|e| e.into_inner()) = Search { exact, whole: [true; 2], ..Search::default() };
+        *seen.lock().unwrap_or_else(|e| e.into_inner()) = found;
     })
 }
 
-fn at_now(path: &Path, homes: &[PathBuf]) -> Option<Vec<Found>> {
+fn at_now(path: &Path, homes: &[PathBuf]) -> Option<Search> {
     let real: Vec<PathBuf> = homes.iter().filter_map(|h| fs::canonicalize(h).ok()).collect();
     // What was written counts too: a path through a closed folder does not come back by a link.
     let open = path.is_absolute() && homes.iter().chain(&real).any(|home| {
@@ -262,7 +263,10 @@ fn at_now(path: &Path, homes: &[PathBuf]) -> Option<Vec<Found>> {
     if open && !enter(path) {
         return None;
     }
-    Some(open.then(|| inside(path, &real)).flatten().and_then(|real| look(&real)).into_iter().collect())
+    let real = open.then(|| inside(path, &real)).flatten();
+    let found = real.as_deref().and_then(look);
+    let locked = found.is_none() && real.as_deref().is_some_and(is_locked);
+    Some(Search { exact: found.into_iter().map(|found| (COMMON, found)).collect(), locked, whole: [true; 2], ..Search::default() })
 }
 
 /// After the Dive said it needs a name, or found more than one, the next thing the user says may be
@@ -459,6 +463,15 @@ pub(crate) enum Request {
 }
 
 impl Request {
+    /// The name of the file that is to open, or that may be one.
+    pub(crate) fn file(&self) -> Option<String> {
+        match self {
+            Self::Name(name, wanted) | Self::Guess(name, wanted) | Self::Part(name, wanted) if *wanted != Wanted::Folder => Some(name.clone()),
+            Self::Path(path) => Path::new(path).file_name().map(|name| name.to_string_lossy().into_owned()),
+            _ => None,
+        }
+    }
+
     /// A guess counts only when something has exactly that name. A folder may have it after a "de": "a pasta de downloads". Not
     /// a file: "a foto do perfil" is of the page in front, and a "perfil.png" somewhere is not. All the rest goes on as it is.
     async fn if_there(self, shared: &Arc<TokioMutex<SharedState>>) -> Option<Self> {
@@ -788,6 +801,91 @@ pub(crate) fn is_said_to_the_user(why: &str) -> bool {
     ["Achei ", "Não achei ", "Não terminei de procurar ", CHANGED].iter().any(|begins| why.starts_with(begins))
 }
 
+const LOCKED: &str = "mas você não tem permissão para ler esse arquivo";
+
+/// Whether the editor of LumeOS opens a file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Reads {
+    /// Nobody could tell in time.
+    #[default]
+    Unsure,
+    Yes,
+    /// And why, for the user.
+    No(&'static str),
+}
+
+/// Looks at `path` as the editor does when it opens it: a file, of any size, that the user may read and that is UTF-8 to the
+/// end. For one that is not the editor shows a notice, and stays on the text that it had in front. Nothing of what it says is
+/// kept or told. It may still change before the editor reads it.
+pub(crate) async fn editor_reads(path: &str) -> Reads {
+    let path = PathBuf::from(path);
+    let look = move || {
+        let until = Instant::now() + PATIENCE;
+        timed(until, move |seen| {
+            if path.is_absolute() && enter(&path) {
+                let reads = is_text(&path, until);
+                *seen.lock().unwrap_or_else(|e| e.into_inner()) = reads;
+            }
+        })
+    };
+    let reads = tokio::task::spawn_blocking(look).await.unwrap_or_default();
+    trace::emit("named.editor_reads", json!({ "reads": match reads { Reads::Unsure => "unsure", Reads::Yes => "yes", Reads::No(_) => "no" } }));
+    reads
+}
+
+/// A piece at a time, so that a large one takes no memory and ends in time.
+fn is_text(path: &Path, until: Instant) -> Reads {
+    const NONBLOCK: i32 = 0o4000;
+    let fails = |err: std::io::Error| {
+        Reads::No(match err.kind() {
+            std::io::ErrorKind::PermissionDenied => LOCKED,
+            std::io::ErrorKind::NotFound => "mas ele não está mais lá",
+            _ => "mas não consegui ler esse arquivo",
+        })
+    };
+    let no_file = Reads::No("mas isso não é um arquivo comum");
+    // Looked at before it is opened: to open a device may do something.
+    match fs::metadata(path) {
+        Ok(is) if !is.is_file() => return no_file,
+        Err(err) => return fails(err),
+        Ok(_) => {}
+    }
+    let mut file = match fs::OpenOptions::new().read(true).custom_flags(NONBLOCK).open(path) {
+        Ok(file) => file,
+        Err(err) => return fails(err),
+    };
+    if !file.metadata().is_ok_and(|is| is.is_file()) {
+        return no_file;
+    }
+    let no_text = Reads::No("mas o Editor só abre texto em UTF-8, e esse arquivo não está assim");
+    let mut piece = vec![0; 64 * 1024];
+    // The beginning of a letter that was cut at the end of the last piece.
+    let mut cut = 0;
+    while Instant::now() < until {
+        let end = match file.read(&mut piece[cut..]) {
+            Ok(0) => return if cut == 0 { Reads::Yes } else { no_text },
+            Ok(read) => cut + read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return fails(err),
+        };
+        cut = match std::str::from_utf8(&piece[..end]).map(|_| ()) {
+            Ok(()) => 0,
+            Err(err) if err.error_len().is_some() => return no_text,
+            Err(err) => {
+                piece.copy_within(err.valid_up_to()..end, 0);
+                end - err.valid_up_to()
+            }
+        };
+    }
+    Reads::Unsure
+}
+
+/// What the user reads of a file that the editor does not open.
+pub(crate) fn not_read(path: &str, why: &str) -> String {
+    let name = Path::new(path).file_name().unwrap_or_default().to_string_lossy();
+    format!("Achei {}, {why}. Então não abri.", shown(&name))
+}
+
 const CHANGED: &str = "O arquivo mudou enquanto eu abria, então não abri.";
 
 /// How something opens: the program, what it gets, and what the user reads that it opened with.
@@ -954,7 +1052,13 @@ fn find_among(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until:
         if !enter(path) {
             return false;
         }
-        let Some(found) = inside(path, &all).and_then(|real| look(&real)) else { return true };
+        let Some(real) = inside(path, &all) else { return true };
+        let Some(found) = look(&real) else {
+            if exact && wanted != Wanted::Folder && is_locked(&real) {
+                add(&|seen| seen.locked = true);
+            }
+            return true;
+        };
         let fits = match wanted {
             Wanted::Either => true,
             Wanted::Folder => found.kind == Kind::Folder,
@@ -1070,6 +1174,11 @@ pub(crate) fn look(path: &Path) -> Option<Found> {
     Some(Found { path: path.to_path_buf(), kind, changed: is.modified().ok(), print })
 }
 
+/// A file that is there, and that the user may not read.
+fn is_locked(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|is| is.is_file()) && fs::File::open(path).is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
 impl Found {
     /// Whether the file at the path is still the one that was looked at, as it was. For right before
     /// it opens. What changes after this still runs nothing: an app was chosen for the kind of the
@@ -1148,6 +1257,9 @@ pub(crate) fn next(name: &str, search: &Search, home: &Path) -> Next {
     let exact = !search.exact.is_empty();
     let found: Vec<&Found> = if exact { search.exact.iter().map(|(_, f)| f).collect() } else { search.alike.iter().collect() };
     let whole = search.is_whole();
+    if search.locked && !exact {
+        return Next::Say(format!("Achei \"{}\", {LOCKED}. Então não abri.", shown(name)));
+    }
     match found.as_slice() {
         [] if whole => Next::Say(format!("Não achei \"{}\" nas suas pastas.", shown(name))),
         [] => Next::Say(format!("Não terminei de procurar \"{}\" a tempo. Ele pode existir.", shown(name))),
@@ -1475,7 +1587,7 @@ mod tests {
     fn a_search_that_hangs_says_so_in_time() {
         let began = Instant::now();
         let (free, stuck) = mpsc::channel::<()>();
-        let said = timed(began + PATIENCE, move |_| {
+        let said = timed::<Search>(began + PATIENCE, move |_| {
             let _ = stuck.recv();
         });
         assert_eq!(said, Search::default());
@@ -1853,6 +1965,58 @@ mod tests {
         assert_eq!(app("application/pdf"), None, "the choice is a terminal, and no other opens in its place");
     }
 
+    /// Only what the editor of LumeOS opens, by the rule that it has: `read_to_string` of the whole file, of any size.
+    #[tokio::test]
+    async fn the_editor_gets_only_what_it_reads() {
+        const NO_TEXT: &str = "só abre texto em UTF-8";
+        let home = Home::new("reads");
+        let late = Instant::now() + Duration::from_secs(60);
+        let long = "a".repeat(64 * 1024 - 1);
+        let bytes = |parts: &[&[u8]]| parts.concat();
+        for (name, what, reads) in [
+            ("plain.csv", "nome;ação\n".as_bytes().to_vec(), true),
+            ("empty.txt", vec![], true),
+            ("nul.txt", b"a\0b".to_vec(), true),
+            // a letter in two pieces, and one after the other
+            ("cut.txt", bytes(&[long.as_bytes(), "ção".as_bytes()]), true),
+            ("emoji.txt", bytes(&[&long.as_bytes()[1..], "🎉".as_bytes(), long.as_bytes(), "🎉".as_bytes()]), true),
+            ("latin.csv", b"nome;a\xe7\xe3o\n".to_vec(), false),
+            ("late.csv", bytes(&[long.as_bytes(), long.as_bytes(), b"\xe7 fim"]), false),
+            ("half.txt", b"fim \xf0\x9f".to_vec(), false),
+            ("utf16.txt", b"\xff\xfeo\0i\0".to_vec(), false),
+        ] {
+            let path = home.put(&format!("Documents/{name}"), &what, 1);
+            let now = is_text(&path, late);
+            assert!(if reads { now == Reads::Yes } else { matches!(now, Reads::No(why) if why.contains(NO_TEXT)) }, "{name}: {now:?}");
+            assert_eq!(fs::read_to_string(&path).is_ok(), reads, "{name}: the same as the editor");
+            assert_eq!(is_text(&path, Instant::now()), Reads::Unsure, "{name}: no time left");
+        }
+        symlink(home.0.join("Documents/plain.csv"), home.0.join("Documents/link.csv")).unwrap();
+        assert_eq!(is_text(&home.0.join("Documents/link.csv"), late), Reads::Yes);
+        // Neither a folder nor what is no file, and it does not hang there.
+        let (pipe, socket) = (home.0.join("Documents/pipe.txt"), home.0.join("Documents/s.txt"));
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let _socket = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        for path in [home.0.join("Documents").as_path(), &pipe, &socket, Path::new("/dev/zero")] {
+            assert!(matches!(is_text(path, late), Reads::No(why) if why.contains("arquivo comum")), "{path:?}");
+        }
+        assert!(matches!(is_text(&home.0.join("Documents/nada.txt"), late), Reads::No(why) if why.contains("não está mais lá")));
+        assert_eq!(editor_reads("dados.csv").await, Reads::Unsure, "nobody knows from which folder");
+
+        // One that may not be read is there, and the user is told so. For root there is none.
+        let shut = home.put("Documents/shut.csv", b"x", 1);
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&shut).is_err() {
+            assert_eq!(is_text(&shut, late), Reads::No(LOCKED));
+            for (name, seen) in [("shut.csv", home.all("shut.csv", Wanted::Either)), ("shut", home.all("shut", Wanted::File)), ("shut.csv", at("~/Documents/shut.csv", &home.0))] {
+                let Next::Say(why) = next(name, &seen, &home.0) else { panic!("{name}") };
+                assert!(why.contains(LOCKED) && why.contains(name) && is_said_to_the_user(&why), "{why}");
+            }
+            assert!(matches!(next("shut", &home.all("shut", Wanted::Folder), &home.0), Next::Say(why) if why.contains("Não achei")));
+        }
+        assert!(is_said_to_the_user(&not_read("/x/dados.csv", LOCKED)));
+    }
+
     #[tokio::test]
     async fn why_a_file_did_not_open_is_told_with_its_name() {
         let home = Home::new("told");
@@ -1886,7 +2050,7 @@ mod tests {
         let (at, long_ago) = (place.clone(), Instant::now() - PATIENCE * 3);
         // its time is long over, and it still reads there
         let began = Instant::now();
-        assert_eq!(timed(long_ago, move |_| { enter(&at); let _ = stuck.recv(); }), Search::default());
+        assert_eq!(timed::<Search>(long_ago, move |_| { enter(&at); let _ = stuck.recv(); }), Search::default());
         while !reading().iter().any(|one| one.path == place) {
             assert!(began.elapsed() < Duration::from_secs(5));
             std::thread::yield_now();
@@ -1916,7 +2080,7 @@ mod tests {
         let file = home.put("Documents/preso.txt", b"x", 1);
         let (free, stuck) = mpsc::channel::<()>();
         let (at_file, began) = (file.clone(), Instant::now());
-        timed(began - PATIENCE * 3, move |_| { enter(&at_file); let _ = stuck.recv(); });
+        timed::<Search>(began - PATIENCE * 3, move |_| { enter(&at_file); let _ = stuck.recv(); });
         while !reading().iter().any(|one| one.path == file) {
             assert!(began.elapsed() < Duration::from_secs(5));
             std::thread::yield_now();
