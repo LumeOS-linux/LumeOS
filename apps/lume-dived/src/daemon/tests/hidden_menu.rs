@@ -823,3 +823,71 @@ async fn every_input_waits_for_the_menu_that_an_escape_is_to_close() {
         }
     }
 }
+
+/// What looks a last time before it goes out ([`crate::actions::gate`]) knows of the menu as the brake does: it took the
+/// Escape for one that came after another window did.
+#[tokio::test]
+async fn an_escape_passes_the_last_look_for_the_menu_of_its_own_window_alone() {
+    let escape = || press(&["Escape"]);
+    for (name, of, ops, goes) in [
+        ("own", "1", escape(), true),
+        ("own-esc", "1", press(&["esc"]), true),
+        ("another", "2", escape(), false),
+        ("gone", "9", escape(), false),
+        ("with-shift", "1", press(&["shift", "Escape"]), false),
+        ("another-key", "1", press(&["Down"]), false),
+        ("and-more", "1", [escape(), press(&["Down"])].concat(), false),
+        ("and-a-text", "1", [escape(), vec![DiveInputOp::TypeText { text: "oi".into() }]].concat(), false),
+    ] {
+        let (sock, seen) = fake_comp_showing(&format!("last-look-{name}"), "ok", vec![Some(with_popup(Some(Some(of))))]);
+        let shared = acting(&sock);
+        let only = Pinned::anywhere("1");
+        // each by itself: neither may lean on the other
+        let looked = crate::actions::gate(&shared, &ops, &only, false).await;
+        assert_eq!(looked.is_ok(), goes, "{name}, the look: {:?}", looked.err());
+        let braked = Brake::admit(&shared, &Action::Aim { ops: &ops, only: &only }).await;
+        assert_eq!(braked.is_ok(), goes, "{name}, the brake: {:?}", braked.err());
+        let sent = dispatch_to(&shared, &ops, &only).await;
+        assert_eq!((sent.is_ok(), inputs(&seen)), (goes, usize::from(goes)), "{name}: {sent:?}");
+    }
+}
+
+/// Another window is in front, and lume-comp still tells of the menu: that window would get the Escape.
+#[tokio::test]
+async fn no_escape_goes_out_once_another_window_is_in_front_of_the_menu() {
+    let menu = || with_popup(Some(Some("1")));
+    let taken = || {
+        let mut now = menu();
+        now.focused_window = Some("2".into());
+        now.windows[1].focused = true;
+        now
+    };
+    let (escape, only) = (press(&["Escape"]), Pinned::anywhere("1"));
+    for (name, screens, looks) in [("before", vec![Some(taken())], false), ("in-between", vec![Some(menu()), Some(taken())], true)] {
+        let (sock, seen) = fake_comp_showing(&format!("menu-taken-{name}"), "ok", screens);
+        let shared = acting(&sock);
+        if looks {
+            // it was all right when it was asked for
+            assert!(Brake::admit(&shared, &Action::Aim { ops: &escape, only: &only }).await.is_ok(), "{name}");
+        }
+        assert_eq!(crate::actions::gate(&shared, &escape, &only, false).await.err().as_deref(), Some(FRONT_CHANGED), "{name}, the look");
+        assert_eq!(Brake::admit(&shared, &Action::Aim { ops: &escape, only: &only }).await.err().as_deref(), Some(FRONT_CHANGED), "{name}, the brake");
+        assert_eq!((dispatch_to(&shared, &escape, &only).await, inputs(&seen)), (Err(FRONT_CHANGED.into()), 0), "{name}");
+    }
+    // and it comes while the Escape is on its way to the last look
+    let (sock, seen) = fake_comp_showing("menu-taken-on-the-way", "ok", vec![Some(menu()), Some(taken())]);
+    assert_eq!((dispatch_to(&acting(&sock), &escape, &only).await, inputs(&seen)), (Err(FRONT_CHANGED.into()), 0));
+}
+
+/// While the Escape is on its way that window became one that is left alone: this is what is said, and not that another came.
+#[tokio::test]
+async fn an_escape_that_is_turned_down_with_its_menu_open_says_the_reason() {
+    let mut private = with_popup(Some(Some("1")));
+    private.windows[0].app_id = "org.keepassxc.KeePassXC".into();
+    let own = input_target(&private, &DiveConfig::default(), &press(&["Escape"])).unwrap_err();
+    // the look before the controls sees the menu as it was, and one of those after it the other
+    let (sock, seen) = fake_comp_showing("last-look-reason", "ok", vec![Some(with_popup(Some(Some("1")))), Some(private)]);
+    let shared = acting(&sock);
+    assert_eq!(dispatch_to(&shared, &press(&["Escape"]), &Pinned::anywhere("1")).await, Err(own));
+    assert_eq!(inputs(&seen), 0);
+}
