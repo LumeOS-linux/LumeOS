@@ -1050,8 +1050,9 @@ pub async fn report(report: &Report, config: &Config, superseded: bool) {
 // ===== Async freeze and take pipelines =====
 
 /// Freezes every awake Hyprland output in parallel with `grim -t ppm`, decodes
-/// every frame to RGBA, and returns the session ready to map.
-pub async fn freeze(window_padding: i32) -> Result<Session, String> {
+/// every frame to RGBA, and returns the session ready to map. The `pointer` is
+/// in the pictures as it is now, or in none of them.
+pub async fn freeze(window_padding: i32, pointer: bool) -> Result<Session, String> {
     trace::mark("freeze", "start");
     let ocr_available = has_tesseract();
     let (monitors_json, clients_json) = tokio::try_join!(hypr::request("j/monitors"), hypr::request("j/clients"))
@@ -1079,7 +1080,7 @@ pub async fn freeze(window_padding: i32) -> Result<Session, String> {
     // The compositor copies every output into our memory in one go; `grim`
     // (one process and one PPM each) only where it cannot.
     let names: Vec<String> = outputs.iter().map(|o| o.name.clone()).collect();
-    let inproc = tokio::task::spawn_blocking(move || crate::outcap::capture_outputs(&names, GRIM_TIMEOUT))
+    let inproc = tokio::task::spawn_blocking(move || crate::outcap::capture_outputs(&names, pointer, GRIM_TIMEOUT))
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r);
@@ -1105,7 +1106,7 @@ pub async fn freeze(window_padding: i32) -> Result<Session, String> {
     for output in outputs {
         let dir = session_dir.clone();
         let targets = targets_map.remove(&output.name).unwrap_or_default();
-        tasks.push(tokio::spawn(async move { capture_one(output, dir, targets).await }));
+        tasks.push(tokio::spawn(async move { capture_one(output, dir, targets, pointer).await }));
     }
 
     let mut frames = Vec::new();
@@ -1134,10 +1135,10 @@ pub async fn freeze(window_padding: i32) -> Result<Session, String> {
     Ok(Session { dir: session_dir, frames, focused_output, ocr_available })
 }
 
-async fn capture_one(output: OutputInfo, dir: PathBuf, targets: Vec<Target>) -> Result<FrozenFrame, String> {
+async fn capture_one(output: OutputInfo, dir: PathBuf, targets: Vec<Target>, pointer: bool) -> Result<FrozenFrame, String> {
     let ppm_path = dir.join(format!("{}.ppm", output.name));
     let mut cmd = Command::new("grim");
-    cmd.args(["-t", "ppm", "-o", &output.name])
+    cmd.args(pointer.then_some("-c")).args(["-t", "ppm", "-o", &output.name])
         .arg(&ppm_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
