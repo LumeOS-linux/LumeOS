@@ -265,6 +265,8 @@ pub(crate) struct Request {
     called: Vec<Name>,
     /// Which words say each file, and where each verb that does something stands, among all the words.
     cited: Vec<Range<usize>>,
+    /// Something is taken from the last of these: "copia tudo de dados.csv", "pega tudo de dados.csv".
+    taken: bool,
     acts: Vec<(Act, usize)>,
     strays: Vec<Stray>,
 }
@@ -891,7 +893,7 @@ impl Request {
             _ => verb.acts().iter().any(|act| !matches!(act, Act::Copy | Act::Undo)),
         };
         let loses = (0..words.len()).any(|n| verb_at(&words, n).is_some_and(|verb| changes(n, verb)) && !is_denied(&words, n, &DENIES));
-        let mut now = Self { parts: Vec::new(), here: false, moves: false, saves: false, called: Vec::new(), cited: Vec::new(), acts: Vec::new(), strays: Vec::new() };
+        let mut now = Self { parts: Vec::new(), here: false, moves: false, saves: false, called: Vec::new(), cited: Vec::new(), taken: false, acts: Vec::new(), strays: Vec::new() };
         for (n, range) in ranges.iter().enumerate() {
             let from = if n == 0 { 0 } else { words[range.start].at.start };
             let to = ranges.get(n + 1).map_or(asked.len(), |next| words[next.start].at.start);
@@ -932,6 +934,14 @@ impl Request {
                         (File::Named(names), None) if is_a_name => self.called.extend(names),
                         (file, Some(role)) if !denied => {
                             self.cited.push(said.clone());
+                            let stands = |list: &[&str]| reader.before(reader.from_kind(said.start)).is_some_and(|n| words[n].is(list));
+                            self.taken = match reader.verb_before(said.start) {
+                                None => stands(&FROM),
+                                Some((n, _)) if is_denied(words, n, &DENIES) => false,
+                                Some((_, Verb::Copy | Verb::Cut | Verb::Move)) => !stands(&TO),
+                                Some((n, Verb::Look)) => words[n].text.starts_with("sele"),
+                                _ => false,
+                            };
                             // "Cria o arquivo compras": it is new, and this is its name.
                             let made = reader.verb_before(n).is_some_and(|(_, verb)| verb == Verb::Create) || part.files.iter().any(|(_, file)| *file == File::New);
                             match file {
@@ -951,11 +961,18 @@ impl Request {
                 None => n += 1,
             }
         }
-        // "Copia tudo de dados.csv e cola aqui". With nothing copied, "abre dados.csv e cola aqui" is for the one that was asked for.
-        let copied = self.parts.iter().any(|part| part.acts.iter().any(|act| matches!(act, Act::Copy | Act::Cut)));
-        let pastes = part.acts.contains(&Act::Paste) && part.files.is_empty() && words[range.clone()].iter().any(|word| word.is(&["aqui", "here", "neste", "nesse"]));
-        if pastes && copied && self.has_files() {
-            part.files.push((Role::At, File::Start));
+        // "Copia tudo de dados.csv e cola aqui" and "abre dados.csv, copia tudo e cola aqui" are for the file of before: what is pasted
+        // comes from the last one that they said. Else that one is "aqui": "copia isso, abre dados.csv e cola aqui".
+        let here = range.clone().rev().find(|n| words[*n].is(&["aqui", "here", "neste", "nesse"])).filter(|_| part.acts.contains(&Act::Paste));
+        if let Some((here, last)) = here.and_then(|here| Some((here, self.cited.last().filter(|file| file.end <= here)?.end))) {
+            let copies = |from: usize| self.acts.iter().any(|(act, at)| matches!(act, Act::Copy | Act::Cut) && (from..here).contains(at));
+            // "Abre dados.csv e copia tudo cola aqui apaga tudo", with no pause: were that of the file of before, all of it could go.
+            if (self.taken || copies(last)) && !part.acts.contains(&Act::Erase) {
+                part.files.push((Role::At, File::Start));
+            } else if part.files.iter().all(|(role, _)| *role == Role::From) {
+                let last = part.files.last().map(|(_, file)| file).or(self.files().last()).cloned();
+                part.files.extend(last.map(|file| (Role::At, file)));
+            }
         }
         part
     }
