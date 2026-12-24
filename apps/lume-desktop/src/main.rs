@@ -315,7 +315,7 @@ enum Message {
     Batteries(widgets::Batteries),
     Routines(lume_routines::state::State),
     /// What was asked of a routine ended (its number).
-    RoutineAsked(String, u64, lume_routines::ask::End),
+    RoutineAsked(String, u64, bool),
     /// It said for long enough that it did not change.
     RoutineRest(String, u64),
     SettingsChanged,
@@ -730,6 +730,8 @@ struct Press {
     at: Point,
     now: Point,
     grab: Grab,
+    /// The routine it is on: which one it is, not where it was.
+    routine: Option<String>,
     moved: bool,
 }
 
@@ -1223,8 +1225,8 @@ impl Desktop {
                 self.routines.state = Some(state);
                 Task::none()
             }
-            Message::RoutineAsked(key, n, end) => {
-                let Some(n) = self.routines.asks.end(&key, n, end) else { return Task::none() };
+            Message::RoutineAsked(key, n, ok) => {
+                let Some(n) = self.routines.asks.end(&key, n, ok) else { return Task::none() };
                 cosmic::task::future(async move {
                     tokio::time::sleep(lume_routines::ask::FAILED).await;
                     Message::RoutineRest(key, n)
@@ -2794,7 +2796,11 @@ impl Desktop {
                 Grab::Band { base: self.selected.clone(), icons: None }
             }
         };
-        self.press = Some(Press { surface: id, at, now: at, grab, moved: false });
+        let routine = match grab {
+            Grab::Widget { id, start } if self.editing.is_none() => self.routine_at(i, id, start, at),
+            _ => None,
+        };
+        self.press = Some(Press { surface: id, at, now: at, grab, routine, moved: false });
         TRACKING.store(true, Ordering::Relaxed);
         Task::none()
     }
@@ -3211,38 +3217,38 @@ impl Desktop {
             Grab::Icon(_) => self.drop_icons(i, press.by()),
             Grab::Widget { .. } if press.moved => return self.let_go(true),
             // A click, and not while the widgets are put in place.
-            Grab::Widget { id, start } if self.editing.is_none() => return self.press_routine(i, *id, *start, press.at),
+            Grab::Widget { .. } if self.editing.is_none() => return press.routine.map_or_else(Task::none, |key| self.press_routine(i, key)),
             _ => {}
         }
         Task::none()
     }
 
-    /// A click at `at` on widget `id`, whose card is `card`: the routine there
-    /// is asked to be the other way.
-    fn press_routine(&mut self, i: usize, id: u64, card: Rectangle, at: Point) -> Task<Message> {
-        use lume_routines::words::Press;
-        if self.placed(i, id).is_none_or(|w| w.kind != Kind::Routines) {
-            return Task::none();
-        }
+    /// The routine at `at` of widget `id`, whose card is `card`.
+    fn routine_at(&self, i: usize, id: u64, card: Rectangle, at: Point) -> Option<String> {
+        self.placed(i, id).filter(|w| w.kind == Kind::Routines)?;
         let (x, y) = (f64::from(at.x - card.x), f64::from(at.y - card.y));
         let cells = sheets::routine_cells(f64::from(card.width), f64::from(card.height));
-        let Some(n) = cells.iter().position(|(cx, cy, w, h)| (*cx..cx + w).contains(&x) && (*cy..cy + h).contains(&y)) else { return Task::none() };
-        let Some(routine) = self.routines.shown(*PT).into_iter().nth(n) else { return Task::none() };
+        let n = cells.iter().position(|(cx, cy, w, h)| (*cx..cx + w).contains(&x) && (*cy..cy + h).contains(&y))?;
+        Some(self.routines.shown(*PT).into_iter().nth(n)?.key)
+    }
+
+    /// A click on the routine `key`: it is asked to be the other way.
+    fn press_routine(&mut self, i: usize, key: String) -> Task<Message> {
+        use lume_routines::words::Press;
+        let Some(routine) = self.routines.shown(*PT).into_iter().find(|r| r.key == key) else { return Task::none() };
         match routine.said.press {
             Press::Nothing => Task::none(),
             Press::Pair => {
-                self.routines.asks.forget(&routine.key);
                 self.base_id(i).map_or_else(Task::none, |on| settings_task(on, "devices"))
             }
             Press::Set(on) => {
-                let key = routine.key;
                 let n = self.routines.asks.go(&key);
                 cosmic::task::future(async move {
-                    let end = match key.split_once('/') {
-                        Some((device, id)) => lume_routines::ask::set(device, id, on).await.into(),
-                        None => lume_routines::ask::End::Failed,
+                    let ok = match key.split_once('/') {
+                        Some((device, id)) => lume_routines::ask::set(device, id, on).await.is_ok(),
+                        None => false,
                     };
-                    Message::RoutineAsked(key, n, end)
+                    Message::RoutineAsked(key, n, ok)
                 })
             }
         }
@@ -5028,6 +5034,37 @@ mod tests {
             let p = at + by * (k as f32 / steps as f32) - origin;
             mouse(d, id, mouse::Event::CursorMoved { position: Point::new(p.x, p.y) });
         }
+    }
+
+    /// The one asked is the one that was pressed, wherever its device put it
+    /// meanwhile; after a drag, none is.
+    #[test]
+    fn a_click_is_of_the_routine_it_was_on() {
+        use lume_routines::words::Asked;
+        let _desk = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = desk(true, true, &["A"], &[(0, Kind::Routines, Span::M, 0, 0)]);
+        let s22 = lume_routines::state::parse("s22", include_str!("../../../crates/lume-routines/tests/state-s22.json")).unwrap();
+        let mut turned = s22.clone();
+        turned.routines.reverse();
+        let state = |d| lume_routines::state::State { devices: vec![d] };
+        let _ = d.update(Message::Routines(state(s22)));
+        let c = d.card(0, 1).unwrap();
+        let (id, at) = (c.id, rect_of(&d, 0, 1).position() + Vector::new(40.0, 40.0) - c.area.position());
+        *CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, Point::new(at.x, at.y)));
+        mouse(&mut d, id, mouse::Event::ButtonPressed(mouse::Button::Left));
+        drag(&mut d, id, Vector::new(60.0, 0.0));
+        release(&mut d, id);
+        arrive_all(&mut d);
+        assert_eq!(d.routines.asks.get("s22/screen_off_airplane"), None);
+        d.settling = None;
+        let c = d.card(0, 1).unwrap();
+        let (id, at) = (c.id, rect_of(&d, 0, 1).position() + Vector::new(40.0, 40.0) - c.area.position());
+        *CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, Point::new(at.x, at.y)));
+        mouse(&mut d, id, mouse::Event::ButtonPressed(mouse::Button::Left));
+        let _ = d.update(Message::Routines(state(turned)));
+        release(&mut d, id);
+        assert_eq!(d.routines.asks.get("s22/screen_off_airplane"), Some(Asked::Going));
+        assert_eq!(d.routines.asks.get("s22/theme_wallpaper"), None);
     }
 
     fn release(d: &mut Desktop, id: window::Id) {

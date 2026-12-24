@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 
-use crate::ask::End;
 use crate::state::{Device, Routine, State};
 use crate::words::{Asked, is_shown};
 
@@ -53,25 +52,13 @@ impl Asks {
     }
 
     /// Ask `n` ended. If it failed, that is said until [`Asks::rest`], with
-    /// the number this returns; one of a device never paired says so until it
-    /// is pressed ([`Asks::forget`]).
-    pub fn end(&mut self, key: &str, n: u64, end: End) -> Option<u64> {
+    /// the number this returns.
+    pub fn end(&mut self, key: &str, n: u64, ok: bool) -> Option<u64> {
         if self.of.get(key).is_none_or(|(_, at)| *at != n) {
             return None;
         }
         self.of.remove(key);
-        match end {
-            End::Done => None,
-            End::Failed => Some(self.put(key, Asked::Failed)),
-            End::Unpaired => {
-                self.put(key, Asked::Unpaired);
-                None
-            }
-        }
-    }
-
-    pub fn forget(&mut self, key: &str) {
-        self.of.remove(key);
+        (!ok).then(|| self.put(key, Asked::Failed))
     }
 
     pub fn rest(&mut self, key: &str, n: u64) {
@@ -115,13 +102,13 @@ mod tests {
     fn an_answer_that_is_late_changes_nothing() {
         let mut asks = Asks::default();
         let first = asks.go("s22/a");
-        let failed = asks.end("s22/a", first, End::Failed).unwrap();
+        let failed = asks.end("s22/a", first, false).unwrap();
         assert_eq!(asks.get("s22/a"), Some(Asked::Failed));
         let second = asks.go("s22/a");
         asks.rest("s22/a", failed);
-        assert_eq!(asks.end("s22/a", first, End::Done), None);
+        assert_eq!(asks.end("s22/a", first, true), None);
         assert_eq!(asks.get("s22/a"), Some(Asked::Going));
-        assert_eq!(asks.end("s22/a", second, End::Done), None);
+        assert_eq!(asks.end("s22/a", second, true), None);
         assert_eq!(asks.get("s22/a"), None);
     }
 }

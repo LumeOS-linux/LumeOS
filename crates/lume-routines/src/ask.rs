@@ -27,25 +27,6 @@ pub enum Error {
     Refused(String),
 }
 
-/// How an ask ended, for who asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum End {
-    Done,
-    Failed,
-    /// It was never paired by the cable: it cannot be asked until it is.
-    Unpaired,
-}
-
-impl From<Result<(), Error>> for End {
-    fn from(done: Result<(), Error>) -> End {
-        match done {
-            Ok(()) => End::Done,
-            Err(Error::Refused(code)) if code == "no_pair_key" => End::Unpaired,
-            Err(_) => End::Failed,
-        }
-    }
-}
-
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -129,9 +110,7 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_and_a_silence_are_errors() {
         let (_, done) = asked("no", Some("{\"ok\":false,\"code\":\"offline\",\"error\":\"away\"}\n")).await;
-        assert!(matches!(&done, Err(Error::Refused(code)) if code == "offline"));
-        assert_eq!(End::from(done), End::Failed);
-        assert_eq!(End::from(Err(Error::Refused("no_pair_key".into()))), End::Unpaired);
+        assert!(matches!(done, Err(Error::Refused(code)) if code == "offline"));
         let (_, done) = asked("mute", None).await;
         assert!(matches!(done, Err(Error::Timeout)));
     }

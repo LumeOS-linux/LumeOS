@@ -724,7 +724,7 @@ mod tests {
                 // Out of reach but for the first one, said in its longest.
                 let mut shown = routines.shown(false);
                 for r in shown.iter_mut().skip(1) {
-                    r.said.words = "Connect the cable once";
+                    r.said.words = "Update Lume Routines";
                 }
                 shown
             },
