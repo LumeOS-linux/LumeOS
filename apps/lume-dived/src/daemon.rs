@@ -252,6 +252,8 @@ pub(crate) struct SharedState {
     lent_to: Option<(u64, u64)>,
     /// The last turn that had a lease: it gets no other.
     leased_turn: Option<u64>,
+    /// The last turn that the direct Dive took: see `direct.rs`.
+    direct: Option<u64>,
     /// lume-comp is not telling the daemon anything: Esc twice would not be heard. So from the start of
     /// the daemon, and whenever the connection is lost, until the first word on the next one.
     pub(crate) deaf: bool,
@@ -460,6 +462,7 @@ impl SharedState {
             last_front: None,
             left: None,
             leased_turn: None,
+            direct: None,
             stopped_by: None,
             newest_lease: 0,
             windows_news: 0,
@@ -929,7 +932,7 @@ impl SharedState {
         if let Some(front) = in_front(wm) {
             self.last_front = Some(front.id.clone());
         }
-        if !self.turn_open || self.mode() != DiveMode::Act {
+        if !self.turn_open || self.mode() != DiveMode::Act || self.is_direct() {
             self.front = Front::default();
             return;
         }
@@ -937,6 +940,11 @@ impl SharedState {
         if let Some(why) = self.front.left(&self.wm_state, wm, busy) {
             self.leave(why);
         }
+    }
+
+    /// The turn under way is of the direct Dive: what is in front stops nothing.
+    fn is_direct(&self) -> bool {
+        self.direct == Some(self.turns)
     }
 
     /// The turn had a lease and it is gone. However that came about, it is not given another in
@@ -4306,7 +4314,9 @@ pub(crate) async fn start_prompt_turn(
     };
     // A file, a folder or a page of Settings by its name, in the words of the user and of nobody else. A search for what only
     // may be a name is over before the windows are read, and a stop in the middle of it is seen below.
-    let named = if is_other { None } else { crate::named::asked(shared, &prompt).await };
+    // In a machine marked for it the whole request is of the direct Dive: no shortcut and no search takes it first.
+    let direct = crate::direct::Allowed::here();
+    let named = if is_other || direct.is_some() { None } else { crate::named::asked(shared, &prompt).await };
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
     let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
         let mut focus_read = refresh_windows(shared).await;
@@ -4349,6 +4359,20 @@ pub(crate) async fn start_prompt_turn(
             st.looks_at(front);
             // The user asked over the window that has a menu open.
             st.looked_under = st.looked.clone().or_else(|| crate::brake::menu_owner(&st.wm_state).map(|w| w.id.clone()));
+        }
+        let direct = direct.filter(|_| st.acts_on_windows());
+        if let Some(allowed) = direct {
+            st.direct = Some(turn);
+            let (cancel_tx, _) = watch::channel(false);
+            st.active_cancel = Some(cancel_tx);
+            st.status.phase = DivePhase::Acting;
+            st.broadcast_status();
+            let status = st.status.clone();
+            let mind = crate::direct::Mind::Claude { pool: st.worker_pool.clone(), config: st.config.clone() };
+            drop(st);
+            mind.warm();
+            spawn_turn(shared, turn, epoch, direct_turn(Arc::clone(shared), mind, prompt, turn, epoch, allowed));
+            return DaemonReply::ok_status(status);
         }
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
         let reflex = matches!(route, RouteDecision::Reflex(_));
@@ -4679,6 +4703,92 @@ pub(crate) async fn start_prompt_turn(
 
     let st = shared.lock().await;
     DaemonReply::ok_status(st.status.clone())
+}
+
+/// One request of the direct Dive. A stop drops all of it at once: the question to the model, and the lease, which lets go of what
+/// is held. Boxed by its name, as it is large and starts where `start_prompt_turn` is.
+fn direct_turn(
+    shared: Arc<Mutex<SharedState>>,
+    mind: crate::direct::Mind,
+    prompt: String,
+    turn: u64,
+    epoch: u64,
+    allowed: crate::direct::Allowed,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        if arm_kill_switch(&shared).await.is_err() {
+            // `spawn_turn` ends it, with why.
+            return;
+        }
+        let ended = tokio::select! {
+            biased;
+            () = halted(&shared, epoch) => crate::direct::Ended { ok: false, say: not_done(STOPPED, None) },
+            ended = Box::pin(crate::direct::run(&shared, &mind, &prompt, epoch, allowed)) => ended,
+        };
+        let mut st = shared.lock().await;
+        if end_turn(&mut st, turn, ended.ok, &ended.say) == Some(true) {
+            speak(&mut st, &ended.say);
+        }
+    })
+}
+
+/// Sends one batch of the direct Dive to the window `id`, with nothing asked and nothing looked at first. Also whether lume-comp
+/// turned it down because the point is of another window: then nothing went out.
+pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, id: &str) -> (Result<(), String>, bool) {
+    let gate = { Arc::clone(&shared.lock().await.lease_gate) };
+    let _turn = gate.lock().await;
+    let mut lease = match take_lease(shared).await {
+        Ok(lease) => lease,
+        Err(err) => return (Err(err.to_string()), false),
+    };
+    let sent = lease.send(ops, &Pinned::anywhere(id)).await;
+    let elsewhere = sent.as_ref().err().and_then(InputRefused::reason_of) == Some(DiveReason::PointerElsewhere);
+    settle_lease(shared, lease, &sent).await;
+    (sent.map_err(|err| err.to_string()), elsewhere)
+}
+
+/// The same for a drag, which has the lease for itself while it lasts. One that breaks off ends its lease, and the next act takes
+/// another: lume-comp watches the turn for Esc in between.
+pub(crate) async fn drag_direct(
+    shared: &Arc<Mutex<SharedState>>,
+    points: &[(f64, f64)],
+    hold: Option<lume_wm::drag::Hold>,
+    id: &str,
+) -> (Result<(), String>, bool) {
+    use lume_wm::drag::Broke;
+    let epoch = task_gen(shared).await;
+    let gate = { Arc::clone(&shared.lock().await.lease_gate) };
+    let _turn = gate.lock().await;
+    let lease = match take_lease(shared).await {
+        Ok(lease) => lease.into_client(),
+        Err(err) => return (Err(err.to_string()), false),
+    };
+    let went = lume_wm::drag::drag(lease, id, points, hold, halted(shared, epoch)).await;
+    let mut st = shared.lock().await;
+    st.lent_to = None;
+    let (client, went, elsewhere) = match went {
+        Ok(client) => (Some(client).filter(|_| st.may_act(epoch)), Ok(()), false),
+        Err(broke) => {
+            st.leased_turn = None;
+            let elsewhere = matches!(&broke, Broke::Failed(err) if InputRefused::reason_of(err) == Some(DiveReason::PointerElsewhere));
+            let why = match broke {
+                Broke::Nowhere => "the points are too close to each other for a drag".into(),
+                Broke::Stopped => STOPPED.into(),
+                Broke::TooLong => "the drag took too long and was let go".into(),
+                Broke::Failed(err) => err.to_string(),
+            };
+            (None, Err(why), elsewhere)
+        }
+    };
+    let active = client.is_some();
+    st.lease = client;
+    st.set_lease_active(active);
+    (went, elsewhere)
+}
+
+/// What the direct Dive is about to type, which the trace keeps out of the last word.
+pub(crate) async fn will_type(shared: &Arc<Mutex<SharedState>>, text: &str) {
+    shared.lock().await.deeds.typed.push(text.into());
 }
 
 /// What `work` gives, or nothing once the user stops it.
@@ -5292,7 +5402,7 @@ fn model_failure(error: &str) -> String {
 const MAYBE_DONE: &str = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
 
 /// The same for a long request. What its tools did stays done, so asking again may do it twice.
-fn long_failure(error: &str, sent: bool) -> String {
+pub(crate) fn long_failure(error: &str, sent: bool) -> String {
     if crate::refusal::is_cut(error) {
         format!("A ligação com o Claude caiu no meio. {MAYBE_DONE}")
     } else if sent {
@@ -7031,7 +7141,7 @@ async fn window_did(shared: &Arc<Mutex<SharedState>>, action: &lume_wm::WmAction
 }
 
 /// Returns once the task of `epoch` is stopped.
-async fn halted(shared: &Arc<Mutex<SharedState>>, epoch: u64) {
+pub(crate) async fn halted(shared: &Arc<Mutex<SharedState>>, epoch: u64) {
     let halt = Arc::clone(&shared.lock().await.halt);
     while halt.load(Ordering::Acquire) == epoch {
         tokio::time::sleep(Duration::from_millis(20)).await;

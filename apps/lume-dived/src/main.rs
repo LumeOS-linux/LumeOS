@@ -15,6 +15,7 @@ mod capture;
 mod confirm;
 mod daemon;
 mod deal;
+mod direct;
 mod doing;
 mod ears;
 mod eleven_realtime;

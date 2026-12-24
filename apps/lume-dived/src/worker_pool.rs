@@ -443,6 +443,86 @@ impl WarmWorkerPool {
         }
     }
 
+    /// One question to a process that was asked nothing yet, and its answer as it came. The next process comes up meanwhile, so no
+    /// conversation holds more than one picture. Dropped half way, the process goes with it.
+    pub(crate) async fn ask_once(&self, config: &DiveConfig, text: &str, picture: Option<(&str, &str)>, spent: &mut Spent) -> Result<String, String> {
+        let looked = Instant::now();
+        keyper::is_there().await?;
+        let keyper = looked.elapsed();
+        let spec = WorkerSpec::for_fast(config);
+        let began = Instant::now();
+        let spare = {
+            let mut hands = self.inner.lock().await;
+            for old in [hands.live.take(), hands.spare.take_if(|spare| !spare.serves(&spec))].into_iter().flatten() {
+                tokio::spawn(old.kill());
+            }
+            hands.spare.take()
+        };
+        let mut worker = spare.map_or_else(|| spawn_live_worker(&spec), Ok)?;
+        self.prewarm_in_background(config.clone());
+        let bytes = picture.map_or(0, |(_, base64)| base64.len());
+        let mut trip = Trip {
+            began,
+            asked: None,
+            step: 0,
+            again: false,
+            worker: match worker.started {
+                started if started >= began => "cold",
+                started if started.elapsed() < self.comes_up_in => "coming up",
+                _ => "new",
+            },
+            age: worker.started.elapsed(),
+            keyper,
+            text: text.len(),
+            picture: bytes,
+            pictures: u32::from(picture.is_some()),
+            picture_bytes: bytes,
+            first_line: None,
+            first_byte: None,
+            usage: Value::Null,
+            end: "dropped",
+            #[cfg(test)]
+            told: Arc::clone(&self.told),
+        };
+        let image = picture.map(|(mime, data)| json!({ "type": "image", "source": { "type": "base64", "media_type": mime, "data": data } }));
+        let content: Vec<Value> = image.into_iter().chain([json!({ "type": "text", "text": text })]).collect();
+        let line = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": content } }));
+        let talk = async {
+            worker.stdin.write_all(line.as_bytes()).await.map_err(|err| format!("warm Claude stdin write failed: {err}"))?;
+            let _ = worker.stdin.flush().await;
+            spent.sent();
+            trip.asked = Some(Instant::now());
+            let mut said = String::new();
+            loop {
+                let next = worker.stdout_lines.next_line().await.map_err(|err| format!("Claude stream read error: {err}"))?;
+                let Some(raw) = next else { return Err("Claude worker exited unexpectedly".to_string()) };
+                let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else { continue };
+                spent.read(&val);
+                trip.read(&val);
+                if val["type"] == "assistant" {
+                    for text in val["message"]["content"].as_array().into_iter().flatten().filter_map(|part| part["text"].as_str()) {
+                        said.push_str(text);
+                    }
+                } else if val["type"] == "result" {
+                    let last = val["result"].as_str().unwrap_or_default().trim();
+                    return if val["is_error"] == true {
+                        Err(if last.is_empty() { "Claude returned error".into() } else { last.into() })
+                    } else {
+                        Ok(if said.trim().is_empty() { last.into() } else { said })
+                    };
+                }
+            }
+        };
+        let answer = tokio::time::timeout(STEP_LIMIT, talk).await.unwrap_or_else(|_| Err(NO_ANSWER.into()));
+        trip.end = match &answer {
+            Ok(_) => "answered",
+            Err(err) => refusal::class(err),
+        };
+        drop(trip);
+        tokio::spawn(worker.kill());
+        answer
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn ask_the_worker(
         &self,
