@@ -173,8 +173,7 @@ fn face(role: Role, key: Key_, p: &Palette) -> (plate::Raised, Color) {
             (plate::Raised { rest: l.rest, hover: l.hover, pressed: l.pressed, relief: flat, radius }, ink)
         }
         Role::Tool | Role::Function => {
-            // Under the pointer it is halfway, told from both.
-            (plate::Raised { rest: [c.hover; 2], hover: [mix(c.hover, c.pressed, 0.5); 2], pressed: [c.pressed; 2], relief: flat, radius }, p.fg)
+            (plate::Raised { rest: [c.hover; 2], hover: [c.row_on; 2], pressed: [c.pressed; 2], relief: flat, radius }, p.fg)
         }
     }
 }
@@ -497,23 +496,6 @@ mod tests {
                         assert!(c >= least, "{} dark {dark} {accent:?}: {c:.2}", pad.label);
                     }
                 }
-            }
-        }
-    }
-
-    /// Under the pointer a function's key is as far from how it is at rest as
-    /// from how it is pressed.
-    #[test]
-    fn a_function_under_the_pointer_is_halfway() {
-        let set = set();
-        for dark in [true, false] {
-            let p = Palette::of(&set, dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
-            let grey = |c: Color| over(p.window.page, c, c.a).g * 255.0;
-            for role in [Role::Function, Role::Tool] {
-                let (plate, _) = face(role, Key_::Clear, &p);
-                let [rest, hover, pressed] = [plate.rest, plate.hover, plate.pressed].map(|c| grey(c[0]));
-                assert!(((rest + pressed) / 2.0 - hover).abs() < 1.0, "dark {dark}: {rest} {hover} {pressed}");
-                assert!((rest - hover).abs() > 5.0 && (hover - pressed).abs() > 5.0, "dark {dark}: {rest} {hover} {pressed}");
             }
         }
     }
