@@ -742,6 +742,14 @@ impl WarmWorkerPool {
     }
 }
 
+/// Starts a `claude` that takes questions one after the other, and gives its two ends.
+pub(crate) fn start(mut cmd: tokio::process::Command, bin: &str) -> Result<(Child, ChildStdin, Lines<BufReader<ChildStdout>>), String> {
+    let mut child = cmd.spawn().map_err(|e| format!("failed to start the warm Claude worker ({bin}): {e}"))?;
+    let stdin = child.stdin.take().ok_or("warm worker missing stdin")?;
+    let stdout = child.stdout.take().ok_or("warm worker missing stdout")?;
+    Ok((child, stdin, BufReader::new(stdout).lines()))
+}
+
 fn spawn_live_worker(spec: &WorkerSpec) -> Result<LiveWorker, String> {
     let mut cmd = claude(&spec.bin, Reach::Nothing)?;
     cmd.args(["--verbose", "--input-format", "stream-json", "--output-format", "stream-json"]);
@@ -751,16 +759,12 @@ fn spawn_live_worker(spec: &WorkerSpec) -> Result<LiveWorker, String> {
         cmd.args(["--model", m]);
     }
     cmd.args(["--effort", "low"]);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to start the warm Claude worker ({}): {e}", spec.bin))?;
-    let stdin = child.stdin.take().ok_or("warm worker missing stdin")?;
-    let stdout = child.stdout.take().ok_or("warm worker missing stdout")?;
+    let (child, stdin, stdout_lines) = start(cmd, &spec.bin)?;
     Ok(LiveWorker {
         spec: spec.clone(),
         child,
         stdin,
-        stdout_lines: BufReader::new(stdout).lines(),
+        stdout_lines,
         turns_completed: 0,
         started: Instant::now(),
         picture_bytes: 0,
