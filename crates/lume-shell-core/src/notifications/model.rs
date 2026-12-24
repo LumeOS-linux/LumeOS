@@ -840,7 +840,8 @@ mod tests {
         assert_ne!(other as Id, id);
 
         // Nor is one that takes the name of its group in it.
-        let (same, _) = post(&mut m, n(&m.state().list[0].app.key.clone(), "d", ""));
+        let key = m.state().list[0].app.key.clone();
+        let (same, _) = post(&mut m, n(&key, "d", ""));
         assert_eq!(m.state().groups().iter().find(|g| g.members.iter().any(|x| x.id == same as Id)).unwrap().members.len(), 1);
 
         // Its button is not told on the bus.

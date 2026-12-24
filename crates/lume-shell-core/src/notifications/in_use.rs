@@ -425,7 +425,13 @@ pub fn turn_off(run: &Path, kind: Kind, devices: &[Device]) -> bool {
 
 /// All of them, whatever becomes of one; the last error there was.
 fn each(devices: &[Device], ask: impl Fn(&Device) -> io::Result<()>) -> io::Result<()> {
-    devices.iter().map(ask).filter(Result::is_err).last().unwrap_or(Ok(()))
+    let mut done = Ok(());
+    for device in devices {
+        if let Err(e) = ask(device) {
+            done = Err(e);
+        }
+    }
+    done
 }
 
 /// Universal Control again for the devices it was turned off for.
