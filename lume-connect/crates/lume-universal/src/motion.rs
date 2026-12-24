@@ -36,6 +36,10 @@ const AGAIN_STEP: Duration = Duration::from_millis(20);
 /// Without an answer for this long the datagrams do not get there: the channel has the
 /// positions too.
 const DEAF: Duration = Duration::from_millis(500);
+/// Android's own: a mouse still for this long has stopped.
+const STOPPED: Duration = Duration::from_millis(40);
+/// What the first motion after that took.
+const START: Duration = Duration::from_millis(4);
 /// Steps in a datagram, and the longest of them that goes there.
 const STEPS: usize = 6;
 const STEP_MAX: usize = 180;
@@ -61,9 +65,12 @@ pub struct Place {
     /// Wheel steps so far. They wrap.
     pub wheel: i32,
     pub pan: i32,
+    /// How long the mouse was moving, in ms; it wraps. Android accelerates by speed: the app
+    /// gives it each stretch in the time the hand took, however it came.
+    pub ms: u16,
 }
 
-pub const PLACE_LEN: usize = 18;
+pub const PLACE_LEN: usize = 20;
 
 impl Place {
     fn encode(&self, o: &mut Vec<u8>) {
@@ -77,6 +84,7 @@ impl Place {
         o.extend_from_slice(&b);
         o.extend_from_slice(&self.wheel.to_le_bytes());
         o.extend_from_slice(&self.pan.to_le_bytes());
+        o.extend_from_slice(&self.ms.to_le_bytes());
     }
 
     /// Takes `m` in, if it is no more than motion from here.
@@ -113,6 +121,9 @@ pub struct Motion {
     /// The newest answer.
     heard_n: u64,
     place: Place,
+    /// When the mouse last moved, and for how long in all.
+    moved: Option<Instant>,
+    moving: Duration,
     step: u32,
     /// Not heard of yet, oldest first; none where it is too long for here.
     waiting: VecDeque<(u32, Option<Vec<u8>>)>,
@@ -141,6 +152,8 @@ impl Motion {
             n: 1,
             heard_n: 0,
             place: Place::default(),
+            moved: None,
+            moving: Duration::ZERO,
             step: 0,
             waiting: VecDeque::new(),
             visit: false,
@@ -160,11 +173,19 @@ impl Motion {
     }
 
     /// `m` as it goes on the channel, if it does: motion waits for [`Self::due`].
-    pub fn take(&mut self, m: ToDevice) -> Option<Vec<u8>> {
+    pub fn take(&mut self, m: ToDevice, now: Instant) -> Option<Vec<u8>> {
         if matches!(m, ToDevice::Ping(_) | ToDevice::Rest(_)) {
             return Some(m.encode());
         }
+        if let ToDevice::Move { dx, dy, .. } = m
+            && (dx, dy) != (0, 0)
+        {
+            let since = self.moved.map_or(STOPPED, |t| now.saturating_duration_since(t));
+            self.moving += if since < STOPPED { since } else { START };
+            self.moved = Some(now);
+        }
         if self.place.go(&m) {
+            self.place.ms = self.moving.as_millis() as u16;
             self.dirty = true;
             return None;
         }
@@ -377,7 +398,7 @@ pub(crate) mod tests {
         let (mut pc, mut app) = (Motion::new(&k, now), Taker::new(&k));
         let mut all = Vec::new();
         for _ in 0..5 {
-            assert!(pc.take(mv(0, 10, -3)).is_none(), "motion is no step");
+            assert!(pc.take(mv(0, 10, -3), now).is_none(), "motion is no step");
             all.push(pc.datagram(now, false).unwrap().0);
         }
         assert!(app.datagram(&all[0]).is_some());
@@ -396,10 +417,10 @@ pub(crate) mod tests {
         let (k, now) = (keys(), Instant::now());
         // The channel stuck: the datagrams bring the press, and it is not taken twice.
         let (mut pc, mut app) = (Motion::new(&k, now), Taker::new(&k));
-        pc.take(mv(0, 100, 0));
+        pc.take(mv(0, 100, 0), now);
         let _lost = pc.datagram(now, false).unwrap();
-        let on_channel = pc.take(press(1)).expect("a step");
-        assert!(pc.take(mv(1, 7, 0)).is_none());
+        let on_channel = pc.take(press(1), now).expect("a step");
+        assert!(pc.take(mv(1, 7, 0), now).is_none());
         let answer = app.datagram(&pc.datagram(now, false).unwrap().0).unwrap();
         assert_eq!((app.steps.len(), app.place), (1, (107, 0)));
         app.step(&on_channel[1..]);
@@ -410,11 +431,11 @@ pub(crate) mod tests {
 
         // The datagrams lost: motion after the press waits for it.
         let (mut pc, mut app) = (Motion::new(&k, now), Taker::new(&k));
-        pc.take(mv(0, 100, 0));
+        pc.take(mv(0, 100, 0), now);
         let long = ToDevice::HidOpen { which: Which::Mouse, lines: "x".repeat(600) };
-        let open = pc.take(long).unwrap();
-        pc.take(press(1));
-        pc.take(mv(1, 7, 0));
+        let open = pc.take(long, now).unwrap();
+        pc.take(press(1), now);
+        pc.take(mv(1, 7, 0), now);
         app.datagram(&pc.datagram(now, false).unwrap().0).unwrap();
         assert_eq!((app.place, app.steps.len()), ((0, 0), 0), "too long for here, and nothing overtakes it");
         app.step(&open[1..]);
@@ -427,8 +448,8 @@ pub(crate) mod tests {
         let (k, t) = (keys(), Instant::now());
         let (mut pc, mut app) = (Motion::new(&k, t), Taker::new(&k));
         assert!(pc.due().is_none(), "nothing to say before a visit");
-        pc.take(ToDevice::Enter).unwrap();
-        pc.take(mv(0, 5, 0));
+        pc.take(ToDevice::Enter, t).unwrap();
+        pc.take(mv(0, 5, 0), t);
         let (_, m) = pc.datagram(t, false).unwrap();
         assert!(m.is_none(), "the channel is full");
         assert_eq!(pc.due(), Some(t + GAP), "and what is new is not forgotten");
@@ -440,11 +461,22 @@ pub(crate) mod tests {
         let a = app.datagram(&d).unwrap();
         assert_eq!(app.place, (5, 0));
         assert_eq!(pc.answered(&mut a.clone(), t + GAP).unwrap().took, Some(GAP));
-        pc.take(mv(0, 5, 0));
+        pc.take(mv(0, 5, 0), t);
         assert!(pc.datagram(t + GAP, true).unwrap().1.is_none(), "answered: the datagrams do");
         assert_eq!(pc.due(), Some(t + GAP + AGAIN));
-        pc.take(mv(0, 5, 0));
+        pc.take(mv(0, 5, 0), t);
         assert!(pc.datagram(t + DEAF * 2, true).unwrap().1.is_some(), "deaf again");
+    }
+
+    /// Merged or not, how long the hand took is told; a rest is not.
+    #[test]
+    fn the_time_the_hand_took_goes_with_the_way() {
+        let (k, t) = (keys(), Instant::now());
+        let mut pc = Motion::new(&k, t);
+        for at in [0, 4, 8, 20, 500, 504] {
+            pc.take(mv(0, 1, 0), t + Duration::from_millis(at));
+        }
+        assert_eq!((pc.place.at, pc.place.ms), (At::Way(6, 0), 4 + 4 + 4 + 12 + 4 + 4));
     }
 
     /// `UniversalMotionTest.kt` opens the same one.
@@ -452,9 +484,9 @@ pub(crate) mod tests {
     fn a_datagram_is_as_the_app_reads_it() {
         let (k, now) = (keys(), Instant::now());
         let mut pc = Motion::new(&k, now);
-        pc.take(ToDevice::Move { buttons: 0, dx: 300, dy: -2, wheel: -1, pan: 0 });
-        pc.take(press(1)).unwrap();
-        pc.take(ToDevice::Move { buttons: 1, dx: 1, dy: 1, wheel: 0, pan: 2 });
+        pc.take(ToDevice::Move { buttons: 0, dx: 300, dy: -2, wheel: -1, pan: 0 }, now);
+        pc.take(press(1), now).unwrap();
+        pc.take(ToDevice::Move { buttons: 1, dx: 1, dy: 1, wheel: 0, pan: 2 }, now);
         let d: String = pc.datagram(now, false).unwrap().0.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(d, VECTOR);
     }

@@ -13,13 +13,15 @@ import javax.crypto.spec.SecretKeySpec
  * button, a key) comes both ways and is taken once, in order, where it happened. The protocol is
  * in `lume-universal` (`motion.rs`), checked against the same vector.
  *
- * [move] gets reports of a mouse or a [FromDesktop.Pointer]; [step] what else there is.
+ * [way] gets how far the mouse went and in how many ms, with what pressed (dx, dy, wheel, pan,
+ * ms, buttons); [move] where the pointer is; [step] what else there is.
  * Not for several threads at once.
  */
 class UniversalMotion(
     keys: UniversalChannel.Keys,
     private val clock: () -> Long,
-    private val move: (FromDesktop) -> Unit,
+    private val way: (Int, Int, Int, Int, Int, Int) -> Unit,
+    private val move: (FromDesktop.Pointer) -> Unit,
     private val step: (FromDesktop) -> Unit,
 ) {
     private val opens = SecretKeySpec(keys.motionDesktop, "AES")
@@ -38,6 +40,7 @@ class UniversalMotion(
     private var wayY = 0
     private var wheel = 0
     private var pan = 0
+    private var ms = 0
 
     /** What is pressed, as the last position says. */
     var buttons = 0
@@ -126,14 +129,19 @@ class UniversalMotion(
         val b = m.int
         val w = m.int
         val p = m.int
+        val t = m.short.toInt() and 0xffff
         val dw = w - wheel
         val dp = p - pan
         wheel = w
         pan = p
+        val took = (t - ms) and 0xffff
+        ms = t
         when (now) {
             WAY -> {
                 val from = kind == WAY
-                reports(a - if (from) wayX else 0, b - if (from) wayY else 0, dw, dp)
+                val dx = a - if (from) wayX else 0
+                val dy = b - if (from) wayY else 0
+                if (dx != 0 || dy != 0 || dw != 0 || dp != 0) way(dx, dy, dw, dp, took, buttons)
             }
             PX -> if (kind != PX || a != wayX || b != wayY || dw != 0 || dp != 0) {
                 move(FromDesktop.Pointer(Float.fromBits(a), Float.fromBits(b), buttons, dw, dp))
@@ -144,30 +152,11 @@ class UniversalMotion(
         wayY = b
     }
 
-    /** One report holds any motion a hand makes; a wheel may need more. */
-    private fun reports(dx: Int, dy: Int, dw: Int, dp: Int) {
-        var x = dx
-        var y = dy
-        var w = dw
-        var p = dp
-        while (x != 0 || y != 0 || w != 0 || p != 0) {
-            val a = x.coerceIn(-32767, 32767)
-            val b = y.coerceIn(-32767, 32767)
-            val c = w.coerceIn(-127, 127)
-            val d = p.coerceIn(-127, 127)
-            move(FromDesktop.HidLine(Which.MOUSE, mouse(buttons, a, b, c, d)))
-            x -= a
-            y -= b
-            w -= c
-            p -= d
-        }
-    }
-
     companion object {
         private const val NOWHERE = 0
         private const val WAY = 1
         private const val PX = 2
-        private const val PLACE = 18
+        private const val PLACE = 20
         private const val TAG = 16
         private const val MAX = 1L shl 32
         private const val ANSWER_MS = 30L
@@ -179,6 +168,27 @@ class UniversalMotion(
             fun u(v: Int) = v and 0xff
             return ("{\"id\":1,\"command\":\"report\",\"report\":[${u(buttons)},${u(dx)},${u(dx shr 8)},${u(dy)},${u(dy shr 8)}," +
                 "${u(wheel)},${u(pan)}]}\n").toByteArray(Charsets.US_ASCII)
+        }
+
+        /** One report holds any motion a hand makes; a wheel may need more. */
+        fun reports(buttons: Int, dx: Int, dy: Int, wheel: Int, pan: Int): List<ByteArray> {
+            val out = ArrayList<ByteArray>(1)
+            var x = dx
+            var y = dy
+            var w = wheel
+            var p = pan
+            while (x != 0 || y != 0 || w != 0 || p != 0) {
+                val a = x.coerceIn(-32767, 32767)
+                val b = y.coerceIn(-32767, 32767)
+                val c = w.coerceIn(-127, 127)
+                val d = p.coerceIn(-127, 127)
+                out += mouse(buttons, a, b, c, d)
+                x -= a
+                y -= b
+                w -= c
+                p -= d
+            }
+            return out
         }
 
         /** No key of it down. */

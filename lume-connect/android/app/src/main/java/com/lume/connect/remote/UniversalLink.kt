@@ -229,6 +229,7 @@ class UniversalLink(
         private var visiting = false
         private var resting = false
         private var motion: UniversalMotion? = null
+        private val glide = Glide(System::nanoTime) { write(Which.MOUSE, it) }
         private var datagrams: DatagramChannel? = null
         /** When the desktop was last heard, and the last line its keyboard got. */
         @Volatile
@@ -263,8 +264,12 @@ class UniversalLink(
                 _state.value = _state.value.copy(connected = true)
                 Log.i(TAG, "sealed channel to ${host.hostAddress}")
                 tellStatus()
-                val moves = UniversalMotion(keys, SystemClock::elapsedRealtime, ::take, ::take)
+                val moves = UniversalMotion(keys, SystemClock::elapsedRealtime, glide::way, ::take, ::inTurn)
                 motion = moves
+                Thread({
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+                    glide.run()
+                }, "lume-universal-glide").start()
                 listen(moves)
                 val reader = UniversalChannel.Reader(keys.desktop, input)
                 sock.soTimeout = idleSilence()
@@ -275,7 +280,7 @@ class UniversalLink(
                         when (m[0].toInt()) {
                             STEP -> moves.byChannel(ByteBuffer.wrap(m, 1, m.size - 1).slice())
                             PLACE -> moves.placeByChannel(ByteBuffer.wrap(m, 1, m.size - 1).slice())
-                            else -> FromDesktop.decode(m)?.let(::take)
+                            else -> FromDesktop.decode(m)?.let(::inTurn)
                         }
                     }
                 }
@@ -357,11 +362,18 @@ class UniversalLink(
                 PointerService.instance?.letGo(all)
                 return
             }
-            keysLine?.takeIf { !it.contentEquals(UniversalMotion.KEYS_UP) }?.let { write(Which.KEYBOARD, UniversalMotion.KEYS_UP) }
-            if (all && motion?.buttons != 0) write(Which.MOUSE, UniversalMotion.mouse(0, 0, 0, 0, 0))
+            keysLine?.takeIf { !it.contentEquals(UniversalMotion.KEYS_UP) }?.let { glide.step { write(Which.KEYBOARD, UniversalMotion.KEYS_UP) } }
+            if (all && motion?.buttons != 0) glide.step { write(Which.MOUSE, UniversalMotion.mouse(0, 0, 0, 0, 0)) }
         }
 
         private fun idleSilence() = if (resting) REST_SILENCE_MS else IDLE_SILENCE_MS
+
+        /** What is of the mouse and the keyboard goes after the motion that came before it. */
+        private fun inTurn(m: FromDesktop) = when (m) {
+            is FromDesktop.HidLine -> glide.step(Glide.holdOf(m.line)) { take(m) }
+            is FromDesktop.HidOpen, is FromDesktop.HidClose -> glide.step { take(m) }
+            else -> take(m)
+        }
 
         private fun take(m: FromDesktop) {
             when (m) {
@@ -458,6 +470,7 @@ class UniversalLink(
             }
             leave()
             runCatching { datagrams?.close() }
+            glide.close()
             Which.entries.forEach(::shut)
         }
 

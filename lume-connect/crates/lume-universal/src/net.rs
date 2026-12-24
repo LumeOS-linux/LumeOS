@@ -609,7 +609,7 @@ async fn talk(
                     _ => {}
                 }
                 if let Some((motion, _)) = &mut motion {
-                    if let Some(step) = motion.take(m) {
+                    if let Some(step) = motion.take(m, Instant::now()) {
                         out.push(&step)?;
                     }
                     if motion.waiting() > QUEUE {
@@ -671,7 +671,7 @@ async fn talk(
                             debug!(peer, port, "the device takes datagrams");
                             let mut m = Motion::new(keys, heard);
                             for old in pending.drain(..) {
-                                if let Some(step) = m.take(old) {
+                                if let Some(step) = m.take(old, heard) {
                                     out.push(&step)?;
                                 }
                             }
