@@ -619,7 +619,7 @@ struct Aimed {
     /// The eyes were asked with the words of the user, and not with how the model describes it.
     by_their_words: bool,
     /// The user described it and the model chose, and it cannot be taken back: what is around it, for the question.
-    needs_yes: Option<String>,
+    needs_yes: Option<NeedsYes>,
 }
 
 impl Aimed {
@@ -680,8 +680,15 @@ pub struct Saw {
     pub typed_in: Option<(String, Option<(usize, usize)>)>,
     /// What is around the one that was pressed, as the app has it, when the user told by that which of many it is.
     pub card: Option<String>,
-    /// All that a yes to this one is for, see [`Alike::all_of_the_kind`].
-    pub of_the_kind: Vec<(ObjRef, String)>,
+}
+
+/// What the user is asked before a click that the model chose.
+#[derive(Debug, Clone, Default)]
+struct NeedsYes {
+    /// What tells them which one it is, or how many.
+    tells: String,
+    /// All that their yes is for, see [`Alike::all_of_the_kind`].
+    of_the_kind: Vec<(ObjRef, String)>,
 }
 
 /// The spot a step ended up at, and what is there.
@@ -1616,9 +1623,8 @@ async fn resolve_to_press(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, at:
         match next {
             Next::Press | Next::AskYes => {
                 hand.saw.card = alike.called(&under);
-                hand.saw.of_the_kind = alike.all_of_the_kind();
                 let asks = next == Next::AskYes && !alike.is_among(&shared.lock().await.yes_to, &under);
-                aimed.needs_yes = asks.then(|| alike.asks_about(&under));
+                aimed.needs_yes = asks.then(|| NeedsYes { tells: alike.asks_about(&under), of_the_kind: alike.all_of_the_kind() });
                 return Ok(aimed);
             }
             // A colour is in no list.
@@ -2976,7 +2982,7 @@ struct Meant {
     /// The click only gives the keyboard to what is there.
     to_type: bool,
     /// See [`Aimed::needs_yes`].
-    needs_yes: Option<String>,
+    needs_yes: Option<NeedsYes>,
     /// The pointer moved since anything was read, so nothing read before that counts any more.
     pointer_came: bool,
 }
@@ -3092,7 +3098,7 @@ pub(crate) async fn gate(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], 
     if let Err(why) = &outcome {
         trace::emit("input.refused", json!({ "why": why }));
     }
-    outcome.map(|Found { asks, told }| Seen { window, moves: only_moves(ops), asks, told, said: meant.said, looked: Instant::now() })
+    outcome.map(|Found { asks, told }| Seen { window, moves: only_moves(ops), asks, told, yes_to: meant.needs_yes.map(|needs| needs.of_the_kind).unwrap_or_default(), said: meant.said, looked: Instant::now() })
 }
 
 /// Whether a click at `point` hits `element` and nothing else. An app that does not say what is there is
@@ -3132,6 +3138,8 @@ pub(crate) struct Seen {
     pub(crate) asks: Option<Subject>,
     /// Buttons that go out because the user named them, which counts once.
     pub(crate) told: Vec<String>,
+    /// All that a yes to `asks` is for, when that is more than this one.
+    pub(crate) yes_to: Vec<(ObjRef, String)>,
     /// What the model calls the target of a click.
     pub(crate) said: String,
     /// When the last look ended.
@@ -3142,7 +3150,7 @@ impl Seen {
     /// As if `window` had been looked at, for what the brake says after the look.
     #[cfg(test)]
     pub(crate) fn of(window: &str) -> Self {
-        Self { window: Some(window.into()), moves: false, asks: None, told: Vec::new(), said: String::new(), looked: Instant::now() }
+        Self { window: Some(window.into()), moves: false, asks: None, told: Vec::new(), yes_to: Vec::new(), said: String::new(), looked: Instant::now() }
     }
 
     /// Whether that window is still in front.
@@ -3955,6 +3963,10 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let first = !std::mem::replace(&mut moved, true);
                 let right = matches!(op, DiveInputOp::PointerClick { button: DiveMouseButton::Right, .. });
                 let Some(element) = element else {
+                    // The user would be asked about one that nobody finds there now.
+                    if meant.needs_yes.is_some() && !right {
+                        return Err(TARGET_CHANGED.into());
+                    }
                     if hides {
                         return Err(no_page(front));
                     }
@@ -4120,7 +4132,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     let at = Setting {
                         element: Some(&element),
                         in_page,
-                        near: meant.needs_yes.iter().filter(|card| !card.is_empty()).chain(&text.near).cloned().collect(),
+                        near: meant.needs_yes.iter().map(|needs| &needs.tells).filter(|tells| !tells.is_empty()).chain(&text.near).cloned().collect(),
                         heads: text.heads.clone(),
                         dialog: text.dialog,
                         inside: text.inside.clone(),
@@ -5001,14 +5013,7 @@ async fn run_step(
                 pressed = meaning(Meant::click(&aimed, at), press(shared, &mut aimed, *button, *count)).await;
             }
             pressed.map_err(|err| if err == ENTRY_MOVED { TARGET_CHANGED.into() } else { err })?;
-            {
-                let mut st = shared.lock().await;
-                st.chosen.extend(hand.saw.card.clone());
-                // It went out, so the user said yes, and to all of these.
-                if aimed.needs_yes.is_some() {
-                    st.yes_to.append(&mut hand.saw.of_the_kind);
-                }
-            }
+            shared.lock().await.chosen.extend(hand.saw.card.clone());
             hand.kept = Some(Kept { click: Some(aimed.element.clone()), ..Kept::at(&aimed.window, true) });
             hand.last_click = Some(aimed);
             Ok(match &hand.saw.card {
@@ -9499,7 +9504,15 @@ pub(crate) mod tests {
                     assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO));
                     assert!(desk.lock().unwrap().acted.is_empty() && shared.lock().await.yes_to.is_empty());
 
+                    // the right button asks nothing, so it is no yes
                     new_request(&shared).await;
+                    let right = [json!({ "type": "click", "element": ids[0], "button": "right" })];
+                    assert_eq!(run(&shared, &right).await.error, None);
+                    assert!(hud.none_came() && shared.lock().await.yes_to.is_empty());
+                    let sent = std::mem::take(&mut desk.lock().unwrap().acted).len();
+                    assert_eq!(sent, 1, "the right click went out");
+                    later(&shared).await;
+
                     let (report, asked) = tokio::join!(run(&shared, &click(0)), user(&mut hud, vec![(true, nothing())]));
                     assert_eq!(report.error, None);
                     assert!(asked[0].line().contains("Vale para 3: Praia; Serra; Contrato"), "{}", asked[0].line());

@@ -8093,6 +8093,10 @@ async fn dispatch_once(
         let before = st.last_press;
         crate::actions::forgets_its_box(&mut st.turn_guard.told, &ops);
         st.turn_guard.told.extend(seen.told.iter().cloned());
+        // Only the answer of the user is one: a click that nobody was asked about, as with the right button, leaves nothing here.
+        if yes.is_some() {
+            st.yes_to.extend(seen.yes_to.iter().cloned());
+        }
         if ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })) {
             st.last_press = Some((Instant::now(), crate::actions::press_point(&ops)));
         }
