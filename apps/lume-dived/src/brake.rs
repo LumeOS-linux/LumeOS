@@ -372,6 +372,8 @@ fn acts_on<'a>(action: &Action<'a>) -> Option<(&'a str, bool)> {
             | WmAction::SetBlur { .. }
             | WmAction::SetAnimations { .. }
             | WmAction::SetOutputs { .. }
+            | WmAction::ProjectWhenBack { .. }
+            | WmAction::ProjectCancel { .. }
             | WmAction::SetInput { .. }
             | WmAction::SetDecorations { .. }
             | WmAction::SetEdgeBarrier { .. }
