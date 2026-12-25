@@ -7237,11 +7237,13 @@ pub(crate) mod tests {
                 let client = { shared.lock().await.scene_client.clone() };
                 type Turns = fn(&mut Desk);
                 // whether it tells the page of the first window, and whether that loads
-                let cases: [(&str, Turns, bool, Option<bool>); 6] = [
+                let cases: [(&str, Turns, bool, Option<bool>); 7] = [
                     ("ready", |_| {}, true, Some(false)),
                     ("loads", |desk| desk.loads = true, true, Some(true)),
                     ("two side by side", |desk| desk.shows = 2, false, None),
                     ("no page", |desk| desk.address = Address::Refused, false, None),
+                    // Chromium has such a page between the old one and the new one, and says that it is ready.
+                    ("no address yet", |desk| desk.address = Address::Told(""), false, None),
                     // as the second window is called
                     ("two of one title", |desk| desk.title = "Outra janela", false, None),
                     ("silent", |desk| desk.address = Address::Silent, false, None),

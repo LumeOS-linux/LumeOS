@@ -1782,7 +1782,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn what_is_for_a_page_never_goes_to_the_one_that_was_there() {
         // What is there one after the other, and why nothing goes out, when nothing does.
-        let cases: [(&str, &[Shown], Option<&str>); 19] = [
+        let cases: [(&str, &[Shown], Option<&str>); 20] = [
             ("comes", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, false)]], None),
             ("comes-elsewhere", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", "https://www.chat.com/entrada", false)]], None),
             ("same-site", &[&[("1", "Ana", ANA, false)], &[("1", "Lia", LIA, false)]], None),
@@ -1790,6 +1790,7 @@ pub(crate) mod tests {
             ("new-window", &[&[("1", "Jornal", NEWS, false)], &[("2", "Chat", LIA, false), ("1", "Jornal", NEWS, false)]], None),
             // the title is there first, and then the page loads
             ("loads", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", NEWS, false)], &[("1", "Chat", LIA, true)], &[("1", "Chat", LIA, false)]], None),
+            ("empty-between", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", "", false)], &[("1", "Chat", LIA, false)]], None),
             ("titles-itself", &[&[("1", "(3) Ana", ANA, false)], &[("1", "Ana está digitando", ANA, false)]], Some("the address of the one that was there")),
             ("titled-first", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", NEWS, false)]], Some("the address of the one that was there")),
             ("loads-on", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, true)]], Some("still loading")),
