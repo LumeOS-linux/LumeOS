@@ -1974,7 +1974,9 @@ pub fn search_box<'a, M: Clone + 'static>(input: widget::TextInput<'a, M>, clear
     let faint = look.fg_subtle;
     let mut input = input.leading_icon(crate::icons::glyph("search", 14.0, faint)).width(Length::Fill);
     if let Some(clear) = clear {
-        let cross = widget::container(crate::icons::glyph("xmark", 11.0, faint)).center(18);
+        // No taller than the line: the field would grow with it.
+        let side = lume_ui::text::Style::Body.line_height().min(18.0);
+        let cross = widget::container(crate::icons::glyph("xmark", 11.0, faint)).center(side);
         let cross = widget::mouse_area(cross).interaction(cosmic::iced::mouse::Interaction::Pointer).on_press(clear);
         input = input.trailing_icon(cross.into());
     }
