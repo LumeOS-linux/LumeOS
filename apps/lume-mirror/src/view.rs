@@ -53,6 +53,8 @@ pub enum Notice {
     Choose,
     Connecting,
     Locked,
+    /// The app on the phone lets nobody see it elsewhere.
+    Guarded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +80,8 @@ pub enum Press {
     Pick(usize),
     /// With what was typed.
     Unlock,
+    /// Away from the app that is not to be seen.
+    Home,
 }
 
 /// How far the phone is from being unlocked from here.
@@ -142,6 +146,9 @@ impl Notice {
             }
             Notice::Choose => ("Choose Your Phone", format!("Which one is your {phone}?\nIt will be remembered.")),
             Notice::Connecting => ("Connecting…", phone),
+            Notice::Guarded => {
+                ("Screen Protected", format!("This app doesn't allow its screen here. Use it on your {phone}."))
+            }
             Notice::Locked if !nevoa::on() => ("Phone Locked", format!("Unlock your {phone} to see its screen here.")),
             Notice::Locked => (
                 "Phone Locked",
@@ -175,6 +182,9 @@ impl Notice {
                 all
             }
             Notice::Connecting => vec![button("Cancel", false, Press::Disconnect)],
+            Notice::Guarded => {
+                vec![button("Go to Home Screen", true, Press::Home), button("Disconnect", false, Press::Disconnect)]
+            }
             Notice::Locked if !nevoa::on() => vec![button("Disconnect", false, Press::Disconnect)],
             Notice::Locked => vec![button("Unlock", true, Press::Unlock), button("Disconnect", false, Press::Disconnect)],
         }
@@ -285,6 +295,7 @@ pub fn notice<'a, M: Clone + 'static>(
         ]
         .into(),
         Notice::Locked => svg(icon!("lock"), ICON, ink(0.64), 0.0),
+        Notice::Guarded => svg(icon!("shield"), ICON, ink(0.64), 0.0),
         Notice::Connecting => cosmic::iced::widget::stack![
             svg(icon!("ring"), ICON, ink(0.20), 0.0),
             svg(icon!("phone"), ICON, ink(0.64), 0.0),
@@ -460,7 +471,7 @@ mod tests {
     fn every_notice_says_what_to_do_and_names_the_phone() {
         let all = [Why::Away, Why::Shizuku, Why::NoKey, Why::Unproven, Why::Failed, Why::Stopped, Why::TurnedOff].map(Notice::Off);
         let who = Who { name: "Galaxy S22 Ultra", is_kept: false, others: &[], lock: Lock::default() };
-        for notice in all.into_iter().chain([Notice::Choose, Notice::Connecting, Notice::Locked]) {
+        for notice in all.into_iter().chain([Notice::Choose, Notice::Connecting, Notice::Locked, Notice::Guarded]) {
             let (title, text) = notice.words(who);
             assert!(!title.is_empty() && text.contains("Galaxy\u{a0}S22\u{a0}Ultra"), "{notice:?}: {text}");
             assert!(!notice.buttons(who).is_empty());

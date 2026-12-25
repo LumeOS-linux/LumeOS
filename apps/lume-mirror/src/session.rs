@@ -44,6 +44,8 @@ pub enum Event {
     Panel(Panel),
     /// What was to unlock it did not.
     StillLocked(Refusal),
+    /// The app on it is not to be seen here, or no longer.
+    Guarded(bool),
     Ended(Trouble),
 }
 
@@ -317,6 +319,9 @@ fn watch(
             }
             Seen::StillLocked(why) => {
                 let _ = events.unbounded_send(Event::StillLocked(why));
+            }
+            Seen::Guarded(is) => {
+                let _ = events.unbounded_send(Event::Guarded(is));
             }
             // Not to be begun again by itself: it is no connection that was cut.
             Seen::TurnedOff => return Err(Trouble::TurnedOff),

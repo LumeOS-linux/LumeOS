@@ -14,6 +14,7 @@ import android.os.Binder;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Parcel;
+import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
 import android.os.SystemClock;
 import android.view.InputDevice;
@@ -123,6 +124,8 @@ public final class MirrorServer {
     private static final int STATUS_STILL_LOCKED = 5;
     /** Turned off on the phone: not to be begun again by itself. */
     private static final int STATUS_TURNED_OFF = 6;
+    /** 1: what fills the screen is an app that lets nobody see it elsewhere. 0: no longer. */
+    private static final int STATUS_GUARDED = 7;
 
     /** How long the PC may take to connect. */
     private static final long CONNECT_MS = 15_000;
@@ -232,6 +235,7 @@ public final class MirrorServer {
             // The PC may not have heard that it was turned off here: it begins again by itself.
             if (isAgain && App.wasOff()) App.isOff = true;
             else App.tell(relayUrl != null ? "relay" : link.way, host);
+            Guarded.begin();
             runVideo(link.video, maxFps, bitrate, relayUrl != null, wakes);
         } catch (Throwable t) {
             System.err.println("lume-mirror-server: " + t);
@@ -941,6 +945,126 @@ public final class MirrorServer {
         }
     }
 
+    /**
+     * Whether what fills the screen is an app that forbids to show it elsewhere (FLAG_SECURE), as a
+     * bank's: Android gives us black in its place, and the PC says why. It is only told of. What
+     * the app hides stays hidden, and which app it is goes nowhere, neither to the PC nor to a log.
+     */
+    private static final class Guarded {
+        /** Asked only once something moved; and while it is so, to hear soon that it no longer is. */
+        private static final long ASKS_MS = 1_000;
+        private static final long STILL_MS = 500;
+
+        /** A picture went out since it was asked last. */
+        static volatile boolean hasMoved;
+        private static volatile boolean is;
+        private static boolean told;
+
+        static void begin() {
+            // Not on the thread of the video: the answer takes tens of milliseconds.
+            Thread it = new Thread(() -> {
+                try {
+                    IBinder windows = (IBinder) Class.forName("android.os.ServiceManager")
+                            .getDeclaredMethod("getService", String.class).invoke(null, "window");
+                    while (true) {
+                        Thread.sleep(is ? STILL_MS : ASKS_MS);
+                        if (!wanted() || (!is && !hasMoved)) continue;
+                        hasMoved = false;
+                        is = isIt(windows, display());
+                    }
+                } catch (InterruptedException e) {
+                    // Then it is not asked again.
+                } catch (Throwable t) {
+                    is = false;
+                    System.err.println("lume-mirror-server: not asked what is guarded: " + t.getClass().getName());
+                }
+            }, "lume-mirror-guarded");
+            it.setDaemon(true);
+            it.start();
+        }
+
+        /** On the thread of the video. */
+        static void tell(VideoOut out) throws IOException {
+            boolean now = is;
+            if (told == now) return;
+            told = now;
+            out.sendStatus(STATUS_GUARDED, now ? 1 : 0);
+        }
+
+        private static boolean isIt(IBinder windows, int[] display) throws Exception {
+            ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+            try (BufferedReader said = new BufferedReader(new InputStreamReader(
+                    new ParcelFileDescriptor.AutoCloseInputStream(pipe[0]), StandardCharsets.UTF_8))) {
+                try {
+                    windows.dumpAsync(pipe[1].getFileDescriptor(), new String[] { "visible" });
+                } finally {
+                    pipe[1].close();
+                }
+                return isIt(said, display);
+            }
+        }
+
+        /**
+         * From `dumpsys window visible`, the window in front first. Where it is not plain that all
+         * there is to see is the app's, it is not: then the PC shows what comes, as black as it is.
+         */
+        private static boolean isIt(BufferedReader said, int[] display) throws IOException {
+            String type = "";
+            String flags = null;
+            int[] frame = null;
+            boolean isHere = false;
+            boolean isDecided = false;
+            boolean is = false;
+            // To its end: who writes it waits for us.
+            for (String line; (line = said.readLine()) != null; ) {
+                String s = line.trim();
+                if (line.startsWith("  Window #")) {
+                    type = "";
+                    flags = null;
+                    frame = null;
+                    isHere = false;
+                } else if (s.startsWith("mDisplayId=")) {
+                    isHere = s.startsWith("mDisplayId=0 ");
+                } else if (s.startsWith("mAttrs=")) {
+                    type = word(s, " ty=");
+                } else if (flags == null && s.startsWith("fl=")) {
+                    flags = " " + s.substring(3) + " ";
+                } else if (s.startsWith("Frames:")) {
+                    frame = frame(s);
+                } else if (s.startsWith("isVisible=true") && isHere && !isDecided && frame != null && flags != null) {
+                    // The bars, the keyboard, and what is only laid over it all.
+                    if (type.equals("STATUS_BAR") || type.startsWith("NAVIGATION_BAR") || type.equals("INPUT_METHOD")
+                            || flags.contains(" NOT_TOUCHABLE ")) continue;
+                    boolean isApp = type.equals("BASE_APPLICATION") || type.equals("APPLICATION");
+                    boolean isSecure = flags.contains(" SECURE ");
+                    boolean isAll = 10L * frame[0] * frame[1] >= 9L * display[0] * display[1];
+                    // A dialog of the app's that may be seen: that is worth more than words about it.
+                    isDecided = isAll || (isApp && !isSecure);
+                    is = isAll && isApp && isSecure;
+                }
+            }
+            return is;
+        }
+
+        private static String word(String s, String before) {
+            int at = s.indexOf(before);
+            if (at < 0) return "";
+            int end = s.indexOf(' ', at + before.length());
+            return s.substring(at + before.length(), end < 0 ? s.length() : end);
+        }
+
+        /** How wide and high, of ` frame=[left,top][right,bottom]`. */
+        private static int[] frame(String s) {
+            String[] n = word(s, " frame=").split("[\\[\\],]+");
+            if (n.length != 5) return null;
+            try {
+                return new int[] { Integer.parseInt(n[3]) - Integer.parseInt(n[1]), Integer.parseInt(n[4]) - Integer.parseInt(n[2]) };
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+    }
+
     /** Calls the version of `method` this Android has, of those with these arguments. */
     private static boolean callFirst(Object service, String method, Object[][] versions) {
         for (Object[] args : versions) {
@@ -1454,6 +1578,7 @@ public final class MirrorServer {
                             long before = System.nanoTime();
                             out.send(flags, data);
                             seen |= (flags & FLAG_KEYFRAME) != 0;
+                            Guarded.hasMoved = true;
                             bitrate.wrote(codec, (System.nanoTime() - before) / 1_000_000L);
                         }
                     } finally {
@@ -1467,6 +1592,7 @@ public final class MirrorServer {
                     if (next[0] != display[0] || next[1] != display[1] || isLocked()) return;
                     // Not before there is a picture of it over there.
                     if (seen) Panel.look(out);
+                    if (seen) Guarded.tell(out);
                 }
             }
             // Before the encoder is let go of, which may take longer than there is.

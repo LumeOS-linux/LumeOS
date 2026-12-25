@@ -60,6 +60,7 @@ pub fn notice<'a, M: Clone + 'static>(
     let icon: Element<'a, M> = match notice {
         Notice::Off(_) => drawn(view::icon!("phone-off")),
         Notice::Locked => drawn(view::icon!("lock")),
+        Notice::Guarded => drawn(view::icon!("shield")),
         Notice::Choose => cosmic::iced::widget::stack(vec![ring(), drawn(view::icon!("phone"))]).into(),
         Notice::Connecting => {
             let arc = view::svg(view::icon!("arc"), ICON, p.mark(), view::turned(time));
@@ -397,7 +398,7 @@ mod tests {
             assert!(lines.len() <= 2, "{lines:?}");
             assert!(lines.last().unwrap().contains([' ', '\u{a0}']), "a word alone: {lines:?}");
         };
-        for notice in [Why::Away, Why::Shizuku, Why::NoKey, Why::Unproven, Why::Failed, Why::TurnedOff].map(Notice::Off).into_iter().chain([Notice::Locked]) {
+        for notice in [Why::Away, Why::Shizuku, Why::NoKey, Why::Unproven, Why::Failed, Why::TurnedOff].map(Notice::Off).into_iter().chain([Notice::Locked, Notice::Guarded]) {
             // As they are laid out: a line takes the words that fit.
             in_two_lines(notice, who);
         }

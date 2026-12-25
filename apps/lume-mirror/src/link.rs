@@ -184,6 +184,9 @@ pub enum Seen {
     StillLocked(Refusal),
     /// Who has the phone turned this off there.
     TurnedOff,
+    /// What fills its screen is an app that is not to be seen elsewhere, or no
+    /// longer: its picture is black. Which one is not said.
+    Guarded(bool),
 }
 
 /// Why what was to unlock the phone did not.
@@ -250,6 +253,7 @@ fn parse(mut message: Vec<u8>) -> io::Result<Option<Seen>> {
             _ => Panel::Kept,
         })),
         Some(6) => Some(Seen::TurnedOff),
+        Some(7) => Some(Seen::Guarded(word(0)? == 1)),
         Some(5) if word(0)? == 1 => Some(Seen::StillLocked(Refusal::Wrong)),
         Some(5) => Some(Seen::StillLocked(Refusal::NotAsked(name(&data[3..])))),
         _ => None,
@@ -681,7 +685,7 @@ mod tests {
 
     /// With a phone, or an emulator: `LUME_PROOF_DEVICE` by Lume Connect, or
     /// `LUME_PROOF_SERIAL` by its cable. Says what comes and when, and does what
-    /// it reads: `unlock SECRET`, `panel on`, `panel off`, `end`. `LUME_PROOF_WAKES=0` does not light it.
+    /// it reads: `unlock SECRET`, `panel on`, `panel off`, `press home`, `end`. `LUME_PROOF_WAKES=0` does not light it.
     /// The name of what is in front, which may be an app somebody has, only with
     /// `LUME_PROOF_NAMES=1`: for an emulator.
     #[test]
@@ -735,6 +739,12 @@ mod tests {
                 Ok(line) => match line.split_once(' ') {
                     Some(("unlock", secret)) => Message::Unlock(Secret(secret.into())),
                     Some(("panel", on)) => Message::Panel(on == "on"),
+                    Some(("press", "home")) => {
+                        let [down, up] = crate::input::press(crate::input::HOME);
+                        println!("{} SENT Home", at());
+                        control.send(&down).unwrap();
+                        up
+                    }
                     _ => break,
                 },
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Message::Ping,
@@ -813,6 +823,7 @@ mod tests {
     fn what_was_in_the_way_of_the_lock_is_named() {
         let status = |words: &[u8]| parse([&(1u64 << 61).to_be_bytes()[..], words].concat()).unwrap();
         assert_eq!(status(&[5, 0, 1]), Some(Seen::StillLocked(Refusal::Wrong)));
+        assert_eq!([[7, 0, 1], [7, 0, 0]].map(|s| status(&s)), [true, false].map(|is| Some(Seen::Guarded(is))));
         let not_asked = |name: &str| Some(Seen::StillLocked(Refusal::NotAsked(name.into())));
         assert_eq!(status(&[5, 0, 2]), not_asked(""));
         assert_eq!(status(b"\x05\0\x02Sub Keyguard\n\xff"), not_asked("Sub Keyguard"));

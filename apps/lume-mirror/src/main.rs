@@ -275,6 +275,9 @@ struct App {
     /// Which one: what an older one still says is not listened to.
     number: u64,
     phase: Phase,
+    /// The app on the phone is not to be seen here: a notice is where its
+    /// screen would be, for as long as the phone says so.
+    is_guarded: bool,
     /// What it was before, and since when it is not.
     before: Option<(Phase, Instant)>,
     connecting_since: Instant,
@@ -408,6 +411,7 @@ impl App {
         };
         self.number += 1;
         let number = self.number;
+        self.is_guarded = false;
         self.fine = self.fineness();
         let quality = Quality {
             codec: self.options.codec.unwrap_or_else(decoder::preferred),
@@ -723,7 +727,17 @@ impl App {
             }
             session::Event::Showing => {
                 let sizes = self.sizes;
-                Task::batch([self.go(Phase::Live), later(SETTLES, Message::Fit(sizes))])
+                let phase = if self.is_guarded { Phase::Notice(Notice::Guarded) } else { Phase::Live };
+                Task::batch([self.go(phase), later(SETTLES, Message::Fit(sizes))])
+            }
+            session::Event::Guarded(is) => {
+                self.is_guarded = is;
+                // Locked, or with no picture yet, it is for when there is one.
+                match self.phase {
+                    Phase::Live if is => self.go(Phase::Notice(Notice::Guarded)),
+                    Phase::Notice(Notice::Guarded) if !is => self.go(Phase::Live),
+                    _ => Task::none(),
+                }
             }
             session::Event::Panel(panel) => {
                 log::info!("the phone's panel: {panel:?}");
@@ -739,7 +753,8 @@ impl App {
                 // The connection does not outlive a long sleep: once seen, it
                 // is there again.
                 let is_locked = self.phase == Phase::Notice(Notice::Locked);
-                if self.hidden && (self.phase == Phase::Live || is_locked) && trouble != Trouble::TurnedOff {
+                let is_shown = matches!(self.phase, Phase::Live | Phase::Notice(Notice::Guarded));
+                if self.hidden && (is_shown || is_locked) && trouble != Trouble::TurnedOff {
                     self.session = None;
                     self.number += 1;
                     self.resume = true;
@@ -925,6 +940,7 @@ impl cosmic::Application for App {
             others: Vec::new(),
             is_kept: false,
             phase: Phase::Notice(Notice::Connecting),
+            is_guarded: false,
             before: None,
             connecting_since: Instant::now(),
             shape,
@@ -1030,6 +1046,12 @@ impl cosmic::Application for App {
             Message::Press(Press::Other) => return self.connect_to(Pick::Ask),
             Message::Press(Press::Pick(number)) => return self.pick(number),
             Message::Press(Press::Unlock) => return self.unlock(),
+            // Of all that is pressed here, the one thing that gets to the phone.
+            Message::Press(Press::Home) => {
+                if let Some(session) = self.session.as_ref().filter(|_| self.phase == Phase::Notice(Notice::Guarded)) {
+                    input::press(input::HOME).into_iter().for_each(|told| session.tell(told));
+                }
+            }
             // What was wrong is another one from here on.
             Message::Typed(secret) if self.unlock != Unlock::Tries => (self.typed, self.unlock) = (secret, Unlock::Asks),
             Message::Typed(_) => {}
@@ -1121,8 +1143,9 @@ impl cosmic::Application for App {
                     if self.phase == Phase::Notice(Notice::Locked) && nevoa::on() {
                         return widget::text_input::focus(nevoa::SECRET.clone());
                     }
-                    // Gone under the notice: not to be seen when it goes.
-                    if self.phase != Phase::Live
+                    // Gone under the notice: not to be seen when it goes. Under this
+                    // one more pictures come, and the last one is as the phone is.
+                    if !matches!(self.phase, Phase::Live | Phase::Notice(Notice::Guarded))
                         && let Some(screen) = &self.screen
                     {
                         screen.hide();
@@ -1480,6 +1503,38 @@ mod tests {
             found(&mut app, "A", way);
             assert_eq!((app.typed.0.is_empty(), app.name.as_str()), (!is_same, "A"));
         }
+    }
+
+    #[test]
+    fn an_app_that_is_not_to_be_seen_has_a_notice_until_it_goes() {
+        let guarded = Phase::Notice(Notice::Guarded);
+        let mut app = locked();
+        let says = |app: &mut App, event| {
+            let _ = app.update(Message::Session(app.number, event));
+            app.phase
+        };
+        // Locked, the lock comes first.
+        assert_eq!(says(&mut app, session::Event::Guarded(true)), Phase::Notice(Notice::Locked));
+        assert_eq!(says(&mut app, session::Event::Showing), guarded);
+        assert_eq!(says(&mut app, session::Event::Showing), guarded, "turned, it is the same app");
+        // Nothing goes down on a phone that is not seen.
+        let down = keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        };
+        let _ = app.update(Message::Key(down));
+        assert!(app.keys_down.is_empty());
+        assert_eq!(says(&mut app, session::Event::Locked(true)), Phase::Notice(Notice::Locked));
+        assert_eq!(says(&mut app, session::Event::Showing), guarded);
+        assert_eq!(says(&mut app, session::Event::Guarded(false)), Phase::Live);
+        assert_eq!(says(&mut app, session::Event::Guarded(false)), Phase::Live);
+        assert_eq!(says(&mut app, session::Event::Guarded(true)), guarded);
+        assert_eq!(says(&mut app, session::Event::Ended(Trouble::Away)), Phase::Notice(Notice::Off(Why::Away)));
     }
 
     #[test]
