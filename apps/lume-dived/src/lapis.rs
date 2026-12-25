@@ -130,9 +130,11 @@ pub(crate) struct Lapis {
     is_solid: bool,
     /// The app told of the tool after the last thing that went out.
     told: bool,
-    /// The app was seen with nothing chosen right before a colour that came after no change of the tool. Once is enough: the key of the tool
-    /// let go of the shape before in 60 of 60 (24/12/2026).
+    /// The app was seen with nothing chosen right before a colour that came after no change of the tool. Once is enough before the first
+    /// shape, and once after it: the key of the tool let go of the shape before in 60 of 60 (24/12/2026).
     was_let_go: bool,
+    /// Something of this drawing went out.
+    began: bool,
     /// So many of the last things that went out to the board are shapes of this drawing: no more of them are ever taken back. Whether
     /// they came out there, the hands do not know.
     drew: usize,
@@ -149,7 +151,7 @@ impl Lapis {
     async fn seen_by(shared: &Arc<Mutex<SharedState>>, scene: Arc<Scene>, eyes: Eyes) -> Option<Self> {
         let board = Board::of(&scene)?;
         let window = daemon::in_front(&shared.lock().await.wm_state).filter(|w| scene.window_id.is_empty() || w.id == scene.window_id)?.id.clone();
-        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, told: false, was_let_go: false, drew: 0, by_corners: false })
+        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, told: false, was_let_go: false, began: false, drew: 0, by_corners: false })
     }
 
     /// Makes the app ready for the first shape. What the user is writing there is closed first.
@@ -273,6 +275,9 @@ impl Lapis {
             Err(_) => 0,
         };
         self.told = false;
+        if !went.as_ref().is_err_and(|missed| missed.nothing) && !std::mem::replace(&mut self.began, true) {
+            self.was_let_go = false;
+        }
         if went.is_err() && Self::fits(shape, area) {
             // What is open or in hand now, only a new way by none can tell.
             self.tool = None;
