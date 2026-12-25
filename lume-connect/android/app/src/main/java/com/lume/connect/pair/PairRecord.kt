@@ -5,6 +5,10 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Log
 import com.lume.connect.connection.LumeSettings
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -86,6 +90,11 @@ class PairRecord internal constructor(
     @Volatile
     var onChange: () -> Unit = {}
 
+    private val _changes = MutableStateFlow(0)
+
+    /** Another number each time [onChange] is told. */
+    val changes: StateFlow<Int> = _changes.asStateFlow()
+
     /** The pair's [key], agreed as [device]. Throws when it was not kept, and then nothing changed. */
     @Synchronized
     internal fun keep(device: String, key: PairFormat.PairKey) {
@@ -123,6 +132,7 @@ class PairRecord internal constructor(
 
     /** It has changed already: who is told must not make it look as if it had not. */
     private fun changed() {
+        _changes.update { it + 1 }
         runCatching { onChange() }.onFailure { tell("somebody was not told of the change: $it") }
     }
 

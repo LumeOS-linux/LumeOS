@@ -15,6 +15,9 @@ import com.lume.routines.RoutinesRuntime
 import com.lume.routines.routines
 import com.lume.routines.R
 import com.lume.brand.R as B
+import com.lume.routines.automation.Routine
+import com.lume.routines.automation.RoutineState
+import com.lume.routines.automation.Unavailable
 import com.lume.routines.ui.AnimTypePickerActivity
 import com.lume.routines.ui.BlurPanelActivity
 import com.lume.routines.ui.times
@@ -37,6 +40,10 @@ object WidgetActions {
     const val ANIM_STEP_PREFIX = "com.lume.routines.ANIM_STEP_"
     const val ANIM_MINUS = "com.lume.routines.ANIM_MINUS"
     const val ANIM_PLUS = "com.lume.routines.ANIM_PLUS"
+    /** With [EXTRA_ROUTINE] and [EXTRA_ON]: how it is to be, so that a tap made twice is made once. */
+    const val SET_ROUTINE = "com.lume.routines.SET_ROUTINE"
+    const val EXTRA_ROUTINE = "routine"
+    const val EXTRA_ON = "on"
 }
 
 private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -62,6 +69,17 @@ private fun activityIntent(context: Context, cls: Class<*>, reqCode: Int): Pendi
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     )
 }
+
+private fun routineIntent(context: Context, routine: Routine, on: Boolean, reqCode: Int): PendingIntent {
+    val i = Intent(context, WidgetActionReceiver::class.java).setAction(WidgetActions.SET_ROUTINE)
+        .putExtra(WidgetActions.EXTRA_ROUTINE, routine.id).putExtra(WidgetActions.EXTRA_ON, on)
+    return PendingIntent.getBroadcast(context, reqCode, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+}
+
+private fun appIntent(context: Context, reqCode: Int): PendingIntent = PendingIntent.getActivity(
+    context, reqCode, context.packageManager.getLaunchIntentForPackage(context.packageName) ?: Intent(),
+    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+)
 
 object WidgetUpdater {
     /** Said when the shell did not answer: no state is made up. */
@@ -97,7 +115,59 @@ object WidgetUpdater {
             updateAdbWifi(context, app, mgr)
             updateAnimations(context, app, mgr)
             updatePanel(context, mgr)
+            updateRoutines(context, app, mgr)
         }
+    }
+
+    /** Only what shows the routines. */
+    fun routinesChanged(context: Context) {
+        widgetScope.launch {
+            val mgr = AppWidgetManager.getInstance(context)
+            updateScreenOff(context, context.routines, mgr)
+            updateRoutines(context, context.routines, mgr)
+        }
+    }
+
+    private class RoutineTile(val routine: Routine, val name: String, val whole: String, val root: Int, val orb: Int, val icon: Int, val sub: Int)
+
+    private val routineTiles = listOf(
+        RoutineTile(Routine.AIRPLANE, "Avião", "Modo avião ao apagar a tela", R.id.routine_1, R.id.routine_orb_1, R.id.routine_icon_1, R.id.routine_sub_1),
+        RoutineTile(Routine.POWER_SAVE, "Economia", "Economia de bateria ao apagar a tela", R.id.routine_2, R.id.routine_orb_2, R.id.routine_icon_2, R.id.routine_sub_2),
+        RoutineTile(Routine.APPS_FASTER, "Apps", "Animações mais rápidas nos apps", R.id.routine_3, R.id.routine_orb_3, R.id.routine_icon_3, R.id.routine_sub_3),
+        RoutineTile(Routine.WALLPAPER, "Fundo", "Papel de parede do tema", R.id.routine_4, R.id.routine_orb_4, R.id.routine_icon_4, R.id.routine_sub_4),
+    )
+
+    fun updateRoutines(context: Context, app: RoutinesRuntime, mgr: AppWidgetManager) {
+        val ids = mgr.getAppWidgetIds(ComponentName(context, RoutinesWidgetProvider::class.java))
+        if (ids.isEmpty()) return
+        val now = app.board.now()
+        val rv = RemoteViews(context.packageName, R.layout.widget_routines)
+        routineTiles.forEachIndexed { i, t ->
+            val s = now.routines.first { it.routine == t.routine }
+            val said = routineSaid(s, now.why)
+            rv.orb(t.orb, t.icon, s.enabled && now.why != Unavailable.NOT_OURS)
+            rv.setTextViewText(t.sub, said.text)
+            rv.ink(t.sub, said.ink)
+            rv.setContentDescription(t.root, "${t.whole}, ${said.text}")
+            rv.setOnClickPendingIntent(
+                t.root,
+                // Its switch would be written over by the old app: the app says what to do.
+                if (now.why == Unavailable.NOT_OURS) appIntent(context, 700) else routineIntent(context, t.routine, !s.enabled, 701 + i),
+            )
+        }
+        ids.forEach { mgr.updateAppWidget(it, rv) }
+    }
+
+    internal class Said(val text: String, @ColorRes val ink: Int)
+
+    internal fun routineSaid(s: RoutineState, why: Unavailable?): Said = when {
+        why == Unavailable.NOT_OURS -> Said("No app antigo", B.color.wgt_sub)
+        // The wallpaper needs no shell.
+        why == Unavailable.NO_SHIZUKU && s.enabled && s.routine != Routine.WALLPAPER -> Said(UNKNOWN, B.color.wgt_sub)
+        !s.enabled -> Said("Desligada", B.color.wgt_sub)
+        s.waiting.isNotEmpty() -> Said("Esperando", R.color.wgt_waits)
+        s.active -> Said("Valendo agora", B.color.wgt_ok)
+        else -> Said("Ligada", B.color.wgt_sub)
     }
 
     suspend fun updateScreenOff(context: Context, app: RoutinesRuntime, mgr: AppWidgetManager) {
@@ -245,6 +315,12 @@ class WidgetActionReceiver : BroadcastReceiver() {
         widgetScope.launch {
             try {
                 when {
+                    action == WidgetActions.SET_ROUTINE -> {
+                        val routine = Routine.of(intent.getStringExtra(WidgetActions.EXTRA_ROUTINE).orEmpty())
+                        if (routine != null) app.board.set(routine, intent.getBooleanExtra(WidgetActions.EXTRA_ON, false))
+                        WidgetUpdater.updateRoutines(context, app, mgr)
+                        WidgetUpdater.updateScreenOff(context, app, mgr)
+                    }
                     action == WidgetActions.TOGGLE_AIRPLANE_OFF -> {
                         val cur = app.store.load().airplaneOnScreenOff
                         app.store.setAirplaneOnScreenOff(!cur)
@@ -343,6 +419,12 @@ class AnimationsWidgetProvider : AppWidgetProvider() {
 }
 
 class PanelWidgetProvider : AppWidgetProvider() {
+    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        WidgetUpdater.refreshAll(context)
+    }
+}
+
+class RoutinesWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         WidgetUpdater.refreshAll(context)
     }

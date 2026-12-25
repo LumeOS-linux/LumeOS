@@ -145,5 +145,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    run_daemon(cfg).await
+    run_daemon(cfg).await?;
+    // Told to end: at once, as ever, whatever Universal Control waits for.
+    std::process::exit(0)
 }

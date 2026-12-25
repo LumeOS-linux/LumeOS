@@ -2,13 +2,14 @@ pub mod clipboard;
 mod image_head;
 pub mod pair_keys;
 mod pairing;
+mod routines;
 mod sealed;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use clipboard::{ClipboardManager, spawn_wayland_watcher};
@@ -22,6 +23,7 @@ use pair_keys::{PairKeys, Standing};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio::time::interval;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -33,6 +35,12 @@ const PING_INTERVAL_SECS: u64 = 25;
 const MAX_LOCAL_LINE: u64 = 1024 * 1024;
 /// For one command, whatever was asked for.
 const MAX_EXEC_MS: u64 = 10 * 60 * 1000;
+/// For a routine to be on or off, with its answer.
+const ROUTINE_MAX: Duration = Duration::from_secs(8);
+/// From one sealed reading of a device's routines to the next that the open bus asks for.
+const REREAD: Duration = Duration::from_secs(30);
+/// Of those, how many in a row may fail.
+const REREADS: u32 = 3;
 
 /// Why a secret clip goes nowhere: neither link proves who is at the other end. The relay reads
 /// what it carries, and a direct peer only shows the token, which the relay has too.
@@ -77,6 +85,7 @@ pub struct DaemonState {
     keys: Arc<PairKeys>,
     pairing: pairing::Pairing,
     sealed: sealed::Sealed,
+    routines: Arc<routines::Book>,
 }
 
 /// How a command may go.
@@ -103,6 +112,10 @@ impl DaemonState {
             relay_tx: Arc::new(RwLock::new(None)),
             pending_rpc: Arc::new(RwLock::new(HashMap::new())),
             next_conn_id: Arc::new(AtomicU64::new(1)),
+            routines: Arc::new(routines::Book::new(&rt_dir, {
+                let keys = keys.clone();
+                move |device| keys.standing(device) == Standing::Keyed
+            })),
             clipboard: Arc::new(ClipboardManager::new(rt_dir, self_device_id)),
             hosts: Arc::new(RwLock::new(HashMap::new())),
             pairing: pairing::Pairing::new(&pc, keys.clone()),
@@ -150,6 +163,8 @@ impl DaemonState {
                 let _ = tokio::fs::rename(&tmp, &self.cfg.state_file).await;
             }
         }
+        let there: Vec<_> = online.iter().map(|p| (p.device_id.as_str(), p.name.as_str())).collect();
+        self.routines.reach(&there, chrono::Utc::now().timestamp_millis());
         if self.cfg.enable_clipboard_watcher {
             self.clipboard
                 .write_hub_compat(&self.cfg.device_id, &online)
@@ -359,6 +374,13 @@ impl DaemonState {
             Message::Bus { topic, payload, .. } if topic == lume_protocol::EXEC_SEAL_TOPIC => {
                 self.sealed.heard(payload);
             }
+            Message::Bus { from, topic, payload, .. } if topic == routines::TOPIC => {
+                if self.routines_heard(&from, &payload, routines::Said::Open).await == routines::Heard::Stale
+                    && self.routines.read_begins(&from)
+                {
+                    tokio::spawn(self.clone().read_routines(from));
+                }
+            }
             Message::Bus {
                 from,
                 topic,
@@ -553,6 +575,95 @@ impl DaemonState {
         }
     }
 
+    /// What `device` says its routines are, if it is there.
+    async fn routines_heard(&self, device: &str, said: &Value, way: routines::Said) -> routines::Heard {
+        match self.online_devices().await.iter().find(|p| p.device_id == device) {
+            Some(p) => self.routines.heard(device, &p.name, said, way, chrono::Utc::now().timestamp_millis()),
+            None => routines::Heard::Nothing,
+        }
+    }
+
+    /// Reads them sealed for as long as what comes in the open doesn't follow from what is known.
+    async fn read_routines(self, device: String) {
+        let mut left = REREADS;
+        while self.routines.read_again(&device) {
+            match self.ask_routines(&device, json!({ "type": "routines", "v": 1 })).await {
+                Ok(()) => left = REREADS,
+                // Nobody says it twice: it is this one's to try again.
+                Err(_) if left > 1 => {
+                    left -= 1;
+                    self.routines.read_begins(&device);
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(REREAD).await;
+        }
+    }
+
+    /// Asks the device about its routines, sealed: what goes in the open could come from anyone.
+    async fn ask_routines(&self, device: &str, request: Value) -> Result<(), LocalResponse> {
+        let refuse = |(code, why): routines::Refused| LocalResponse::refuse(code, why);
+        let (id, key) = match self.exec_way(device, true)? {
+            Way::Sealed(id, key) => (id, key),
+            Way::Open => return Err(LocalResponse::refuse("no_pair_key", "connect the cable once")),
+        };
+        if !self.online_devices().await.iter().any(|p| p.device_id == device) {
+            return Err(LocalResponse::refuse("offline", format!("device '{device}' is offline")));
+        }
+        let ends = Ends { pc: &self.cfg.device_id, device };
+        let send = |payload: Value| {
+            self.send_message(Message::Bus {
+                from: self.cfg.device_id.clone(),
+                to: Some(device.to_string()),
+                topic: lume_protocol::EXEC_SEAL_TOPIC.into(),
+                payload,
+            })
+        };
+        // The last thing before the request goes.
+        let went = AtomicBool::new(false);
+        let still = || {
+            let still = !self.pairing.running(device) && self.keys.is_current(device, &id);
+            went.store(still, Ordering::Relaxed);
+            still
+        };
+        let asked = self.sealed.ask(ends, key, still, send, &request, Duration::ZERO);
+        let said = match tokio::time::timeout(ROUTINE_MAX, asked).await {
+            Ok(Ok(said)) => said,
+            Ok(Err(e)) => {
+                warn!(%device, why = %e.why, "its routines could not be asked for");
+                return Err(refuse(if e.sent { routines::TIMEOUT } else { routines::SILENT }));
+            }
+            Err(_) => return Err(refuse(if went.load(Ordering::Relaxed) { routines::TIMEOUT } else { routines::SILENT })),
+        };
+        routines::answer(&said).map_err(refuse)?;
+        // Before whoever asked hears of it.
+        self.routines_heard(device, &said, routines::Said::Sealed).await;
+        Ok(())
+    }
+
+    async fn routine_set(&self, device: String, id: String, on: bool) -> LocalResponse {
+        if !routines::is_routine(&id) {
+            return LocalResponse::refuse("unknown_routine", "that is no routine's id");
+        }
+        let request = json!({ "type": "routine_set", "v": 1, "id": id, "on": on });
+        match self.ask_routines(&device, request).await {
+            Ok(()) => match self.routines.of(&device) {
+                Some(state) => LocalResponse::ok(state),
+                None => LocalResponse::refuse("offline", "the device went away"),
+            },
+            Err(refused) => {
+                // It may have changed: how it is now, but never the change again.
+                if refused.code.as_deref() == Some(routines::TIMEOUT.0) {
+                    let state = self.clone();
+                    tokio::spawn(async move {
+                        let _ = state.ask_routines(&device, json!({ "type": "routines", "v": 1 })).await;
+                    });
+                }
+                refused
+            }
+        }
+    }
+
     /// To a device from before the keys.
     async fn exec_open(&self, device: String, command: String, timeout_ms: u64) -> LocalResponse {
         let msg = Message::ShellReq {
@@ -605,6 +716,7 @@ impl DaemonState {
             } => {
                 self.exec(device, command, timeout_ms, require_key).await
             }
+            LocalRequest::RoutineSet { device, id, on } => self.routine_set(device, id, on).await,
             LocalRequest::PhoneStatus { device } => {
                 let msg = Message::PhoneStatusReq {
                     rid: Uuid::new_v4().to_string(),
@@ -819,6 +931,16 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), Box<dyn std::error::Err
     }
 
     // Only now: a second lumed ends at the port above, before it touches the first one's files.
+    {
+        // Before they are read: no change is missed.
+        let (routines, mut changed) = (state.routines.clone(), lume_universal::net::Keys::changed(&*state.keys));
+        state.routines.open();
+        tokio::spawn(async move {
+            while changed.changed().await.is_ok() {
+                routines.keys_changed();
+            }
+        });
+    }
     if cfg.enable_clipboard_watcher {
         state.clipboard.forget_last_run().await;
         spawn_wayland_watcher(state.clone(), state.clipboard.clone());
@@ -833,7 +955,15 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), Box<dyn std::error::Err
     }
 
     // 3. Local Unix socket server for lume-ctl and local integrations.
-    run_unix_ipc(&cfg.socket_path, state).await?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    tokio::select! {
+        ended = run_unix_ipc(&cfg.socket_path, state.clone()) => ended?,
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+    // No device is within reach of this computer without it.
+    state.routines.reach(&[], chrono::Utc::now().timestamp_millis());
     Ok(())
 }
 
@@ -1389,6 +1519,216 @@ mod tests {
         assert_eq!(status["keys"]["phone"], json!({ "state": "keyed", "pending": false }));
         assert_eq!(status["exec_seal"], 1);
         assert!(!status.to_string().contains(&"07".repeat(8)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With a phone from before the keys.
+    fn with_phone(dir: &Path) -> DaemonState {
+        std::fs::create_dir_all(dir).unwrap();
+        let settings = dir.join("settings.json");
+        std::fs::write(&settings, r#"{"phone_device_id":"phone"}"#).unwrap();
+        pair_keys::migrate_legacy(&dir.join("pair-keys.json"), &settings).unwrap();
+        DaemonState::new(DaemonConfig {
+            device_id: "desktop".into(),
+            device_name: "Desktop".into(),
+            token: "tok".into(),
+            direct_bind: None,
+            relay_url: None,
+            socket_path: dir.join("lume.sock"),
+            state_file: dir.join("lume-devices.json"),
+            pair_keys: Arc::new(PairKeys::open(dir.join("pair-keys.json"))),
+            headset_mac: None,
+            enable_clipboard_watcher: false,
+            came_online: Arc::default(),
+        })
+    }
+
+    fn agree(state: &DaemonState) {
+        let key = pair_keys::Keyed { id: [7; 8], key: lume_secure::pair::PairKey::from_bytes([7; 32]) };
+        state.keys.agree("phone", key).unwrap();
+        state.keys.promote("phone", &[7; 8]).unwrap();
+    }
+
+    /// The phone comes, and what is sent to it.
+    async fn comes(state: &DaemonState) -> mpsc::UnboundedReceiver<WsMessage> {
+        let (tx, wire) = mpsc::unbounded_channel();
+        let info = PeerInfo {
+            device_id: "phone".into(),
+            name: "Phone".into(),
+            role: DeviceRole::Android,
+            capabilities: Vec::new(),
+            paused: false,
+        };
+        state.direct_peers.write().await.insert("phone".into(), DirectPeer { conn_id: 1, info, tx });
+        wire
+    }
+
+    /// Proves the key and gives each request to `say`, whose word goes back if it has one.
+    fn answers(
+        state: &DaemonState,
+        mut wire: mpsc::UnboundedReceiver<WsMessage>,
+        mut say: impl FnMut(Value) -> Option<Value> + Send + 'static,
+    ) {
+        use base64::{Engine, engine::general_purpose::STANDARD as B64};
+        use lume_secure::pair::{Handshake, PairKey, Shown};
+        fn hex_of<const N: usize>(v: &Value) -> [u8; N] {
+            hex::decode(v.as_str().unwrap()).unwrap().try_into().unwrap()
+        }
+        let sealed = state.sealed.clone();
+        tokio::spawn(async move {
+            let mut open = HashMap::new();
+            while let Some(m) = wire.recv().await {
+                let m: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+                if m["topic"] != lume_protocol::EXEC_SEAL_TOPIC {
+                    continue;
+                }
+                let m = &m["payload"];
+                let id = m["id"].as_str().unwrap().to_string();
+                if m["k"] == "open" {
+                    let pc = Shown { point: hex_of(&m["point"]), nonce: hex_of(&m["nonce"]) };
+                    let ends = Ends { pc: "desktop", device: "phone" };
+                    let shake = Handshake::new(PairKey::from_bytes([7; 32]).for_use(Use::Exec), ends, hex_of(&m["id"]), &pc);
+                    let e = lume_secure::Ephemeral::new().unwrap();
+                    let mine = Shown { point: e.public, nonce: [4; 32] };
+                    open.insert(id.clone(), shake.boxes(&mine, &e.agree(&pc.point).unwrap()));
+                    sealed.heard(json!({
+                        "k": "ready", "id": id, "nonce": hex::encode(mine.nonce),
+                        "point": hex::encode(mine.point), "proof": hex::encode(shake.ready_proof(&mine)),
+                    }));
+                } else {
+                    let (req, res) = open.remove(&id).unwrap();
+                    let asked = req.open(B64.decode(m["box"].as_str().unwrap()).unwrap()).unwrap();
+                    if let Some(said) = say(serde_json::from_slice(&asked).unwrap()) {
+                        let said = B64.encode(res.seal(said.to_string().as_bytes()).unwrap());
+                        sealed.heard(json!({ "k": "response", "id": id, "box": said }));
+                    }
+                }
+            }
+        });
+    }
+
+    fn faster(epoch: i64, seq: i64, on: bool) -> Value {
+        json!({ "v": 1, "ok": true, "epoch": epoch, "seq": seq, "available": true, "why": null, "routines": [
+            { "id": "apps_faster", "enabled": on, "active": false, "waiting": [] } ] })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_that_may_have_happened_is_read_and_not_asked_again() {
+        let dir = std::env::temp_dir().join(format!("lume-test-{}", Uuid::new_v4()));
+        let state = with_phone(&dir);
+        agree(&state);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let wire = comes(&state).await;
+        let to = asked.clone();
+        answers(&state, wire, move |request| {
+            let set = request["type"] == "routine_set";
+            to.lock().unwrap().push(request);
+            // It did it, and the word was lost.
+            (!set).then(|| faster(5, 2, true))
+        });
+        let res = state.routine_set("phone".into(), "apps_faster".into(), true).await;
+        assert_eq!(res.code.as_deref(), Some("timeout"));
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(*asked.lock().unwrap(), [
+            json!({ "type": "routine_set", "v": 1, "id": "apps_faster", "on": true }),
+            json!({ "type": "routines", "v": 1 }),
+        ]);
+        assert_eq!(state.routines.of("phone").unwrap()["routines"][0]["enabled"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_a_relay_makes_up_is_put_right_by_the_device() {
+        let dir = std::env::temp_dir().join(format!("lume-test-{}", Uuid::new_v4()));
+        let state = with_phone(&dir);
+        agree(&state);
+        let now = chrono::Utc::now().timestamp_millis();
+        let reads = Arc::new(AtomicU64::new(0));
+        let silent = Arc::new(AtomicBool::new(false));
+        let wire = comes(&state).await;
+        let (count, quiet) = (reads.clone(), silent.clone());
+        answers(&state, wire, move |request| {
+            assert_eq!(request["type"], "routines");
+            let n = count.fetch_add(1, Ordering::Relaxed) as i64;
+            (!quiet.load(Ordering::Relaxed)).then(|| faster(now, 100 + n, true))
+        });
+        let publish = async |epoch, seq, on| {
+            let bus = Message::Bus { from: "phone".into(), to: None, topic: "routines".into(), payload: faster(epoch, seq, on) };
+            state.handle_incoming_message(bus).await;
+        };
+        let shown = || state.routines.of("phone").map(|s| s["routines"][0]["enabled"] == true);
+        let read = || reads.load(Ordering::Relaxed);
+
+        publish(i64::MAX, 1, false).await;
+        assert_eq!(shown(), None);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!((shown(), read()), (Some(true), 1));
+        tokio::time::sleep(REREAD * 3).await;
+        assert_eq!(read(), 1);
+
+        // Beyond every number of the real one, which is refused, asked, and right again.
+        publish(now, i64::MAX, false).await;
+        assert_eq!(shown(), Some(false));
+        for seq in 50..60 {
+            publish(now, seq, true).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!((shown(), read()), (Some(true), 2));
+        // Once more right away: it waits its time, and is not forgotten.
+        publish(now, i64::MAX, false).await;
+        publish(now, 60, true).await;
+        tokio::time::sleep(REREAD / 2).await;
+        assert_eq!((shown(), read()), (Some(false), 2));
+        tokio::time::sleep(REREAD).await;
+        assert_eq!((shown(), read()), (Some(true), 3));
+
+        // It doesn't answer: some tries, not for ever.
+        tokio::time::sleep(REREAD * 2).await;
+        silent.store(true, Ordering::Relaxed);
+        publish(now, 1, false).await;
+        tokio::time::sleep(REREAD * 20).await;
+        assert_eq!(read(), 3 + u64::from(REREADS));
+        silent.store(false, Ordering::Relaxed);
+        publish(now, 1, false).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(read(), 4 + u64::from(REREADS));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_routine_is_never_turned_on_in_the_open() {
+        let dir = std::env::temp_dir().join(format!("lume-test-{}", Uuid::new_v4()));
+        let state = with_phone(&dir);
+        let set = async |id: &str| {
+            let req = json!({ "cmd": "routine_set", "device": "phone", "id": id, "on": true });
+            let res = state.handle_local_request(serde_json::from_value(req).unwrap()).await;
+            assert!(!res.ok);
+            res.code.unwrap()
+        };
+        assert_eq!(set("../x").await, "unknown_routine");
+        // From before the keys: a command still goes in the open there, this never does.
+        assert_eq!(set("apps_faster").await, "no_pair_key");
+        agree(&state);
+        assert_eq!(set("apps_faster").await, "offline");
+        let mut wire = comes(&state).await;
+        let before = tokio::time::Instant::now();
+        // It never proved the key: nothing was asked, and nothing changed.
+        assert_eq!(set("apps_faster").await, "offline");
+        assert!(before.elapsed() <= ROUTINE_MAX + Duration::from_millis(50));
+        let went = wire.recv().await.unwrap().to_string();
+        assert!(went.contains("exec_seal") && went.contains("open") && !went.contains("apps_faster"));
+
+        // What is published is taken from one that is there, and is no request.
+        let said = json!({ "v": 1, "epoch": 5, "seq": 1, "available": true, "why": null, "routines": [
+            { "id": "apps_faster", "enabled": true, "active": false, "waiting": [] } ] });
+        let publish = |from: &str| Message::Bus { from: from.into(), to: None, topic: "routines".into(), payload: said.clone() };
+        state.handle_incoming_message(publish("nobody")).await;
+        state.handle_incoming_message(publish("phone")).await;
+        assert!(state.routines.of("nobody").is_none());
+        assert_eq!(state.routines.of("phone").unwrap()["name"], "Phone");
+        state.direct_peers.write().await.clear();
+        state.persist_state_file().await;
+        assert_eq!(state.routines.of("phone").unwrap()["reachable"], false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

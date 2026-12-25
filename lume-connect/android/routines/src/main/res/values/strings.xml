@@ -6,4 +6,5 @@
     <string name="widget_animations_desc">Velocidade das animações do sistema</string>
     <string name="widget_screen_off_desc">Modo avião e economia quando a tela apaga</string>
     <string name="widget_display_desc">Resolução e taxa de atualização</string>
+    <string name="widget_routines_desc">As quatro rotinas: ligar, desligar e ver o que vale agora</string>
 </resources>

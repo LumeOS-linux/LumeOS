@@ -5,6 +5,9 @@ import android.content.Context
 import android.graphics.BitmapFactory
 import com.lume.routines.PrivilegedShell
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.io.File
@@ -27,6 +30,12 @@ class SystemController(
     private val shell: PrivilegedShell,
     private val store: RoutinesStore
 ) {
+    /** One step of the screen going off or on at a time. */
+    private val steps = Mutex()
+
+    /** The screen went off with the network in use: the airplane mode is still to come. Under [steps]. */
+    private var waits = false
+
     // 1. ADB Wi-Fi
     suspend fun readAdbWifi(): AdbWifiState? {
         val out = shell.exec(
@@ -133,29 +142,49 @@ class SystemController(
     // 5. Screen-off automations
     /**
      * What is turned on here is noted first, to be undone by [onScreenOn] even by another process;
-     * what was on already, or could not be read, is left alone.
+     * what was on already, or could not be read, is left alone. [held], asked here so that
+     * [airplane] cannot see it otherwise: something uses the network, and the airplane mode is
+     * for [airplane] to turn on later.
      */
-    suspend fun onScreenOff() {
-        val cfg = store.load()
-        if (cfg.airplaneOnScreenOff && isOff("airplane_mode_on")) {
-            store.appliedAirplaneByUs = true
-            if (shell.exec("cmd connectivity airplane-mode enable").isFailure) store.appliedAirplaneByUs = false
-        }
-        if (cfg.powerSaveOnScreenOff && isOff("low_power")) {
+    suspend fun onScreenOff(held: () -> Boolean = { false }) = steps.withLock {
+        waits = held()
+        if (!waits) turnAirplaneOn()
+        if (store.load().powerSaveOnScreenOff && isOff(POWER_SAVE)) {
             store.appliedPowerSaveByUs = true
-            if (shell.exec("cmd power set-mode 1").isFailure) store.appliedPowerSaveByUs = false
+            if (shell.exec("cmd power set-mode 1").isFailure && isOff(POWER_SAVE)) store.appliedPowerSaveByUs = false
+        }
+    }
+
+    /**
+     * Nothing uses the network and the screen is off: the airplane mode [onScreenOff] left for
+     * later, if it did. [still]: asked again once nothing else is on its way.
+     */
+    suspend fun airplane(still: () -> Boolean) = steps.withLock {
+        if (waits && still()) {
+            waits = false
+            // Begun, it is seen through: half of it would be undone by nobody.
+            withContext(NonCancellable) { turnAirplaneOn() }
+        }
+    }
+
+    /** A command that failed may have worked, with its answer lost: owed back unless it reads as off. */
+    private suspend fun turnAirplaneOn() {
+        if (store.load().airplaneOnScreenOff && isOff(AIRPLANE)) {
+            store.appliedAirplaneByUs = true
+            if (shell.exec("cmd connectivity airplane-mode enable").isFailure && isOff(AIRPLANE)) store.appliedAirplaneByUs = false
         }
     }
 
     /** False while something is still to be undone. */
-    suspend fun onScreenOn(): Boolean {
+    suspend fun onScreenOn(): Boolean = steps.withLock {
+        waits = false
         if (store.appliedAirplaneByUs && shell.exec("cmd connectivity airplane-mode disable").isSuccess) {
             store.appliedAirplaneByUs = false
         }
         if (store.appliedPowerSaveByUs && shell.exec("cmd power set-mode 0").isSuccess) {
             store.appliedPowerSaveByUs = false
         }
-        return !store.appliedAirplaneByUs && !store.appliedPowerSaveByUs
+        !store.appliedAirplaneByUs && !store.appliedPowerSaveByUs
     }
 
     /** A setting never written reads "null", which is off. */
@@ -189,6 +218,8 @@ class SystemController(
 
         internal fun frontPackage(line: String): String? = FRONT.find(line)?.groupValues?.get(1)
 
+        private const val AIRPLANE = "airplane_mode_on"
+        private const val POWER_SAVE = "low_power"
         private const val MASK_4G_ONLY = "1001101001110000111"
         private const val MASK_5G_AND_4G = "11001101001110000111"
     }

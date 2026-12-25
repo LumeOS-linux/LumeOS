@@ -3,6 +3,7 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.SET_WALLPAPER" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
 
@@ -40,7 +41,7 @@
             android:name=".widget.WidgetActionReceiver"
             android:exported="false" />
 
-        <!-- 6 Modular Liquid Glass Widgets with realistic previewLayout -->
+        <!-- 7 Modular Liquid Glass Widgets with realistic previewLayout -->
         <receiver
             android:name=".widget.NetworkWidgetProvider"
             android:exported="true"
@@ -111,6 +112,18 @@
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_display_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.RoutinesWidgetProvider"
+            android:exported="true"
+            android:label="Rotinas">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_routines_info" />
         </receiver>
     </application>
 </manifest>

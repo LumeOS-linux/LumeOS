@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.IBinder
 import android.os.RemoteCallbackList
 import com.lume.connect.LumeApp
+import com.lume.connect.routines.RoutinesWire
 import com.lume.connect.sdk.ILumeBridge
 import com.lume.connect.sdk.ILumeEventCallback
 import com.lume.connect.shizuku.ShizukuStatus
@@ -45,7 +46,8 @@ class LumeBridgeService : Service() {
         }
 
         override fun publishBus(targetDevice: String?, topic: String, payloadJson: String): Boolean =
-            app.connectionManager.publishBus(targetDevice, topic, payloadJson)
+            // How the routines are, only this app says.
+            topic != RoutinesWire.TOPIC && app.connectionManager.publishBus(targetDevice, topic, payloadJson)
 
         override fun switchHeadset(targetDevice: String): String = runBlocking {
             app.connectionManager.switchHeadset(targetDevice)

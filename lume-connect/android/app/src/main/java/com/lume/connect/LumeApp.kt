@@ -8,8 +8,11 @@ import com.lume.connect.connection.LumeConnectionManager
 import com.lume.connect.connection.LumeSettings
 import com.lume.connect.health.SystemHealthChecker
 import com.lume.connect.inuse.InUse
+import com.lume.connect.inuse.Use
+import com.lume.connect.pair.PairFormat
 import com.lume.connect.pair.PairRecord
 import com.lume.connect.remote.UniversalLink
+import com.lume.connect.routines.RoutinesWire
 import com.lume.connect.shizuku.ShizukuManager
 import com.lume.connect.sidecar.SidecarAsk
 import com.lume.connect.shizuku.ShizukuStatus
@@ -17,9 +20,14 @@ import com.lume.connect.widget.LumeConnectWidgets
 import com.lume.routines.PrivilegedShell
 import com.lume.routines.RoutinesHost
 import com.lume.routines.RoutinesRuntime
+import com.lume.routines.automation.Holder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class LumeApp : Application(), RoutinesHost {
@@ -47,6 +55,9 @@ class LumeApp : Application(), RoutinesHost {
     override lateinit var routines: RoutinesRuntime
         private set
 
+    lateinit var routinesWire: RoutinesWire
+        private set
+
     /** False in a side-by-side dev build: the installed app's routines are the ones that run. */
     val runsRoutines: Boolean = BuildConfig.APPLICATION_ID == "com.lume.connect"
 
@@ -67,13 +78,31 @@ class LumeApp : Application(), RoutinesHost {
         universal = UniversalLink(this, settings, shizukuManager)
         connectionManager = LumeConnectionManager(this, settings, shizukuManager, universal)
         inUse = InUse(this).also { it.start(appScope, universal, connectionManager) }
-        routines = RoutinesRuntime(this, if (runsRoutines) ShizukuShell(shizukuManager) else NoShell)
+        routines = RoutinesRuntime(
+            this, if (runsRoutines) ShizukuShell(shizukuManager) else NoShell,
+            inUse.now.map { uses -> uses.map(::holder).toSet() }.stateIn(appScope, SharingStarted.Eagerly, emptySet()),
+        )
+        routinesWire = RoutinesWire(
+            routines.board, System.currentTimeMillis(),
+            hasKey = { PairRecord.of(this).forUse(PairFormat.Use.EXEC) != null },
+        ) {
+            routines.moment.shell.value = routines.controller.isReady()
+        }
         healthChecker = SystemHealthChecker(this, shizukuManager, connectionManager, routines.handover)
 
         if (!isSidecarStandalone) {
             appScope.launch {
                 connectionManager.connectionState.collect {
                     LumeConnectWidgets.refreshAll(this@LumeApp)
+                }
+            }
+            appScope.launch {
+                val computers = connectionManager.connectionState.map { st ->
+                    if (st.connected) st.onlineDevices.filter { it.role == "desktop" }.map { it.deviceId }.toSet() else emptySet()
+                }
+                val changes = combine(routines.board.changes(routines.handover.state), PairRecord.of(this@LumeApp).changes) { _, _ -> }
+                routinesWire.publish(changes, computers) { to, body ->
+                    connectionManager.publishBus(to, RoutinesWire.TOPIC, body.toString())
                 }
             }
         }
@@ -108,6 +137,12 @@ class LumeApp : Application(), RoutinesHost {
         const val CHANNEL_IN_USE = "lume_in_use"
         const val CHANNEL_ASK = "lume_ask"
     }
+}
+
+private fun holder(use: Use): Holder = when (use) {
+    Use.UNIVERSAL -> Holder.UNIVERSAL
+    Use.SIDECAR -> Holder.SIDECAR
+    Use.MIRROR -> Holder.MIRROR
 }
 
 private class ShizukuShell(private val shizuku: ShizukuManager) : PrivilegedShell {
