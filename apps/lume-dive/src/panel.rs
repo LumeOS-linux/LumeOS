@@ -118,6 +118,16 @@ pub fn landing(
     (index, spot)
 }
 
+/// Where the pill goes (top centre) for the `card` under it to be on the screen as a whole: where it is, or as far in as that takes. On a
+/// screen that is too small the top of it counts, where the pill is.
+pub fn with_room(monitor: Size, pill: Point, card: Size) -> Point {
+    const EDGE: f32 = 8.0;
+    let half = card.width * 0.5 + EDGE;
+    let lowest = monitor.height - EDGE - card.height - PILL_H;
+    let x = if monitor.width >= 2.0 * half { pill.x.clamp(half, monitor.width - half) } else { monitor.width * 0.5 };
+    Point::new(x, pill.y.min(lowest).max(EDGE.min(pill.y)))
+}
+
 /// `[top, right, bottom, left]` that put a surface anchored to the four edges at `at`.
 ///
 /// The margins add up to the monitor, so the compositor never shrinks the surface to make it fit,
@@ -271,6 +281,24 @@ mod tests {
         assert_eq!(landing(&DESK, 1, below, below, 110.0), (0, Point::new(500.0, 1120.0)));
         let outside = Point::new(-50.0, -50.0);
         assert_eq!(landing(&DESK, 1, outside, outside, 110.0), (1, Point::new(118.0, 8.0)));
+    }
+
+    #[test]
+    fn a_pill_at_an_edge_moves_in_only_as_far_as_its_card_needs() {
+        let screen = DESK[1].size();
+        let card = Size::new(420.0, 374.0);
+        for (name, pill, there) in [
+            ("in the middle", Point::new(1280.0, 44.0), Point::new(1280.0, 44.0)),
+            ("at the bottom", Point::new(1280.0, 1360.0), Point::new(1280.0, 1018.0)),
+            ("in a corner", Point::new(118.0, 1360.0), Point::new(218.0, 1018.0)),
+            ("at the right", Point::new(2442.0, 8.0), Point::new(2342.0, 8.0)),
+        ] {
+            let at = with_room(screen, pill, card);
+            assert_eq!(at, there, "{name}");
+            assert!(at.y + PILL_H + card.height <= screen.height && at.x + card.width * 0.5 <= screen.width, "{name}");
+        }
+        // Too little of a screen for all of it: the pill stays in sight.
+        assert_eq!(with_room(Size::new(400.0, 300.0), Point::new(200.0, 220.0), card), Point::new(200.0, 8.0));
     }
 
     #[test]

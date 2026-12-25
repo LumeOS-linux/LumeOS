@@ -357,6 +357,8 @@ enum Msg {
     AnimTick,
     /// The pointer moved on the answer, or left it.
     OnAnswer(bool),
+    /// The end of the text over the button came into view.
+    ReadToTheEnd,
     OpenAnswer,
     RequestResult(Result<(), String>),
     Question(question::Touch),
@@ -455,6 +457,10 @@ struct DiveApp {
     turned_on: bool,
     /// When a click brought up the text about what goes to the AI. The button that says that the user understood may be right where they clicked.
     text_came: Option<Instant>,
+    /// The text about what goes to the AI that the user went through to its end.
+    read: Option<String>,
+    /// Somebody asked for that text or has the pointer on it: it stays until they answer to it. At a login nobody did, and it goes away.
+    notice_waits: bool,
     /// When an Esc in the pill last ended something: the second of a pair closes nothing.
     ended_by_esc: Option<Instant>,
     settings_open: bool,
@@ -581,20 +587,32 @@ impl DiveApp {
         // Of the answers only a long one takes the pointer, to scroll, and a folded one, to open.
         if self.is_folded() {
             rects.push(centred(panel::TOP + PILL_H + 8.0, BUBBLE_MAX_W, self.bubble_height()));
+        } else if self.offers_control() {
+            // Its buttons are under the part that scrolls.
+            rects.push(centred(panel::TOP + PILL_H + 8.0, BUBBLE_MAX_W, self.bubble_height()));
         } else if self.bubble_height() >= ANSWER_MAX_H {
             rects.push(centred(panel::TOP + PILL_H + 8.0, BUBBLE_MAX_W, ANSWER_MAX_H));
-        } else if self.offers_control() {
-            rects.push(centred(panel::TOP + PILL_H + 8.0, BUBBLE_MAX_W, self.bubble_height()));
         }
         rects
     }
 
-    /// Top left corner of the panel for the current anchor.
+    /// Width and height of what hangs under the pill, with the space in between.
+    fn card(&self) -> Option<Size> {
+        if self.settings_open {
+            return Some(Size::new(SETTINGS_W, 10.0 + SETTINGS_H + 56.0));
+        }
+        Some(self.bubble_height()).filter(|height| *height > 0.0).map(|height| Size::new(BUBBLE_MAX_W, 8.0 + height))
+    }
+
+    /// Top left corner of the panel for the current anchor. A pill at an edge moves in for as long as something hangs under it that
+    /// would not be on the screen, with its buttons.
     fn panel_at(&self) -> Point {
-        Point::new(
-            self.anchor_cx - panel::WIDTH * 0.5,
-            self.anchor_top - panel::TOP,
-        )
+        let pill = Point::new(self.anchor_cx, self.anchor_top);
+        let pill = match (self.hud_monitor(), self.card().filter(|_| self.hud_visible)) {
+            (Some(monitor), Some(card)) => panel::with_room(monitor.area().size(), pill, card),
+            _ => pill,
+        };
+        Point::new(pill.x - panel::WIDTH * 0.5, pill.y - panel::TOP)
     }
 
     fn open_panel(monitor: &Monitor, at: Point, size: Size, keyboard: KeyboardInteractivity) -> (Panel, Task<Msg>) {
@@ -948,9 +966,10 @@ impl DiveApp {
         self.offers_field() && std::mem::take(&mut self.turned_on)
     }
 
-    /// How to stop it. Esc twice reaches only what may act: lume-comp follows no turn that only looks.
+    /// How to stop it. Where the Dive may act, Esc twice does not reach a turn that only looks.
     fn footer_text(&self) -> &'static str {
         match self.status.mode {
+            DiveMode::Guide if self.status.only_looks_here => "Esc 2x or the Stop button ends the answer",
             DiveMode::Act if self.status.one_escape => "Esc aborts",
             DiveMode::Act => "Esc 2x aborts",
             DiveMode::Guide => "Stop button ends the answer",
@@ -1000,26 +1019,47 @@ impl DiveApp {
         if !self.voice_partial.trim().is_empty() {
             return Some(truncate_chars(self.voice_partial.trim(), 72));
         }
-        if !self.bubble_text.trim().is_empty()
-            && self
-                .bubble_updated_at
-                .is_none_or(|t| t.elapsed() <= bubble_ttl(&self.bubble_text))
-        {
+        if !self.bubble_text.trim().is_empty() && !self.is_out_of_time() {
             return Some(self.bubble_text.trim().to_string());
         }
         let lines = [self.going.under().filter(|_| self.has_work()), self.how_to_stop().map(Into::into)];
         Some(lines.into_iter().flatten().collect::<Vec<_>>().join("\n")).filter(|text| !text.is_empty())
     }
 
+    /// Whether what the bubble says waits for the click on its button: what goes to the AI, or that the settings ask for the other one.
+    fn waits_for_the_click(&self) -> bool {
+        self.notice_waits && self.daemon_connected && (self.has_to_read() || self.asks_for_the_ai()) && self.off_text().is_some_and(|text| text == self.bubble_text)
+    }
+
+    fn is_out_of_time(&self) -> bool {
+        !self.waits_for_the_click() && self.bubble_updated_at.is_some_and(|at| at.elapsed() > bubble_ttl(&self.bubble_text))
+    }
+
+    /// Whether the user has to read what goes to the AI before the button turns the Dive on.
+    fn has_to_read(&self) -> bool {
+        self.status.has_to_tell && self.turns_on() && !self.asks_for_the_ai()
+    }
+
+    /// The same, with that text in the bubble.
+    fn asks_to_read(&self) -> bool {
+        self.has_to_read() && self.off_text().is_some() && self.off_text() == self.current_bubble()
+    }
+
+    /// Whether it was read to its end, as it is told now.
+    fn has_read(&self) -> bool {
+        self.read.is_some() && self.read == self.off_text()
+    }
+
     /// Which Esc stops the request that runs. With the keyboard in the pill it is one, whatever the request may do. In a window
-    /// it is for lume-comp to hear, which follows no turn that only looks.
+    /// it is for lume-comp to hear, and of a turn that only looks the daemon says whether it does.
     fn how_to_stop(&self) -> Option<&'static str> {
         if !self.is_busy() {
             None
         } else if self.focused {
             Some(ONE_ESC)
         } else {
-            (self.status.mode == DiveMode::Act).then_some(if self.status.one_escape { ONE_ESC } else { TWO_ESC })
+            let is_heard = self.status.mode == DiveMode::Act || self.status.esc_ends_the_look;
+            is_heard.then_some(if self.status.one_escape { ONE_ESC } else { TWO_ESC })
         }
     }
 
@@ -1055,7 +1095,16 @@ impl DiveApp {
         if let Some(note) = &self.engine_note {
             said = format!("{said}\n\n{note}");
         }
-        answer_height(&said) + if self.offers_control() { TURN_ON_H * if self.offers_a11y_off() { 2.0 } else { 1.0 } } else { 0.0 }
+        answer_height(&said) + self.buttons_height()
+    }
+
+    /// The part of it that does not scroll, under the text.
+    fn buttons_height(&self) -> f32 {
+        match (self.offers_control(), self.offers_a11y_off()) {
+            (false, _) => 0.0,
+            (true, false) => TURN_ON_H,
+            (true, true) => 2.0 * TURN_ON_H,
+        }
     }
 
     /// Whether the Dive is to be on and nothing acts yet, for LumeOS did not say that it listens for Esc twice.
@@ -1112,7 +1161,13 @@ impl DiveApp {
             return CHANGE_AI;
         }
         if self.status.has_to_tell {
-            return UNDERSTOOD;
+            return if self.settings_open {
+                READ_IT
+            } else if self.has_read() {
+                UNDERSTOOD
+            } else {
+                READ_ON
+            };
         }
         match self.status.mode {
             DiveMode::Act => "Turn on: it clicks and types for you",
@@ -1240,8 +1295,8 @@ const NOT_SENT: &str = "Nothing was sent.";
 
 const COMING_ON: &str = "Dive is starting. It waits for LumeOS to listen for Esc twice, which stops it, and does nothing in your windows until then.\n\
      If this stays, restart the computer.";
-/// The same where it only looks: lume-comp follows no such request, and while it runs the pill takes no keyboard, so no Esc stops it.
-const COMING_ON_TO_LOOK: &str = "O Dive está ligando e ainda não responde. Para parar uma resposta, use o botão de parar, na janela do Dive: o Esc não a para.\n\
+/// The same where it only looks.
+const COMING_ON_TO_LOOK: &str = "O Dive está ligando e ainda não responde. Para parar uma resposta, aperte Esc duas vezes ou use o botão de parar, na janela do Dive.\n\
      Se isto não sair daqui, reinicie o computador.";
 
 /// What goes to the AI, before the first of it does. Whoever changes what it tells of counts `TOLD` up, and the user is asked again.
@@ -1255,9 +1310,13 @@ const TELLS: &str = "O Dive está desligado. Antes de ligar, leia.\n\
      • textos que ele lê dos programas.\n\
      Gerenciadores de senhas que ele conhece (Bitwarden, KeePassXC, 1Password, Enpass, Senhas e Chaves): a janela deles nunca é enviada, e com um deles à vista ele não envia nada e avisa. Outros ele não reconhece, e talvez nem a extensão deles no navegador.\n\
      A tela do celular ou do tablet espelhada (Mirror, scrcpy) também: com ela à vista, ele não envia nada.\n\
-     Para parar uma resposta, use o botão de parar, na janela do Dive: o Esc não a para.\n\
+     Para parar uma resposta, aperte Esc duas vezes ou use o botão de parar, na janela do Dive.\n\
      Ligar o Dive também liga a acessibilidade do sistema: os outros programas da sua conta passam a poder ler o texto das janelas. Ao desligar o Dive, ela volta ao que era.";
 const UNDERSTOOD: &str = "Entendi, ligar";
+/// On the same button until the end of the text was in view: it is there, and takes no click.
+const READ_ON: &str = "Role o texto até o fim para poder ligar";
+/// On the button of the settings, which leads to that text.
+const READ_IT: &str = "Ler o aviso e ligar";
 /// In the place of both, while the settings ask for the other AI. The button changes that and nothing else.
 const OTHER_AI: &str = "O Dive está configurado para o Gemini, que esta versão não usa. Trocar para o Claude?";
 const CHANGE_AI: &str = "Trocar para o Claude";
@@ -1308,6 +1367,11 @@ fn bubble_ttl(text: &str) -> Duration {
 fn answer_height(text: &str) -> f32 {
     let lines: usize = text.lines().map(|l| l.chars().count().div_ceil(ANSWER_COLS).max(1)).sum();
     (lines as f32 * ANSWER_LINE_H + ANSWER_PAD).min(ANSWER_MAX_H)
+}
+
+/// Whether a text of the height `whole` shows its end, with `offset` of it over the `room` that it has.
+fn is_at_the_end(offset: f32, room: f32, whole: f32) -> bool {
+    offset + room >= whole - 2.0
 }
 
 /// The first two lines of an answer.
@@ -1518,6 +1582,8 @@ impl Application for DiveApp {
             lets_go_of: None,
             turned_on: false,
             text_came: None,
+            read: None,
+            notice_waits: false,
             ended_by_esc: None,
             settings_open: flags.open_settings,
             panel: None,
@@ -1646,15 +1712,17 @@ impl Application for DiveApp {
                     return self.sync_panel();
                 }
                 DaemonEvent::Asked { question } => {
-                    let asked = question::Asked::new(question);
-                    // For the bench, which clicks with a mouse of its own. Nothing of the page is here.
-                    let origin = self.hud_monitor().map_or((0.0, 0.0), |m| (m.origin_x, m.origin_y));
-                    let (x, y) = (origin.0 + self.anchor_cx, origin.1 + self.anchor_top + PILL_H + 8.0);
-                    let [yes, no] = asked.buttons().map(|(dx, dy)| (x + dx, y + dy));
-                    log::info!("question {}: yes at {yes:?}, no at {no:?}", asked.id());
-                    self.question = Some(asked);
+                    self.question = Some(question::Asked::new(question));
                     self.settings_open = false;
                     self.drag = None;
+                    if let Some(asked) = &self.question {
+                        // For the bench, which clicks with a mouse of its own. Nothing of the page is here.
+                        let origin = self.hud_monitor().map_or((0.0, 0.0), |m| (m.origin_x, m.origin_y));
+                        let at = self.panel_at();
+                        let (x, y) = (origin.0 + at.x + panel::WIDTH * 0.5, origin.1 + at.y + panel::TOP + PILL_H + 8.0);
+                        let [yes, no] = asked.buttons().map(|(dx, dy)| (x + dx, y + dy));
+                        log::info!("question {}: yes at {yes:?}, no at {no:?}", asked.id());
+                    }
                     return Task::batch([
                         self.sync_panel(),
                         text_input::focus(question::Asked::field()),
@@ -1676,6 +1744,7 @@ impl Application for DiveApp {
                         return cosmic::task::future(async move { Msg::RequestResult(send_request(ClientRequest::HudShow).await) });
                     }
                     self.hud_visible = visible;
+                    self.notice_waits = visible && !greeted;
                     if visible {
                         self.tell_off();
                         if self.comes_on() && self.outside_text().is_none() && !greeted {
@@ -1865,13 +1934,24 @@ impl Application for DiveApp {
                 if on && (asks || self.status.has_to_tell) && self.settings_open {
                     // The click counts under the text that it is about, and that one is not here.
                     self.settings_open = false;
+                    self.notice_waits = true;
                     self.text_came = Some(Instant::now());
                     self.tell_off();
                     return Task::batch([self.sync_panel(), self.sync_guides()]);
                 }
                 if asks {
+                    self.notice_waits = true;
                     self.text_came = Some(Instant::now());
                     return self.update(Msg::SelectEngine(DiveEngine::Claude));
+                }
+                if on && self.status.has_to_tell && !(self.asks_to_read() && self.has_read()) {
+                    // The end of the text was not in view yet, or another one stands over the button.
+                    self.notice_waits = true;
+                    if !self.asks_to_read() {
+                        self.text_came = Some(Instant::now());
+                        self.tell_off();
+                    }
+                    return self.sync_panel();
                 }
                 self.turned_on = on;
                 if on && self.status.has_to_tell {
@@ -1912,6 +1992,7 @@ impl Application for DiveApp {
                 return self.sync_panel();
             }
             Msg::HideHud => {
+                self.notice_waits = false;
                 self.stays_out = false;
                 self.hud_visible = false;
                 self.question = None;
@@ -1998,7 +2079,15 @@ impl Application for DiveApp {
                 }
             }
             Msg::GuideSweep => return self.sweep_guides(),
-            Msg::OnAnswer(over) => self.fold.pointer(over, Instant::now()),
+            Msg::OnAnswer(over) => {
+                self.notice_waits |= over && self.asks_to_read();
+                self.fold.pointer(over, Instant::now());
+            }
+            Msg::ReadToTheEnd if self.asks_to_read() && !self.settings_open => {
+                self.notice_waits = true;
+                self.read = self.current_bubble();
+            }
+            Msg::ReadToTheEnd => {}
             Msg::OpenAnswer => {
                 self.fold = Fold::open();
                 return self.sync_panel();
@@ -2024,11 +2113,7 @@ impl Application for DiveApp {
                     ));
                 }
                 // Clear expired speech bubble automatically.
-                if !self.bubble_text.is_empty()
-                    && self
-                        .bubble_updated_at
-                        .is_some_and(|t| t.elapsed() > bubble_ttl(&self.bubble_text))
-                {
+                if !self.bubble_text.is_empty() && self.is_out_of_time() {
                     self.bubble_text.clear();
                     self.bubble_updated_at = None;
                     self.engine_note = None;
@@ -2131,7 +2216,7 @@ impl Application for DiveApp {
         // waits to expire, and nothing otherwise.
         if !self.overlays.is_empty() {
             subs.push(time::every(Duration::from_millis(16)).map(|_| Msg::AnimTick));
-        } else if !self.bubble_text.is_empty() && self.bubble_updated_at.is_some() || self.has_work() && self.going.counts() || self.may_fold() && !self.fold.folded {
+        } else if !self.bubble_text.is_empty() && self.bubble_updated_at.is_some() && !self.waits_for_the_click() || self.has_work() && self.going.counts() || self.may_fold() && !self.fold.folded {
             subs.push(time::every(Duration::from_millis(500)).map(|_| Msg::AnimTick));
         }
 
@@ -2413,14 +2498,26 @@ impl DiveApp {
             let note = self.engine_note.clone().filter(|_| !is_folded).map(|note| words(note, 0.72));
             let turn_on = self.offers_control().then(|| {
                 let a11y_off = self.offers_a11y_off().then(|| chip(A11Y_OFF, false, Msg::GiveAccessibilityBack));
-                column![chip(self.turn_on_label(), true, Msg::ToggleEnabled)].push_maybe(a11y_off).spacing(ANSWER_LINE_H)
+                let is_ready = !self.asks_to_read() || self.has_read();
+                container(column![chip(self.turn_on_label(), is_ready, Msg::ToggleEnabled)].push_maybe(a11y_off).spacing(ANSWER_LINE_H))
+                    .padding(Padding { top: ANSWER_LINE_H - ANSWER_PAD * 0.5, right: 14.0, bottom: ANSWER_PAD * 0.5, left: 14.0 })
             });
-            let speech = container(cosmic::widget::scrollable(
-                container(column![words(bubble, 0.96)].push_maybe(note).push_maybe(turn_on).spacing(ANSWER_LINE_H))
+            let said = cosmic::widget::scrollable(
+                container(column![words(bubble, 0.96)].push_maybe(note).spacing(ANSWER_LINE_H))
                     .padding(Padding::from([ANSWER_PAD * 0.5, 14.0])),
-            ))
+            );
+            let said: Element<'_, Msg> = match turn_on {
+                // Always in view, whatever the text over them takes. In a column it begins at its top as well: what an answer was scrolled
+                // to is not of this.
+                Some(buttons) => {
+                    let said = said.on_scroll(|seen| if is_at_the_end(seen.absolute_offset().y, seen.bounds().height, seen.content_bounds().height) { Msg::ReadToTheEnd } else { Msg::OnAnswer(true) });
+                    column![container(said).max_height(ANSWER_MAX_H), buttons].into()
+                }
+                None => said.into(),
+            };
+            let speech = container(said)
             .max_width(BUBBLE_MAX_W)
-            .max_height(ANSWER_MAX_H)
+            .max_height(ANSWER_MAX_H + self.buttons_height())
             .style(|_| container::Style {
                 background: Some(Background::Color(Color::from_rgba(0.05, 0.06, 0.09, 0.90))),
                 border: Border {
@@ -3489,9 +3586,11 @@ mod tests {
         assert_eq!((hud.current_bubble().as_deref(), hud.footer_text()), (Some("Esc duas vezes para"), "Esc 2x aborts"));
         hud.status.one_escape = true;
         assert_eq!((hud.current_bubble().as_deref(), hud.footer_text()), (Some("Esc para"), "Esc aborts"));
-        // what only looks is not stopped by an Esc in a window
+        // what only looks is stopped by an Esc in a window only where the daemon says so
         hud.status.mode = DiveMode::Guide;
         assert_eq!(hud.how_to_stop(), None);
+        (hud.status.one_escape, hud.status.esc_ends_the_look) = (false, true);
+        assert_eq!(hud.current_bubble().as_deref(), Some("Esc duas vezes para"));
         let _ = hud.update(in_window(DivePhase::Idle, "Notas"));
         assert_eq!(hud.how_to_stop(), None);
     }
@@ -3670,30 +3769,96 @@ mod tests {
         let status = |has_to_tell| DaemonEvent::Status { status: DiveStatus { has_to_tell, only_looks_here: true, mode: DiveMode::Guide, off_notice: Some("why".into()), ..DiveStatus::default() } };
         let _ = hud.update(event(status(true)));
         assert_eq!(hud.current_bubble().as_deref(), Some(tells.as_str()));
-        assert!(hud.offers_control() && hud.turn_on_label() == UNDERSTOOD);
+        assert!(hud.offers_control() && hud.turn_on_label() == READ_ON);
         for part in ["pela internet", "Keyper", "o que você escreveu", "imagem da tela", "títulos das janelas", "textos que ele lê"] {
             assert!(TELLS.contains(part), "{part}");
         }
         // In the settings there is no room for it: the click leads to it, and turns nothing on.
         hud.settings_open = true;
+        assert_eq!(hud.turn_on_label(), READ_IT);
         let _ = hud.update(Msg::ToggleEnabled);
         assert!(!hud.settings_open && !hud.turned_on && hud.current_bubble().as_deref() == Some(tells.as_str()));
-        // nor does the second click of two in a row, which nobody read anything before
+        // nor before its end was in view, however long the text is there
+        hud.text_came = Some(Instant::now() - READS_FIRST);
         let _ = hud.update(Msg::ToggleEnabled);
-        assert!(!hud.turned_on);
+        assert!(!hud.turned_on && hud.turn_on_label() == READ_ON);
+        let _ = hud.update(Msg::ReadToTheEnd);
+        assert_eq!(hud.turn_on_label(), UNDERSTOOD);
+        // nor with another text over the button: that click brings this one back, and the second of two in a row agrees to nothing
+        hud.say("não deu".into());
+        for _ in 0..2 {
+            let _ = hud.update(Msg::ToggleEnabled);
+            assert!(!hud.turned_on && hud.current_bubble().as_deref() == Some(tells.as_str()));
+        }
         hud.text_came = Some(Instant::now() - READS_FIRST);
         let _ = hud.update(Msg::ToggleEnabled);
         assert!(hud.turned_on && !hud.config.enabled, "the daemon turns it on");
         let _ = hud.update(event(status(false)));
         assert!(hud.turn_on_label().contains("only looks") && hud.off_text().unwrap().starts_with(DIVE_OFF));
-        // How to stop it is said as it is here: no Esc does.
+        // How to stop it is said as it is here.
         let coming = |coming_on| DaemonEvent::Status { status: DiveStatus { coming_on, only_looks_here: true, mode: DiveMode::Guide, ..DiveStatus::default() } };
         let _ = hud.update(event(DaemonEvent::HudVisibility { visible: true, toggled: false }));
         let _ = hud.update(event(coming(true)));
         assert_eq!((hud.current_bubble().as_deref(), hud.on_text()), (Some(COMING_ON_TO_LOOK), Some(COMING_ON_TO_LOOK)));
-        assert!([TELLS, COMING_ON_TO_LOOK].iter().all(|text| text.contains("use o botão de parar") && text.contains("o Esc não a para")) && !COMING_ON_TO_LOOK.contains("Esc twice"));
+        assert!([TELLS, COMING_ON_TO_LOOK].iter().all(|text| text.contains("aperte Esc duas vezes ou use o botão de parar")));
         let _ = hud.update(event(coming(false)));
         assert_ne!(hud.current_bubble().as_deref(), Some(COMING_ON_TO_LOOK), "it goes once it is on");
+    }
+
+    /// The text is longer than the bubble. Its button is under the part that scrolls, takes the click, and the text waits for it.
+    #[test]
+    fn the_button_of_the_notice_is_in_view_and_the_notice_waits_for_it() {
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let status = DiveStatus { has_to_tell: true, only_looks_here: true, mode: DiveMode::Guide, ..DiveStatus::default() };
+        let shown = |greeted: bool| {
+            let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+            let _ = hud.update(event(DaemonEvent::Status { status: status.clone() }));
+            let _ = hud.update(event(DaemonEvent::ConfigUpdated { config: DiveConfig::default() }));
+            if !greeted {
+                let _ = hud.update(event(DaemonEvent::HudVisibility { visible: false, toggled: false }));
+            }
+            let _ = hud.update(event(DaemonEvent::HudVisibility { visible: true, toggled: true }));
+            assert!(hud.asks_to_read(), "{greeted}");
+            hud
+        };
+        let long_ago = |hud: &mut DiveApp| {
+            hud.bubble_updated_at = Instant::now().checked_sub(bubble_ttl(&hud.bubble_text) + Duration::from_secs(1));
+            assert!(hud.bubble_updated_at.is_some());
+            let _ = hud.update(Msg::AnimTick);
+        };
+        let mut hud = shown(false);
+        // Even with eighty characters in a line it does not fit, so its end comes into view only by scrolling.
+        assert!(TELLS.lines().map(|line| line.chars().count().div_ceil(80)).sum::<usize>() as f32 * ANSWER_LINE_H > ANSWER_MAX_H);
+        assert_eq!(hud.bubble_height(), ANSWER_MAX_H + TURN_ON_H);
+        let card = hud.interactive_rects()[1];
+        assert_eq!(card.height, ANSWER_MAX_H + TURN_ON_H, "the button takes the click");
+        assert!(panel::size(false, hud.bubble_height()).height >= card.y + card.height);
+        long_ago(&mut hud);
+        assert!(hud.asks_to_read(), "it waits for as long as it takes");
+        // closed, it is gone until the user opens the window again
+        let _ = hud.update(Msg::HideHud);
+        long_ago(&mut hud);
+        assert_eq!(hud.current_bubble(), None);
+        // At a login nobody asked for it, and it goes away by itself, but not from under who reads it.
+        for reads in [false, true] {
+            let mut hud = shown(true);
+            if reads {
+                let _ = hud.update(Msg::OnAnswer(true));
+                let _ = hud.update(Msg::OnAnswer(false));
+            }
+            long_ago(&mut hud);
+            assert_eq!(hud.asks_to_read(), reads);
+        }
+        // What was read is this text: another one is read again.
+        let mut hud = shown(false);
+        let _ = hud.update(Msg::ReadToTheEnd);
+        assert!(hud.has_read());
+        let _ = hud.update(event(DaemonEvent::Status { status: DiveStatus { accessibility: Some(Accessibility::StillOn), ..status.clone() } }));
+        assert!(hud.asks_to_read() && !hud.has_read());
+        // The end is in view at the end, to a pixel or two, and not before it.
+        assert!(is_at_the_end(220.0, 320.0, 540.0) && is_at_the_end(218.5, 320.0, 540.0));
+        assert!(!is_at_the_end(0.0, 320.0, 540.0) && !is_at_the_end(210.0, 320.0, 540.0));
     }
 
     /// The settings ask for the other AI: the button changes that, and the user still reads where it goes before anything is on.
@@ -3712,7 +3877,7 @@ mod tests {
         };
         let tells = TELLS.replace("IA_NAME", "Claude");
         let hud = opened(DiveEngine::Claude, true);
-        assert_eq!((hud.current_bubble().as_deref(), hud.turn_on_label()), (Some(tells.as_str()), UNDERSTOOD), "nothing to change");
+        assert_eq!((hud.current_bubble().as_deref(), hud.turn_on_label()), (Some(tells.as_str()), READ_ON), "nothing to change");
         let hud = opened(DiveEngine::Gemini, false);
         assert!(hud.off_text().unwrap().starts_with(DIVE_OFF) && hud.turn_on_label() != CHANGE_AI, "where it may act all is as before");
         let mut hud = opened(DiveEngine::Gemini, true);
@@ -3729,8 +3894,9 @@ mod tests {
         let _ = hud.update(Msg::ToggleEnabled);
         assert_eq!(serde_json::to_value(&hud.config).unwrap(), serde_json::to_value(DiveConfig { engine: DiveEngine::Claude, ..was }).unwrap(), "and nothing else");
         assert!(!hud.turned_on && !hud.config.enabled);
-        assert_eq!((hud.current_bubble().as_deref(), hud.turn_on_label()), (Some(tells.as_str()), UNDERSTOOD), "then they read where it goes");
+        assert_eq!((hud.current_bubble().as_deref(), hud.turn_on_label()), (Some(tells.as_str()), READ_ON), "then they read where it goes");
         // the second click of two in a row was not for this
+        let _ = hud.update(Msg::ReadToTheEnd);
         let _ = hud.update(Msg::ToggleEnabled);
         assert!(!hud.turned_on);
         hud.text_came = Some(Instant::now() - READS_FIRST);
