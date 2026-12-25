@@ -800,6 +800,9 @@ impl SharedState {
             *bin = program.into();
             *site = url.map(host_of);
             self.front.opening = Some(Opening { at: Instant::now(), bin: bin.clone(), site: site.clone(), pid: None, came: None });
+        } else if self.is_direct() {
+            // The windows were told of since it was admitted, see `follow_the_front`.
+            self.front.opening = Some(Opening { at: Instant::now(), bin: program.into(), site: url.map(host_of), pid: None, came: None });
         }
     }
 
@@ -951,7 +954,9 @@ impl SharedState {
             self.last_front = Some(front.id.clone());
         }
         if !self.turn_open || self.mode() != DiveMode::Act || self.is_direct() {
-            self.front = Front::default();
+            // The direct Dive asks for nothing else of it: whose window comes after an `open`, see `opened_since`.
+            let opening = self.front.opening.take().filter(|_| self.turn_open && self.is_direct());
+            self.front = Front { opening, ..Front::default() };
             return;
         }
         let busy = self.lent().is_some();
