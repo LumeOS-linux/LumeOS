@@ -24,6 +24,7 @@ use lume_shell_core::audio as shell_audio;
 use super::Ctx;
 use crate::look::Look;
 use crate::icons::glyph;
+use crate::names::name;
 use crate::widgets::{card, card_pad, card_ruled, fill, group, label, nevoa, page, slider, styled, text};
 use lume_ui::text::Style;
 
@@ -478,7 +479,7 @@ impl Page {
         let out_header = widget::row::with_children(vec![
             label("Output volume", 13.0, look.fg),
             widget::container(
-                crate::widgets::on_a_line(text::<Msg>(default_sink.map(|s| s.description.as_str()).unwrap_or(""), 11.0, look.fg_subtle, Weight::Normal)),
+                name(default_sink.map_or("", |s| s.description.as_str()), |s| text::<Msg>(s, 11.0, look.fg_subtle, Weight::Normal), look),
             )
             .width(Length::Fill)
             .clip(true)
@@ -560,7 +561,7 @@ impl Page {
                 widget::row::with_children(vec![
                     radio_circle(is_default, sink.description.as_str(), Msg::SetDefaultSink(sink.name.clone()), look),
                     glyph(sink_glyph(kind), 18.0, look.fg),
-                    widget::container(crate::widgets::on_a_line(text::<Msg>(sink.description.as_str(), 13.0, look.fg, name_weight)))
+                    widget::container(name(sink.description.as_str(), |s| text::<Msg>(s, 13.0, look.fg, name_weight), look))
                         .width(Length::Fill)
                         .clip(true)
                         .into(),
@@ -603,17 +604,15 @@ impl Page {
                     look,
                 );
                 let toggle = Some(Msg::ToggleSourceMute(src.name.clone()));
-                let said = src.description.as_str();
-                let (mic, name) = if nevoa() {
-                    (mute_button(mic_icon, MIC_PLATE, muted, toggle, look), styled::<Msg>(said, Style::Body, is_default, look.fg))
-                } else {
-                    let name = text::<Msg>(said, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW);
-                    (icon_button(mic_icon, 18, toggle), name)
+                let mic = if nevoa() { mute_button(mic_icon, MIC_PLATE, muted, toggle, look) } else { icon_button(mic_icon, 18, toggle) };
+                let write = |s: std::borrow::Cow<'a, str>| match nevoa() {
+                    true => styled::<Msg>(s, Style::Body, is_default, look.fg),
+                    false => text::<Msg>(s, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW),
                 };
                 let name = widget::row::with_children(vec![
                     radio_circle(is_default, src.description.as_str(), Msg::SetDefaultSource(src.name.clone()), look),
                     mic,
-                    widget::container(crate::widgets::on_a_line(name))
+                    widget::container(name(src.description.as_str(), write, look))
                         .width(Length::Fill)
                         .clip(true)
                         .into(),
@@ -680,7 +679,7 @@ impl Page {
                         );
                 } else {
                     header = header.push(
-                        widget::container(crate::widgets::on_a_line(text::<Msg>(g.name, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW)))
+                        widget::container(name(g.name, |s| text::<Msg>(s, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW), look))
                             .width(Length::Fill)
                             .clip(true),
                     );

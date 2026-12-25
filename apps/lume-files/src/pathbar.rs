@@ -252,7 +252,7 @@ impl PathEdit {
             .on_submit(|_| Message::PathSubmit)
             .on_tab(Message::PathComplete)
             .width(Length::Fill);
-        let mut input = look::field_on_glass(input, self.error);
+        let mut input = look::field_of(input, self.error);
         if self.error {
             // Style only: no text under the field (the header is 40 px).
             input = input.error("");

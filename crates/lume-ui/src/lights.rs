@@ -393,6 +393,11 @@ pub fn resize(width: f32, height: f32) -> Resize {
     }
 }
 
+/// Whether the compositor is `lume-comp`.
+pub(crate) fn on_lume_comp() -> bool {
+    lume_comp_socket().is_some()
+}
+
 /// The window-menu chevron (matching hyprbars' `⌄` button): on `lume-comp` sends
 /// `open_window_menu`; on Hyprland opens `lume-bar`'s WindowMenu under the pointer.
 pub fn window_menu() {

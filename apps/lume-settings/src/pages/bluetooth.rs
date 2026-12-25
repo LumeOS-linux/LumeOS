@@ -918,16 +918,21 @@ impl Page {
         };
 
         let status_empty = status_text.is_empty();
+        let name_of = || text::<Msg>(dev.name.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW);
         let mut text_col = widget::column::with_capacity(2)
             .spacing(if new { lume_ui::tokens::now().group.detail_gap } else { 2.0 })
-            .push(widgets::on_a_line(text::<Msg>(dev.name.as_str(), crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW)));
+            .push(widgets::on_a_line(name_of()));
         if !status_text.is_empty() {
             text_col = text_col.push(text::<Msg>(status_text, crate::widgets::FONT_SUB, status_color, crate::widgets::WEIGHT_BODY).wrapping(Wrapping::None));
         }
 
         let mut row_items: Vec<Element<'a, Msg>> = vec![
             disc.into(),
-            widgets::words(widget::container(text_col).width(Length::Fill).clip(true)),
+            crate::names::in_lines(
+                widgets::words(widget::container(text_col).width(Length::Fill).clip(true)),
+                vec![(dev.name.as_str().into(), name_of())],
+                look,
+            ),
         ];
 
         if show_actions {
@@ -953,7 +958,9 @@ impl Page {
             let btn: Element<'a, Msg> = if new {
                 use lume_ui::shell::button::{Kind, Size, button};
                 let kind = if is_failed { Kind::Stop } else { Kind::Neutral };
-                let btn = button(action_label, look.palette).size(Size::Small).kind(kind).on_press_maybe(on_action);
+                // Its row is lit with it: the pointer is there, or was.
+                let palette = lume_ui::palette::Palette { danger: failed_ink(look), ..look.palette };
+                let btn = button(action_label, palette).size(Size::Small).kind(kind).on_press_maybe(on_action);
                 // What pressing it does now, after what it says.
                 if is_busy { btn.trailing(crate::icons::glyph_handle("stop_fill")).into() } else { btn.into() }
             } else {
@@ -1351,9 +1358,42 @@ fn danger_button<'a>(label: &'a str, on_press: Option<Msg>, look: &Look) -> Elem
     filled_button(label, look.palette.danger, on_press)
 }
 
+/// What is under the word of a button that failed, on a row that is lit: its
+/// plate at rest and under the pointer.
+fn under_failed(look: &Look) -> [Color; 2] {
+    use lume_ui::palette::over;
+    let p = &look.palette;
+    let card = over(p.sheet.solid, p.sheet.card_solid, p.sheet.card_solid.a);
+    let row = over(card, p.card.row_hover, p.card.row_hover.a);
+    let plate = lume_ui::shell::button::Look::new(Kind::Stop, p);
+    [plate.rest[0], plate.hover[0]].map(|c| over(row, c, c.a))
+}
+
+/// The red of that word: as near to the token's as reads there.
+fn failed_ink(look: &Look) -> Color {
+    lume_ui::palette::toward(look.palette.danger, look.palette.fg, &under_failed(look), lume_ui::palette::READS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_failed_is_read_on_a_row_that_is_lit() {
+        if !widgets::nevoa() {
+            return;
+        }
+        // The page is as solid at any opacity the user picks: so it stays.
+        for (dark, opacity) in [true, false].into_iter().flat_map(|dark| [0.5, 0.7, 0.92, 1.0].map(|o| (dark, o))) {
+            for accent in ["#006ECE", "#FF9500", "#5E5CE6", "#8E8E93", "#FFF3A0", "#222222"] {
+                let look = Look::of_palette(lume_ui::palette::Palette::new(dark, crate::look::parse_hex(accent).unwrap(), opacity));
+                for under in under_failed(&look) {
+                    let is = lume_ui::palette::contrast(failed_ink(&look), under);
+                    assert!(is >= 4.5, "{accent}, dark {dark}, at {opacity}: {is:.2}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_key_to_type_is_read_in_the_new_look() {

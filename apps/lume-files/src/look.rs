@@ -41,11 +41,17 @@ pub fn set_dark(dark: bool) {
     PALETTE.set(Some(Palette::new(dark, palette().accent, 1.0)));
 }
 
-/// The palette of what is written on the window's bar and beside its places,
-/// which show what is behind them. Never a menu's, a dialog's or the page's:
-/// they would show it too.
+/// The palette of what is written beside the places, and over them on the bar,
+/// which show what is behind them. Never a menu's, a dialog's or the page's,
+/// with the rest of the bar: they would show it too.
 pub fn on_glass() -> Palette {
     lume_ui::sidebar::on_glass(&palette())
+}
+
+/// What the name of a place and its symbol are drawn with, shown or not, on the
+/// sidebar `p` is for ([`on_glass`]).
+pub fn place_ink_in(p: &Palette) -> Color {
+    p.fg
 }
 
 /// What a plate of `from` takes over it to look as one of `to`: the same tone,
@@ -314,7 +320,7 @@ pub fn bar_button<'a>(
     open: bool,
     message: Option<Message>,
 ) -> Element<'a, Message> {
-    let p = on_glass();
+    let p = palette();
     glyph_button_in(p, bar_off(&p), glyph, side, open, message)
 }
 
@@ -474,8 +480,7 @@ pub fn field(input: TextInput<'_, Message>) -> TextInput<'_, Message> {
     field_of(input, false)
 }
 
-/// The same, on the window's bar or beside its places; `wrong` when what is in
-/// it is.
+/// The same, beside the places; `wrong` when what is in it is.
 pub fn field_on_glass(input: TextInput<'_, Message>, wrong: bool) -> TextInput<'_, Message> {
     if nevoa() { lume_ui::shell::field::field(input, wrong, on_glass()) } else { input }
 }
@@ -504,7 +509,7 @@ pub fn over_items() -> f32 {
 /// What is chosen among a few on the bar, on the thumb in the track of its
 /// group.
 pub fn choice<'a>(glyph: impl Into<Element<'a, Message>>, chosen: bool, message: Message) -> Element<'a, Message> {
-    let (p, t) = (on_glass(), &lume_ui::tokens::now().segmented);
+    let (p, t) = (palette(), &lume_ui::tokens::now().segmented);
     let (radius, h) = (t.thumb_radius, t.height - 2.0 * t.gap);
     let ink = if chosen { p.fg } else { p.subtle_on(p.control.track) };
     let style = move |over: bool| {
@@ -531,7 +536,7 @@ pub fn choice<'a>(glyph: impl Into<Element<'a, Message>>, chosen: bool, message:
 
 /// The track of a group of [`choice`]s.
 pub fn choices(items: Vec<Element<'_, Message>>) -> Element<'_, Message> {
-    let (p, t) = (on_glass(), &lume_ui::tokens::now().segmented);
+    let (p, t) = (palette(), &lume_ui::tokens::now().segmented);
     let (fill, radius, gap) = (p.control.track, t.radius, t.gap);
     widget::container(widget::row::with_children(items).spacing(gap))
         .padding(gap)
@@ -545,7 +550,7 @@ pub fn choices(items: Vec<Element<'_, Message>>) -> Element<'_, Message> {
 
 /// The bar's field that is not typed in yet: pressing it opens it.
 pub fn closed_field<'a>(content: impl Into<Element<'a, Message>>, width: f32, message: Message) -> Element<'a, Message> {
-    let (p, t) = (on_glass(), &lume_ui::tokens::now().field);
+    let (p, t) = (palette(), &lume_ui::tokens::now().field);
     let ink = p.subtle_on(p.control.fill);
     let style = move |_: bool| {
         let mut s = widget::button::Style::new();
@@ -570,9 +575,11 @@ pub fn closed_field<'a>(content: impl Into<Element<'a, Message>>, width: f32, me
 }
 
 /// The same field open, typed in: as tall, and what it says in its place.
-pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32) -> TextInput<'a, Message> {
+/// `short`: there is no room for more of it, and with something in it what is
+/// typed has the magnifier's place too.
+pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32, short: bool) -> TextInput<'a, Message> {
     use lume_ui::symbol::sym;
-    let p = on_glass();
+    let p = palette();
     let ink = p.subtle_on(p.control.fill);
     let magnifier = field_glyph(sym::MAGNIFYINGGLASS).class(cosmic::style::Text::Color(ink));
     let line = lume_ui::text::Style::Body.line_height();
@@ -580,10 +587,10 @@ pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32) -> TextInput<'
     let input = widget::text_input("Search", query)
         .id(id)
         .on_input(Message::SearchInput)
-        .on_submit(|_| Message::SearchSubmit)
-        .leading_icon(magnifier.into());
+        .on_submit(|_| Message::SearchSubmit);
+    let input = if short && !query.is_empty() { input } else { input.leading_icon(magnifier.into()) };
     let input = if query.is_empty() { input } else { input.trailing_icon(clear) };
-    field_on_glass(input, false).width(width)
+    field(input).width(width)
 }
 
 /// A glyph in the bar's field, no taller than the line that is typed: the
@@ -658,13 +665,13 @@ mod tests {
                     for behind in [Color::WHITE, Color::BLACK] {
                         let glass = over(behind, tint, tint.a);
                         let on = |ground: Color, plate: Color| over(ground, plate, plate.a);
-                        let bare = contrast(p.fg, glass);
+                        let bare = contrast(place_ink_in(&p), glass);
                         for focused in [true, false] {
                             let plate = on(glass, chosen_plate(&p, focused, false));
                             let [over_it, pressed] = [false, true].map(|pressed| on(plate, veil_on_place_in(&p, focused, pressed)));
                             for (what, ground) in [("still", plate), ("pointed", over_it), ("pressed", pressed)] {
                                 let at = format!("dark {dark}, {percent}, over {behind:?}, focused {focused}, {what}");
-                                let name = contrast(p.fg, ground);
+                                let name = contrast(place_ink_in(&p), ground);
                                 println!("PLACE {at}: {name:.2} of {bare:.2}");
                                 assert!(name >= READS.min(bare) - 0.05, "{at}: the name is {name:.2} of {bare:.2}");
                                 let number = contrast(p.subtle_on(p.control.row_on_pressed), ground);
@@ -687,15 +694,25 @@ mod tests {
         }
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
-        let size = |mut element: Element<'_, Message>| {
+        let laid = |mut element: Element<'_, Message>| {
             let mut tree = Tree::new(&element);
             let limits = Limits::new(cosmic::iced::Size::ZERO, cosmic::iced::Size::new(600.0, 600.0));
-            element.as_widget_mut().layout(&mut tree, &renderer, &limits).size()
+            element.as_widget_mut().layout(&mut tree, &renderer, &limits)
         };
+        let size = |element| laid(element).size();
         let closed = size(closed_field(lume_ui::text::body("Search"), 176.0, Message::SearchToggle));
-        for query in ["", "harbor"] {
-            assert_eq!(size(open_field(query, widget::Id::unique(), 176.0).into()), closed, "{query:?}");
+        for (query, short) in [("", false), ("harbor", false), ("", true), ("harbor", true)] {
+            assert_eq!(size(open_field(query, widget::Id::unique(), 176.0, short).into()), closed, "{query:?}, short {short}");
         }
+        // Where the words begin: in the magnifier's place, once there are any
+        // and no more room for them.
+        let words = |query, short| {
+            // The field, and in it first the words.
+            laid(open_field(query, widget::Id::unique(), 119.0, short).into()).children()[0].children()[0].bounds()
+        };
+        assert_eq!(words("harbor", false).x, words("", true).x);
+        let (beside, instead) = (words("harbor", false), words("harbor", true));
+        assert!(instead.x + 16.0 < beside.x && instead.width > beside.width + 16.0, "{beside:?}, {instead:?}");
     }
 
     /// Whatever the window shows of what is behind it.

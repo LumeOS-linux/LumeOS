@@ -35,6 +35,8 @@ mod popup;
 mod portal;
 mod recent;
 mod find;
+#[cfg(test)]
+mod keyboard_tests;
 mod lines;
 mod session;
 mod sidebar;
@@ -148,6 +150,14 @@ pub enum Message {
     ReopenTab,
     /// The window took the keyboard for the first time: the text gets it.
     FirstFocus,
+    /// The text took the keyboard.
+    TextFocused,
+    /// A button of the mouse came up in the window, whoever had the press.
+    Released,
+    /// Tab came up: it may have taken the keyboard somewhere else.
+    Tabbed,
+    /// What has the keyboard, once that was looked at.
+    Holds(widget::Id),
     /// The text box changed the buffer (typing, undo, paste…).
     Changed,
     /// The text changed, with no draft of it on its way.
@@ -391,8 +401,29 @@ impl App {
         self.moving = self.tab_motion.running(now) || self.find.moving(now) || self.sidebar.moving(now);
     }
 
+    fn focus_text(&mut self) -> Task<Message> {
+        self.find.text_focused();
+        widget::text_input::focus(self.text_box_id.clone())
+    }
+
+    /// The keyboard to where it was before a press outside the text took it: the
+    /// find bar's field, or the text. Not while something open wants it, nor when
+    /// anything in the window has it.
+    fn keyboard_back(&self) -> Task<Message> {
+        let wanted = self.close.is_open()
+            || self.dialog_open
+            || self.menu
+            || self.popup.is_some()
+            || self.recent.is_open()
+            || matches!(self.banner(), Banner::Unkept(..));
+        if wanted {
+            return Task::none();
+        }
+        who_types(Some(self.find.keyboard().unwrap_or(&self.text_box_id).clone()))
+    }
+
     fn after_switch(&mut self) -> Task<Message> {
-        Task::batch([self.shown(), widget::text_input::focus(self.text_box_id.clone())])
+        Task::batch([self.shown(), self.focus_text()])
     }
 
     /// As [`Self::after_switch`], the keyboard left where it is.
@@ -659,7 +690,7 @@ impl App {
     fn finish_close(&mut self, outcome: close::Outcome) -> Task<Message> {
         match outcome {
             close::Outcome::None => Task::none(),
-            close::Outcome::Focus => widget::text_input::focus(self.text_box_id.clone()),
+            close::Outcome::Focus => self.focus_text(),
             close::Outcome::CloseTab(index) => self.force_close_tab(index),
             close::Outcome::SaveAs(index) => {
                 let switch = if index != self.active { self.activate(index) } else { Task::none() };
@@ -862,6 +893,70 @@ fn undrafted_notice(kind: std::io::ErrorKind) -> String {
     format!("What you type isn’t kept if the app stops, until you save: {}.", why_not(&kind.into()))
 }
 
+/// Tells which part of the window has the keyboard ([`Message::Holds`]). When none has, `to` gets it. A field takes it
+/// at a press of the right button, and from Tab, without a word.
+fn who_types(to: Option<widget::Id>) -> Task<Message> {
+    use iced::core::widget::operation::{Focusable, Operation, Outcome, focusable};
+
+    struct Who {
+        to: Option<widget::Id>,
+        /// What has it, by its name when it has one.
+        by: Option<Option<widget::Id>>,
+    }
+
+    impl Operation<widget::Id> for Who {
+        fn focusable(&mut self, id: Option<&widget::Id>, _: iced::Rectangle, state: &mut dyn Focusable) {
+            if state.is_focused() {
+                self.by = Some(id.cloned());
+            }
+        }
+
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<widget::Id>)) {
+            operate(self);
+        }
+
+        fn finish(&self) -> Outcome<widget::Id> {
+            match (&self.by, &self.to) {
+                (Some(Some(id)), _) => Outcome::Some(id.clone()),
+                (None, Some(to)) => Outcome::Chain(Box::new(focusable::focus(to.clone()))),
+                _ => Outcome::None,
+            }
+        }
+    }
+
+    iced::runtime::task::widget(Who { to, by: None }).map(|id| cosmic::Action::App(Message::Holds(id)))
+}
+
+/// What the app is told of `event` in the window `window_id`, past what the widgets do with it.
+fn heard(event: Event, status: event::Status, window_id: window::Id) -> Option<Message> {
+    match event {
+        Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if status == event::Status::Ignored => {
+            Some(Message::Key(modifiers, key))
+        }
+        // The find bar's fields keep all that is typed in them.
+        Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if modifiers.control() => {
+            Some(Message::FieldKey(modifiers, key))
+        }
+        Event::Mouse(iced::mouse::Event::ButtonReleased(_)) => Some(Message::Released),
+        Event::Keyboard(KeyEvent::KeyReleased { key: Key::Named(Named::Tab), .. }) => Some(Message::Tabbed),
+        Event::Window(window::Event::CloseRequested) => {
+            Some(Message::Close(close::Msg::WindowClose(window_id)))
+        }
+        Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
+            Some(Message::Find(find::Message::Modifiers(modifiers)))
+        }
+        Event::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
+            Some(Message::WindowWidth(window_id, size.width))
+        }
+        Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Popup(
+            event::wayland::PopupEvent::Done,
+            _,
+            id,
+        ))) => Some(Message::PopupDone(id)),
+        _ => None,
+    }
+}
+
 /// What to say when quitting would lose what is not saved.
 fn unkept_notice(kind: std::io::ErrorKind, saving: bool) -> String {
     use std::io::ErrorKind;
@@ -927,6 +1022,7 @@ impl Application for App {
         core.window.content_container = false;
         // The header is ours (view), libcosmic's is off.
         core.window.show_headerbar = false;
+        lume_ui::shell::window::own_frame(&mut core.window);
         let mut config = editor_config(core.system_is_dark());
         let config_handler = menu::config_handler();
         let options = menu::load(config_handler.as_ref(), &mut config);
@@ -1017,15 +1113,15 @@ impl Application for App {
         }
         if self.popup.is_some() {
             let close = self.popup_close();
-            return Task::batch([close, widget::text_input::focus(self.text_box_id.clone())]);
+            return Task::batch([close, self.focus_text()]);
         }
         if self.menu {
             self.menu_set(false);
-            return widget::text_input::focus(self.text_box_id.clone());
+            return self.focus_text();
         }
         if self.recent.close() || self.find.close() {
             self.note_motion();
-            return widget::text_input::focus(self.text_box_id.clone());
+            return self.focus_text();
         }
         Task::none()
     }
@@ -1052,6 +1148,7 @@ impl Application for App {
         };
         let mut text = text_box(&doc.tab.editor, self.config.metrics(doc.tab.zoom_adj()))
             .id(self.text_box_id.clone())
+            .on_focus(Message::TextFocused)
             .padding(iced::Padding { top: 6.0, right: 0.0, bottom: 0.0, left })
             .look(look.text_box(right))
             .on_changed(Message::Changed)
@@ -1140,7 +1237,7 @@ impl Application for App {
             self.find.view(&self.config, &look).map(Message::Find),
             banner,
             widget::container(text).width(Length::Fill).height(Length::Fill).into(),
-            self.footer(&look),
+            self.footer(&look, now),
         ];
         let (window, lights) = if let Some(p) = &look.nevoa {
             // The window's buttons are in the bar.
@@ -1148,7 +1245,7 @@ impl Application for App {
         } else {
             page.insert(0, self.toolbar(&look, beside));
             let column = widget::container(widget::column::with_children(page)).width(Length::Fill).height(Length::Fill);
-            let row = widget::row::with_children(vec![self.sidebar.view(doc.path(), &look, now), column.into()]);
+            let row = widget::row::with_children(vec![self.sidebar.view(doc.path(), &look, now, f32::INFINITY), column.into()]);
             let window =
                 widget::container(row).width(Length::Fill).height(Length::Fill).class(view::fill(view::surface));
             (window.into(), self.lights(&look))
@@ -1188,30 +1285,7 @@ impl Application for App {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
-            event::listen_with(|event, status, window_id| match event {
-                Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if status == event::Status::Ignored => {
-                    Some(Message::Key(modifiers, key))
-                }
-                // The find bar's fields keep all that is typed in them.
-                Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if modifiers.control() => {
-                    Some(Message::FieldKey(modifiers, key))
-                }
-                Event::Window(window::Event::CloseRequested) => {
-                    Some(Message::Close(close::Msg::WindowClose(window_id)))
-                }
-                Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
-                    Some(Message::Find(find::Message::Modifiers(modifiers)))
-                }
-                Event::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
-                    Some(Message::WindowWidth(window_id, size.width))
-                }
-                Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Popup(
-                    event::wayland::PopupEvent::Done,
-                    _,
-                    id,
-                ))) => Some(Message::PopupDone(id)),
-                _ => None,
-            }),
+            event::listen_with(heard),
             watch::subscription().map(Message::Watch),
             lume_ui::theme::subscription().map(|palette| Message::Material(popup::material_of(palette), Box::new(palette))),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
@@ -1277,7 +1351,7 @@ impl App {
         match message {
             Message::Key(_, Key::Named(Named::Escape)) if self.popup.is_some() => {
                 let close = self.popup_close();
-                return Task::batch([close, widget::text_input::focus(self.text_box_id.clone())]);
+                return Task::batch([close, self.focus_text()]);
             }
             Message::Key(mods, key) => return self.on_key(mods, key),
             // From the find bar one goes to the next, to Replace, to a line.
@@ -1297,9 +1371,14 @@ impl App {
             Message::FirstFocus => {
                 self.focus_pending = false;
                 if !self.find.is_open() && !self.close.is_open() && !self.dialog_open {
-                    return widget::text_input::focus(self.text_box_id.clone());
+                    return self.focus_text();
                 }
             }
+            Message::TextFocused => self.find.text_focused(),
+            Message::Released => return self.keyboard_back(),
+            Message::Tabbed => return who_types(None),
+            Message::Holds(id) if id == self.text_box_id => self.find.text_focused(),
+            Message::Holds(id) => self.find.focused(&id),
             Message::Changed => return self.changed(),
             Message::Typed => {
                 self.doc_mut().refresh();
@@ -1325,9 +1404,7 @@ impl App {
             }
             Message::OpenResult(paths) => {
                 self.dialog_open = false;
-                if !paths.is_empty() {
-                    return self.open_paths(paths);
-                }
+                return if paths.is_empty() { self.keyboard_back() } else { self.open_paths(paths) };
             }
             Message::Save => return self.save(),
             Message::SaveAsDialog => return self.open_save_as(self.active).unwrap_or_else(Task::none),
@@ -1337,7 +1414,7 @@ impl App {
                 // The tab may have moved, or be gone.
                 let index = self.docs.iter().position(|doc| doc.draft_id == id);
                 let (Some(path), Some(index)) = (path, index) else {
-                    return widget::text_input::focus(self.text_box_id.clone());
+                    return self.keyboard_back();
                 };
                 // Two tabs of one file would write over each other.
                 let others = self.files_of_others(index);
@@ -1380,7 +1457,7 @@ impl App {
                 if let Some(copy) = self.doc_mut().kept.take() {
                     cosmic_edit::write::discard(&copy);
                 }
-                return widget::text_input::focus(self.text_box_id.clone());
+                return self.focus_text();
             }
             Message::Copy => {
                 if let Some(text) = self.doc().tab.editor.lock().unwrap().copy_selection() {
@@ -1491,22 +1568,23 @@ impl App {
                         self.unread = self.doc().path().map(|path| (path.to_path_buf(), e.kind())).into_iter().collect();
                         return Task::none();
                     }
-                    return Task::batch([self.changed(), widget::text_input::focus(self.text_box_id.clone())]);
+                    return Task::batch([self.changed(), self.focus_text()]);
                 }
                 watch::Msg::Later => {
                     self.doc_mut().save_over = false;
-                    return widget::text_input::focus(self.text_box_id.clone());
+                    return self.focus_text();
                 }
                 watch::Msg::SaveOver => {
                     self.doc_mut().ignore_disk();
-                    return Task::batch([self.save(), widget::text_input::focus(self.text_box_id.clone())]);
+                    return Task::batch([self.save(), self.focus_text()]);
                 }
                 watch::Msg::Ignore => {
                     self.doc_mut().ignore_disk();
-                    return widget::text_input::focus(self.text_box_id.clone());
+                    return self.focus_text();
                 }
             },
-            Message::Drag => return self.core.drag(None),
+            // The compositor has the pointer from here on: no release comes.
+            Message::Drag => return Task::batch([self.core.drag(None), self.keyboard_back()]),
             Message::Lights(event) => match self.lights.update(event) {
                 // As the compositor's close and Ctrl+Q: no prompt; the session and the
                 // unsaved drafts are saved, then the app exits.
@@ -1518,7 +1596,11 @@ impl App {
                 Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
                 None => {}
             },
-            Message::WindowMenu => lume_ui::lights::window_menu(),
+            // As with the drag, the button may come up in the compositor's menu.
+            Message::WindowMenu => {
+                let menu = lume_ui::shell::window::menu(self.core.main_window_id());
+                return Task::batch([menu, self.keyboard_back()]);
+            }
             Message::ToggleMaximize => {
                 if let Some(id) = self.core.main_window_id() {
                     return window::toggle_maximize(id);
@@ -1552,7 +1634,10 @@ impl App {
                 let close = self.popup_close();
                 return Task::batch([close, self.update(edit.message())]);
             }
-            Message::PopupDone(id) => self.popup_done(id),
+            Message::PopupDone(id) => {
+                self.popup_done(id);
+                return self.keyboard_back();
+            }
             Message::WindowMode(mode) => lume_ui::sidebar::set_fullscreen(mode.fullscreen),
             Message::WindowWidth(id, width) => {
                 if self.core.main_window_id() == Some(id) {
@@ -1583,7 +1668,7 @@ impl App {
             Message::MenuClose => {
                 self.menu_set(false);
                 let close = self.popup_close();
-                return Task::batch([close, widget::text_input::focus(self.text_box_id.clone())]);
+                return Task::batch([close, self.focus_text()]);
             }
             Message::FromMenu(message) => {
                 self.menu_set(false);
@@ -1614,19 +1699,19 @@ impl App {
             }
             Message::Stay => {
                 (self.leaving, self.unkept) = (false, None);
-                return widget::text_input::focus(self.text_box_id.clone());
+                return self.focus_text();
             }
             Message::UndraftedSeen => {
                 self.session.failed = None;
-                return widget::text_input::focus(self.text_box_id.clone());
+                return self.focus_text();
             }
             Message::UnsavedSeen => {
                 self.unsaved.pop();
-                return widget::text_input::focus(self.text_box_id.clone());
+                return self.focus_text();
             }
             Message::UnreadSeen => {
                 self.unread.clear();
-                return widget::text_input::focus(self.text_box_id.clone());
+                return self.focus_text();
             }
             Message::Dbus(dbus::Event::Open(paths)) => {
                 let mut tasks = Vec::new();
@@ -1648,7 +1733,7 @@ impl App {
             } {
                 recent::Action::None => {}
                 recent::Action::Task(task) => return task,
-                recent::Action::Close => return widget::text_input::focus(self.text_box_id.clone()),
+                recent::Action::Close => return self.focus_text(),
                 recent::Action::Open(path) => return self.open_path(path),
                 recent::Action::Browse => return self.update(Message::OpenDialog),
             },
@@ -1791,7 +1876,7 @@ mod tests {
         assert!(app.docs[2].saving.is_none() && app.unsaved.len() == 1);
         // The tab was closed while the file was chosen, or looked at.
         app.unsaved.clear();
-        app.docs.remove(1);
+        let _ = app.force_close_tab(1);
         to(&mut app, 1, &a, true);
         let _ = app.handle(Message::SaveAsResult(ids[1].clone(), Some(a)));
         assert!(app.unsaved.is_empty() && app.docs.len() == 2);

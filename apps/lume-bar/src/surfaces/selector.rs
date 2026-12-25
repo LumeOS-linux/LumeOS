@@ -692,12 +692,15 @@ impl Selector {
         self.start_action = action;
         self.motion = Motion::read();
         let window_padding = self.config.window_padding;
+        // Text is read without the pointer, where that is what was asked for:
+        // there is one picture, and switching the action does not change it.
+        let pointer = action != Action::Ocr;
 
         let freeze = cosmic::task::future(async move {
             if hid_toast {
                 tokio::time::sleep(TOAST_UNMAP_DELAY).await;
             }
-            let frozen = match shot::freeze(window_padding).await {
+            let frozen = match shot::freeze(window_padding, pointer).await {
                 Ok(session) => {
                     let ids: Vec<String> = session
                         .frames

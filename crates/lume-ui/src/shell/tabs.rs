@@ -3,14 +3,16 @@
 //! the set `hoje` they are drawn as [`crate::header_tabs`] always were.
 
 use std::borrow::Cow;
+use std::f32::consts::FRAC_PI_2;
 
 use cosmic::Element;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Shell, mouse, overlay, renderer};
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::gradient::Linear;
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Background, Color, Event, Length, Pixels, Point, Rectangle, Size, Vector};
+use cosmic::iced::{Background, Color, Event, Length, Pixels, Point, Radians, Rectangle, Size, Vector, touch};
 use cosmic::widget::{self, svg};
 use lume_tokens::Set;
 
@@ -180,7 +182,7 @@ impl<'a, M: Clone + 'static> Tabs<'a, M> {
         if let Some(Track { after, aside, lit }) = self.track {
             let edge = lit.map(|lit| (set.side.drop_w, lit));
             let children: Vec<_> = items.chain(std::iter::once(after)).collect();
-            return Element::new(Trail { children, active, aside, fill: p.control.track, edge, set });
+            return Element::new(Trail { children, active, aside, fill: p.control.track, page: p.window.page, edge, set });
         }
         Element::new(Line {
             children: items.collect(),
@@ -201,10 +203,15 @@ impl<'a, M: Clone + 'static> From<Tabs<'a, M>> for Element<'a, M> {
 fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'a, M>, look: Look, closable: bool, place: In) -> Element<'a, M> {
     let t = &set.tab;
     let (active, shared, p) = (item.active, place != In::Bar, *p);
-    let name = text::styled(item.label, Style::Control, active)
-        .size(Pixels(text::px(t.text)))
-        .wrapping(Wrapping::None)
-        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+    let label = |words: &'a str| {
+        text::styled(words, Style::Control, active)
+            .size(Pixels(text::px(t.text)))
+            .wrapping(Wrapping::None)
+            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+    };
+    // The one in use in a track is asked how wide its name is ([`Crossed`]).
+    let asked = (place == In::Track && active && closable).then(|| label(item.label).into());
+    let name = label(item.label);
     // In a track it is in the button's, which is another under the pointer.
     let name = if place == In::Track { name } else { name.class(cosmic::style::Text::Color(look.ink)) };
     // In a strip the ×'s room is there with it or without, on both sides, as
@@ -212,7 +219,8 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
     let room = if closable { t.close_gap + t.close } else { 0.0 };
     let side = if shared && closable { t.close_edge + room } else { t.pad_x };
     let name: Element<'a, M> = if place == In::Track {
-        Element::new(Titled { name: name.into(), active, sides: t.pad_x, close: if closable { t.close_edge + room } else { t.pad_x }, height: t.height })
+        let room = Beside { sides: t.pad_x, close: if closable { t.close_edge + room } else { t.pad_x } };
+        Element::new(Titled { name: name.into(), active, room, height: t.height })
     } else {
         let name = widget::container(name).center_y(t.height).padding([0.0, side]);
         if shared { name.center_x(Length::Fill).into() } else { name.into() }
@@ -260,6 +268,10 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
     let around = (t.close_button - t.close) / 2.0;
     if !shared {
         return Element::new(Grown { parts: [pill, close], active, room, edge: t.pad_x - around, height: t.height });
+    }
+    if let Some(name) = asked {
+        let room = Beside { sides: t.pad_x, close: t.close_edge + room };
+        return Element::new(Crossed { parts: [pill, close, name], room, edge: t.close_edge - around });
     }
     let close = widget::container(close)
         .align_right(Length::Fill)
@@ -450,24 +462,194 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Grown<'_, M> {
     }
 }
 
+/// What is kept at each side of a tab's name in a track, and at its end with
+/// the ×.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Beside {
+    sides: f32,
+    close: f32,
+}
+
+impl Beside {
+    /// Whether a name `asked` wide is whole beside the × in a tab this `wide`.
+    fn fits(self, asked: f32, wide: f32) -> bool {
+        asked <= wide - self.sides - self.close
+    }
+}
+
+/// How wide `name` is with all the room there is.
+fn asked<M>(name: &mut Element<'_, M>, tree: &mut Tree, renderer: &cosmic::Renderer, height: f32) -> f32 {
+    let all = layout::Limits::new(Size::ZERO, Size::new(f32::INFINITY, height));
+    name.as_widget_mut().layout(tree, renderer, &all).size().width
+}
+
+/// The pointer is on a tab in a track, and its name is whole beside its ×.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Held {
+    pointed: bool,
+    fits: bool,
+}
+
+impl Held {
+    const NEW: Held = Held { pointed: false, fits: true };
+
+    /// The pointer goes to `pointed`: whether the × comes or goes with it.
+    fn point(&mut self, pointed: bool, active: bool) -> bool {
+        let turns = self.pointed != pointed && !(active && self.fits);
+        self.pointed = pointed;
+        turns
+    }
+
+    /// Whether the × is there: always in the one in use, unless its name
+    /// would be cut by it.
+    fn crossed(self, active: bool) -> bool {
+        self.pointed || active && self.fits
+    }
+}
+
+/// The tab in use in a track, its × over it.
+struct Crossed<'a, M> {
+    /// The tab, its ×, and its name again: that one is only asked how wide it
+    /// is.
+    parts: [Element<'a, M>; 3],
+    room: Beside,
+    /// From where the × is pressed to the tab's end.
+    edge: f32,
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Crossed<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Held>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Held::NEW)
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.parts.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(&mut self.parts);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.parts[0].as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let pill = self.parts[0].as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        let size = pill.size();
+        let asked = asked(&mut self.parts[2], &mut tree.children[2], renderer, size.height);
+        tree.state.downcast_mut::<Held>().fits = self.room.fits(asked, size.width);
+        let close = self.parts[1].as_widget_mut().layout(&mut tree.children[1], renderer, &layout::Limits::new(Size::ZERO, size));
+        let at = close.size();
+        let close = close.move_to(Point::new(size.width - self.edge - at.width, (size.height - at.height) / 2.0));
+        layout::Node::with_children(size, vec![pill, close])
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
+        let shown = if tree.state.downcast_ref::<Held>().crossed(true) { 2 } else { 1 };
+        for ((part, tree), at) in self.parts.iter_mut().zip(&mut tree.children).zip(layout.children()).take(shown) {
+            part.as_widget_mut().operate(tree, at, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        // As it was seen: a finger comes with its press, and is not on a ×
+        // that comes with it.
+        let held = tree.state.downcast_mut::<Held>();
+        let crossed = held.crossed(true);
+        if held.point(cursor.is_over(layout.bounds()), true) {
+            shell.request_redraw();
+        }
+        let mut at = layout.children();
+        let (Some(pill), Some(close)) = (at.next(), at.next()) else { return };
+        // The × first: what is pressed on it is not the tab's.
+        if crossed {
+            self.parts[1].as_widget_mut().update(&mut tree.children[1], event, close, cursor, renderer, clipboard, shell, viewport);
+            if shell.is_event_captured() {
+                return;
+            }
+        }
+        self.parts[0].as_widget_mut().update(&mut tree.children[0], event, pill, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        let Some(pill) = layout.children().next() else { return mouse::Interaction::default() };
+        self.parts[0].as_widget().mouse_interaction(&tree.children[0], pill, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let shown = if tree.state.downcast_ref::<Held>().crossed(true) { 2 } else { 1 };
+        for ((part, tree), at) in self.parts.iter().zip(&tree.children).zip(layout.children()).take(shown) {
+            part.as_widget().draw(tree, renderer, theme, style, at, cursor, viewport);
+        }
+    }
+
+    fn drag_destinations(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        dnd_rectangles: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        if let Some(pill) = layout.children().next() {
+            self.parts[0].as_widget().drag_destinations(&tree.children[0], pill, renderer, dnd_rectangles);
+        }
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let shown = if tree.state.downcast_ref::<Held>().crossed(true) { 2 } else { 1 };
+        let of = self.parts.iter().zip(layout.children()).zip(&tree.children).take(shown);
+        cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
+    }
+}
+
 /// The name of a tab in a track: in the middle of it, and off it only as far
 /// as its × takes, while it has one.
 struct Titled<'a, M> {
     name: Element<'a, M>,
     active: bool,
-    /// What is kept at each side of it, and at its end with the ×.
-    sides: f32,
-    close: f32,
+    room: Beside,
     height: f32,
 }
 
 impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Titled<'_, M> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Pointed>()
+        tree::Tag::of::<Held>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(Pointed::default())
+        tree::State::new(Held::NEW)
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -483,12 +665,16 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Titled<'_, M> {
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
-        let open = self.active || tree.state.downcast_ref::<Pointed>().0;
-        let (width, end) = (limits.max().width, if open { self.close } else { self.sides });
-        let room = (width - self.sides - end).max(0.0);
+        let (width, Beside { sides, close }) = (limits.max().width, self.room);
+        let held = tree.state.downcast_mut::<Held>();
+        if self.active && close != sides {
+            held.fits = self.room.fits(asked(&mut self.name, &mut tree.children[0], renderer, self.height), width);
+        }
+        let end = if held.crossed(self.active) { close } else { sides };
+        let room = (width - sides - end).max(0.0);
         let name = self.name.as_widget_mut().layout(&mut tree.children[0], renderer, &layout::Limits::new(Size::ZERO, Size::new(room, self.height)));
         let size = name.size();
-        let x = self.sides + window::centred(size.width, room, [self.sides, end]);
+        let x = sides + window::centred(size.width, room, [sides, end]);
         layout::Node::with_children(Size::new(width, self.height), vec![name.move_to(Point::new(x, (self.height - size.height) / 2.0))])
     }
 
@@ -509,13 +695,9 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Titled<'_, M> {
         shell: &mut Shell<'_, M>,
         _: &Rectangle,
     ) {
-        let now = Pointed(cursor.is_over(layout.bounds()));
-        let pointed = tree.state.downcast_mut::<Pointed>();
-        if *pointed != now {
-            *pointed = now;
-            if !self.active && self.close != self.sides {
-                shell.invalidate_layout();
-            }
+        let held = tree.state.downcast_mut::<Held>();
+        if held.point(cursor.is_over(layout.bounds()), self.active) && self.room.close != self.room.sides {
+            shell.invalidate_layout();
         }
     }
 
@@ -545,7 +727,8 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Titled<'_, M> {
 fn track_widths(set: &Set, n: usize, room: f32) -> (f32, f32) {
     let t = &set.tab;
     let between = 2.0 * t.track_inset + t.track_inset * n.saturating_sub(1) as f32;
-    let each = ((room - between) / n.max(1) as f32).clamp(t.track_least, t.track_w);
+    let least = text::px(t.track_least).min(t.track_w);
+    let each = ((room - between) / n.max(1) as f32).clamp(least, t.track_w);
     (each, (each * n as f32 + between).min(room.max(0.0)))
 }
 
@@ -555,6 +738,8 @@ struct Trail<'a, M> {
     active: usize,
     aside: [f32; 2],
     fill: Color,
+    /// What the track is on.
+    page: Color,
     /// How wide, and in what, the line that says something may be dropped is.
     edge: Option<(f32, Color)>,
     set: &'static Set,
@@ -568,6 +753,8 @@ struct Scrolled {
     /// The tab in use, how many there are and in how much, when it was last
     /// brought in view.
     seen: Option<(usize, usize, f32)>,
+    /// The one that the keyboard is on.
+    focused: Option<usize>,
     /// The track, in the widget.
     track: Rectangle,
 }
@@ -577,6 +764,40 @@ impl Scrolled {
     fn view(&self, layout: Layout<'_>, inset: f32) -> Rectangle {
         let at = layout.position();
         (self.track + Vector::new(at.x, at.y)).shrink(inset)
+    }
+
+    /// Brings the tab from `start`, this `wide`, in a `view` of the tabs, off
+    /// the `fade` of a side that hides others as far as there is room.
+    fn bring(&mut self, start: f32, wide: f32, view: f32, fade: f32) {
+        let fade = fade.min((view - wide) / 2.0).max(0.0);
+        self.by = self.by.max(start + wide + fade - view).min(start - fade).clamp(0.0, self.most);
+    }
+}
+
+impl<M> Trail<'_, M> {
+    /// Over the tabs: a side that hides others fades to the track, and what a
+    /// tab that is cut has out of the track's round ends is the page.
+    fn covers(&self, state: &Scrolled, layout: Layout<'_>, renderer: &mut cosmic::Renderer) {
+        use cosmic::iced::advanced::Renderer as _;
+        let t = &self.set.tab;
+        if self.page.a < 1.0 {
+            return;
+        }
+        let track = crate::palette::atop(self.fill, self.page);
+        let clear = Color { a: 0.0, ..track };
+        let view = state.view(layout, t.track_inset);
+        let wide = t.track_fade.min(view.width / 2.0);
+        for (hides, x, ends) in [(state.by > 0.5, view.x, [track, clear]), (state.most - state.by > 0.5, view.x + view.width - wide, [clear, track])] {
+            if hides {
+                let fade = Linear::new(Radians(FRAC_PI_2)).add_stop(0.0, ends[0]).add_stop(1.0, ends[1]);
+                let bounds = Rectangle { x, width: wide, ..view };
+                renderer.fill_quad(renderer::Quad { bounds, snap: true, ..Default::default() }, Background::Gradient(fade.into()));
+            }
+        }
+        // A line as wide as the track's ends are deep, all of it out of them.
+        let out = t.track_h / 2.0;
+        let border = cosmic::iced::Border { width: out, color: self.page, radius: (2.0 * out).into() };
+        renderer.fill_quad(renderer::Quad { bounds: state.view(layout, 0.0).expand(out), border, snap: true, ..Default::default() }, Color::TRANSPARENT);
     }
 }
 
@@ -616,8 +837,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Trail<'_, M> {
         let seen = Some((self.active, n, width));
         if state.seen != seen {
             state.seen = seen;
-            let start = step * self.active as f32;
-            state.by = state.by.max(start + each - view).min(start);
+            state.bring(step * self.active as f32, each, view, t.track_fade);
         }
         state.by = state.by.clamp(0.0, state.most);
         let from = x + t.track_inset - state.by;
@@ -665,7 +885,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Trail<'_, M> {
             && state.most > 0.0
         {
             let by = match *delta {
-                mouse::ScrollDelta::Lines { x, y } => (if x == 0.0 { y } else { x }) * self.set.tab.track_least,
+                mouse::ScrollDelta::Lines { x, y } => (if x == 0.0 { y } else { x }) * text::px(self.set.tab.track_least),
                 mouse::ScrollDelta::Pixels { x, y } => if x.abs() > y.abs() { x } else { y },
             };
             let to = (state.by - by).clamp(0.0, state.most);
@@ -678,7 +898,28 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Trail<'_, M> {
             return;
         }
         // A press where a tab would be, were it not cut, is not on it.
-        let cut = state.most > 0.0 && !seen && matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_)));
+        let cut = state.most > 0.0
+            && match event {
+                Event::Mouse(mouse::Event::ButtonPressed(_)) => !seen,
+                Event::Touch(touch::Event::FingerPressed { position, .. }) => !state.view(layout, 0.0).contains(*position),
+                _ => false,
+            };
+        // The keyboard may come to one that is out of view.
+        if state.most > 0.0 && matches!(event, Event::Window(cosmic::iced::window::Event::RedrawRequested(_))) {
+            let on = self.children[..n].iter_mut().zip(&mut tree.children).zip(layout.children()).position(|((child, tree), at)| focus::has_keyboard(child, tree, at, renderer));
+            if state.focused != on {
+                state.focused = on;
+                let (t, was) = (&self.set.tab, state.by);
+                if let (Some(on), Some(tab)) = (on, layout.children().next()) {
+                    let wide = tab.bounds().width;
+                    state.bring((wide + t.track_inset) * on as f32, wide, state.track.width - 2.0 * t.track_inset, t.track_fade);
+                }
+                if state.by != was {
+                    shell.invalidate_layout();
+                    shell.request_redraw();
+                }
+            }
+        }
         for (i, ((child, tree), at)) in self.children.iter_mut().zip(&mut tree.children).zip(layout.children()).enumerate() {
             if i == n || !cut {
                 child.as_widget_mut().update(tree, event, at, cursor, renderer, clipboard, shell, viewport);
@@ -694,7 +935,10 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Trail<'_, M> {
         viewport: &Rectangle,
         renderer: &cosmic::Renderer,
     ) -> mouse::Interaction {
-        let children = self.children.iter().zip(&tree.children).zip(layout.children());
+        // Out of the track there is only what is after it.
+        let state = tree.state.downcast_ref::<Scrolled>();
+        let cut = if state.most > 0.0 && !cursor.is_over(state.view(layout, 0.0)) { self.children.len() - 1 } else { 0 };
+        let children = self.children.iter().zip(&tree.children).zip(layout.children()).skip(cut);
         children.map(|((child, tree), at)| child.as_widget().mouse_interaction(tree, at, cursor, viewport, renderer)).max().unwrap_or_default()
     }
 
@@ -724,6 +968,8 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Trail<'_, M> {
         if state.most > 0.0 {
             if let Some(view) = view.intersection(viewport) {
                 renderer.with_layer(view, |renderer| tabs(renderer, &view));
+                // Over the names, which are drawn after all else in a layer.
+                renderer.with_layer(view, |renderer| self.covers(state, layout, renderer));
             }
         } else {
             tabs(renderer, viewport);
@@ -1032,7 +1278,7 @@ mod tests {
         let t = &nevoa().tab;
         let mut children: Vec<Element<'_, ()>> = (0..n).map(|_| widget::Space::new().width(Length::Fill).height(Length::Fill).into()).collect();
         children.push(widget::Space::new().width(30.0).height(30.0).into());
-        let mut trail = Trail { children, active, aside, fill: Color::BLACK, edge: None, set: nevoa() };
+        let mut trail = Trail { children, active, aside, fill: Color::BLACK, page: Color::WHITE, edge: None, set: nevoa() };
         let mut tree = Tree::empty();
         tree.state = Widget::<(), _, _>::state(&trail);
         tree.children = Widget::<(), _, _>::children(&trail);
@@ -1043,7 +1289,7 @@ mod tests {
 
     #[test]
     fn a_track_is_in_the_middle_of_the_window_and_off_what_is_beside_it() {
-        let aside = [57.0, 185.0];
+        let aside = [6.0, 182.0];
         for window in [1024.0_f32, 1366.0, 1920.0] {
             let room = window - aside[0] - aside[1];
             for n in 1..=12 {
@@ -1051,7 +1297,7 @@ mod tests {
                 let (each, last) = (parts[0].width, parts[n]);
                 assert!(track.x >= 0.0 && last.x + last.width <= room + 0.01, "{n} in {window}: {track:?} {last:?}");
                 assert_eq!(last.x, track.x + track.width + 4.0);
-                assert!((72.0..=180.0).contains(&each) && parts[..n].iter().all(|tab| (tab.width, tab.height) == (each, 26.0)));
+                assert!((75.0..=180.0).contains(&each) && parts[..n].iter().all(|tab| (tab.width, tab.height) == (each, 26.0)));
                 let off = (aside[0] + track.x + track.width / 2.0 - window / 2.0).abs();
                 let touches = track.x == 0.0 || last.x + last.width > room - 1.0;
                 assert!(off <= 1.0 || touches, "{n} in {window}: {off} off the middle");
@@ -1069,8 +1315,134 @@ mod tests {
                 let (track, parts, most) = trail(n, active, room, [57.0, 185.0]);
                 assert!(most > 0.0);
                 let tab = parts[active];
-                assert_eq!(tab.width, 72.0);
+                assert_eq!(tab.width, 75.0);
+                // Off what fades, but where there is no other to be hidden.
+                let (left, right) = (tab.x - track.x - 2.0, track.x + track.width - 2.0 - tab.x - tab.width);
+                let off = 16.0_f32.min((track.width - 4.0 - tab.width) / 2.0) - 0.01;
+                assert!((active == 0 || left >= off) && (active == n - 1 || right >= off), "{active} of {n} in {room}: {left}, {right}");
                 assert!(tab.x >= track.x + 1.99 && tab.x + tab.width <= track.x + track.width - 1.99, "{active} of {n} in {room}: {tab:?} {track:?}");
+            }
+        }
+    }
+
+    /// The one in use keeps its × only where its name is whole beside it;
+    /// under the pointer every one has it. `named` is how wide the name is.
+    #[test]
+    fn in_a_narrow_tab_the_name_comes_before_the_close() {
+        let (t, renderer) = (&nevoa().tab, software());
+        let room = Beside { sides: t.pad_x, close: t.close_edge + t.close_gap + t.close };
+        let lay = |named: f32, wide: f32, active: bool, pointed: bool| {
+            let mut name: Element<'_, ()> = Element::new(Titled { name: Element::new(Name(named)), active, room, height: t.height });
+            let mut tree = Tree::new(&name);
+            tree.state.downcast_mut::<Held>().pointed = pointed;
+            let limits = layout::Limits::new(Size::new(wide, 0.0), Size::new(wide, t.height));
+            let node = name.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            (name_w(&node), tree.state.downcast_ref::<Held>().crossed(active))
+        };
+        let left = 75.0 - room.sides - room.close;
+        assert!(left > 20.0 && left < 45.0);
+        assert_eq!(lay(45.0, 180.0, true, false), (45.0, true), "with room it is always there");
+        assert_eq!(lay(45.0, 75.0, true, false), (45.0, false), "the name whole");
+        assert_eq!(lay(45.0, 75.0, true, true), (left, true), "and cut under the pointer");
+        assert_eq!(lay(20.0, 75.0, true, false), (20.0, true));
+        assert_eq!(lay(45.0, 75.0, false, false), (45.0, false));
+        assert_eq!(lay(45.0, 75.0, false, true), (left, true));
+
+        // The × over it goes by the same.
+        for (named, shown) in [(45.0, false), (20.0, true)] {
+            let part = |w: f32| -> Element<'_, ()> { Element::new(Name(w)) };
+            let pill: Element<'_, ()> = Element::new(Titled { name: part(named), active: true, room, height: t.height });
+            let mut tab: Element<'_, ()> = Element::new(Crossed { parts: [pill, part(20.0), part(named)], room, edge: 6.0 });
+            let mut tree = Tree::new(&tab);
+            let limits = layout::Limits::new(Size::new(75.0, 0.0), Size::new(75.0, t.height));
+            let node = tab.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            assert_eq!(tree.state.downcast_ref::<Held>().crossed(true), shown);
+            let close = node.children()[1].bounds();
+            assert_eq!(close.x + close.width, 75.0 - 6.0);
+        }
+    }
+
+    /// A finger that comes where the × would be is on the tab; it is on the ×
+    /// only where that is seen, or came with the pointer before.
+    #[test]
+    fn a_press_is_not_on_a_close_that_comes_with_it() {
+        use cosmic::iced::advanced::clipboard;
+        let (t, renderer) = (&nevoa().tab, software());
+        let room = Beside { sides: t.pad_x, close: t.close_edge + t.close_gap + t.close };
+        let at = Point::new(75.0 - t.close_edge - t.close / 2.0, t.height / 2.0);
+        let finger = touch::Finger(0);
+        let down = Event::Touch(touch::Event::FingerPressed { id: finger, position: at });
+        let up = Event::Touch(touch::Event::FingerLifted { id: finger, position: at });
+        let over = Event::Mouse(mouse::Event::CursorMoved { position: at });
+        for (named, events, said) in [
+            (45.0, vec![down.clone(), up.clone()], ["the tab"]),
+            (45.0, vec![over, down.clone(), up.clone()], ["the close"]),
+            (20.0, vec![down, up], ["the close"]),
+        ] {
+            let part = |w: f32| -> Element<'_, &'static str> { Element::new(Name(w)) };
+            let press = |content: Element<'static, &'static str>, says: &'static str| -> Element<'static, &'static str> {
+                widget::button::custom(content).padding(0).on_press(says).into()
+            };
+            let pill = Element::new(Titled { name: Element::new(Name(named)), active: true, room, height: t.height });
+            let close = widget::Space::new().width(t.close_button).height(t.close_button).into();
+            let edge = t.close_edge - (t.close_button - t.close) / 2.0;
+            let mut tab: Element<'_, &'static str> = Element::new(Crossed { parts: [press(pill, "the tab"), press(close, "the close"), part(named)], room, edge });
+            let mut tree = Tree::new(&tab);
+            let limits = layout::Limits::new(Size::new(75.0, 0.0), Size::new(75.0, t.height));
+            let node = tab.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let mut messages = Vec::new();
+            for event in &events {
+                let mut shell = Shell::new(&mut messages);
+                let cursor = mouse::Cursor::Available(at);
+                tab.as_widget_mut().update(&mut tree, event, Layout::new(&node), cursor, &renderer, &mut clipboard::Null, &mut shell, &node.bounds());
+            }
+            assert_eq!(messages, said, "a name {named} wide");
+        }
+    }
+
+    #[test]
+    fn the_pointer_moves_a_name_only_where_the_close_comes_and_goes() {
+        let mut held = Held { pointed: false, fits: true };
+        assert!(!held.point(true, true) && held.pointed, "in use, and there already");
+        assert!(held.point(false, false) && !held.point(false, false));
+        held.fits = false;
+        assert!(held.point(true, true) && held.crossed(true) && held.point(false, true) && !held.crossed(true));
+    }
+
+    /// Red tabs from end to end of a track that hides some at each side of
+    /// it, at one, or at none.
+    #[test]
+    fn a_side_fades_only_where_it_hides_tabs_and_the_ends_stay_round() {
+        use cosmic::iced::advanced::renderer::{Headless, Style};
+        const ROOM: (usize, usize) = (260, 30);
+        let red = Color::from_rgb8(0xFF, 0x00, 0x00);
+        let fill = |_: &cosmic::Theme| widget::container::Style { background: Some(Background::Color(Color::from_rgb8(0xFF, 0x00, 0x00))), ..Default::default() };
+        for (n, active, sides) in [(8, 0, [false, true]), (8, 4, [true, true]), (8, 7, [true, false])] {
+            let tab = || -> Element<'_, ()> {
+                let plate = widget::container(widget::Space::new().width(Length::Fill).height(Length::Fill));
+                plate.class(cosmic::style::Container::Custom(Box::new(fill))).into()
+            };
+            let mut children: Vec<_> = (0..n).map(|_| tab()).collect();
+            children.push(widget::Space::new().width(30.0).height(30.0).into());
+            let trail = Trail { children, active, aside: [0.0; 2], fill: Color::from_rgb8(0x00, 0x00, 0xFF), page: Color::WHITE, edge: None, set: nevoa() };
+            let mut trail: Element<'_, ()> = Element::new(trail);
+            let (mut tree, mut renderer) = (Tree::new(&trail), software());
+            let size = Size::new(ROOM.0 as f32, ROOM.1 as f32);
+            let node = trail.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            let track = tree.state.downcast_ref::<Scrolled>().track;
+            let style = Style { icon_color: red, text_color: red, scale_factor: 1.0 };
+            let (theme, seen) = (cosmic::theme::Theme::dark(), Rectangle::with_size(size));
+            trail.as_widget().draw(&tree, &mut renderer, &theme, &style, Layout::new(&node), mouse::Cursor::Unavailable, &seen);
+            let rgba = renderer.screenshot(Size::new(ROOM.0 as u32, ROOM.1 as u32), 1.0, Color::WHITE);
+            let at = |x: f32, y: usize| <[u8; 3]>::try_from(&rgba[(y * ROOM.0 + x as usize) * 4..][..3]).unwrap();
+            let (from, to) = (track.x + 2.0, track.x + track.width - 3.0);
+            for ((x, step), hides) in [(from, 1.0), (to, -1.0)].into_iter().zip(sides) {
+                let [near, far] = [1.0, 22.0].map(|off| at(x + step * off, 15));
+                assert!((near[2] > 0xC0) == hides, "{active}: {near:?}");
+                assert_eq!(far, [0xFF, 0, 0], "{active}");
+                for y in [2, 27] {
+                    assert_eq!(at(x, y), [0xFF; 3], "{active}: out of the round end");
+                }
             }
         }
     }
@@ -1088,7 +1460,7 @@ mod tests {
     /// A name that is `0` wide, cut to what it is given, as a text is.
     struct Name(f32);
 
-    impl Widget<(), cosmic::Theme, cosmic::Renderer> for Name {
+    impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Name {
         fn size(&self) -> Size<Length> {
             Size::new(Length::Shrink, Length::Shrink)
         }

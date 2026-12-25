@@ -80,6 +80,8 @@ pub struct Picture {
     pub alpha: f32,
     /// The box's own fill, under the capture.
     pub bg: Color,
+    /// Around the capture, inside it: a white window is seen on a white card.
+    pub line: Color,
 }
 
 /// What the card's host gives it.
@@ -315,7 +317,7 @@ impl Card<'_> {
         let skin = self.skin();
         let bg = skin.picture();
         let alpha = if e.minimized { 0.52 * dim_factor } else { dim_factor };
-        let mut layers: Vec<Element<'a, M>> = vec![host.picture(i, Picture { w, h, radius, icon_px, alpha, bg })];
+        let mut layers: Vec<Element<'a, M>> = vec![host.picture(i, Picture { w, h, radius, icon_px, alpha, bg, line: skin.picture_line() })];
 
         if show_badges {
             let mut pills: Vec<Element<'a, M>> = vec![skin.over(Over::Place, e.ws_label.clone())];

@@ -38,6 +38,9 @@ use iced_core::{
 };
 use iced_runtime::{Action, Task, task};
 
+/// How long a paste chosen in the context menu waits for the keyboard to come back from it.
+const PASTE_WAIT: Duration = Duration::from_secs(1);
+
 thread_local! {
     // Prevents two inputs from being focused at the same time.
     static LAST_FOCUS_UPDATE: LazyCell<Cell<Instant>> = LazyCell::new(|| Cell::new(Instant::now()));
@@ -642,6 +645,88 @@ where
         Some(on_copy(state.tracked_value.select(start, end).to_string()))
     }
 
+    /// Does what was chosen in the context menu's popup.
+    ///
+    /// Until the keyboard is back from the popup the compositor gives nobody the clipboard, and
+    /// reading it says that there is nothing. Paste is only offered when there is something, so
+    /// it is asked for again at the next frame, up to [`PASTE_WAIT`]. Nothing else waits for it,
+    /// and whoever goes on before it comes, by a key, a press or to another field, is not pasted
+    /// to out of nowhere.
+    fn take_from_menu(
+        &mut self,
+        state: &mut State,
+        event: &Event,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        use crate::widget::text_context_menu::{TextCtxAction, take_pending_action};
+
+        let Some(action) = take_pending_action(&state.pending_action) else {
+            return;
+        };
+        let asked = state.paste_asked.take();
+        // As with the keyboard: a field that is only read is not written in.
+        let written = !state.is_read_only && (self.on_input.is_some() || self.manage_value);
+        match action {
+            TextCtxAction::Copy => {
+                #[cfg(all(wayland_platform, feature = "winit"))]
+                if let Some(message) = self.copy_message(state) {
+                    shell.publish(message);
+                }
+            }
+            TextCtxAction::Cut => {
+                #[cfg(all(wayland_platform, feature = "winit"))]
+                if let Some(message) = self.copy_message(state) {
+                    shell.publish(message);
+                }
+                if !written {
+                    return;
+                }
+                let contents = state.delete_selection();
+                // Another event may come before the next view.
+                self.value = state.tracked_value.clone();
+                if let Some(on_input) = self.on_input.as_deref() {
+                    shell.publish((on_input)(contents));
+                }
+            }
+            TextCtxAction::Paste => {
+                // The time is looked at first: a window that was away has no frames, and comes
+                // back to another clipboard.
+                let late = asked.is_some_and(|asked| asked.elapsed() >= PASTE_WAIT);
+                if !written || late || asked.is_some() && !state.is_focused() {
+                    return;
+                }
+                let content = clipboard
+                    .read(iced_core::clipboard::Kind::Standard)
+                    .filter(|content| !content.is_empty());
+                let Some(content) = content else {
+                    let since = asked.unwrap_or_else(Instant::now);
+                    let goes_on = matches!(
+                        event,
+                        Event::Keyboard(keyboard::Event::KeyPressed { .. })
+                            | Event::Mouse(mouse::Event::ButtonPressed(_))
+                            | Event::Touch(touch::Event::FingerPressed { .. })
+                    );
+                    if !goes_on {
+                        state.choose_in_menu(TextCtxAction::Paste);
+                        state.paste_asked = Some(since);
+                        shell.request_redraw();
+                    }
+                    return;
+                };
+                let filtered: String = content.chars().filter(|c| !c.is_control()).collect();
+                let contents = state.paste_text(&filtered);
+                self.value = state.tracked_value.clone();
+                // As with the keyboard: a field may have its own way to take a paste.
+                if let Some(on_input) = self.on_input.as_deref() {
+                    let on_paste = self.on_paste.as_deref().unwrap_or(on_input);
+                    shell.publish((on_paste)(contents));
+                }
+            }
+            TextCtxAction::SelectAll => state.select_all(),
+        }
+    }
+
     fn uses_popup_context_menu(&self) -> bool {
         #[cfg(all(wayland_platform, feature = "winit"))]
         if matches!(
@@ -982,6 +1067,10 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        // What was chosen in the menu, a window of its own, goes before `event`: what is typed
+        // right after it is typed after what was pasted.
+        self.take_from_menu(tree.state.downcast_mut::<State>(), event, clipboard, shell);
+
         #[cfg(all(wayland_platform, feature = "winit"))]
         if self.uses_popup_context_menu() {
             let menu_bar_state = tree.state.downcast_ref::<State>().menu_bar_state.clone();
@@ -1142,47 +1231,6 @@ where
 
                 let state = tree.state.downcast_mut::<State>();
                 state.context_menu_position = None;
-            }
-
-            // Process deferred actions from the popup.
-            let state = tree.state.downcast_ref::<State>();
-            let pending_action = state.pending_action.clone();
-            if let Some(action) =
-                crate::widget::text_context_menu::take_pending_action(&pending_action)
-            {
-                let state = tree.state.downcast_mut::<State>();
-                match action {
-                    crate::widget::text_context_menu::TextCtxAction::Copy => {
-                        if let Some(message) = self.copy_message(state) {
-                            shell.publish(message);
-                        }
-                    }
-                    crate::widget::text_context_menu::TextCtxAction::Cut => {
-                        if let Some(message) = self.copy_message(state) {
-                            shell.publish(message);
-                        }
-                        let contents = state.delete_selection();
-                        if let Some(on_input) = self.on_input.as_deref() {
-                            shell.publish((on_input)(contents));
-                        }
-                    }
-                    crate::widget::text_context_menu::TextCtxAction::Paste => {
-                        let content: String = clipboard
-                            .read(iced_core::clipboard::Kind::Standard)
-                            .unwrap_or_default();
-                        let filtered: String =
-                            content.chars().filter(|c| !c.is_control()).collect();
-                        let contents = state.paste_text(&filtered);
-                        // As with the keyboard: a field may have its own way to take a paste.
-                        if let Some(on_input) = self.on_input.as_deref() {
-                            let on_paste = self.on_paste.as_deref().unwrap_or(on_input);
-                            shell.publish((on_paste)(contents));
-                        }
-                    }
-                    crate::widget::text_context_menu::TextCtxAction::SelectAll => {
-                        state.select_all();
-                    }
-                }
             }
         }
 
@@ -3227,6 +3275,8 @@ pub struct State {
     clipboard_has_text: bool,
     pub(crate) menu_bar_state: crate::widget::menu::MenuBarState,
     pub(crate) pending_action: crate::widget::text_context_menu::PendingAction,
+    /// Since when a paste chosen in the menu waits for the clipboard.
+    paste_asked: Option<Instant>,
 }
 
 impl std::fmt::Debug for State {
@@ -3328,6 +3378,7 @@ impl State {
             clipboard_has_text: false,
             menu_bar_state: crate::widget::menu::MenuBarState::default(),
             pending_action: crate::widget::text_context_menu::pending_action(),
+            paste_asked: None,
         }
     }
 
@@ -3437,6 +3488,14 @@ impl State {
         let mut editor = super::editor::Editor::new(&mut self.tracked_value, &mut self.cursor);
         editor.delete();
         editor.contents()
+    }
+
+    /// Asks for `action` as the context menu's popup does: the field does it at its next event.
+    #[doc(hidden)]
+    pub fn choose_in_menu(&self, action: crate::widget::text_context_menu::TextCtxAction) {
+        if let Ok(mut pending) = self.pending_action.lock() {
+            *pending = Some(action);
+        }
     }
 
     /// Pastes text at the current cursor position and returns the new text content.

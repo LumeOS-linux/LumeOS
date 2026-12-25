@@ -10,8 +10,10 @@ use std::time::Duration;
 use cosmic::iced::advanced::graphics::color::pack;
 use cosmic::iced::advanced::graphics::mesh::{Indexed, Mesh, Renderer as _, SolidVertex2D};
 use cosmic::iced::advanced::layout::{self, Layout};
-use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
+use cosmic::iced::advanced::widget::operation::Focusable;
+use cosmic::iced::advanced::widget::{Id, Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Renderer as _, Shell, mouse, renderer};
+use cosmic::iced::keyboard;
 use cosmic::iced::time::Instant;
 use cosmic::iced::{
     Alignment, Background, Border, Color, Event, Length, Point, Rectangle, Shadow, Size, Transformation, Vector, touch, window,
@@ -191,8 +193,8 @@ impl Press {
 }
 
 /// A round button's content (`button`, see [`face`]) on its plate.
-pub fn key<'a, M: 'a>(button: impl Into<Element<'a, M>>, shades: Shades, relief: Relief) -> Element<'a, M> {
-    Element::new(Key { button: button.into(), plate: Plate::Round(shades, relief) })
+pub fn key<'a, M: Clone + 'a>(button: impl Into<Element<'a, M>>, shades: Shades, relief: Relief) -> Element<'a, M> {
+    Element::new(Key { button: button.into(), plate: Plate::Round(shades, relief), space: None })
 }
 
 /// A key of the new look: its plate from top to bottom at rest, under the
@@ -216,8 +218,10 @@ impl Raised {
     }
 }
 
-pub fn raised_key<'a, M: 'a>(button: impl Into<Element<'a, M>>, plate: Raised) -> Element<'a, M> {
-    Element::new(Key { button: button.into(), plate: Plate::Raised(plate) })
+/// `space`: what the space bar does while the keyboard is on it. Enter is not
+/// the key's then: it goes on to who listens, as from anywhere in the window.
+pub fn raised_key<'a, M: Clone + 'a>(button: impl Into<Element<'a, M>>, plate: Raised, space: M) -> Element<'a, M> {
+    Element::new(Key { button: button.into(), plate: Plate::Raised(plate), space: Some(space) })
 }
 
 enum Plate {
@@ -239,6 +243,24 @@ pub fn face(ink: Color) -> cosmic::theme::Button {
 struct Key<'a, M> {
     button: Element<'a, M>,
     plate: Plate,
+    space: Option<M>,
+}
+
+/// Whether something has the keyboard.
+struct Asked(bool);
+
+impl Operation for Asked {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+        self.0 |= state.is_focused();
+    }
+}
+
+fn is_space(key: &keyboard::Key) -> bool {
+    matches!(key.as_ref(), keyboard::Key::Character(" "))
 }
 
 /// The methods a widget around others leaves to them.
@@ -285,7 +307,7 @@ impl<'a, M> Key<'a, M> {
     fn sync(&self, _: &mut Tree) {}
 }
 
-impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Key<'_, M> {
+impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Key<'_, M> {
     delegate!();
 
     fn tag(&self) -> tree::Tag {
@@ -313,6 +335,37 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Key<'_, M> {
         viewport: &Rectangle,
     ) {
         let button = layout.children().next().unwrap();
+        if let (Some(space), Event::Keyboard(event)) = (&self.space, event) {
+            match event {
+                keyboard::Event::KeyPressed { key, modifiers, repeat, .. } => {
+                    if !is_space(key) || !modifiers.is_empty() {
+                        return;
+                    }
+                    let mut asked = Asked(false);
+                    self.button.as_widget_mut().operate(&mut tree.children[0], button, renderer, &mut asked);
+                    if !asked.0 {
+                        return;
+                    }
+                    // One press, however long.
+                    if !repeat {
+                        shell.publish(space.clone());
+                        let press = tree.state.downcast_mut::<Press>();
+                        if press.turn(press.over, true, Instant::now()) {
+                            shell.request_redraw();
+                        }
+                    }
+                    shell.capture_event();
+                }
+                keyboard::Event::KeyReleased { key, .. } if is_space(key) => {
+                    let press = tree.state.downcast_mut::<Press>();
+                    if press.turn(press.over, press.held && press.over, Instant::now()) {
+                        shell.request_redraw();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         self.button.as_widget_mut().update(&mut tree.children[0], event, button, cursor, renderer, clipboard, shell, viewport);
         let press = tree.state.downcast_mut::<Press>();
         let over = cursor.is_over(layout.bounds());
@@ -639,5 +692,80 @@ mod tests {
         let top = m.vertices.iter().map(|v| v.position[1]).fold(f32::MAX, f32::min);
         assert!((top - (b.y - 0.3125)).abs() < 1e-3);
         assert!(m.indices.iter().all(|i| (*i as usize) < m.vertices.len()));
+    }
+
+    /// Of two keys, the one with the keyboard hears the space bar, once however
+    /// long it is held. Enter, a letter and the space bar with a modifier are
+    /// nobody's here; and a click does not leave it the keyboard.
+    #[test]
+    fn the_space_bar_is_of_the_key_with_the_keyboard() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::advanced::renderer::Headless;
+        use cosmic::iced::advanced::widget::operation::{Outcome, focusable};
+        use cosmic::iced::event::Status;
+        use cosmic::iced::keyboard::{Key, Location, Modifiers, key};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+        let c = [Color::WHITE; 2];
+        let relief = lume_ui::relief::Relief {
+            fill: [Color::TRANSPARENT; 3],
+            mid: 0.5,
+            ring: Color::TRANSPARENT,
+            top: Color::TRANSPARENT,
+            bottom: Color::TRANSPARENT,
+            wire: Color::TRANSPARENT,
+            shadows: [FLAT; 2],
+            lens: None,
+        };
+        let plate = Raised { rest: c, hover: c, pressed: c, relief, radius: 4.0 };
+        let one = |clicked: &'static str, space: &'static str| {
+            let button = widget::button::custom(widget::Space::new()).on_press(clicked).width(40).height(40).padding(0);
+            raised_key(button, plate, space)
+        };
+        let view: Element<'_, &str> = widget::row::with_children(vec![one("click 1", "space 1"), one("click 2", "space 2")]).into();
+        let mut ui = UserInterface::build(view, Size::new(200.0, 100.0), Cache::default(), &mut renderer);
+        let press = |key: Key, modifiers: Modifiers, repeat: bool| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                modified_key: key.clone(),
+                key,
+                physical_key: key::Physical::Code(key::Code::Space),
+                location: Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            })
+        };
+        let space = || Key::Character(" ".into());
+        let send = |ui: &mut UserInterface<'_, &'static str, _, _>, renderer: &mut _, events: &[Event], at: mouse::Cursor| {
+            let mut messages = Vec::new();
+            let (_, status) = ui.update(events, at, renderer, &mut clipboard::Null, &mut messages);
+            (messages, status.last() == Some(&Status::Captured))
+        };
+        let step = |ui: &mut UserInterface<'_, &'static str, _, _>, renderer: &_| {
+            let mut focus: Box<dyn Operation<()>> = Box::new(focusable::focus_next());
+            loop {
+                ui.operate(renderer, focus.as_mut());
+                match focus.finish() {
+                    Outcome::Chain(next) => focus = next,
+                    Outcome::None | Outcome::Some(()) => break,
+                }
+            }
+        };
+        let away = mouse::Cursor::Unavailable;
+        assert_eq!(send(&mut ui, &mut renderer, &[press(space(), Modifiers::empty(), false)], away), (vec![], false), "of nobody");
+        for of in ["space 1", "space 2"] {
+            step(&mut ui, &renderer);
+            assert_eq!(send(&mut ui, &mut renderer, &[press(space(), Modifiers::empty(), false)], away), (vec![of], true));
+            assert_eq!(send(&mut ui, &mut renderer, &[press(space(), Modifiers::empty(), true)], away), (vec![], true), "held");
+            for (key, modifiers) in [(Key::Named(key::Named::Enter), Modifiers::empty()), (Key::Character("7".into()), Modifiers::empty()), (space(), Modifiers::CTRL)] {
+                assert_eq!(send(&mut ui, &mut renderer, &[press(key.clone(), modifiers, false)], away), (vec![], false), "{key:?}");
+            }
+        }
+        let on_it = mouse::Cursor::Available(Point::new(60.0, 20.0));
+        let click = [Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))];
+        assert_eq!(send(&mut ui, &mut renderer, &click, on_it).0, ["click 2"]);
+        assert_eq!(send(&mut ui, &mut renderer, &[press(space(), Modifiers::empty(), false)], away), (vec![], false), "after a click");
     }
 }

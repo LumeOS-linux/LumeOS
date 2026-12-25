@@ -274,9 +274,42 @@ pub fn keep(wanted: &Wanted, id: &str) {
     }
 }
 
-fn keep_at(path: &Path, key: String, id: &str) -> std::io::Result<()> {
+/// Of the phone that was picked, or else of what was asked for: another one
+/// that comes to be it has a size of its own.
+fn size_key(wanted: &Wanted) -> Option<String> {
+    let id = match wanted {
+        Wanted::Serial(serial) => Some(serial.clone()),
+        _ => kept(wanted).or_else(|| key(wanted)),
+    };
+    id.map(|id| format!("size {id}"))
+}
+
+/// The shape and size its window had.
+pub fn last_size(wanted: &Wanted) -> Option<((u32, u32), f32)> {
+    read_size(all_kept(&kept_path()?).get(&size_key(wanted)?)?)
+}
+
+fn read_size(size: &Value) -> Option<((u32, u32), f32)> {
+    let side = |i: usize| size.get(i)?.as_u64().and_then(|v| u32::try_from(v).ok()).filter(|v| (1..=16384).contains(v));
+    let zoom = size.get(2)?.as_f64().filter(|z| z.is_finite() && *z > 0.0)?;
+    Some(((side(0)?, side(1)?), zoom as f32))
+}
+
+/// For the next time, if it is another one.
+pub fn note_size(wanted: &Wanted, (w, h): (u32, u32), zoom: f32) {
+    let (Some(path), Some(key)) = (kept_path(), size_key(wanted)) else { return };
+    let size = json!([w, h, zoom]);
+    if all_kept(&path).get(&key) == Some(&size) {
+        return;
+    }
+    if let Err(e) = keep_at(&path, key, size) {
+        log::warn!("{}: {e}", path.display());
+    }
+}
+
+fn keep_at(path: &Path, key: String, what: impl Into<Value>) -> std::io::Result<()> {
     let mut all = all_kept(path);
-    all.insert(key, id.into());
+    all.insert(key, what.into());
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -577,6 +610,14 @@ mod tests {
         let name = |id: &str| name_in(&settings, &Wanted::Device(id.into()));
         assert_eq!(name("tab").as_deref(), Some("Tab S7"));
         assert_eq!((name("s22"), name("moto"), name_in(&settings, &Wanted::Any)), (None, None, None));
+    }
+
+    #[test]
+    fn a_size_is_read_as_it_was_written_or_not_at_all() {
+        assert_eq!(read_size(&json!([1440, 3088, 1.75])), Some(((1440, 3088), 1.75)));
+        for bad in [json!("R9"), json!([1440, 3088]), json!([0, 3088, 1.0]), json!([1440, 99999, 1.0]), json!([1440, 3088, -1.0]), json!([1440, 3088, "1"])] {
+            assert_eq!(read_size(&bad), None, "{bad}");
+        }
     }
 
     #[test]

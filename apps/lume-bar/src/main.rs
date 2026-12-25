@@ -319,10 +319,11 @@ fn ask_lens_tones(asked: u64) -> Task<Message> {
 struct Bar {
     sv: services::Services,
     core: Core,
-    surface: Option<(window::Id, Option<String>)>,
+    /// The bar's layer, and the output it was made on.
+    surface: Option<(window::Id, WlOutput)>,
     /// Extended `Layer::Bottom` wallpaper scrim (88 px tall, click-through, behind windows)
     /// used in Tahoe `Transparent` mode so the scrim feathers smoothly past the 38 px bar.
-    scrim_surface: Option<(window::Id, Option<String>)>,
+    scrim_surface: Option<(window::Id, WlOutput)>,
     outputs: Vec<(Option<String>, WlOutput)>,
     now: chrono::DateTime<chrono::Local>,
     look: Look,
@@ -592,15 +593,15 @@ impl Bar {
 
     /// Puts the bar on the wanted output, moving it if needed.
     fn place(&mut self) -> Task<Message> {
-        let Some((name, output)) = self.wanted_output().cloned() else { return Task::none() };
+        let Some((_, output)) = self.wanted_output().cloned() else { return Task::none() };
         let bar_task = if let Some((_, on)) = &self.surface
-            && *on == name
+            && *on == output
         {
             Task::none()
         } else {
             let old = self.surface.take().map(|(id, _)| destroy_layer_surface(id)).unwrap_or_else(Task::none);
             let id = window::Id::unique();
-            self.surface = Some((id, name.clone()));
+            self.surface = Some((id, output.clone()));
             old.chain(get_layer_surface(SctkLayerSurfaceSettings {
                 id,
                 layer: Layer::Top,
@@ -679,9 +680,9 @@ impl Bar {
                 .map(|(id, _)| destroy_layer_surface(id))
                 .unwrap_or_else(Task::none);
         }
-        let Some((name, output)) = self.wanted_output().cloned() else { return Task::none() };
+        let Some((_, output)) = self.wanted_output().cloned() else { return Task::none() };
         if let Some((_, on)) = &self.scrim_surface
-            && *on == name
+            && *on == output
         {
             return Task::none();
         }
@@ -691,7 +692,7 @@ impl Bar {
             .map(|(id, _)| destroy_layer_surface(id))
             .unwrap_or_else(Task::none);
         let id = window::Id::unique();
-        self.scrim_surface = Some((id, name));
+        self.scrim_surface = Some((id, output.clone()));
         old.chain(get_layer_surface(SctkLayerSurfaceSettings {
             id,
             layer: Layer::Bottom,
@@ -1374,16 +1375,22 @@ impl Application for Bar {
                 };
             }
             Message::Output(name, output, added) => {
-                self.outputs.retain(|(_, o)| *o != output);
-                if added {
-                    self.outputs.push((name, output));
-                }
+                keep_outputs(&mut self.outputs, name, output, added);
+                // Before the rest: with no output left there is nowhere to go,
+                // and the one that comes back is another, of the same name.
+                let gone: Vec<_> = [&mut self.surface, &mut self.scrim_surface]
+                    .into_iter()
+                    .filter_map(|layer| layer_left(layer, &self.outputs))
+                    .map(destroy_layer_surface)
+                    .collect();
+                let gone = Task::batch(gone);
                 // The overlays' layers follow the outputs.
                 let sync = self.surfaces(surfaces::Event::Sync);
-                if self.surface.is_some() || self.should_place_now() {
-                    return self.place().chain(sync);
+                // The wait for the preferred output is the start's alone.
+                if self.first_frame_seen || self.surface.is_some() || self.should_place_now() {
+                    return gone.chain(self.place()).chain(sync);
                 }
-                return sync;
+                return gone.chain(sync);
             }
             Message::PickOutput => {
                 if self.surface.is_some() {
@@ -1823,6 +1830,23 @@ const MONITOR_PREWARM_AFTER: Duration = Duration::from_secs(2);
 const LAUNCHPAD_PREWARM_AFTER: Duration = Duration::from_secs(4);
 const SETTINGS_PREWARM_AFTER: Duration = Duration::from_secs(8);
 
+/// `outputs` after news of `output`. One already known keeps its place: with
+/// none preferred the bar is on the first, and moved at any news of it.
+fn keep_outputs<O: PartialEq>(outputs: &mut Vec<(Option<String>, O)>, name: Option<String>, output: O, added: bool) {
+    if !added {
+        outputs.retain(|(_, o)| *o != output);
+    } else if let Some(known) = outputs.iter_mut().find(|(_, o)| *o == output) {
+        known.0 = name;
+    } else {
+        outputs.push((name, output));
+    }
+}
+
+/// Forgets the layer whose output is not there any more, and says which it was.
+fn layer_left<O: PartialEq>(layer: &mut Option<(window::Id, O)>, outputs: &[(Option<String>, O)]) -> Option<window::Id> {
+    layer.take_if(|(_, on)| !outputs.iter().any(|(_, o)| o == on)).map(|(id, _)| id)
+}
+
 /// Picks the highest-priority named output from `names` using `preferred`,
 /// then `BAR_SCREENS`, then the first named entry.
 fn pick_preferred_name<'a>(names: &[Option<&'a str>], preferred: Option<&str>) -> Option<&'a str> {
@@ -1942,6 +1966,40 @@ mod tests {
 
         // Preferred display is disconnected: monitors list proves only eDP-1 exists -> immediate.
         assert!(can_place_output(&[Some("eDP-1")], &["eDP-1"], Some("HDMI-A-1")));
+    }
+
+    /// News of an output (its scale, its name come late) leave it where it is.
+    #[test]
+    fn an_output_heard_of_again_keeps_its_place() {
+        let mut outputs = Vec::new();
+        keep_outputs(&mut outputs, None, 1, true);
+        keep_outputs(&mut outputs, Some("Virtual-2".into()), 2, true);
+        keep_outputs(&mut outputs, Some("Virtual-1".into()), 1, true);
+        assert_eq!(outputs, [(Some("Virtual-1".into()), 1), (Some("Virtual-2".into()), 2)]);
+        // Out and back it is another, and comes last: the bar stays where it went.
+        keep_outputs(&mut outputs, None, 1, false);
+        keep_outputs(&mut outputs, Some("Virtual-1".into()), 3, true);
+        assert_eq!(outputs, [(Some("Virtual-2".into()), 2), (Some("Virtual-1".into()), 3)]);
+    }
+
+    /// Every output out and the same one back: the layer went with the first,
+    /// and nothing made it again, the names being the same.
+    #[test]
+    fn a_layer_goes_with_its_output_and_not_with_its_name() {
+        let id = window::Id::unique();
+        let mut layer = Some((id, 1));
+        let mut outputs = vec![(Some("eDP-1".to_string()), 1)];
+        assert_eq!(layer_left(&mut layer, &outputs), None);
+        keep_outputs(&mut outputs, Some("eDP-1".into()), 1, true);
+        assert_eq!(layer_left(&mut layer, &outputs), None, "news of it: not made again");
+        assert_eq!(layer, Some((id, 1)));
+        // The new one may come before the old one goes.
+        keep_outputs(&mut outputs, Some("eDP-1".into()), 2, true);
+        assert_eq!(layer_left(&mut layer, &outputs), None);
+        keep_outputs(&mut outputs, None, 1, false);
+        assert_eq!(layer_left(&mut layer, &outputs), Some(id));
+        assert_eq!((layer, outputs.len()), (None, 1));
+        assert_eq!(layer_left(&mut None, &outputs), None);
     }
 
     /// The wallpaper says the bar's ink, whatever the theme, which is asked

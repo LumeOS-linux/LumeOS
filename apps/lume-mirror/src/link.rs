@@ -154,6 +154,17 @@ pub enum Seen {
     /// The codec's own parameters.
     Config(Vec<u8>),
     Picture { key: bool, data: Vec<u8> },
+    /// Its own panel.
+    Panel(Panel),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Panel {
+    Lit,
+    Dark,
+    /// Whoever has the phone in hand lit it, or it cannot be dark: it stays
+    /// lit until it is asked for anew.
+    Kept,
 }
 
 impl Video {
@@ -188,6 +199,11 @@ fn parse(mut message: Vec<u8>) -> io::Result<Option<Seen>> {
         Some(1) => Some(Seen::Locked(word(0)? != 0)),
         Some(2) => Some(Seen::Size(word(0)?.max(1), word(1)?.max(1))),
         Some(3) => Some(Seen::Codec(if word(0)? == 1 { Codec::H265 } else { Codec::H264 })),
+        Some(4) => Some(Seen::Panel(match word(0)? {
+            0 => Panel::Lit,
+            1 => Panel::Dark,
+            _ => Panel::Kept,
+        })),
         _ => None,
     })
 }
@@ -573,6 +589,9 @@ mod tests {
         assert_eq!(read(1 << 61, &[2, 2, 0xe8, 6, 0x40]), Some(Seen::Size(744, 1600)));
         assert_eq!(read(1 << 61, &[3, 0, 0]), Some(Seen::Codec(Codec::H264)));
         assert_eq!(read(1 << 61, &[3, 0, 1]), Some(Seen::Codec(Codec::H265)));
+        for (word, panel) in [(0, Panel::Lit), (1, Panel::Dark), (2, Panel::Kept)] {
+            assert_eq!(read(1 << 61, &[4, 0, word]), Some(Seen::Panel(panel)));
+        }
         // From a newer phone's side.
         assert_eq!(read(1 << 61, &[9, 1]), None);
         assert!(parse(vec![0; 7]).is_err());

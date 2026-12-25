@@ -91,8 +91,8 @@ pub fn light_behind_clock(width: u32, height: u32, rgba: &[u8]) -> f32 {
     if seen == 0 { 0.0 } else { sum / seen as f32 }
 }
 
-/// What is written straight on the wallpaper follows it, never the theme. The
-/// backdrop without a wallpaper is dark.
+/// How strong the veil is follows the wallpaper, never the theme; what is
+/// written on it is light either way. The backdrop without a wallpaper is dark.
 pub fn wall_is_dark(light: Option<f32>) -> bool {
     light.is_none_or(|l| l <= tokens::now().bar.wall_dark_to)
 }
@@ -183,7 +183,7 @@ pub fn other_screen<'a, M: 'static>(s: Screen<'a>) -> Element<'a, M> {
 }
 
 fn ink(s: &Screen<'_>) -> Color {
-    s.look.bar.get(s.wall_dark).ink
+    wall::ink(s.wall_dark, &s.look)
 }
 
 /// On one line, however long.
@@ -377,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn the_ink_follows_the_wallpaper() {
+    fn the_veil_follows_the_wallpaper() {
         assert_eq!(light_behind_clock(64, 36, &wall([0; 3], 64, 36)), 0.0);
         assert!((light_behind_clock(64, 36, &wall([255; 3], 64, 36)) - 1.0).abs() < 0.001);
         assert!(!wall_is_dark(Some(1.0)) && wall_is_dark(Some(0.0)) && wall_is_dark(None));

@@ -157,7 +157,7 @@ impl<'a> Host<'a, Event> for PreviewHost<'_> {
     fn picture(&self, i: usize, pic: Picture) -> Element<'a, Event> {
         let e = &self.entries[i];
         let plain = crate::widgets::nevoa().then_some((self.look.window.page, self.look.sheet.solid, self.look.fg_subtle));
-        let shot = Shot { base: pic.bg, a: e.grad_a, b: e.grad_b, alpha: pic.alpha, radius: pic.radius, plain };
+        let shot = Shot { base: pic.bg, a: e.grad_a, b: e.grad_b, alpha: pic.alpha, radius: pic.radius, plain, line: pic.line };
         container(Element::new(shot)).width(pic.w).height(pic.h).into()
     }
 
@@ -575,6 +575,8 @@ struct Shot {
     radius: f32,
     /// The new look's: a plain window's page, bar and ink.
     plain: Option<(Color, Color, Color)>,
+    /// Around the picture, as strong on a far or a minimized window.
+    line: Color,
 }
 
 impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Shot {
@@ -634,6 +636,16 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Shot {
                     ..Default::default()
                 },
                 self.plain.map_or(Color::from_rgba(1.0, 1.0, 1.0, 0.34 * al), |(.., ink)| faded(ink, 0.45)),
+            );
+        }
+        if self.line.a > 0.0 {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: b,
+                    border: Border { radius: self.radius.into(), width: 1.0, color: self.line },
+                    ..Default::default()
+                },
+                Color::TRANSPARENT,
             );
         }
     }

@@ -77,7 +77,7 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
         let pitch = list_row_h(tab, layout);
         let tree = tab.use_tree();
         if tab.groups.is_empty() && !tree {
-            return Rows::even(tab.visible.len(), pitch, (LIST_PAD_TOP, list_pad_bottom()));
+            return Rows::even(tab.visible.len(), pitch, (list_pad_top(), list_pad_bottom()));
         }
         // Each row (a position in `visible`) at its place: a header before
         // each group's first one, the tree's "Loading…" or "Empty" row
@@ -100,7 +100,7 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
             }
         }
         tops.push(y);
-        return Rows::tops(tops.into(), (LIST_PAD_TOP, list_pad_bottom()));
+        return Rows::tops(tops.into(), (list_pad_top(), list_pad_bottom()));
     }
     let pads = (GRID_PAD, grid_pad_bottom());
     let columns = grid_columns(layout, content_w);
@@ -292,13 +292,27 @@ fn location_cell<'a>(item: &Item, base: &Location, w: f32) -> Element<'a, Messag
 }
 
 /// Starred has each item's folder under its name; a search has the Location
-/// column for it.
-fn folder_under_name(tab: &Tab) -> bool {
-    tab.is_starred() && !tab.showing_search()
+/// column for it, and the same where there is no room for that.
+fn folder_under_name(tab: &Tab, layout: &Layout) -> bool {
+    if tab.showing_search() { layout.folder_under } else { tab.is_starred() }
+}
+
+/// Over and under the two lines of a search's row.
+const TWO_LINES_PAD: f32 = 6.0;
+/// The line of a name in a list (libcosmic's body, `Item::list_display_name`).
+fn name_line() -> f32 {
+    cosmic::font::line_px(21.0)
 }
 
 fn list_row_h(tab: &Tab, layout: &Layout) -> f32 {
-    if folder_under_name(tab) { layout.row_h.max(46.0) } else { layout.row_h }
+    if !folder_under_name(tab, layout) {
+        layout.row_h
+    } else if tab.showing_search() {
+        let lines = name_line() + lume_ui::text::Style::Subheadline.line_height();
+        layout.row_h.max(lines + 2.0 * TWO_LINES_PAD + layout.row_gap)
+    } else {
+        layout.row_h.max(46.0)
+    }
 }
 
 /// The star column (its star 20 px before the row's end).
@@ -309,8 +323,19 @@ const SORT_ARROW: f32 = 0.16;
 const HEADER_ROW_H: f32 = 24.0;
 /// The list's margin at each side (rows start 8 px into the content).
 const LIST_PAD_X: f32 = 8.0;
-/// Above the first row and under the last (the listview's padding).
+/// From the list's header to the first row at the top.
 const LIST_PAD_TOP: f32 = 16.0;
+/// In the new look, how much of that stays with the header as the rows scroll:
+/// they end there, clear of the titles.
+const HEADER_CLEAR: f32 = 6.0;
+/// How tall the list's header is, down to where the rows are seen.
+fn list_header_h() -> f32 {
+    HEADER_ROW_H + if look::nevoa() { HEADER_CLEAR } else { 0.0 }
+}
+/// From there to the first row at the top: it is where it was.
+fn list_pad_top() -> f32 {
+    HEADER_ROW_H + LIST_PAD_TOP - list_header_h()
+}
 /// In the new look what is selected is said over it, and the last row scrolls
 /// clear of that.
 fn list_pad_bottom() -> f32 {
@@ -507,7 +532,8 @@ pub fn sized_columns(tab: &Tab, cols: Columns, sort: SortSpec) -> Columns {
     let place = place_of(tab);
     let shown = cols.shown(place);
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (tab.visible.len(), place as u8, cols.visible_bits(), sort.by as u8).hash(&mut h);
+    (tab.visible.len(), place as u8, cols.visible_bits(), sort.by as u8, lume_ui::text::scale().to_bits()).hash(&mut h);
+    shown.iter().for_each(|c| c.index().hash(&mut h));
     for &i in &tab.visible {
         let Some(item) = tab.items.get(i) else { continue };
         item.metadata.file_size().hash(&mut h);
@@ -542,6 +568,40 @@ pub fn sized_columns(tab: &Tab, cols: Columns, sort: SortSpec) -> Columns {
         .into_iter()
         .filter(|c| !cols.resized(*c))
         .fold(cols, |cols, c| cols.with_natural(c, widths[c.index()].max(crate::viewprefs::MIN_COLUMN_W)))
+}
+
+/// What a name has of its row at least, in letters of 12.5: 120 px and the one
+/// of the line by the sidebar, and more with larger ones.
+const NAME_LEAST_W: f32 = 126.0;
+/// The same inside the folders that are open: 80 px.
+const NAME_INSIDE_W: f32 = 84.0;
+/// What the open folder's name has under the list, in letters as those: 60 px.
+const FOLDER_LEAST_W: f32 = 62.4;
+
+/// What the names leave to the columns of a list `content_w` wide. It is of
+/// the rows of the folder shown, so none comes or goes as one in it opens.
+pub fn columns_room(tab: &Tab, layout: &Layout, content_w: f32) -> f32 {
+    let prefix = if tab.use_tree() { DISCLOSURE_W - crate::icons::MARGIN } else { 0.0 };
+    let icon = layout.list_icon_draw + 2.0 * crate::icons::MARGIN;
+    let name = CELL_PAD - crate::icons::MARGIN + lume_ui::text::px(NAME_LEAST_W) + CELL_PAD;
+    content_w - 2.0 * (LIST_PAD_X + ROW_PAD_X) - STAR_W - prefix - icon - name
+}
+
+/// [`sized_columns`] of the tab's own, those there is room for.
+pub fn fitted_columns(tab: &Tab, cols: Columns, layout: &Layout, content_w: f32) -> Columns {
+    sized_columns(tab, cols, tab.sort).fitted(place_of(tab), columns_room(tab, layout, content_w), tab.sort.by)
+}
+
+/// How far in the rows of the open folders go at most, for their names to be
+/// read: the deeper ones are one under the other.
+fn indent_most(tab: &Tab, cols: Columns, layout: &Layout, content_w: f32) -> f32 {
+    let shown: f32 = cols.shown(place_of(tab)).into_iter().map(|c| cols.width(c)).sum();
+    let spare = columns_room(tab, layout, content_w) - shown + lume_ui::text::px(NAME_LEAST_W - NAME_INSIDE_W);
+    spare.max(0.0)
+}
+
+fn tree_indent(depth: u16, most: f32) -> f32 {
+    (f32::from(depth) * TREE_INDENT_W).min(most)
 }
 
 fn push_column_cells<'a>(
@@ -749,7 +809,7 @@ const TREE_INDENT_W: f32 = 20.0;
 /// Size of the folder disclosure button (and file alignment spacer), px.
 const DISCLOSURE_W: f32 = 16.0;
 
-fn tree_prefix<'a>(tab: &'a Tab, item: &'a Item, depth: u16, interactive: bool) -> Element<'a, Message> {
+fn tree_prefix<'a>(tab: &'a Tab, item: &'a Item, indent: f32, interactive: bool) -> Element<'a, Message> {
     let disclosure: Element<'a, Message> = if item.metadata.is_dir() {
         let path = item.path_opt().cloned();
         // pan-end turned toward pan-down as the folder opens (the same
@@ -776,11 +836,11 @@ fn tree_prefix<'a>(tab: &'a Tab, item: &'a Item, depth: u16, interactive: bool) 
     } else {
         widget::Space::new().width(DISCLOSURE_W).height(DISCLOSURE_W).into()
     };
-    if depth == 0 {
+    if indent <= 0.0 {
         disclosure
     } else {
         widget::row::with_capacity(2)
-            .push(widget::Space::new().width(f32::from(depth) * TREE_INDENT_W))
+            .push(widget::Space::new().width(indent))
             .push(disclosure)
             .spacing(0)
             .align_y(Alignment::Center)
@@ -798,9 +858,9 @@ fn after_prefix<'a>(prefix: Element<'a, Message>, icon: Element<'a, Message>) ->
         .into()
 }
 
-fn tree_placeholder_row<'a>(label: &'a str, depth: u16, row_h: f32) -> Element<'a, Message> {
+fn tree_placeholder_row<'a>(label: &'a str, indent: f32, row_h: f32) -> Element<'a, Message> {
     let space = theme::spacing();
-    let indent = f32::from(depth) * TREE_INDENT_W + DISCLOSURE_W + f32::from(space.space_s);
+    let indent = indent + DISCLOSURE_W + f32::from(space.space_s);
     widget::container(
         widget::row::with_capacity(2)
             .push(widget::Space::new().width(indent))
@@ -819,13 +879,14 @@ fn collapsing_item_row<'a>(
     layout: &Layout,
     scale: f32,
     cols: Columns,
+    indent_most: f32,
     idx: usize,
     row_h: f32,
 ) -> Element<'a, Message> {
     let item = &tab.items[idx];
     let icon = crate::icons::item(item, layout.list_icon, layout.list_icon_draw, scale, &item.icon_handle_list, true);
     let row = widget::row::with_capacity(10)
-        .push(after_prefix(tree_prefix(tab, item, tab.item_depth(idx), false), icon))
+        .push(after_prefix(tree_prefix(tab, item, tree_indent(tab.item_depth(idx), indent_most), false), icon))
         .push(
             widget::container(Item::list_display_name(item.display_name.as_str()))
                 .width(Length::Fill)
@@ -1086,6 +1147,7 @@ fn list<'a>(
     layout: &Layout,
     scale: f32,
     cols: Columns,
+    indent_most: f32,
     top_inset: f32,
     locked: bool,
 ) -> Element<'a, Message> {
@@ -1109,9 +1171,9 @@ fn list<'a>(
         let renaming = tab.rename.as_ref().filter(|r| item.path_opt() == Some(&r.from));
         let name: Element<'a, Message> = if let Some(rename) = renaming {
             rename_input(rename)
-        } else if folder_under_name(tab) {
+        } else if folder_under_name(tab, layout) {
             let mut col = widget::column::with_capacity(2)
-                .push(Item::list_display_name(item.display_name.as_str()))
+                .push(Item::list_display_name(item.display_name.as_str()).width(Length::Fill))
                 .width(Length::Fill);
             if let Some(dir) = tab::result_folder(item, &tab.location) {
                 col = col.push(
@@ -1137,7 +1199,7 @@ fn list<'a>(
             on_screen.contains(&pos),
         );
         let row = widget::row::with_capacity(10)
-            .push(if tree { after_prefix(tree_prefix(tab, item, tab.item_depth(i), true), icon) } else { icon })
+            .push(if tree { after_prefix(tree_prefix(tab, item, tree_indent(tab.item_depth(i), indent_most), true), icon) } else { icon })
             .push(name);
         let row = push_column_cells(row, tab, item, i, cols, place, true)
             .push(star_cell(item, starred, is_trash))
@@ -1177,7 +1239,7 @@ fn list<'a>(
             if let Some(placeholder) = tab.folder_placeholder(path) {
                 column = column.push(tree_placeholder_row(
                     placeholder,
-                    tab.item_depth(i).saturating_add(1),
+                    tree_indent(tab.item_depth(i).saturating_add(1), indent_most),
                     row_h,
                 ));
             } else if let Some(branch) = tab
@@ -1194,7 +1256,7 @@ fn list<'a>(
                             if ci < tab.items.len() {
                                 column = column.push(crate::motion::fade_rise(
                                     list_anim::clip_reveal(
-                                        collapsing_item_row(tab, layout, scale, cols, ci, row_h),
+                                        collapsing_item_row(tab, layout, scale, cols, indent_most, ci, row_h),
                                         h,
                                         row_h,
                                         -(1.0 - p) * crate::anim::EXPAND_SLIDE,
@@ -1207,7 +1269,7 @@ fn list<'a>(
                     }
                     crate::tab::CollapsingContent::Empty { depth } => {
                         column = column.push(list_anim::clip_reveal(
-                            tree_placeholder_row("Empty", *depth, row_h),
+                            tree_placeholder_row("Empty", tree_indent(*depth, indent_most), row_h),
                             h,
                             row_h,
                             0.0,
@@ -1217,7 +1279,7 @@ fn list<'a>(
             }
         }
     }
-    widget::container(column).padding([LIST_PAD_TOP + top_inset, LIST_PAD_X, list_pad_bottom(), LIST_PAD_X]).into()
+    widget::container(column).padding([list_pad_top() + top_inset, LIST_PAD_X, list_pad_bottom(), LIST_PAD_X]).into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1331,11 +1393,17 @@ fn tahoe_top_fade<'a>(fade_h: f32, hold: f32) -> Element<'a, Message> {
         .into()
 }
 
+/// How far under the bar, and under the list's header, what goes up to it melts
+/// into the page, in the look in use ([`lume_ui::shell::melt`]).
+pub fn melts() -> f32 {
+    if look::nevoa() { lume_ui::tokens::now().window.melt_h } else { 0.0 }
+}
+
 /// Above the first row of the scrolled content, `rows`' own pads aside: the
 /// toolbar and, in the list, its header.
 pub fn rows_inset(view: View, top_inset: f32) -> f32 {
     match view {
-        View::List => top_inset + HEADER_ROW_H,
+        View::List => top_inset + list_header_h(),
         View::Grid => top_inset,
     }
 }
@@ -1442,7 +1510,7 @@ pub fn items_in_rect(
     let mut hit = Vec::new();
     match tab.view {
         View::List => {
-            let list_inset = top_inset + HEADER_ROW_H;
+            let list_inset = top_inset + list_header_h();
             let row_h = list_row_h(tab, layout);
             let half_gap = layout.row_gap / 2.0;
             let x0 = LIST_PAD_X;
@@ -1531,7 +1599,7 @@ impl<'a> Geometry<'a> {
                 let x1 = (self.content_w - LIST_PAD_X).max(LIST_PAD_X + 1.0);
                 Some(cosmic::iced::Rectangle {
                     x: LIST_PAD_X,
-                    y: self.top_inset + HEADER_ROW_H + at.top(pos) + half_gap,
+                    y: self.top_inset + list_header_h() + at.top(pos) + half_gap,
                     width: x1 - LIST_PAD_X,
                     height: (list_row_h(self.tab, &self.layout) - self.layout.row_gap).max(1.0),
                 })
@@ -1561,7 +1629,7 @@ impl<'a> Geometry<'a> {
             return None;
         }
         let pos = match tab.view {
-            View::List => self.rows().at(p.y - self.top_inset - HEADER_ROW_H),
+            View::List => self.rows().at(p.y - self.top_inset - list_header_h()),
             View::Grid => {
                 let (columns, column_w) = grid_metrics(&self.layout, self.content_w);
                 let r = self.rows().at(p.y - self.top_inset);
@@ -1735,7 +1803,7 @@ pub fn items<'a>(
             .height(Length::Fill)
             .into();
     }
-    let cols = sized_columns(tab, prefs.columns_of(tab), tab.sort);
+    let cols = fitted_columns(tab, prefs.columns_of(tab), layout, content_w);
     if tab.visible.is_empty() {
         let is_network = matches!(tab.location, Location::Network(..));
         let text = match (
@@ -1786,9 +1854,9 @@ pub fn items<'a>(
         .file_drop(Some(file_drop(tab, None)))
         .into();
     }
-    let list_inset = top_inset + HEADER_ROW_H;
+    let list_inset = top_inset + list_header_h();
     let body = match tab.view {
-        View::List => list(tab, starred, layout, scale, cols, list_inset, locked),
+        View::List => list(tab, starred, layout, scale, cols, indent_most(tab, cols, layout, content_w), list_inset, locked),
         View::Grid => grid(tab, starred, layout, content_w, scale, top_inset, locked),
     };
     let tab_id = tab.id;
@@ -1827,6 +1895,8 @@ pub fn items<'a>(
     // Before the scrollable has the wheel.
     .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))))
     .on_pinch((!locked).then_some(Message::ZoomPinch))
+    .lid(look::nevoa() && tab.view == View::List)
+    .melts(look::nevoa())
     .parked(&tab.parked);
     // Drags out and drops in: not in a file chooser (no window given).
     let wrapped: Element<'a, Message> = match window {
@@ -1842,13 +1912,18 @@ pub fn items<'a>(
         .on_right_press_window_position();
     let shown: Element<'a, Message> = match tab.view {
         View::List => {
-            // The new look has nothing of the toolbar over the folder.
-            let fade_h = list_inset + if look::nevoa() { 8.0 } else { 34.0 };
-            let hold = (top_inset + HEADER_ROW_H * 0.65) / fade_h;
+            // The new look's header is as solid as the page (`marquee` draws it),
+            // and the rows melt under it.
+            let over: Element<'a, Message> = if look::nevoa() {
+                widget::Space::new().into()
+            } else {
+                let fade_h = list_inset + 34.0;
+                tahoe_top_fade(fade_h, (HEADER_ROW_H * 0.65 + top_inset) / fade_h)
+            };
             let col_hdr = widget::container(list_header(tab.sort, cols, place_of(tab)))
                 .padding([top_inset, 0.0, 0.0, 0.0])
                 .width(Length::Fill);
-            cosmic::iced::widget::stack![area, tahoe_top_fade(fade_h, hold), col_hdr]
+            cosmic::iced::widget::stack![area, over, col_hdr]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .clip(true)
@@ -1856,9 +1931,14 @@ pub fn items<'a>(
         }
         View::Grid => {
             // 84 px for single-tab (top_inset = 52 + 32 = 84), matching lume-settings Tahoe Suave.
-            let fade_h = if look::nevoa() { 0.0 } else { top_inset + 32.0 };
-            let hold = ((top_inset - 16.0).max(0.0) / fade_h.max(1.0)).max(0.42);
-            cosmic::iced::widget::stack![area, tahoe_top_fade(fade_h, hold)]
+            let over: Element<'a, Message> = if look::nevoa() {
+                // What there is, `marquee` draws: it knows how far it is.
+                widget::Space::new().into()
+            } else {
+                let fade_h = top_inset + 32.0;
+                tahoe_top_fade(fade_h, ((top_inset - 16.0).max(0.0) / fade_h).max(0.42))
+            };
+            cosmic::iced::widget::stack![area, over]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .clip(true)
@@ -2090,35 +2170,103 @@ pub fn scroll_task(y: f32) -> cosmic::app::Task<Message> {
     cosmic::iced::widget::scrollable::scroll_to(listing_id(), AbsoluteOffset { x: None, y: Some(y) })
 }
 
-/// The breadcrumb: one flat button per folder from home (or /) down to the
-/// current one, the current one in bold. Recents and Trash: their name.
-pub fn breadcrumb<'a>(location: &Location, compact: bool) -> Element<'a, Message> {
-    let ancestors = location.ancestors();
-    if ancestors.is_empty() {
-        let name = crate::tab::title_of(location);
-        return lume_ui::text::emphasized(name, lume_ui::text::Style::Body).into();
-    }
-    let n = ancestors.len();
-    let mut row = widget::row::with_capacity(n * 2).align_y(Alignment::Center).spacing(2);
-    for (k, (loc, name)) in ancestors.into_iter().rev().enumerate() {
-        let last = k + 1 == n;
-        if k > 0 {
-            row = row.push(dim_text("/"));
+/// What fits in `room` of a path whose folders are `widths` wide, each with
+/// what is between it and the next: how many are left out from the first on,
+/// with `more` in their place, and how wide the last one is. The others go
+/// before it is less than `least`.
+fn crumbs_in(room: f32, widths: &[f32], more: f32, least: f32) -> (usize, f32) {
+    let Some((&last, before)) = widths.split_last() else { return (0, 0.0) };
+    let left = |skip: usize| room - before[skip..].iter().sum::<f32>() - if skip > 0 { more } else { 0.0 };
+    let skip = (0..=before.len()).find(|&skip| left(skip) >= last.min(least)).unwrap_or(before.len());
+    (skip, last.min(left(skip)).max(0.0))
+}
+
+/// The path of a place: its folders from home (or /) down to the open one,
+/// each with its width and what is between it and the next. Starred, Recents,
+/// Trash and what is no folder have none, just a name.
+struct Crumbs {
+    name: String,
+    folders: Vec<(Location, String)>,
+    widths: Vec<f32>,
+    /// The one `…` in the place of the first ones.
+    more: f32,
+}
+
+impl Crumbs {
+    const SPACING: f32 = 2.0;
+    const PAD: [u16; 2] = [2, 6];
+    const AROUND: f32 = 2.0 * Self::PAD[1] as f32;
+
+    fn of(tab: &Tab) -> Self {
+        use lume_ui::text::Style::Body;
+        let named = tab.is_starred() || tab.is_other_locations();
+        let mut folders = if named { Vec::new() } else { tab.location.ancestors() };
+        folders.reverse();
+        let name = if named { tab.title.clone() } else { crate::tab::title_of(&tab.location) };
+        let n = folders.len();
+        let between = label_w("/", Body, false) + 2.0 * Self::SPACING;
+        let mut widths: Vec<f32> = folders
+            .iter()
+            .enumerate()
+            .map(|(k, (_, name))| label_w(name, Body, k + 1 == n) + Self::AROUND + if k + 1 < n { between } else { 0.0 })
+            .collect();
+        if n == 0 {
+            widths.push(label_w(&name, Body, true));
         }
-        let label = if last {
-            lume_ui::text::emphasized(name, lume_ui::text::Style::Body)
-        } else {
-            lume_ui::text::body(name)
-        };
-        let pad: [u16; 2] = if compact { [2, 6] } else { [5, 10] };
-        row = row.push(
-            widget::button::custom(label)
-                .padding(pad)
-                .class(lume_ui::flat_class(if last && !compact { 0.06 } else { 0.0 }, lume_ui::tokens::RADIUS_CTL))
-                .on_press(Message::Go(loc)),
-        );
+        Self { name, folders, widths, more: label_w("…", Body, false) + Self::AROUND + between }
     }
-    lume_ui::scroll::strip(row).into()
+
+    fn cut(&self, room: f32) -> (usize, f32) {
+        crumbs_in(room, &self.widths, self.more, lume_ui::text::px(NAME_LEAST_W))
+    }
+
+    /// Whether where one is is read in `room`: all of its name, or
+    /// [`FOLDER_LEAST_W`].
+    fn reads(&self, room: f32) -> bool {
+        let all = self.widths.last().copied().unwrap_or(0.0);
+        self.cut(room).1 >= all.min(lume_ui::text::px(FOLDER_LEAST_W) + Self::AROUND)
+    }
+
+    /// One flat button per folder, the open one in bold. In less `room` than
+    /// it takes the first ones are one `…`, and the name is cut.
+    fn view<'a>(self, room: f32) -> Element<'a, Message> {
+        use lume_ui::text::Style::Body;
+        let ((skip, last_w), n) = (self.cut(room), self.folders.len());
+        let last_name = |name: String, w: f32, all: bool| {
+            let name = lume_ui::text::emphasized(name, Body);
+            if all {
+                return name;
+            }
+            name.width(w.max(0.0))
+                .wrapping(text::Wrapping::None)
+                .ellipsize(text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)))
+        };
+        let all = self.widths.last().is_none_or(|w| last_w >= *w);
+        if n == 0 {
+            return last_name(self.name, last_w, all).into();
+        }
+        let mut row = widget::row::with_capacity(n * 2).align_y(Alignment::Center).spacing(Self::SPACING);
+        // The `…` is the nearest of those it stands for.
+        for (k, (loc, name)) in self.folders.into_iter().enumerate().skip(skip.saturating_sub(1)) {
+            if k > 0 && k + 1 != skip {
+                row = row.push(dim_text("/"));
+            }
+            let label = if k + 1 == n {
+                last_name(name, last_w - Self::AROUND, all)
+            } else if k < skip {
+                lume_ui::text::body("…")
+            } else {
+                lume_ui::text::body(name)
+            };
+            row = row.push(
+                widget::button::custom(label)
+                    .padding(Self::PAD)
+                    .class(lume_ui::flat_class(0.0, lume_ui::tokens::RADIUS_CTL))
+                    .on_press(Message::Go(loc)),
+            );
+        }
+        lume_ui::scroll::strip(row).into()
+    }
 }
 
 /// Bytes free on the filesystem of `path`.
@@ -2146,26 +2294,29 @@ fn status_h() -> f32 {
 }
 
 /// Finder's bottom bar: the breadcrumb, then the item count and free space.
-pub fn status_bar<'a>(tab: &'a Tab) -> Element<'a, Message> {
+/// They give way to the open folder's name: the free space first, then all.
+pub fn status_bar<'a>(tab: &'a Tab, content_w: f32) -> Element<'a, Message> {
+    const GAP: f32 = 12.0;
+    let pad = if look::nevoa() { [0.0, 16.0, 0.0, 10.0] } else { [3.0, 10.0, 3.0, 10.0] };
+    let crumbs = Crumbs::of(tab);
+    let beside = |count: &str| content_w - pad[1] - pad[3] - GAP - label_w(count, lume_ui::text::Style::Subheadline, false);
     // Other Locations is not a folder: its disks and servers are not counted.
     let count = if tab.is_other_locations() && !tab.showing_search() {
         String::new()
     } else {
-        count_text(tab.visible.len(), tab.selected.len(), tab.free)
+        let of = |free| count_text(tab.visible.len(), tab.selected.len(), free);
+        [of(tab.free), of(None)].into_iter().find(|count| crumbs.reads(beside(count))).unwrap_or_default()
     };
-    let crumb: Element<'a, Message> = if tab.is_starred() || tab.is_other_locations() {
-        lume_ui::text::emphasized(tab.title.as_str(), lume_ui::text::Style::Body).into()
-    } else {
-        breadcrumb(&tab.location, true)
-    };
+    let room = beside(&count);
+    let crumb = crumbs.view(room);
     widget::container(
         widget::row::with_capacity(2)
             .push(widget::container(crumb).width(Length::Fill))
             .push(lume_ui::text::subheadline(count).class(cosmic::style::Text::Custom(crate::look::dim)))
             .align_y(Alignment::Center)
-            .spacing(12),
+            .spacing(GAP),
     )
-    .padding(if look::nevoa() { [0.0, 16.0, 0.0, 10.0] } else { [3.0, 10.0, 3.0, 10.0] })
+    .padding(pad)
     .height(if look::nevoa() { Length::Fixed(status_h()) } else { Length::Shrink })
     .align_y(Alignment::Center)
     .width(Length::Fill)
@@ -2291,11 +2442,11 @@ mod tests {
         assert_eq!(list_row_h(&tab, &layout), layout.row_h);
         assert!(tab.start_search("b".into(), cosmic_files::config::IconSizes::default()));
         assert!(tab.showing_search() && Columns::default().shown(place_of(&tab)).contains(&Column::Location));
-        assert!(!folder_under_name(&tab));
+        assert!(!folder_under_name(&tab, &layout));
         assert_eq!(list_row_h(&tab, &layout), layout.row_h);
         let starred = Tab::new_starred(2, View::List);
         assert!(!Columns::default().shown(place_of(&starred)).contains(&Column::Location));
-        assert!(folder_under_name(&starred));
+        assert!(folder_under_name(&starred, &layout));
     }
 
     #[test]
@@ -2309,7 +2460,55 @@ mod tests {
     }
 
     #[test]
+    fn a_path_is_cut_where_it_does_not_fit() {
+        let widths = [80.0, 40.0, 60.0, 300.0];
+        // All of it, the name cut, and the first ones left out for it.
+        assert_eq!(crumbs_in(500.0, &widths, 30.0, 120.0), (0, 300.0));
+        assert_eq!(crumbs_in(400.0, &widths, 30.0, 120.0), (0, 220.0));
+        assert_eq!(crumbs_in(280.0, &widths, 30.0, 120.0), (1, 150.0));
+        assert_eq!(crumbs_in(150.0, &widths, 30.0, 120.0), (3, 120.0));
+        // Of a short name there is all.
+        assert_eq!(crumbs_in(100.0, &[80.0, 40.0, 50.0], 30.0, 120.0), (2, 50.0));
+        assert_eq!(crumbs_in(20.0, &widths, 30.0, 120.0), (3, 0.0));
+        for room in 0..700 {
+            let (skip, last) = crumbs_in(room as f32, &widths, 30.0, 120.0);
+            let all = widths[skip..3].iter().sum::<f32>() + last + if skip > 0 { 30.0 } else { 0.0 };
+            assert!(all <= (room as f32).max(30.0), "{room}: {all}");
+        }
+    }
+
+    /// Opening a folder does not change the columns, and the names inside are
+    /// read however deep.
+    #[test]
+    fn names_inside_open_folders_are_read() {
+        if !crate::test_home::alone("view::tests::names_inside_open_folders_are_read") {
+            return;
+        }
+        let _turn = crate::icons::PACE_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let was = lume_ui::text::scale();
+        let (tab, layout) = (drag_tab(View::List), Layout::default());
+        for size in [12.5, 18.0] {
+            lume_ui::text::set_scale(size / 13.0);
+            for w in (340..=1200).step_by(10).map(|w| w as f32) {
+                let cols = fitted_columns(&tab, Columns::default(), &layout, w);
+                let shown: f32 = cols.shown(Place::Folder).into_iter().map(|c| cols.width(c)).sum();
+                let name = columns_room(&tab, &layout, w) - shown + lume_ui::text::px(NAME_LEAST_W);
+                let most = indent_most(&tab, cols, &layout, w);
+                assert!(name >= 9.6 * size - 0.5, "{size}, {w}: {name} for the names");
+                for depth in 0..40 {
+                    let inside = name - tree_indent(depth, most);
+                    assert!(inside >= 6.38 * size - 0.5, "{size}, {w}: {inside} for the names {depth} in");
+                }
+            }
+        }
+        lume_ui::text::set_scale(was);
+    }
+
+    #[test]
     fn the_status_bar_is_as_far_from_the_edge_with_a_large_text() {
+        if !crate::test_home::alone("view::tests::the_status_bar_is_as_far_from_the_edge_with_a_large_text") {
+            return;
+        }
         let _turn = crate::icons::PACE_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let was = lume_ui::text::scale();
         for size in [11.0, 12.5, 13.0, 18.0, 24.0] {

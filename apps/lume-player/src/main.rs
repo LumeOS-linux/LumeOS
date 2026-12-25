@@ -439,9 +439,10 @@ impl Application for App {
 
     fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
         core.window.content_container = false;
-        // The header is ours (view), with the window's frame in it: the
-        // compositor leaves `org.lumeos.*` windows to the app.
+        // The header is ours (view). The line around the window is the
+        // compositor's in the set `nevoa`, and `libcosmic`'s in the others.
         core.window.show_headerbar = false;
+        lume_ui::shell::window::own_frame(&mut core.window);
         // F11 is full screen here.
         core.set_f11_maximizes(false);
         let mut app = App {
@@ -811,7 +812,7 @@ impl App {
                 Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
                 None => {}
             },
-            Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::WindowMenu => return lume_ui::shell::window::menu(self.window_id()),
             Message::ToggleMaximize => {
                 if let Some(id) = self.window_id() {
                     return window::toggle_maximize(id);

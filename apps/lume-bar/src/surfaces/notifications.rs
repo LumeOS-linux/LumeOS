@@ -635,10 +635,11 @@ impl NotificationCenter {
         let older_limit = if !want && spring.is_settled_collapsed() { 2 } else { older_total };
         let mut cards: Vec<Element<'a, Msg>> = Vec::with_capacity(1 + older_limit);
         cards.push(lead_card);
-        for n in members.iter().skip(1).take(older_limit) {
-            // Closed, only its foot is seen: no piece of its buttons there.
-            let closed = kit::nevoa() && !want && spring.looks_closed() && !self.expanded_ids.contains(&n.id);
-            cards.push(if closed { pill::blank(n, look) } else { self.card(n, 1, None, want, card_w, look, t) });
+        for (idx, n) in members.iter().skip(1).take(older_limit).enumerate() {
+            // In the pile only its foot is seen, with no piece of its buttons:
+            // the frame of the click has only sheets to draw.
+            let foot_only = kit::nevoa() && !spring.shows_content(idx) && !self.expanded_ids.contains(&n.id);
+            cards.push(if foot_only { pill::blank(n, look) } else { self.card(n, 1, None, want, card_w, look, t) });
         }
 
         rows.push(

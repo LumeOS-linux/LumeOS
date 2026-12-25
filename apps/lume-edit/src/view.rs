@@ -99,6 +99,7 @@ impl Look {
             current_match: self.dark.then_some(Color::WHITE),
             scrollbar: self.ink(0.28),
             right,
+            melt: self.nevoa.map(|_| lume_ui::tokens::now().window.melt_h),
         }
     }
 }

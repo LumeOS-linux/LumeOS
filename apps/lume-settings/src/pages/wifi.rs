@@ -883,7 +883,7 @@ impl Page {
     fn active_card_new<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         let header = widget::row::with_children(vec![
             symbolic_icon("status/symbolic/network-wireless-symbolic.svg", 22, widgets::chosen_ink(look)),
-            widgets::words(clipped(widgets::styled::<Msg>(self.active.ssid.as_str(), Style::Title3, true, look.fg))),
+            widgets::words(whole_name(&self.active.ssid, Style::Title3, true, look)),
             widgets::text_button("Disconnect").compact().view(Some(Msg::Disconnect), look),
         ])
         .spacing(lume_ui::tokens::now().group.row_gap)
@@ -892,10 +892,10 @@ impl Page {
             mono_value_row("IP Address", &self.active.ip, look),
             mono_value_row("Gateway", &self.active.gateway, look),
             mono_value_row("DNS", &self.active.dns, look),
-            value_row("Security", wifi::display_security(&self.active.security), look),
+            value_row("Security", wifi::security_name(&self.active.security), look),
         ];
         let mut lines = vec![widgets::line_least(header, ACTIVE_H)];
-        lines.extend(facts.into_iter().map(|fact| widgets::line(fact, FACT_H).into()));
+        lines.extend(facts.into_iter().map(|fact| widgets::line_least(fact, FACT_H)));
         widgets::card_lines(lines, look)
     }
 
@@ -909,7 +909,7 @@ impl Page {
         for (i, net) in avail.iter().take(shown).enumerate() {
             let mut name = widget::column::with_capacity(2)
                 .spacing(t.detail_gap)
-                .push(clipped(widgets::styled::<Msg>(net.ssid.as_str(), Style::Row, false, look.fg)));
+                .push(whole_name(&net.ssid, Style::Row, false, look));
             if let Some((_, why)) = self.failed.as_ref().filter(|(ssid, _)| *ssid == net.ssid) {
                 let ink = look.palette.on_row(look.palette.danger, lume_ui::palette::READS);
                 name = name.push(text::<Msg>(why.words(), widgets::FONT_SUB, ink, widgets::WEIGHT_BODY).wrapping(Wrapping::Word));
@@ -1569,18 +1569,25 @@ fn signal_icon_path(signal: u8) -> &'static str {
 }
 
 fn mono_value_row<'a>(title: &'a str, value: &'a str, look: &Look) -> Element<'a, Msg> {
+    let size = widgets::code_px(12.0);
+    let write = |s: &'a str| {
+        widget::text(s)
+            .size(size)
+            .line_height(cosmic::iced::widget::text::LineHeight::Absolute(line_px(size).into()))
+            .font(Font::MONOSPACE)
+            .class(cosmic::style::Text::Color(look.fg))
+            .align_x(cosmic::iced::alignment::Horizontal::Right)
+    };
+    let value: Element<'a, Msg> = if widgets::nevoa() {
+        // All on one line, or each on its own.
+        let each = value.split(" | ").map(|s| write(s).into());
+        crate::names::line_or_many(write(value).wrapping(Wrapping::None), widget::column::with_children(each).align_x(Alignment::End))
+    } else {
+        write(value).into()
+    };
     widget::row::with_children(vec![
         text::<Msg>(title, 12.0, look.fg_subtle, Weight::Normal).wrapping(Wrapping::None).into(),
-        widget::container(
-            widget::text(value)
-                .size(12.0)
-                .line_height(cosmic::iced::widget::text::LineHeight::Absolute(line_px(12.0).into()))
-                .font(Font::MONOSPACE)
-                .class(cosmic::style::Text::Color(look.fg))
-                .align_x(cosmic::iced::alignment::Horizontal::Right),
-        )
-        .align_right(Length::Fill)
-        .into(),
+        widget::container(value).align_right(Length::Fill).into(),
     ])
     .spacing(12)
     .align_y(Alignment::Center)
@@ -1649,9 +1656,10 @@ fn saved_row_new<'a>(net: &'a SavedNetwork, look: &Look) -> Element<'a, Msg> {
     .into()
 }
 
-/// A name on one line, ended in `…` where the row's controls begin.
-fn clipped<'a>(name: widget::Text<'a, cosmic::Theme>) -> Element<'a, Msg> {
-    widget::container(widgets::one_line(name)).width(Length::Fill).clip(true).into()
+/// A network's name on one line, ended in `…` where the row's controls begin.
+fn whole_name<'a>(ssid: &'a str, style: Style, emphasized: bool, look: &Look) -> Element<'a, Msg> {
+    let name = crate::names::name(ssid, |s| widgets::styled::<Msg>(s, style, emphasized, look.fg), look);
+    widget::container(name).width(Length::Fill).clip(true).into()
 }
 
 fn icon_button<'a>(
@@ -1872,6 +1880,7 @@ mod tests {
         use cosmic::iced::keyboard::{self, Key, Modifiers, key};
         use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
         use cosmic::iced::{Event, Size, mouse};
+        let _letters = crate::harness::letters();
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
         let field = Element::from(page.password_field());

@@ -411,9 +411,47 @@ pub fn active_row(sections: &[Section], current: &Location, listing: Listing, la
     None
 }
 
+/// A section's title, over its rows.
+fn section_title<'a>(title: &'static str) -> Element<'a, Message> {
+    let font = cosmic::iced::Font {
+        family: cosmic::iced::font::Family::Name("SF Pro Text"),
+        weight: cosmic::iced::font::Weight::Semibold,
+        ..cosmic::iced::Font::DEFAULT
+    };
+    let ink = if look::nevoa() {
+        cosmic::style::Text::Color(look::on_glass().control.ink_3)
+    } else {
+        cosmic::style::Text::Custom(crate::look::dim)
+    };
+    widget::text(title).size(lume_ui::text::px(11.0)).font(font).class(ink).into()
+}
+
+/// In the new look, what the places are on under the window's bar, which has
+/// the same over it: one layer in all, for it is seen through.
+pub fn ground<'a>(width: f32, focused: bool) -> Element<'a, Message> {
+    widget::container(widget::Space::new())
+        .width(width)
+        .height(Length::Fill)
+        .class(cosmic::style::Container::Custom(Box::new(move |_: &cosmic::Theme| {
+            cosmic::iced::widget::container::Style {
+                background: Some(Background::Color(lume_ui::sidebar::sheet(&look::palette(), focused))),
+                // On whole pixels, as the bar over it ends.
+                snap: true,
+                ..Default::default()
+            }
+        })))
+        .into()
+}
+
+/// How far over the first of the places the list begins.
+const OVER: f32 = 2.0;
+
 /// The Finder's sidebar (macOS Tahoe): a card floating [`INSET`] in from
 /// the window, [`RADIUS`] corners, the window's lights over its top
-/// [`LIGHTS_ROOM`], 32 pt rows, section titles 11 semibold and grey.
+/// [`LIGHTS_ROOM`], 32 pt rows, section titles 11 semibold and grey. In the new
+/// look it is just the list, from the top of the window to its foot and over
+/// the bar: the first title begins on the line of the window's and goes with
+/// the rest, and what has no use for a press leaves it to the bar.
 pub fn view<'a>(
     sections: &'a [Section],
     bookmark_rename: Option<&'a BookmarkRename>,
@@ -432,31 +470,19 @@ pub fn view<'a>(
     let mut row_idx = 0usize;
     for section in sections.iter().filter(|s| !s.places.is_empty()) {
         if layout.section_headers && !section.title.is_empty() {
-            let hdr_font = cosmic::iced::Font {
-                family: cosmic::iced::font::Family::Name("SF Pro Text"),
-                weight: cosmic::iced::font::Weight::Semibold,
-                ..cosmic::iced::Font::DEFAULT
-            };
             let new = look::nevoa();
             let pad = match (new, first) {
                 (true, _) => [10.0, 8.0, 3.0, 8.0],
                 (false, true) => [2.0, 0.0, 4.0, 8.0],
                 (false, false) => [14.0, 0.0, 4.0, 8.0],
             };
-            let ink = if new {
-                cosmic::style::Text::Color(look::on_glass().control.ink_3)
+            let title = section_title(section.title);
+            column = column.push(if new && first {
+                // As tall as the bar is, and in the middle of it.
+                widget::container(title).height(look::bar_h()).align_y(Alignment::Center).padding([0.0, 8.0, 2.0 * OVER, 8.0])
             } else {
-                cosmic::style::Text::Custom(crate::look::dim)
-            };
-            column = column.push(
-                widget::container(
-                    widget::text(section.title)
-                        .size(lume_ui::text::px(11.0))
-                        .font(hdr_font)
-                        .class(ink),
-                )
-                .padding(pad),
-            );
+                widget::container(title).padding(pad)
+            });
             row_idx += 1;
         } else if !first {
             column = column.push(separator());
@@ -478,24 +504,18 @@ pub fn view<'a>(
     // The current place's accent pill is drawn under the column and slides
     // smoothly from row to row.
     let column = crate::motion::Plate::new(column, plate).radius(row_radius());
-    let top = if look::nevoa() { 2.0 } else { 6.0 };
+    // With no title there, the places begin under the bar.
+    let titled = layout.section_headers && sections.iter().find(|s| !s.places.is_empty()).is_some_and(|s| !s.title.is_empty());
+    let top = match look::nevoa() {
+        true if titled => OVER,
+        true => look::bar_h() + OVER,
+        false => 6.0,
+    };
     let list = lume_ui::shell::fast_wheel::fast_wheel(widget::container(column).padding([top, PAD, PAD, PAD]))
         .locked(locked)
         .height(Length::Fill);
     if look::nevoa() {
-        // The window's bar is over it, with the window's buttons.
-        return widget::container(list)
-            .width(width)
-            .height(Length::Fill)
-            .class(cosmic::style::Container::Custom(Box::new(move |_: &cosmic::Theme| {
-                cosmic::iced::widget::container::Style {
-                    background: Some(Background::Color(lume_ui::sidebar::sheet(&look::palette(), focused))),
-                    // On whole pixels, as the bar over it ends.
-                    snap: true,
-                    ..Default::default()
-                }
-            })))
-            .into();
+        return widget::container(list).width(width).height(Length::Fill).into();
     }
     let body = widget::container(
         widget::column::with_capacity(2)
@@ -589,11 +609,15 @@ fn separator<'a>() -> Element<'a, Message> {
     .into()
 }
 
-/// A row's symbol: compact macOS Finder scale (`14.5 px` SF Symbol), accent when selected.
-fn symbol<'a>(s: Symbol, active: bool) -> Element<'a, Message> {
-    let class = if active {
+/// What a row's name and its symbol are drawn with.
+fn ink(active: bool) -> cosmic::style::Text {
+    if look::nevoa() {
+        // The plates under them are as strong as this one reads on.
+        return cosmic::style::Text::Color(look::place_ink_in(&look::on_glass()));
+    }
+    if active {
         cosmic::style::Text::Custom(|t: &cosmic::Theme| cosmic::iced::widget::text::Style {
-            color: Some(if look::nevoa() { look::palette().fg } else { t.cosmic().accent_text_color().into() }),
+            color: Some(t.cosmic().accent_text_color().into()),
             ..Default::default()
         })
     } else {
@@ -601,7 +625,12 @@ fn symbol<'a>(s: Symbol, active: bool) -> Element<'a, Message> {
             color: Some(crate::chrome::fg(t)),
             ..Default::default()
         })
-    };
+    }
+}
+
+/// A row's symbol: compact macOS Finder scale (`14.5 px` SF Symbol), accent when selected.
+fn symbol<'a>(s: Symbol, active: bool) -> Element<'a, Message> {
+    let class = ink(active);
     let weight = if active {
         cosmic::iced::font::Weight::Medium
     } else {
@@ -687,17 +716,6 @@ fn row<'a>(
         Target::Mount(key, item) => Message::Mount(*key, item.clone()),
     };
 
-    let name_class = if active {
-        cosmic::style::Text::Custom(|t: &cosmic::Theme| cosmic::iced::widget::text::Style {
-            color: Some(if look::nevoa() { look::palette().fg } else { t.cosmic().accent_text_color().into() }),
-            ..Default::default()
-        })
-    } else {
-        cosmic::style::Text::Custom(|t: &cosmic::Theme| cosmic::iced::widget::text::Style {
-            color: Some(crate::chrome::fg(t)),
-            ..Default::default()
-        })
-    };
     // Canonical LumeOS sidebar typography tokens (shared with Settings & Launcher):
     // SIZE_ROW (13 px scaled), WEIGHT_ROW (Medium) inactive / WEIGHT_TITLE (Semibold) active.
     let label_font = cosmic::iced::Font {
@@ -713,7 +731,7 @@ fn row<'a>(
         .size(lume_ui::text::px(lume_ui::text::SIZE_ROW))
         .font(label_font)
         .wrapping(cosmic::iced::widget::text::Wrapping::None)
-        .class(name_class)
+        .class(ink(active))
         .width(Length::Fill);
     let label: Element<'a, Message> = match place.usage {
         Some(usage) => widget::column::with_capacity(2)
@@ -820,6 +838,16 @@ pub fn bookmark_menu<'a>(menu: &BookmarkMenu, allow_new_window: bool) -> (Elemen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Over the glass a row is written with its ink ([`ink`]), never with the
+    /// page's, which the plates there are too strong for.
+    #[test]
+    fn no_row_is_written_with_the_page_s_ink() {
+        let (made, _) = include_str!("places.rs").split_once("#[cfg(test)]").unwrap();
+        assert_eq!(made.matches("palette().fg").count(), 0);
+        assert_eq!(made.matches("chrome::fg(").count(), 1, "`hoje`'s, in `ink`");
+        assert_eq!(made.matches("ink(active)").count(), 2, "the name and the symbol");
+    }
 
     #[test]
     fn bookmark_rename_and_remove_preserve_gtk_format() {

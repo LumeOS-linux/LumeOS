@@ -48,7 +48,7 @@ pub fn veil(theme: &cosmic::Theme, alpha: f32) -> Color {
 fn veil_in(theme: &cosmic::Theme, alpha: f32, palette: fn() -> lume_ui::palette::Palette) -> Color {
     if look::nevoa() {
         let c = palette().control;
-        return if alpha > 0.12 { c.pressed } else { c.fill };
+        return if alpha > 0.12 { c.pressed } else { c.row_lit };
     }
     fg_a(theme, alpha)
 }

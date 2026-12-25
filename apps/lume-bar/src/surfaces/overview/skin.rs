@@ -216,6 +216,17 @@ impl Skin {
         if self.drawn { drawn } else { today }
     }
 
+    /// A monitor's size, in two lines where `room` is too narrow for one: a
+    /// large letter took it over the edge of the first box.
+    pub fn size(&self, (w, h): (f32, f32), room: f32) -> String {
+        let one = format!("{}×{}", w.round(), h.round());
+        if self.drawn && kit::text_width(&one, Style::Footnote.size(), cosmic::font::default()) > room {
+            format!("{} ×\n{}", w.round(), h.round())
+        } else {
+            one
+        }
+    }
+
     /// What an empty box, a row's name or its size says.
     pub fn say<'a>(&self, s: impl Into<std::borrow::Cow<'a, str>> + 'a, small: bool, ink: Color) -> lume_ui::text::Text<'a> {
         let style = if small { Style::Footnote } else { Style::Callout };
@@ -253,6 +264,15 @@ mod tests {
             assert_eq!(today.column(Column::Shown), Face::new(veil(0.085), veil(0.32), 1.0));
             assert_eq!(today.window(false).line, veil(0.32));
             assert_eq!(today.box_radius(300.0, 200.0), ov::BOX_ROUND);
+        }
+    }
+
+    #[test]
+    fn a_size_too_wide_for_its_column_takes_two_lines() {
+        for (_, today, drawn) in skins() {
+            let at = |skin: Skin, room| skin.size((2880.0, 1620.0), room);
+            assert_eq!((at(drawn, 1000.0), at(drawn, 20.0)), ("2880×1620".into(), "2880 ×\n1620".into()));
+            assert_eq!(at(today, 20.0), "2880×1620", "today's is as it was");
         }
     }
 

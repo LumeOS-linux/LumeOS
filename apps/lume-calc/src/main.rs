@@ -296,6 +296,8 @@ enum Message {
     Look(Palette),
     Input(String),
     Press(Key_),
+    /// The space bar, with the keyboard on that key: it stays there.
+    Space(Key_),
     Evaluate,
     Evaluated(u64, String, Outcome),
     /// The history has more above, below.
@@ -404,6 +406,9 @@ struct App {
     /// Bumped per evaluation: a late answer for an older one is dropped.
     epoch: u64,
     busy: bool,
+    /// The last thing done was by a key with the keyboard on it: it is not
+    /// taken back to the entry.
+    on_key: bool,
     size: Size,
     /// What is drawn: the mode and the history asked for, once the window has
     /// the size for them.
@@ -422,6 +427,11 @@ impl App {
 
     fn focus() -> Task<Message> {
         Task::batch([widget::text_input::focus(Self::entry_id()), widget::text_input::move_cursor_to_end(Self::entry_id())])
+    }
+
+    /// After a key: the entry has the keyboard, unless it is on the key.
+    fn back(&self) -> Task<Message> {
+        if self.on_key { widget::text_input::move_cursor_to_end(Self::entry_id()) } else { Self::focus() }
     }
 
     /// After any edit: an answer still on its way is for something else, and
@@ -467,7 +477,7 @@ impl App {
             Key_::Negate => {
                 if let Some(result) = self.last.as_ref().filter(|last| last.shown == self.expression) {
                     // A result as it stands: all of it, not what is shown.
-                    let Some(negated) = result.negated() else { return Self::focus() };
+                    let Some(negated) = result.negated() else { return self.back() };
                     self.expression = negated.shown.clone();
                     self.last = Some(negated);
                 } else {
@@ -479,14 +489,14 @@ impl App {
             Key_::Equals => return self.evaluate(),
         }
         self.edited();
-        Self::focus()
+        self.back()
     }
 
     fn evaluate(&mut self) -> Task<Message> {
         let expression = self.expression.trim().to_string();
         // Enter held down on a slow one: its answer is on the way.
         if expression.is_empty() || self.fresh || self.busy {
-            return Self::focus();
+            return self.back();
         }
         self.epoch += 1;
         self.busy = true;
@@ -890,6 +900,7 @@ impl cosmic::Application for App {
         // The header is ours (view), with the window's frame in it: the
         // compositor leaves `org.lumeos.*` windows to the app.
         core.window.show_headerbar = false;
+        lume_ui::shell::window::own_frame(&mut core.window);
         let history = engine::load_history();
         let look = lume_ui::theme::current();
         let mut app = App {
@@ -916,6 +927,7 @@ impl cosmic::Application for App {
             follow: true,
             epoch: 0,
             busy: false,
+            on_key: false,
         };
         let given = app.normalize(expression.trim());
         let start = if given.is_empty() {
@@ -928,6 +940,21 @@ impl cosmic::Application for App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        match &message {
+            Message::Space(_) => self.on_key = true,
+            Message::Press(_)
+            | Message::Input(_)
+            | Message::Typed(_)
+            | Message::Evaluate
+            | Message::Escape
+            | Message::Shortcut(_)
+            | Message::Pick(_)
+            | Message::ClearHistory
+            | Message::Copy
+            | Message::ToggleHistory
+            | Message::Advanced(_) => self.on_key = false,
+            _ => {}
+        }
         match message {
             Message::Look(look) => {
                 self.glass = capsules(look.dark);
@@ -964,7 +991,7 @@ impl cosmic::Application for App {
                 }
                 self.edited();
             }
-            Message::Press(key) => return self.press(key),
+            Message::Press(key) | Message::Space(key) => return self.press(key),
             Message::Evaluate => return self.evaluate(),
             Message::Scrolled(above, below) => {
                 self.hidden = (above, below);
@@ -999,7 +1026,7 @@ impl cosmic::Application for App {
                     }
                     Outcome::Error(error) => self.error = Some(error),
                 }
-                return Self::focus();
+                return self.back();
             }
             Message::Copy => {
                 let shown = self.expression.trim().to_string();
@@ -1038,7 +1065,7 @@ impl cosmic::Application for App {
             }
             Message::ToggleHistory => {
                 self.history_open = !self.history_open;
-                return self.fit_window();
+                return Task::batch([self.fit_window(), Self::focus()]);
             }
             Message::Resized(ask, answer) => {
                 let Some(to) = self.asked_size.filter(|_| ask == self.asks) else { return Task::none() };
@@ -1062,7 +1089,7 @@ impl cosmic::Application for App {
             Message::Advanced(advanced) => {
                 if self.advanced != advanced {
                     self.advanced = advanced;
-                    return self.fit_window();
+                    return Task::batch([self.fit_window(), Self::focus()]);
                 }
                 return Self::focus();
             }
@@ -1106,7 +1133,7 @@ impl cosmic::Application for App {
                 Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
                 None => {}
             },
-            Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::WindowMenu => return lume_ui::shell::window::menu(self.core.main_window_id()),
             Message::ToggleMaximize => {
                 if let Some(id) = self.core.main_window_id() {
                     return cosmic::iced::window::toggle_maximize(id);
@@ -1234,6 +1261,29 @@ mod tests {
 
     fn tell(app: &mut App, message: Message) {
         let _ = cosmic::Application::update(app, message);
+    }
+
+    /// The space bar on a key does what a press of it does, and leaves the
+    /// keyboard there; anything else gives it back to the entry.
+    #[test]
+    fn the_keyboard_stays_on_a_key_only_for_the_space_bar() {
+        let mut app = app();
+        tell(&mut app, Message::Space(Key_::Start("7")));
+        tell(&mut app, Message::Space(Key_::Continue("×")));
+        assert_eq!((app.expression.as_str(), app.on_key), ("7×", true));
+        for message in [Message::Press(Key_::Start("8")), Message::Typed("9".into()), Message::Evaluate, Message::Escape] {
+            tell(&mut app, Message::Space(Key_::Start("7")));
+            assert!(app.on_key);
+            let what = format!("{message:?}");
+            tell(&mut app, message);
+            assert!(!app.on_key, "{what}");
+        }
+        // The answer to a key's = finds the keyboard where it was.
+        tell(&mut app, Message::Space(Key_::Start("7")));
+        tell(&mut app, Message::Space(Key_::Equals));
+        let epoch = app.epoch;
+        tell(&mut app, Message::Evaluated(epoch, "7".into(), Outcome::Error("No".into())));
+        assert!(app.on_key && app.error.is_some());
     }
 
     #[test]

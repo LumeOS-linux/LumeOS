@@ -26,7 +26,7 @@ const BORDER_COLOR: Color = Color::from_rgb(0.031, 0.035, 0.043);
 pub const BAR_H: f32 = 36.0;
 pub const BAR_GAP: f32 = 10.0;
 /// The narrowest phone they fit over.
-pub const BAR_MIN_W: f32 = 240.0;
+pub const BAR_MIN_W: f32 = 268.0;
 
 /// A turn of the arc while it connects.
 const TURN: Duration = Duration::from_millis(1000);
@@ -263,7 +263,7 @@ pub fn notice<'a, M: Clone + 'static>(
 /// is behind, this only tints it.
 pub fn plate<'a, M: 'a>(look: &Palette, focused: bool, share: f32) -> Element<'a, M> {
     if nevoa::on() {
-        return nevoa::plate(look, focused, share);
+        return nevoa::plate(look, share);
     }
     let opacity = sidebar::alpha(focused) * share;
     let color = faded(Color { a: 1.0, ..glass_of(look).card }, opacity);
@@ -298,6 +298,8 @@ pub enum Tool {
     Home,
     Recents,
     Rotate,
+    /// The phone's own screen, dark or lit.
+    Panel,
     /// The capsule itself, where there is no button.
     Grab,
     /// The pointer is over the lights, or not.
@@ -306,17 +308,23 @@ pub enum Tool {
     Over(Option<u8>),
 }
 
+/// What the button for the phone's own screen shows, and does.
+pub fn panel(dark: bool) -> (&'static [u8], &'static str) {
+    if dark { (icon!("screen-off"), "Turn On Phone Screen") } else { (icon!("screen"), "Turn Off Phone Screen") }
+}
+
 /// The capsules. `live`: the phone's screen shows, and has something to do
-/// with its keys.
+/// with its keys. `dark`: its own panel is to be off.
 pub fn bar<'a, M: Clone + 'static>(
     look: &Palette,
     lights: lights::State,
     over: Option<u8>,
     live: bool,
+    dark: bool,
     on: impl Fn(Tool) -> M + Copy + 'a,
 ) -> Element<'a, M> {
     if nevoa::on() {
-        return nevoa::bar(look, live, on);
+        return nevoa::bar(look, live, dark, on);
     }
     let glass = glass_of(look);
     let capsule = |content: Element<'a, M>| -> Element<'a, M> {
@@ -371,6 +379,7 @@ pub fn bar<'a, M: Clone + 'static>(
             key(2, icon!("recents"), Tool::Recents),
             container(line).padding([0.0, 4.0]).into(),
             key(3, icon!("rotate"), Tool::Rotate),
+            key(4, panel(dark).0, Tool::Panel),
         ])
         .align_y(Alignment::Center);
         row.push(capsule(container(keys).padding([0.0, 4.0]).into()));

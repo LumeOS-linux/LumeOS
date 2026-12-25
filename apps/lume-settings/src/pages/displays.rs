@@ -30,6 +30,7 @@ use cosmic::widget::{self, container};
 use serde_json::json;
 
 use super::Ctx;
+use super::decorations::{Unread, shown};
 use crate::demo::Drawn;
 use crate::lang::{pt, tr};
 use crate::look::Look;
@@ -1055,7 +1056,9 @@ impl Page {
                 if let Some(sel) = self.sel() {
                     blocks.push(self.monitor_card(sel, ctx));
                 }
-                blocks.push(self.night_light(look));
+                if shown(Unread::NightLight) {
+                    blocks.push(self.night_light(look));
+                }
             }
             DisplaysTab::DockAndEdges => {
                 let mut dock_cfg = DockConfig::from_store(&ctx.store);
@@ -3259,6 +3262,7 @@ mod tests {
     #[test]
     fn any_arrangement_of_screens_is_drawn() {
         use cosmic::iced::core::renderer::Headless;
+        let _letters = crate::harness::letters();
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
         let theme = cosmic::Theme::dark();

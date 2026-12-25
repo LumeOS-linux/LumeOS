@@ -92,6 +92,9 @@ pub struct Look {
     pub scrollbar: Color,
     /// Room between the text and the right edge, besides the scrollbar's.
     pub right: f32,
+    /// How far down the text goes into the background at the top, more as it
+    /// is scrolled. Without it, it is [`FADE`], all of it from the first px on.
+    pub melt: Option<f32>,
 }
 
 /// With a [`Look`]: the room left of the numbers and between them and the
@@ -111,6 +114,29 @@ const FADE: f32 = 14.0;
 /// A match's corners, and how much shorter than its line it is.
 const MATCH_RADIUS: f32 = 3.0;
 const MATCH_INSET: f32 = 2.5;
+
+/// What is `scrolled` over the top of `bounds` goes into `ground` there, in
+/// `height` px: whole down to where the text is cut, `cut` px in, and a px over
+/// the top, which is clipped, for what of a px there is on a scale.
+fn melt(renderer: &mut Renderer, bounds: Rectangle, height: f32, cut: f32, scrolled: f32, ground: Color) {
+    let whole = melted(scrolled, height);
+    if whole <= 0.0 {
+        return;
+    }
+    let (over, cut) = (1.0, cut.min(height - 1.0).max(1.0));
+    let at = |a: f32| Color { a: ground.a * whole * a, ..ground };
+    let veil = [0.0_f32, 0.25, 0.5, 0.75, 1.0].into_iter().fold(
+        cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI)).add_stop(0.0, at(1.0)),
+        |veil, t| veil.add_stop((over + cut + (height - cut) * t) / (over + height), at(1.0 - t * t * (3.0 - 2.0 * t))),
+    );
+    let bounds = Rectangle { y: bounds.y - over, height: over + height, ..bounds };
+    renderer.fill_quad(Quad { bounds, ..Default::default() }, veil);
+}
+
+/// How much of the veil there is over what is `scrolled` this far.
+fn melted(scrolled: f32, height: f32) -> f32 {
+    if height > 0.0 { (scrolled / height).clamp(0.0, 1.0) } else { 0.0 }
+}
 
 /// The scrollbar of a [`Look`], where it is drawn and so where it is held.
 #[derive(Clone, Copy, Debug)]
@@ -956,7 +982,7 @@ where
                 let wrap_overflow = layout_run_count > visible_runs;
                 let scrollable = original_condition || wrap_overflow;
                 let scroll = buffer.scroll();
-                state.above.set(scroll.line > 0 || scroll.vertical > 0.0);
+                state.above.set(if scroll.line > 0 { f32::INFINITY } else { scroll.vertical.max(0.0) / scale_factor });
                 state.below.set(
                     end_line + 1 < lines
                         || buffer
@@ -1297,8 +1323,11 @@ where
             let bounds = layout.bounds();
             renderer.with_layer(bounds, |renderer| {
                 let clear = Color { a: 0.0, ..look.background };
+                if let Some(height) = look.melt {
+                    melt(renderer, bounds, height, self.padding.top, state.above.get(), look.background);
+                }
                 for (shown, y, from, to) in [
-                    (state.above.get(), bounds.y, look.background, clear),
+                    (look.melt.is_none() && state.above.get() > 0.0, bounds.y, look.background, clear),
                     (state.below.get(), bounds.y + bounds.height - FADE, clear, look.background),
                 ] {
                     if !shown {
@@ -2068,8 +2097,9 @@ pub struct State {
     preedit: Option<Preedit>,
     /// The pointer is over the text box.
     hovered: bool,
-    /// There is more text above, and below, than shows.
-    above: Cell<bool>,
+    /// How much text there is above what shows, in logical px, up to the
+    /// first paragraph's end; and whether there is more below.
+    above: Cell<f32>,
     below: Cell<bool>,
 }
 
@@ -2093,7 +2123,7 @@ impl State {
             caret_position: (0, 0),
             preedit: None,
             hovered: false,
-            above: Cell::new(false),
+            above: Cell::new(0.0),
             below: Cell::new(false),
         }
     }
@@ -2134,6 +2164,11 @@ mod tests {
             .iter()
             .map(|l| l.text().to_string())
             .collect()
+    }
+
+    #[test]
+    fn the_text_goes_into_the_top_as_it_is_scrolled() {
+        assert_eq!([0.0, 6.0, 12.0, f32::INFINITY].map(|scrolled| melted(scrolled, 12.0)), [0.0, 0.5, 1.0, 1.0]);
     }
 
     #[test]

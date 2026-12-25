@@ -11,6 +11,7 @@ use cosmic::iced::{Alignment, Background, Color, Length, Padding, Size};
 use cosmic::widget::{self, container};
 use lume_ui::palette::{Palette, accent_text, contrast, mix, over};
 use lume_ui::shell::button::{self, Kind, Look};
+use lume_ui::shell::focus;
 use lume_ui::shell::segmented::segmented;
 use lume_ui::shell::window;
 use lume_ui::symbol::{Symbol, sym, symbol};
@@ -25,12 +26,12 @@ pub fn on() -> bool {
 }
 
 const GAP: f32 = 8.0;
-/// The line between the bar and the page.
-const RULE: f32 = 1.0;
+/// The modes in the bar, after its own room: 10 from the window's edge.
+const MODES_IN: f32 = 4.0;
 /// What is under the bar in the window as it opens, and in the shortest one:
 /// the keys are as large whatever the bar is.
-const BODY_H: f32 = 489.0;
-const LEAST_BODY_H: f32 = 356.0;
+const BODY_H: f32 = 488.0;
+const LEAST_BODY_H: f32 = 355.0;
 const KEY_MIN: f32 = 25.0;
 const KEY_MAX: f32 = 90.0;
 /// A key is at most this much wider than it is tall.
@@ -41,6 +42,8 @@ const WHOLE: Size = Size::new(60.0, 54.0);
 const SMALL: f32 = 24.0;
 const SMALL_ICON: f32 = 14.0;
 const CLOCK: f32 = 15.0;
+/// A function's name has at least this at each side of it in its key.
+const NAME_IN: f32 = 6.0;
 /// The history's title and its button, over the history's column.
 const HISTORY_HEAD_W: f32 = 104.0;
 /// The contrast of a large sign, or an icon, with what is under it.
@@ -75,13 +78,13 @@ fn least_width_with(letters: f32) -> f32 {
         .iter()
         .map(|label| text::width(label, Style::Control.font_emphasized(), letters) + 2.0 * t.small_pad_x)
         .sum();
-    (2.0 * w.pad_x + 4.0 * w.button + 2.0 * w.gap + modes + t.gap + 2.0 * t.inset).ceil()
+    (2.0 * w.pad_x + MODES_IN + 3.0 * w.button + w.gap + modes + t.gap + 2.0 * t.inset).ceil()
 }
 
 /// The keys' size in a window of `size` with `aside` taken by the history.
 fn keys(size: Size, aside: f32, cols: usize) -> Size {
     let fit = |room: f32, n: usize| (room - (n as f32 - 1.0) * GAP) / n as f32;
-    let h = fit(size.height - window::height() - RULE - DISPLAY_H - PAD, ROWS).clamp(KEY_MIN, KEY_MAX);
+    let h = fit(size.height - window::height() - DISPLAY_H - PAD, ROWS).clamp(KEY_MIN, KEY_MAX);
     let w = fit(size.width - aside - 2.0 * PAD, cols).clamp(KEY_MIN, h * WIDEST);
     Size::new(w, h)
 }
@@ -94,6 +97,34 @@ pub const CARET_GAP: f32 = 2.0;
 /// How large a label is on a key of `size`, of its own.
 fn share(size: Size) -> f32 {
     (size.width / WHOLE.width).min(size.height / WHOLE.height).min(1.0)
+}
+
+/// How large the functions' names are in keys `width` wide, of their own: one
+/// size for all, that of the longest where it would come too near the sides.
+fn names_share(share: f32, width: f32, widest: f32) -> f32 {
+    share.min((width - 2.0 * NAME_IN) / widest)
+}
+
+/// The width of the longest of the functions' names, whole. It is measured
+/// once for each font and size: the keys are drawn anew with every digit.
+fn widest_name() -> f32 {
+    thread_local!(static KEPT: std::cell::Cell<Option<(cosmic::font::Font, f32, f32)>> = const { std::cell::Cell::new(None) });
+    let style = Style::KeyName;
+    let (font, size) = (style.font(), style.size());
+    KEPT.with(|kept| match kept.get() {
+        Some((of, at, width)) if of == font && at == size => width,
+        _ => {
+            let width = FUNCTIONS.iter().map(|pad| name_width(pad.label, style)).fold(0.0, f32::max);
+            kept.set(Some((font, size, width)));
+            width
+        }
+    })
+}
+
+fn name_width(label: &str, style: Style) -> f32 {
+    let (base, up) = exponent(label);
+    let up = if up.is_empty() { 0.0 } else { text::width(&up, style.font_emphasized(), style.size() * EXPONENT) };
+    (text::width(&base, style.font(), style.size()) + up).ceil()
 }
 
 /// `x²` as `x` and `2`: the exponents are the font's letters, small and
@@ -212,7 +243,8 @@ impl App {
             vec![("Basic".into(), !self.advanced, Message::Advanced(false)), ("Scientific".into(), self.advanced, Message::Advanced(true))],
             p,
         );
-        let bar = window::bar(self.lights, self.look, framed).maximized(self.core.window.is_maximized).tabs(modes.small());
+        let bar = window::bar(self.lights, self.look, framed).maximized(self.core.window.is_maximized);
+        let bar = bar.tabs(container(modes.small()).padding(Padding { left: MODES_IN, ..Padding::ZERO }));
         if self.history_w() <= 0.0 {
             return bar.view();
         }
@@ -298,6 +330,7 @@ impl App {
     fn nevoa_key(&self, pad: &Pad, size: Size) -> Element<'_, Message> {
         let (plate, ink) = face(pad.role, pad.key, &self.look);
         let share = share(size);
+        let share = if pad.role == Role::Function { names_share(share, size.width, widest_name()) } else { share };
         let label: Element<'_, Message> = match pad.key {
             Key_::Back => symbol(sym::DELETE_LEFT, Style::KeyTool.size() * share, text::WEIGHT_ROW).into(),
             Key_::Point => sized(self.prefs.point().to_string(), Style::KeyDigit, share).into(),
@@ -325,7 +358,8 @@ impl App {
             .height(size.height)
             .padding(0)
             .class(plate::face(ink));
-        plate::raised_key(button, plate)
+        let radius = plate.radius;
+        focus::ring(plate::raised_key(button, plate, Message::Space(pad.key)), radius, &self.look).into()
     }
 
     fn nevoa_history(&self) -> Element<'_, Message> {
@@ -464,5 +498,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// One size for all the names, that leaves the longest its room; and as
+    /// they were where it has it.
+    #[test]
+    fn the_functions_names_have_room_at_their_sides() {
+        for letters in [11.0_f32, 12.5, 18.0, 24.0] {
+            let widest = widest_name() * letters / 12.5;
+            for width in [39.0_f32, 67.0, 90.0, 144.0] {
+                let share = names_share(1.0, width, widest);
+                assert!(share <= 1.0 && widest * share <= width - 2.0 * NAME_IN + 0.01, "{letters} in {width}: {share}");
+                assert!(share == 1.0 || (widest * share - (width - 2.0 * NAME_IN)).abs() < 0.01);
+            }
+        }
+        assert!(FUNCTIONS.iter().all(|pad| name_width(pad.label, Style::KeyName) <= widest_name()));
+    }
+
+    /// The ring round a key does not touch the one beside it.
+    #[test]
+    fn the_ring_goes_between_the_keys() {
+        let t = set().control;
+        assert!(t.focus_gap + t.focus_w < GAP, "{} {}", t.focus_gap, t.focus_w);
     }
 }

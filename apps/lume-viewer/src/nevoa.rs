@@ -26,9 +26,9 @@ pub fn on() -> bool {
     tokens::now().nevoa()
 }
 
-/// The bar and the line under it.
+/// The bar, right over the page.
 pub fn bar_h() -> f32 {
-    window::height() + RULE
+    window::height()
 }
 
 const RULE: f32 = 1.0;
@@ -36,13 +36,12 @@ const RULE: f32 = 1.0;
 const ITEM: f32 = 30.0;
 const ICON: f32 = 13.0;
 const ZOOM_W: f32 = 50.0;
-/// From this width of the window up, the zoom is in the bar; and the place
-/// among the images, from this one.
+/// From this width of the window up, the zoom is in the bar.
 const ZOOM_FROM: f32 = 560.0;
-const COUNT_FROM: f32 = 440.0;
 /// Between the name and the place.
 const PLACE_GAP: f32 = 8.0;
-/// The menu, from the window's corner: under its button, or in full screen.
+/// The menu, no narrower than this; and where, from the window's corner: under
+/// its button, or in full screen.
 const MENU_W: f32 = 272.0;
 const MENU_AT: (f32, f32) = (6.0, 130.0);
 const MENU_FULL: f32 = 12.0;
@@ -130,22 +129,25 @@ fn plain<'a>(content: Element<'a, Message>, size: (f32, f32), open: bool, messag
         .into()
 }
 
-/// The image's name and its place in the folder, together in the middle of the
-/// room there is. A name too long is cut; the place never is.
+/// The image's name, right after the arrows, and its place in the folder after
+/// it. Where the two do not fit the place goes, and then the name is cut.
 fn title<'a>(name: String, place: Option<String>, ink: Color, p: Palette) -> Element<'a, Message> {
-    let taken = place.as_deref().map_or(0.0, |place| PLACE_GAP + place_width(place));
+    let place = place.map(|place| {
+        let whole = text::width(&name, Style::Body.font_emphasized(), Style::Body.size()).ceil() + PLACE_GAP + place_width(&place);
+        (place, whole)
+    });
     widget::responsive(move |room| {
         let name = text::emphasized(name.clone(), Style::Body)
             .wrapping(Wrapping::None)
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
             .class(cosmic::theme::Text::Color(ink));
-        let place = place.clone().map(|place| label(place, label::Kind::Neutral, Palette { fg: p.fg_subtle, ..p }));
+        let place = place.clone().filter(|(_, whole)| *whole <= room.width).map(|(place, _)| label(place, label::Kind::Neutral, Palette { fg: p.fg_subtle, ..p }));
         let row = widget::row::with_capacity(2)
-            .push(widget::container(name).max_width((room.width - taken).max(0.0)))
+            .push(name)
             .push_maybe(place)
             .spacing(PLACE_GAP)
             .align_y(Alignment::Center);
-        widget::container(row).center(Length::Fill).into()
+        widget::container(row).width(Length::Fill).height(Length::Fill).align_y(Alignment::Center).into()
     })
     .into()
 }
@@ -174,12 +176,12 @@ fn bar(app: &App) -> Element<'_, Message> {
     .spacing(2);
 
     let ink = if app.lights.active { p.fg } else { p.fg_subtle };
-    let place = at.filter(|_| total > 1 && shows(app.window.width, COUNT_FROM)).map(|i| format!("{} / {total}", i + 1));
+    let place = at.filter(|_| total > 1).map(|i| format!("{} / {total}", i + 1));
 
     let mut bar = window::bar(app.lights, app.look, framed)
         .maximized(app.core.window.is_maximized)
-        .start(turn)
-        .tabs(title(app.title(), place, ink, p));
+        .nav(turn)
+        .tabs(widget::container(title(app.title(), place, ink, p)).padding(window::title_room()));
     if shows(app.window.width, ZOOM_FROM) {
         let percent = text::text(format!("{:.0}%", app.percent()), Style::Callout).font(text::tabular(Style::Callout.font()));
         bar = bar.end(widget::row::with_children(vec![
@@ -262,10 +264,24 @@ fn notice(says: &str, undo: bool, p: Palette) -> Element<'_, Message> {
     widget::mouse_area(card).on_press(Message::Nop).into()
 }
 
+/// How wide a menu that asks for `wide` is in a `window` this wide (0: not
+/// known yet), and how far from its right side: `right`, or nearer where it
+/// would go out at the left.
+fn menu_in(window: f32, wide: f32, right: f32) -> (f32, f32) {
+    if window <= 0.0 {
+        return (wide, right);
+    }
+    let wide = wide.min(window - 2.0 * MENU_FULL);
+    (wide, right.min(window - wide - MENU_FULL))
+}
+
 fn menu_view(app: &App) -> Element<'_, Message> {
     let has_image = app.viewport.image().is_some();
     let animated = app.viewport.image().is_some_and(|i| i.frames.len() > 1);
+    // As wide as its longest line asks for: the letters may be large.
+    let wide = std::cell::Cell::new(MENU_W);
     let item = |label: &'static str, of: Symbol, key: &'static str, message: Message| {
+        wide.set(wide.get().max(menu::width_for(label, (!key.is_empty()).then_some(key))));
         let item = menu::item(label, message).icon(icon(of, ICON));
         if key.is_empty() { item } else { item.key(key) }
     };
@@ -289,9 +305,10 @@ fn menu_view(app: &App) -> Element<'_, Message> {
     lines.push(item(screen, of, "F11", Message::Fullscreen).into());
     lines.push(item("Properties", sym::INFO_CIRCLE, "Alt+Enter", Message::Props(props::Message::Toggle)).into());
 
-    // A press on the card stays there; anywhere else closes the menu.
-    let card = widget::mouse_area(menu::menu(lines, app.look).width(MENU_W)).on_press(Message::Nop);
     let (top, right) = if app.fullscreen { (MENU_FULL, MENU_FULL) } else { (bar_h() + MENU_AT.0, MENU_AT.1) };
+    let (wide, right) = menu_in(app.window.width, wide.get(), right);
+    // A press on the card stays there; anywhere else closes the menu.
+    let card = widget::mouse_area(menu::menu(lines, app.look).width(wide)).on_press(Message::Nop);
     let at = widget::container(card).padding(Padding { top, right, ..Padding::ZERO }).width(Length::Fill).height(Length::Fill);
     widget::mouse_area(at.align_x(Alignment::End)).on_press(Message::MenuClose).into()
 }
@@ -381,17 +398,17 @@ mod tests {
         let t = &lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set.window;
         let fixed = |w: f32| {
             let zoom = if shows(w, ZOOM_FROM) { 2.0 * ITEM + ZOOM_W + t.gap } else { 0.0 };
-            2.0 * t.pad_x + 4.0 * t.button + 2.0 * ITEM + 2.0 + 2.0 * ITEM + 4.0 * t.gap + zoom
+            t.lead_x + 2.0 * ITEM + 2.0 + t.lead_gap + zoom + 2.0 * ITEM + t.gap + t.title_end + 3.0 * t.button + t.pad_x
         };
-        for w in [crate::view::MIN_WIDTH, COUNT_FROM - 1.0, COUNT_FROM, ZOOM_FROM - 1.0, ZOOM_FROM, 1100.0] {
-            let left = w - fixed(w);
-            let name = if shows(w, COUNT_FROM) { left - PLACE_GAP - place_width("12 / 34") } else { left };
+        for w in [crate::view::MIN_WIDTH, ZOOM_FROM - 1.0, ZOOM_FROM, 1100.0] {
+            let name = w - fixed(w);
             assert!(name >= 24.0, "at {w}: {name} for the name");
         }
     }
 
-    /// Where the name and the place are, from the left, in `room`: (x, width).
-    fn laid(name: &str, place: &str, room: f32) -> [(f32, f32); 2] {
+    /// Where the name and, if it is there, the place are, from the left, in
+    /// `room`: (x, width).
+    fn laid(name: &str, place: &str, room: f32) -> Vec<(f32, f32)> {
         use cosmic::iced::Size;
         use cosmic::iced::advanced::{layout::Limits, renderer::Headless, widget::Tree};
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
@@ -400,34 +417,58 @@ mod tests {
         let mut title = title(name.into(), Some(place.into()), Color::BLACK, p);
         let mut tree = Tree::new(&title);
         let node = title.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(room, 52.0)));
-        // The room, what is in its middle, and the row there.
-        let middle = &node.children()[0];
-        let row = &middle.children()[0];
-        let x = middle.bounds().x + row.bounds().x;
-        [0, 1].map(|i| (x + row.children()[i].bounds().x, row.children()[i].bounds().width))
+        // The room, what is as wide, and the row there.
+        let wide = &node.children()[0];
+        let row = &wide.children()[0];
+        let x = wide.bounds().x + row.bounds().x;
+        row.children().iter().map(|of| (x + of.bounds().x, of.bounds().width)).collect()
     }
 
-    /// A name that does not fit is cut, and the place beside it stays whole.
+    /// The name begins where the bar gives it room, right after the arrows, as
+    /// wide as that is; and the place comes right after it.
     #[test]
-    fn a_long_name_leaves_the_place_whole() {
-        let long = "A photograph of the harbour with a very long name ".repeat(6);
+    fn the_name_begins_at_the_arrows_and_the_place_follows() {
+        for room in [300.0, 600.0, 1400.0] {
+            let of = laid("a.png", "3 / 12", room);
+            let [name, at] = of[..] else { panic!("{of:?}") };
+            assert!(name.0.abs() < 0.5, "in {room}: {name:?}");
+            assert!((at.0 - name.0 - name.1 - PLACE_GAP).abs() < 0.5, "in {room}: {name:?} {at:?}");
+        }
+    }
+
+    /// Short of room the place goes first, whole; only then is the name cut.
+    #[test]
+    fn the_place_goes_before_the_name_is_cut() {
+        let name = "The harbour from the lighthouse.jpg";
         for place in ["3 / 12", "1204 / 13870"] {
-            let whole = laid("a.png", place, 600.0)[1].1;
-            assert!(whole > 20.0, "{place}: {whole}");
-            for room in [150.0, 220.0, 600.0] {
-                let [name, at] = laid(&long, place, room);
-                assert!((at.1 - whole).abs() < 0.5, "{place} in {room}: {} of {whole}", at.1);
-                assert!(name.1 > 20.0 && at.0 >= name.0 + name.1, "{place} in {room}: {name:?} {at:?}");
-                assert!(at.0 + at.1 <= room + 0.5, "{place} in {room}: ends at {}", at.0 + at.1);
+            let both = laid(name, place, 900.0);
+            assert_eq!(both.len(), 2, "{place}");
+            let whole = both[0].1;
+            let least = whole.ceil() + PLACE_GAP + place_width(place);
+            let mut room = 900.0;
+            while room > 60.0 {
+                let of = laid(name, place, room);
+                assert_eq!(of.len(), if room >= least + 1.0 { 2 } else if room < least - 1.0 { 1 } else { of.len() }, "{place} in {room}");
+                let end = of.iter().map(|(x, w)| x + w).fold(0.0, f32::max);
+                assert!(end <= room + 0.5, "{place} in {room}: ends at {end}");
+                assert!((of[0].1 - whole.min(room)).abs() < 1.5 || room < whole, "{place} in {room}: {} of {whole}", of[0].1);
+                room -= 37.0;
             }
         }
     }
 
-    /// A short name has the place at its side, the two in the middle.
+    /// The menu is in the window, all of it, as wide as it asks for while there
+    /// is room; and under its button unless it would go out.
     #[test]
-    fn a_short_name_has_the_place_beside_it() {
-        let [name, at] = laid("a.png", "3 / 12", 600.0);
-        assert!((at.0 - name.0 - name.1 - PLACE_GAP).abs() < 0.5, "{name:?} {at:?}");
-        assert!((name.0 - (600.0 - at.0 - at.1)).abs() < 1.5, "{name:?} {at:?}");
+    fn the_menu_stays_in_the_window() {
+        assert_eq!(menu_in(1100.0, MENU_W, MENU_AT.1), (MENU_W, MENU_AT.1));
+        assert_eq!(menu_in(0.0, 300.0, MENU_AT.1), (300.0, MENU_AT.1));
+        for window in [crate::view::MIN_WIDTH, 420.0, 700.0] {
+            for asks in [MENU_W, 330.0, 500.0] {
+                let (wide, right) = menu_in(window, asks, MENU_AT.1);
+                assert!(right >= MENU_FULL && wide + right <= window - MENU_FULL + 0.01, "{asks} in {window}: {wide} {right}");
+                assert!(wide == asks || asks > window - 2.0 * MENU_FULL, "{asks} in {window}: {wide}");
+            }
+        }
     }
 }

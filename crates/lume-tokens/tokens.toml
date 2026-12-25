@@ -316,6 +316,11 @@ pad_x_small = 9.0
 pad_x_tiny = 9.0
 pad_x_large = 12.0
 text = 12.5
+# How far what is filled with the accent goes from the ink on it under the
+# pointer and pressed: to black under a light ink, to white under a dark one. At
+# 0 its two shades are `[palette.control]`'s.
+accent_lit = 0.0
+accent_held = 0.0
 text_small = 11.5
 text_tiny = 11.5
 text_large = 12.5
@@ -792,6 +797,19 @@ disc = 26.0
 glyph = 15.0
 # The ring of the keyboard's focus is this far out of the disc.
 focus_gap = 1.0
+# From where the page begins to the first control of its side of the bar, and
+# from the last one there to the name after it.
+lead_x = 11.0
+lead_gap = 6.0
+# With no control there, the name is this far into the page.
+title_x = 14.0
+# A title too long is cut this far from what is after it.
+title_end = 12.0
+# A finger held this long on the button that maximizes opens the menu a right
+# press does: the compositor's own long press.
+hold_ms = 500
+# How far under the bar what is scrolled goes into the page.
+melt_h = 12.0
 # The page's corner beside a sidebar. In `nevoa` it is straight, and
 # `shell::window` draws it so.
 page_radius = 16.0
@@ -817,11 +835,13 @@ close_gap = 8.0
 close_edge = 10.0
 # In a track (`Tabs::track`): how tall it is, what is between it and a tab and
 # between two of them, how wide each tab is, the least it gets before the track
-# scrolls, and what is between the track and the button after it.
+# scrolls (with its letter: here at 13 px, so 72 at 12.5), how far a side that
+# hides tabs fades, and what is between the track and the button after it.
 track_h = 30.0
 track_inset = 2.0
 track_w = 180.0
-track_least = 72.0
+track_least = 75.0
+track_fade = 16.0
 track_after = 4.0
 
 # The fade at a scrolled list's edges (`shell::edge_fade`).
@@ -1029,6 +1049,7 @@ success_soft = { dark = "button", light = "button" }
 [palette.window]
 page = { dark = "panel", light = "panel" }
 side = { dark = [0.086, 0.094, 0.118], light = [0.965, 0.973, 0.988] }
+side_ink = { dark = "fg", light = "fg" }
 pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
 close_hover = { dark = { color = "fg", alpha = 0.10 }, light = { color = "fg", alpha = 0.07 } }
 close_pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
@@ -1201,6 +1222,8 @@ open_opacity = 0.92
 blur = 10.0
 
 [nevoa.control]
+accent_lit = 0.08
+accent_held = 0.18
 icon_large = 17.0
 height = 30.0
 height_small = 26.0
@@ -1295,6 +1318,14 @@ text = 13.0
 edge_w = 1.0
 focus_w = 2.0
 
+# Black over any wallpaper: 4.5:1 for what is written on it, on a white one
+# and on the lightest that is taken for dark, and no lighter with nobody there.
+[nevoa.wall]
+veil_dark = [0.35, 0.35, 0.40]
+veil_dark_idle = [0.35, 0.35, 0.40]
+veil_light = [0.56, 0.56, 0.60]
+veil_light_idle = [0.56, 0.56, 0.60]
+
 [nevoa.window]
 bar_h = 40.0
 page_radius = 0.0
@@ -1374,10 +1405,10 @@ ink_3 = { dark = "#C0C3C9", light = "#62656C" }
 shadow = { dark = { color = "black", alpha = 0.0 }, light = { color = "#14161E", alpha = 0.0 } }
 contact = { dark = { color = "black", alpha = 0.0 }, light = { color = "#14161E", alpha = 0.0 } }
 accent_top = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
-accent_hover = { dark = { over = "accent", with = "white", amount = 0.155 }, light = { over = "accent", with = "white", amount = 0.085 } }
+accent_hover = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
 accent_pressed = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
 own_top = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
-own_hover = { dark = "#B8BDFF", light = "#5159C8" }
+own_hover = { dark = { over = "accent", with = "white", amount = 0.08 }, light = "#5159C8" }
 knob_base = { dark = "white", light = "white" }
 line = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.13 } }
 off_line = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.13 } }
@@ -1415,6 +1446,9 @@ on_own = { dark = "#1B1C20", light = "#FFFFFF" }
 [nevoa.palette.window]
 page = { dark = "#1B1C20", light = "#FFFFFF" }
 side = { dark = "#232428", light = "#F1F1F1" }
+# The whole ink on it with glass behind: as far as it goes in the dark, for the
+# row that is chosen to be seen and what is on it still read.
+side_ink = { dark = "white", light = "fg" }
 pressed = { dark = { color = "fg", alpha = 0.24 }, light = { color = "fg", alpha = 0.24 } }
 close_hover = { dark = "#B3261E", light = "#B3261E" }
 close_pressed = { dark = "#861D17", light = "#861D17" }

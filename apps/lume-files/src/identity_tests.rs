@@ -1034,3 +1034,50 @@ fn a_click_with_the_hand_still_is_of_what_is_there_now() {
         }
     }
 }
+
+/// What went under the list's header is not pressed through it.
+#[test]
+fn a_press_on_the_list_s_header_is_not_on_the_row_under_it() {
+    if !look::nevoa() {
+        return;
+    }
+    for y in [0.0_f32, 200.0, 212.0, 224.0] {
+        let foot = look::bar_h() + view::rows_inset(View::List, 0.0);
+        for (at, chosen) in [(foot - 3.0, false), (foot - 15.0, false), (foot + 24.0, true)] {
+            let mut sim = Sim::new(View::List, false);
+            sim.app.tab_mut().scroll_y = y;
+            sim.scroll(view::scroll_task(y));
+            sim.frame();
+            sim.app.tab_mut().selected.clear();
+            let at = Point::new(sim.app.content_x() + 200.0, at);
+            sim.point(at);
+            sim.frame();
+            sim.event(button(true));
+            sim.event(button(false));
+            assert_eq!(!sim.selected().is_empty(), chosen, "scrolled to {y}, pressed at {at:?} (the rows are from {foot})");
+        }
+    }
+}
+
+/// A press on the header's empty part ends the name being written, as one on
+/// the folder's does.
+#[test]
+fn a_press_on_the_list_s_header_ends_a_name_being_written() {
+    let mut sim = Sim::new(View::List, false);
+    let name = sim.shown()[0].0.clone();
+    let from = sim.dir.join(name);
+    let rename = tab::Rename {
+        text: from.file_name().unwrap().to_string_lossy().into_owned(),
+        from,
+        id: cosmic::widget::Id::unique(),
+        opened: Instant::now(),
+    };
+    sim.app.tab_mut().rename = Some(rename);
+    sim.frame();
+    let at = Point::new(sim.app.content_x() + 200.0, look::bar_h() + look::over_items() + 12.0);
+    sim.point(at);
+    sim.frame();
+    sim.event(button(true));
+    sim.event(button(false));
+    assert!(sim.app.tab().rename.is_none(), "the field is still open");
+}

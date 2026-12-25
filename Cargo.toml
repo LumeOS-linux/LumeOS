@@ -33,6 +33,7 @@ members = [
     "apps/lume-player",
     "apps/lume-polkit-agent",
     "apps/lume-routined",
+    "apps/lume-routines",
     "apps/lume-settings",
     "apps/lume-term",
     "apps/lume-viewer",
@@ -86,6 +87,7 @@ iced_video_player = { path = "third_party/iced_video_player" }
 [patch.crates-io]
 cosmic-text = { path = "third_party/cosmic-text" }
 onig = { path = "third_party/onig" }
+wayland-backend = { path = "third_party/wayland-backend" }
 
 [patch."https://github.com/iced-rs/cryoglyph.git"]
 cryoglyph = { path = "third_party/cryoglyph" }

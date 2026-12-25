@@ -87,6 +87,10 @@ struct Sidebar {
 
 static SIDEBAR: Mutex<Sidebar> = Mutex::new(Sidebar { app_id: None, opacity: Opacity::SOLID, fullscreen: false, bar: None, beside: 0.0 });
 
+/// Held by each test that declares one, or draws a bar over what is declared.
+#[cfg(test)]
+pub(crate) static DECLARING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn sidebar() -> std::sync::MutexGuard<'static, Sidebar> {
     SIDEBAR.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -218,10 +222,11 @@ pub fn sheet(palette: &Palette, focused: bool) -> Color {
     if opacity >= 1.0 {
         return if side { palette.window.side } else { palette.sheet.solid };
     }
-    let set = tokens::now();
+    if side {
+        return Color { a: opacity, ..palette.window.side_glass };
+    }
     // A window that is all glass is of the sheets'.
-    let gray = if side { &set.window.side_gray } else { &set.popup_glass.gray };
-    let gray = gray.get(palette.dark) / 255.0;
+    let gray = tokens::now().popup_glass.gray.get(palette.dark) / 255.0;
     Color { r: gray, g: gray, b: gray, a: opacity }
 }
 
@@ -378,7 +383,21 @@ mod tests {
                 let tint = if percent >= 100.0 { was.window.side } else { Color { r: gray, g: gray, b: gray, a: percent / 100.0 } };
                 let p = over_glass(&was, tint);
                 assert_eq!(over_glass(&p, tint), p, "twice is once");
-                assert_eq!((p.fg, p.accent), (was.fg, was.accent));
+                let whole = if percent < 100.0 && dark { Color::WHITE } else { was.fg };
+                assert_eq!((p.fg, p.accent), (whole, was.accent));
+                assert!(p.control.row_on.a > p.control.row_lit.a, "dark {dark} {percent} %");
+                if !dark || percent >= 100.0 {
+                    assert_eq!(p.control.row_lit, p.control.fill);
+                }
+                if percent == 70.0 {
+                    // On paper that is almost black the row chosen is told from
+                    // the side, and from one that is only pointed at.
+                    let near = over(Color::from_rgb8(20, 20, 20), tint, tint.a);
+                    let from = |plate: Color| (over(near, plate, plate.a).r - near.r).abs() * 255.0;
+                    let (chosen, pointed) = (from(p.control.row_on), from(p.control.row_lit));
+                    println!("dark {dark}, chosen {chosen:.1} and pointed {pointed:.1} levels off the side");
+                    assert!(!dark || chosen >= 18.0 && (8.0..=12.0).contains(&pointed), "{chosen:.1} and {pointed:.1}");
+                }
                 let behind = f32::from(u8::from(dark));
                 let ground = over(Color { r: behind, g: behind, b: behind, a: 1.0 }, tint, tint.a);
                 let on = |plate: Color| over(ground, plate, plate.a);
@@ -392,7 +411,7 @@ mod tests {
                 at("title", p.fg_subtle, ground, READS);
                 at("third ink", c.ink_3, ground, READS);
                 at("row", p.fg, ground, READS);
-                for (name, plate) in [("chosen", c.top), ("chosen, base", c.base), ("chosen, pointed", c.hover), ("chosen, pressed", c.pressed), ("pointed", c.fill), ("pressed", c.fill_2), ("dropped on", c.chosen)] {
+                for (name, plate) in [("chosen", c.top), ("chosen, base", c.base), ("chosen, pointed", c.hover), ("chosen, pressed", c.pressed), ("pointed", c.fill), ("row pointed", c.row_lit), ("row chosen", c.row_on), ("the same, pointed", c.row_on_hover), ("the same, pressed", c.row_on_pressed), ("pressed", c.fill_2), ("dropped on", c.chosen)] {
                     at(name, p.fg, on(plate), READS);
                 }
                 at("placeholder", p.subtle_on(c.fill), on(c.fill), READS);
@@ -483,6 +502,7 @@ mod tests {
     #[test]
     fn it_is_declared_as_it_is_drawn() {
         use cosmic::iced::platform_specific::shell::commands::glass::glass;
+        let _alone = DECLARING.lock().unwrap_or_else(PoisonError::into_inner);
         let id = window::Id::unique();
         sidebar().opacity = Opacity { active: 0.7, inactive: 1.0 };
         let p = Palette::new_with_blur(false, Color::BLACK, 1.0, true);

@@ -23,6 +23,8 @@ use cosmic::iced::advanced::{Clipboard, InputMethod, Renderer as _, Shell, mouse
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::{Background, Border, Color, Event, Length, Point, Rectangle, Size, Vector, touch, window};
 
+use lume_ui::shell::melt;
+
 use crate::dnd::{DropTo, Dropped, Payload};
 
 /// Minimum pointer travel (logical px) before a press turns into a marquee drag.
@@ -278,6 +280,8 @@ pub struct Marquee<'a, M> {
     on_cancel: Box<dyn Fn() -> M + 'a>,
     on_empty_click: Box<dyn Fn() -> M + 'a>,
     parked: Option<&'a Cell<Option<Parked>>>,
+    lid: bool,
+    melts: bool,
     drag: Option<FileDrag<'a, M>>,
     drop: Option<FileDrop<'a, M>>,
     on_zoom: Option<Box<dyn Fn(mouse::ScrollDelta, Point, f32) -> M + 'a>>,
@@ -328,6 +332,20 @@ impl<'a, M> Marquee<'a, M> {
     /// Where the tab keeps what it scrolled and `App` was not told yet.
     pub fn parked(mut self, parked: &'a Cell<Option<Parked>>) -> Self {
         self.parked = Some(parked);
+        self
+    }
+
+    /// What is scrolled goes under a lid of the page's colour, down to where it
+    /// is first seen.
+    pub fn lid(mut self, lid: bool) -> Self {
+        self.lid = lid;
+        self
+    }
+
+    /// What is scrolled goes into the page where it is first seen
+    /// ([`lume_ui::shell::melt`]).
+    pub fn melts(mut self, melts: bool) -> Self {
+        self.melts = melts;
         self
     }
 
@@ -392,6 +410,8 @@ pub fn marquee<'a, M: 'a>(
         on_zoom: None,
         on_pinch: None,
         parked: None,
+        lid: false,
+        melts: false,
     }
 }
 
@@ -411,6 +431,12 @@ impl<M> Marquee<'_, M> {
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
+        // A press on what is over the rows is not on the one that went under
+        // it, which is not seen there. It is still one on the pane.
+        let cursor = match (event, cursor.position_in(child_layout.bounds())) {
+            (Event::Mouse(mouse::Event::ButtonPressed(_)), Some(at)) if at.y < self.sticky_top && crate::look::nevoa() => cursor.levitate(),
+            _ => cursor,
+        };
         let mut child_msgs = Vec::new();
         let mut child_shell = Shell::new(&mut child_msgs);
         self.content.as_widget_mut().update(
@@ -1214,6 +1240,16 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
             child_cursor,
             viewport,
         );
+
+        let bounds = layout.bounds();
+        let bg = crate::view::content_bg(theme);
+        if self.lid {
+            melt::cover(renderer, Rectangle { height: self.sticky_top, ..bounds }, self.sticky_top + 1.0, Background::Color(bg), viewport);
+        }
+        if self.melts {
+            let rows = Rectangle { y: bounds.y + self.sticky_top, height: (bounds.height - self.sticky_top).max(0.0), ..bounds };
+            melt::draw(renderer, rows, state.scroll.effective_y(self.scope, self.scroll_y), bg, viewport);
+        }
 
         // A drop into the folder shown (not one of ours from it): a ring
         // inside the pane.

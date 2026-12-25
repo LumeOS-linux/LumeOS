@@ -544,6 +544,7 @@ impl Application for App {
         core.window.content_container = false;
         // The header is ours (view), libcosmic's is off.
         core.window.show_headerbar = false;
+        lume_ui::shell::window::own_frame(&mut core.window);
         // F11 is full screen here.
         core.set_f11_maximizes(false);
         let mut app = App {
@@ -742,7 +743,7 @@ impl Application for App {
                 Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
                 None => {}
             },
-            Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::WindowMenu => return lume_ui::shell::window::menu(self.core.main_window_id()),
             Message::ToggleMaximize => {
                 if let Some(id) = self.core.main_window_id() {
                     return window::toggle_maximize(id);

@@ -10,20 +10,27 @@
 //!   and is started through Lume Connect or adb ([`phone`], [`link`]).
 //! - There is no title bar. Two capsules come over the phone with the pointer,
 //!   in a popup that exists only then. The border moves the window, its corner
-//!   and Ctrl +, − and 0 size it, always in the phone's proportions.
+//!   and Ctrl +, − and 0 size it, always in the phone's proportions, up to all
+//!   the room of its screen ([`room`]). The picture has a pixel for each one
+//!   here, and the size is there again the next time.
 //! - Hidden (minimized, on another workspace), the phone stops sending and the
 //!   decoder goes; still hidden half a minute later, so does the connection.
+//!   So it is when this computer is locked ([`desk`]).
+//! - The phone's own panel is dark while its screen shows here, unless who has
+//!   it in hand, or a button of the capsules, lights it: then it stays so.
 //!
 //! `lume-mirror [device]` (a device of Lume Connect), or `--serial <serial>`
 //! for one of adb. A second one for the same phone brings the first forward.
 
 mod decoder;
+mod desk;
 mod input;
 mod link;
 mod nevoa;
 mod once;
 mod pad;
 mod phone;
+mod room;
 mod screen;
 mod seal;
 mod session;
@@ -52,7 +59,7 @@ use lume_ui::palette::Palette;
 use lume_ui::sidebar;
 
 use input::Message as Told;
-use link::{Codec, Quality};
+use link::{Codec, Panel, Quality};
 use phone::{Pick, There, Trouble, Wanted};
 use screen::Screen;
 use session::Session;
@@ -61,7 +68,8 @@ use view::{BAR_GAP, BAR_H, BAR_MIN_W, BORDER, Notice, Press, RADIUS, Tool, Who, 
 const APP_ID: &str = "org.lumeos.Mirror";
 /// The longest side of the phone's screen, at size 1.
 const LONG: f32 = 780.0;
-const ZOOMS: [f32; 5] = [0.7, 0.85, 1.0, 1.15, 1.3];
+/// The sizes that Ctrl + and − go by. The last one is all the room there is.
+const ZOOMS: [f32; 9] = [0.7, 0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0, 2.4];
 /// A Galaxy S22 Ultra's, until the phone says its own.
 const SHAPE: (u32, u32) = (1440, 3088);
 
@@ -93,7 +101,8 @@ fn main() -> iced::Result {
         std::process::exit(1);
     }
     sidebar::init(APP_ID);
-    let size = window_size(SHAPE, 1.0);
+    let (shape, zoom) = first_size(&options.wanted);
+    let size = window_size(shape, zoom);
     let settings = Settings::default()
         .size(size)
         .size_limits(Limits::NONE.min_width(size.width).max_width(size.width).min_height(size.height).max_height(size.height))
@@ -148,10 +157,41 @@ fn window_size((w, h): (u32, u32), zoom: f32) -> Size {
     Size::new((w * scale).round() + 2.0 * BORDER, (h * scale).round() + 2.0 * BORDER)
 }
 
-/// How large it is made by its corner at `x`, `y`.
-fn zoom_to((w, h): (u32, u32), x: f32, y: f32) -> f32 {
+/// How large it is made by its corner at `x`, `y`, and `most` at most.
+fn zoom_to((w, h): (u32, u32), x: f32, y: f32, most: f32) -> f32 {
     let one = window_size((w, h), 1.0);
-    (x / one.width).max(y / one.height).clamp(ZOOMS[0], ZOOMS[ZOOMS.len() - 1])
+    (x / one.width).max(y / one.height).max(ZOOMS[0]).min(most)
+}
+
+/// The size after `zoom`, up or down: `most` is the last one.
+fn zoom_step(zoom: f32, by: i32, most: f32) -> f32 {
+    match by {
+        0 => 1.0f32.min(most),
+        1.. => ZOOMS.into_iter().find(|z| *z > zoom + 0.01).unwrap_or(most).min(most),
+        _ => ZOOMS.into_iter().rev().find(|z| *z < zoom - 0.01).unwrap_or(ZOOMS[0]).min(most),
+    }
+}
+
+/// The largest size at which all of the window is in `room`.
+fn zoom_in((w, h): (u32, u32), room: Size) -> f32 {
+    let (w, h) = (w as f32, h as f32);
+    let one = LONG / w.max(h);
+    // Rounded up it would be a pixel too large.
+    let fits = |room: f32, side: f32| (room - 2.0 * BORDER - 0.5) / (side * one);
+    fits(room.width, w).min(fits(room.height, h)).max(0.2)
+}
+
+/// Whether nobody sees the difference: the phone's encoder takes multiples of
+/// 8, which is a pixel more or less of the window.
+fn is_same_shape(a: (u32, u32), b: (u32, u32)) -> bool {
+    let (a, b) = ((a.0 as f32 / a.1 as f32), (b.0 as f32 / b.1 as f32));
+    (a / b - 1.0).abs() < 0.005
+}
+
+/// The shape and size the window had the last time, for the same phone.
+fn first_size(wanted: &Wanted) -> ((u32, u32), f32) {
+    // No larger than any screen: where there is less room than it asks for, it is made to fit.
+    phone::last_size(wanted).map_or((SHAPE, 1.0), |(shape, zoom)| (shape, zoom.clamp(ZOOMS[0], 4.0)))
 }
 
 /// The size it has to have where there is less room than for `zoom`: `given`
@@ -175,6 +215,8 @@ enum Message {
     Mapped(window::Id),
     Opened(Option<Screen>),
     Sized(window::Id, Size),
+    /// Where the window is, if the compositor says.
+    Room(Option<room::Room>),
     /// Of the session with this number.
     Session(u64, session::Event),
     Press(Press),
@@ -182,12 +224,16 @@ enum Message {
     Tool(Tool),
     Key(keyboard::Event),
     Drag,
+    /// It is on a screen of another scale.
+    Rescaled,
     /// The pointer came into a window of ours, or left it.
     Pointer(window::Id, bool),
     /// The capsules' time is over, unless the pointer came back since.
     Leave(u64),
     Focus(window::Id, bool),
     Hidden(window::Id, bool),
+    /// This computer is locked, or no longer.
+    Locked(bool),
     /// Whether the window is as large as asked, by now.
     Fit(u64),
     /// It has been hidden for long, unless it was seen since.
@@ -211,10 +257,24 @@ struct App {
     connecting_since: Instant,
     shape: (u32, u32),
     zoom: f32,
+    /// The size the person gave it: it is that again where there is room for it.
+    wish: f32,
     /// The size the window was given, and how often it, or what is asked for, changed.
     given: Size,
     sizes: u64,
+    room: Option<room::Room>,
+    /// The first connection waits for `room`, to ask for as fine a picture as it takes.
+    opening: bool,
+    /// The longest side of the picture the phone was asked for.
+    fine: u32,
+    /// The window has a size that nobody has looked at yet (`settled`).
+    settles: bool,
+    /// The size it was made where there was not the room for more of `wish`: it has it once it is moved.
+    cramped: Option<f32>,
     focused: bool,
+    /// The window cannot be seen: the compositor says so, or the lock is over it.
+    suspended: bool,
+    locked: bool,
     hidden: bool,
     hides: u64,
     /// It was live when the connection was let go: it is to be again.
@@ -225,6 +285,8 @@ struct App {
     lights: lume_ui::lights::State,
     over: Option<u8>,
     keys_down: HashSet<i32>,
+    /// The phone's own panel is to be off, as long as this window lives.
+    dark: bool,
     /// Those there are to choose from.
     others: Vec<There>,
     /// The phone was picked before.
@@ -249,14 +311,24 @@ impl App {
         };
         self.number += 1;
         let number = self.number;
+        self.fine = self.fineness();
         let quality = Quality {
             codec: self.options.codec.unwrap_or_else(decoder::preferred),
-            size: 1600,
+            size: self.fine,
             fps: self.options.fps,
             mbps: self.options.mbps,
         };
         let (say, hear) = mpsc::unbounded();
-        self.session = Some(Session::start(self.options.wanted.clone(), how, quality, screen, say));
+        let session = Session::start(self.options.wanted.clone(), how, quality, screen, say);
+        // The first thing it hears: it does so once its picture is here.
+        if self.dark {
+            session.tell(Told::Panel(false));
+        }
+        // Nor darkened behind the lock of this computer.
+        if self.hidden {
+            session.show(false);
+        }
+        self.session = Some(session);
         self.connecting_since = Instant::now();
         let events = hear.map(move |e| cosmic::Action::App(Message::Session(number, e)));
         Task::batch([self.go(Phase::Notice(Notice::Connecting)), Task::stream(events)])
@@ -301,12 +373,12 @@ impl App {
     }
 
     /// Glass while there is some to see: the compositor blurs behind the
-    /// window only then. With the frame that is drawn now.
+    /// window only then, and in the new look never, for its notices are on a
+    /// page. With the frame that is drawn now.
     fn declare_glass(&self) {
         let Some(id) = self.core.main_window_id() else { return };
-        // For what the new look draws on it to be as clear.
-        sidebar::declare_whole(self.focused);
-        let clear = (self.phase != Phase::Live || self.before.is_some()) && sidebar::alpha(self.focused) < 1.0;
+        let notice = self.phase != Phase::Live || self.before.is_some();
+        let clear = !nevoa::on() && notice && sidebar::alpha(self.focused) < 1.0;
         // Past any size it gets: it ends where the window does.
         let all = Rectangle { x: 0.0, y: 0.0, width: 32767.0, height: 32767.0 };
         // Declared with none too: a window without any is taken for opaque, and
@@ -348,9 +420,80 @@ impl App {
     }
 
     fn step_zoom(&mut self, by: i32) -> Task<Message> {
-        let now = ZOOMS.iter().position(|z| *z >= self.zoom - 0.01).unwrap_or(ZOOMS.len() - 1);
-        let next = now.saturating_add_signed(by as isize).min(ZOOMS.len() - 1);
-        self.resize(self.shape, if by == 0 { 1.0 } else { ZOOMS[next] })
+        let zoom = zoom_step(self.zoom, by, self.most_where_it_is());
+        self.wished(zoom)
+    }
+
+    /// A size the person asks for.
+    fn wished(&mut self, zoom: f32) -> Task<Message> {
+        // To ask for more where there is no more is no wish for less.
+        if (zoom - self.zoom).abs() > 0.001 {
+            self.wish = zoom;
+            self.cramped = None;
+        }
+        self.resize(self.shape, zoom)
+    }
+
+    /// The largest it may be where it is, for it grows to the right and down: no
+    /// further than the screen goes. One that is larger already may stay so.
+    fn most_where_it_is(&self) -> f32 {
+        let most = self.room.map_or(ZOOMS[ZOOMS.len() - 1], |room| zoom_in(self.shape, room.where_it_is()));
+        most.max(self.zoom)
+    }
+
+    /// The size it has on this screen: the person's, or as much of it as there is room for.
+    fn fitting(&mut self) -> f32 {
+        let was = self.zoom;
+        let zoom = self.as_wished(self.shape);
+        // One that is not all on the screen, and could be, was left so.
+        if was <= self.most() { zoom.max(was) } else { zoom }
+    }
+
+    /// The person's size in `shape`, or as much of it as goes to the right and down from where it is.
+    fn as_wished(&mut self, shape: (u32, u32)) -> f32 {
+        let Some(room) = self.room else { return self.wish };
+        let all = self.wish.min(zoom_in(shape, room.size));
+        let zoom = all.min(zoom_in(shape, room.where_it_is()));
+        self.cramped = (zoom < all - 0.001).then_some(zoom);
+        zoom
+    }
+
+    /// Moved to where there is more room for one that had too little. It takes it
+    /// once: where the compositor gives it less it does so again.
+    fn roomier(&mut self) -> Option<f32> {
+        let was = self.cramped?;
+        let zoom = self.as_wished(self.shape);
+        if zoom > was + 0.001 {
+            return Some(zoom.max(self.zoom));
+        }
+        self.cramped = Some(was);
+        None
+    }
+
+    /// The largest it may be on this screen, wherever it is on it.
+    fn most(&self) -> f32 {
+        self.room.map_or(ZOOMS[ZOOMS.len() - 1], |room| zoom_in(self.shape, room.size))
+    }
+
+    /// The longest side of a picture with a pixel for each one here.
+    fn fineness(&self) -> u32 {
+        let scale = self.room.map_or(1.0, |room| room.scale);
+        // Never coarser than it was at any size before, nor than a phone has.
+        ((LONG * self.zoom * scale).ceil() as u32).next_multiple_of(8).clamp(1600, 4096)
+    }
+
+    /// Once the window stays as it is: asks for a finer picture, or one that is
+    /// less work, and has the size for the next time.
+    fn settled(&mut self) {
+        let fine = self.fineness();
+        if fine != self.fine && self.phase == Phase::Live {
+            self.fine = fine;
+            self.tell(Told::Fine(fine));
+        }
+        if self.phase == Phase::Live {
+            let (w, h) = self.shape;
+            phone::note_size(&self.options.wanted, (w.min(h), w.max(h)), self.wish);
+        }
     }
 
     fn open_bar(&mut self) -> Task<Message> {
@@ -421,7 +564,8 @@ impl App {
         later(BAR_LINGERS, Message::Leave(leaves))
     }
 
-    fn hide(&mut self, hidden: bool) -> Task<Message> {
+    fn hide(&mut self) -> Task<Message> {
+        let hidden = self.suspended || self.locked;
         if self.hidden == hidden {
             return Task::none();
         }
@@ -450,8 +594,23 @@ impl App {
             session::Event::Locked(true) => self.go(Phase::Notice(Notice::Locked)),
             // Its picture comes next.
             session::Event::Locked(false) => Task::none(),
-            session::Event::Size(w, h) => self.resize((w, h), self.zoom),
-            session::Event::Showing => self.go(Phase::Live),
+            session::Event::Size(w, h) if is_same_shape(self.shape, (w, h)) => Task::none(),
+            session::Event::Size(w, h) => {
+                // On its side it may have less room.
+                let zoom = self.as_wished((w, h));
+                self.resize((w, h), zoom)
+            }
+            session::Event::Showing => {
+                let sizes = self.sizes;
+                Task::batch([self.go(Phase::Live), later(SETTLES, Message::Fit(sizes))])
+            }
+            session::Event::Panel(panel) => {
+                log::info!("the phone's panel: {panel:?}");
+                if panel == Panel::Kept {
+                    self.dark = false;
+                }
+                Task::none()
+            }
             session::Event::Ended(trouble) => {
                 if let Trouble::Failed(why) = &trouble {
                     log::warn!("{why}");
@@ -532,6 +691,11 @@ impl App {
                 self.tell(Told::Rotate);
                 return Task::none();
             }
+            Tool::Panel => {
+                self.dark = !self.dark;
+                self.tell(Told::Panel(!self.dark));
+                return Task::none();
+            }
             Tool::Back => input::BACK,
             Tool::Home => input::HOME,
             Tool::Recents => input::RECENTS,
@@ -552,6 +716,11 @@ impl App {
         self.number += 1;
         iced::exit()
     }
+}
+
+/// Asks the compositor where the window is.
+fn find_room() -> Task<Message> {
+    Task::future(async { cosmic::Action::App(Message::Room(room::here().await)) })
 }
 
 fn later(time: Duration, message: Message) -> Task<Message> {
@@ -584,10 +753,10 @@ impl cosmic::Application for App {
         // The glass is ours (`declare_glass`).
         core.set_auto_blur(Default::default());
         let name = phone::expected_name(&options.wanted);
+        let (shape, zoom) = first_size(&options.wanted);
         let mut app = App {
             core,
             look: lume_ui::theme::current(),
-            options,
             name,
             screen: None,
             session: None,
@@ -597,11 +766,20 @@ impl cosmic::Application for App {
             phase: Phase::Notice(Notice::Connecting),
             before: None,
             connecting_since: Instant::now(),
-            shape: SHAPE,
-            zoom: 1.0,
-            given: window_size(SHAPE, 1.0),
+            shape,
+            zoom,
+            wish: zoom,
+            given: window_size(shape, zoom),
             sizes: 0,
+            room: None,
+            opening: false,
+            fine: 1600,
+            settles: false,
+            cramped: None,
+            options,
             focused: true,
+            suspended: false,
+            locked: false,
             hidden: false,
             hides: 0,
             resume: false,
@@ -611,6 +789,7 @@ impl cosmic::Application for App {
             lights: lume_ui::lights::State::default(),
             over: None,
             keys_down: HashSet::new(),
+            dark: true,
         };
         let title = app.retitle();
         (app, title)
@@ -631,7 +810,26 @@ impl cosmic::Application for App {
             Message::Opened(screen) => {
                 self.screen = screen;
                 self.fill(window_size(self.shape, self.zoom));
-                return self.connect();
+                self.opening = true;
+                return find_room();
+            }
+            Message::Room(room) => {
+                let place = |room: Option<room::Room>| room.map(|room| (room.size, room.scale));
+                let is_other = room.is_some() && place(room) != place(self.room);
+                self.room = room.or(self.room);
+                let opens = std::mem::take(&mut self.opening).then(|| self.connect());
+                // Only for another screen: where the compositor gave it less, it does so again.
+                let zoom = if is_other {
+                    self.fitting()
+                } else {
+                    self.roomier().unwrap_or_else(|| self.zoom.min(self.most()))
+                };
+                let fits = ((self.zoom - zoom).abs() > 0.001).then(|| self.resize(self.shape, zoom));
+                self.settles |= is_other;
+                if fits.is_none() && std::mem::take(&mut self.settles) {
+                    self.settled();
+                }
+                return Task::batch(opens.into_iter().chain(fits));
             }
             Message::Sized(id, size) => {
                 if self.core.main_window_id() == Some(id) {
@@ -642,13 +840,18 @@ impl cosmic::Application for App {
                     return later(SETTLES, Message::Fit(self.sizes));
                 }
             }
-            Message::Fit(sizes) => {
-                if sizes == self.sizes
-                    && let Some(zoom) = zoom_that_fits(self.shape, self.zoom, self.given)
-                {
+            Message::Fit(sizes) if sizes == self.sizes => {
+                if let Some(zoom) = zoom_that_fits(self.shape, self.zoom, self.given) {
                     return self.resize(self.shape, zoom);
                 }
+                // The capsules went with the size before (`resize`), and a
+                // pointer that is still on the window does not enter it again.
+                let is_on = self.core.main_window_id().is_some_and(|id| self.bar_pointers.contains(&id));
+                let bar = if is_on && !self.hidden { self.open_bar() } else { Task::none() };
+                self.settles = true;
+                return Task::batch([bar, find_room()]);
             }
+            Message::Fit(_) => {}
             Message::Session(number, event) if number == self.number => return self.session(event),
             Message::Session(..) => {}
             Message::Press(Press::Connect) => return self.connect(),
@@ -659,11 +862,17 @@ impl cosmic::Application for App {
             Message::Pad(pad::Done::Told(told)) => self.tell(told),
             Message::Pad(pad::Done::Drag) | Message::Drag => return self.drag(),
             Message::Pad(pad::Done::Size(at)) => {
-                return self.resize(self.shape, zoom_to(self.shape, at.x, at.y));
+                let zoom = zoom_to(self.shape, at.x, at.y, self.most_where_it_is());
+                return self.wished(zoom);
             }
             Message::Tool(tool) => return self.tool(tool),
             Message::Key(event) => return self.key(event),
-            Message::Pointer(id, here) => return self.pointer(id, here),
+            Message::Rescaled => return find_room(),
+            Message::Pointer(id, here) => {
+                // It may have been taken to another screen since.
+                let room = if here && self.core.main_window_id() == Some(id) { find_room() } else { Task::none() };
+                return Task::batch([self.pointer(id, here), room]);
+            }
             Message::Leave(leaves) => {
                 if leaves == self.bar_leaves && self.bar_pointers.is_empty() {
                     return self.close_bar();
@@ -677,7 +886,14 @@ impl cosmic::Application for App {
                     self.let_go();
                 }
             }
-            Message::Hidden(_, hidden) => return self.hide(hidden),
+            Message::Hidden(_, suspended) => {
+                self.suspended = suspended;
+                return self.hide();
+            }
+            Message::Locked(locked) => {
+                self.locked = locked;
+                return self.hide();
+            }
             Message::StillHidden(hides) => {
                 if hides == self.hides && self.session.is_some() {
                     log::info!("hidden for long: the connection goes");
@@ -754,7 +970,7 @@ impl cosmic::Application for App {
         if self.bar.is_some_and(|bar| bar != id) {
             return widget::Space::new().into();
         }
-        view::bar(&self.look, self.lights, self.over, self.phase == Phase::Live, Message::Tool)
+        view::bar(&self.look, self.lights, self.over, self.phase == Phase::Live, self.dark, Message::Tool)
     }
 
     fn style(&self) -> Option<cosmic::iced::theme::Style> {
@@ -771,7 +987,7 @@ impl cosmic::Application for App {
 
     fn subscription(&self) -> Subscription<Message> {
         let connecting = self.phase == Phase::Notice(Notice::Connecting) && !self.hidden;
-        let mut all = vec![lume_ui::theme::subscription().map(|look| Message::Look(Box::new(look))), event::listen_with(heard)];
+        let mut all = vec![lume_ui::theme::subscription().map(|look| Message::Look(Box::new(look))), event::listen_with(heard), Subscription::run(desk::locked).map(Message::Locked)];
         if self.before.is_some() || connecting {
             all.push(lume_ui::anim::frames().map(|_| Message::Frame));
         }
@@ -796,6 +1012,7 @@ fn heard(event: IcedEvent, _: event::Status, id: window::Id) -> Option<Message> 
         IcedEvent::Mouse(mouse::Event::CursorLeft) => Message::Pointer(id, false),
         IcedEvent::Window(window::Event::Opened { .. }) => Message::Mapped(id),
         IcedEvent::Window(window::Event::Resized(size)) => Message::Sized(id, size),
+        IcedEvent::Window(window::Event::Rescaled(_)) => Message::Rescaled,
         IcedEvent::Window(window::Event::Focused) => Message::Focus(id, true),
         IcedEvent::Window(window::Event::Unfocused) => Message::Focus(id, false),
         IcedEvent::Window(window::Event::Closed) => Message::Closed(id),
@@ -817,6 +1034,8 @@ fn open_settings() {
 
 #[cfg(test)]
 mod tests {
+    use cosmic::Application;
+
     use super::*;
 
     fn options(args: &[&str]) -> Result<Options, String> {
@@ -856,10 +1075,220 @@ mod tests {
         assert_eq!(zoom_that_fits(SHAPE, zoom, fits), None);
     }
 
+    /// The phone may have another shape than the window opens with.
+    #[test]
+    fn a_window_that_opens_under_the_pointer_has_its_capsules() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        let id = window::Id::unique();
+        app.core.set_main_window_id(Some(id));
+        let takes = |app: &mut App, shape: (u32, u32)| {
+            let _ = app.update(Message::Session(app.number, session::Event::Size(shape.0, shape.1)));
+            assert!(app.bar.is_none(), "still of the size before");
+            let _ = app.update(Message::Sized(id, window_size(shape, 1.0)));
+            let _ = app.update(Message::Fit(app.sizes));
+        };
+        let _ = app.update(Message::Pointer(id, true));
+        assert!(app.bar.is_some());
+        takes(&mut app, (736, 1600));
+        assert!(app.bar.is_some(), "the pointer is still on it");
+        // Not on it, none.
+        let _ = app.update(Message::Pointer(id, false));
+        takes(&mut app, (1600, 736));
+        assert!(app.bar.is_none());
+    }
+
+    #[test]
+    fn it_is_as_large_as_the_person_made_it_wherever_there_is_room() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        (app.shape, app.zoom, app.wish) = (SHAPE, 1.0, 1.0);
+        let goes = |app: &mut App, room| {
+            app.opening = false;
+            let _ = app.update(Message::Room(Some(room)));
+        };
+        let (large, small) = (Size::new(2864.0, 1518.0), Size::new(1904.0, 1098.0));
+        goes(&mut app, room::Room::new(large, Size::new(2864.0, 1580.0), 1.0));
+        assert_eq!(app.zoom, 1.0);
+        let _ = app.update(Message::Pad(pad::Done::Size(iced::Point::new(10.0, 1500.0))));
+        let made = app.zoom;
+        assert!((1.89..1.91).contains(&made), "{made}");
+        goes(&mut app, room::Room::new(small, Size::new(1904.0, 1098.0), 1.0));
+        assert!(app.zoom < 1.4 && app.wish == made);
+        // There it has no more to give, which changes nothing.
+        let _ = app.step_zoom(1);
+        assert_eq!(app.wish, made);
+        // On its side too, and back.
+        let _ = app.session(session::Event::Size(SHAPE.1, SHAPE.0));
+        let _ = app.session(session::Event::Size(SHAPE.0, SHAPE.1));
+        goes(&mut app, room::Room::new(large, Size::new(2864.0, 1580.0), 1.0));
+        assert_eq!(app.zoom, made);
+        // Where the compositor makes it smaller it is not made larger again and again.
+        app.zoom = 1.2;
+        goes(&mut app, room::Room::new(large, Size::new(2864.0, 1580.0), 1.0));
+        assert_eq!(app.zoom, 1.2);
+    }
+
+    #[test]
+    fn its_corner_does_not_go_past_the_end_of_the_screen() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        (app.shape, app.zoom, app.wish) = (SHAPE, 1.0, 1.0);
+        app.room = Some(room::Room::new(Size::new(2864.0, 1518.0), Size::new(1800.0, 1000.0), 1.0));
+        // To the side, where there is plenty of room.
+        let _ = app.update(Message::Pad(pad::Done::Size(iced::Point::new(900.0, 790.0))));
+        let tall = window_size(app.shape, app.zoom).height;
+        assert!(tall <= 1000.0 && tall > 995.0, "{tall}");
+        // On its side it is the other end that it comes to.
+        let _ = app.session(session::Event::Size(SHAPE.1, SHAPE.0));
+        for _ in 0..12 {
+            let _ = app.step_zoom(1);
+        }
+        let wide = window_size(app.shape, app.zoom).width;
+        assert!(wide <= 1800.0 && wide > 1795.0, "{wide}");
+    }
+
+    #[test]
+    fn one_that_had_too_little_room_has_its_size_again_once_it_is_moved() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        (app.shape, app.zoom, app.wish) = (SHAPE, 1.0, 1.0);
+        let at = |right: f32, down: f32| room::Room::new(Size::new(2864.0, 1518.0), Size::new(right, down), 1.0);
+        // At the right end of the screen, and turned.
+        app.room = Some(at(374.0, 1200.0));
+        let _ = app.session(session::Event::Size(SHAPE.1, SHAPE.0));
+        let small = app.zoom;
+        assert!(small < 0.5 && app.wish == 1.0, "{small}");
+        // Moved to where there is no more, and asked for more there: neither is a wish for less.
+        let _ = app.update(Message::Room(Some(at(300.0, 1200.0))));
+        let _ = app.step_zoom(1);
+        assert_eq!((app.zoom, app.wish), (small, 1.0));
+        // A little to the left, and to the middle.
+        let _ = app.update(Message::Room(Some(at(600.0, 1200.0))));
+        assert!(app.zoom > small && app.zoom < 1.0, "{}", app.zoom);
+        let _ = app.update(Message::Room(Some(at(1600.0, 1200.0))));
+        assert_eq!(app.zoom, 1.0);
+        // It is over: neither the compositor's size nor the person's is made larger.
+        for less in [0.8, 0.5] {
+            app.zoom = less;
+            let _ = app.update(Message::Room(Some(at(1700.0, 1200.0))));
+            assert_eq!(app.zoom, less);
+        }
+    }
+
+    #[test]
+    fn a_phone_s_panel_that_was_lit_by_hand_is_not_darkened_again() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        assert!(app.dark);
+        for (panel, dark) in [(Panel::Lit, true), (Panel::Dark, true), (Panel::Kept, false), (Panel::Lit, false)] {
+            let _ = app.update(Message::Session(app.number, session::Event::Panel(panel)));
+            assert_eq!(app.dark, dark, "{panel:?}");
+        }
+        // But by the button.
+        let _ = app.update(Message::Tool(Tool::Panel));
+        assert!(app.dark);
+    }
+
+    #[test]
+    fn nobody_sees_it_behind_the_lock_of_this_computer() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        let id = window::Id::unique();
+        app.core.set_main_window_id(Some(id));
+        for (message, hidden) in [
+            (Message::Locked(true), true),
+            (Message::Hidden(id, true), true),
+            (Message::Locked(false), true),
+            (Message::Hidden(id, false), false),
+        ] {
+            let _ = app.update(message);
+            assert_eq!(app.hidden, hidden);
+        }
+    }
+
+    #[test]
+    fn a_compositor_that_gives_less_is_not_asked_for_the_same_again() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        (app.shape, app.zoom, app.wish) = (SHAPE, 1.0, 1.9);
+        let here = room::Room::new(Size::new(2864.0, 1518.0), Size::new(2000.0, 1200.0), 1.0);
+        let _ = app.update(Message::Room(Some(here)));
+        assert!(app.zoom > 1.0 && app.cramped.is_some());
+        app.zoom = 1.2;
+        let _ = app.update(Message::Room(Some(here)));
+        assert_eq!(app.zoom, 1.2);
+    }
+
+    #[test]
+    fn one_too_large_for_another_screen_is_all_on_it() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        (app.shape, app.zoom, app.wish) = (SHAPE, 1.9, 1.9);
+        let small = Size::new(1904.0, 1098.0);
+        let _ = app.update(Message::Room(Some(room::Room::new(small, Size::new(1500.0, 800.0), 1.0))));
+        assert!(window_size(app.shape, app.zoom).height <= 800.0 && app.wish == 1.9);
+        let _ = app.update(Message::Room(Some(room::Room::new(small, Size::new(1500.0, 1098.0), 1.0))));
+        assert!(window_size(app.shape, app.zoom).height > 1090.0);
+    }
+
     #[test]
     fn its_corner_sizes_it_within_reason() {
-        assert_eq!(zoom_to(SHAPE, 374.0, 790.0), 1.0);
-        assert_eq!(zoom_to(SHAPE, 10.0, 10.0), 0.7);
-        assert_eq!(zoom_to(SHAPE, 9000.0, 10.0), 1.3);
+        assert_eq!(zoom_to(SHAPE, 374.0, 790.0, 2.0), 1.0);
+        assert_eq!(zoom_to(SHAPE, 10.0, 10.0, 2.0), 0.7);
+        assert_eq!(zoom_to(SHAPE, 9000.0, 10.0, 2.0), 2.0);
+        // There is less room than for the least of them.
+        assert_eq!(zoom_to(SHAPE, 9000.0, 10.0, 0.5), 0.5);
+    }
+
+    #[test]
+    fn it_may_be_as_large_as_the_screen_upright_and_on_its_side() {
+        for room in [Size::new(2864.0, 1518.0), Size::new(1904.0, 1098.0), Size::new(1200.0, 600.0)] {
+            for shape in [SHAPE, (SHAPE.1, SHAPE.0), (744, 1600), (1600, 2560)] {
+                let size = window_size(shape, zoom_in(shape, room));
+                assert!(size.width <= room.width && size.height <= room.height, "{size:?} in {room:?}");
+                // One side or the other is all of it.
+                assert!(room.width - size.width < 2.0 || room.height - size.height < 2.0, "{size:?} in {room:?}");
+            }
+        }
+        // What it could be on a 4K screen before.
+        assert!(zoom_in(SHAPE, Size::new(2864.0, 1518.0)) > 1.9);
+    }
+
+    #[test]
+    fn the_keys_go_through_the_sizes_and_stop_at_the_most() {
+        let mut zoom = 1.0;
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            zoom = zoom_step(zoom, 1, 1.9);
+            seen.push(zoom);
+        }
+        assert_eq!(seen, [1.15, 1.3, 1.5, 1.75, 1.9, 1.9, 1.9, 1.9]);
+        assert_eq!(zoom_step(1.9, -1, 1.9), 1.75);
+        // From one between two, that the corner made.
+        assert_eq!((zoom_step(1.2, 1, 1.9), zoom_step(1.2, -1, 1.9)), (1.3, 1.15));
+        assert_eq!((zoom_step(0.7, -1, 1.9), zoom_step(1.6, 0, 1.9)), (0.7, 1.0));
+    }
+
+    #[test]
+    fn only_a_window_that_was_made_larger_asks_the_phone_for_more() {
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        let all = Size::new(2864.0, 1518.0);
+        assert_eq!((app.zoom, app.fine, app.fineness()), (1.0, 1600, 1600));
+        for scale in [1.0, 1.25, 4.0 / 3.0, 1.6, 2.0] {
+            app.room = Some(room::Room::new(all, all, scale));
+            for zoom in [0.7, 1.0] {
+                app.zoom = zoom;
+                assert_eq!(app.fineness(), 1600, "{zoom} at {scale}");
+            }
+        }
+        app.room = Some(room::Room::new(all, all, 4.0 / 3.0));
+        (app.zoom, app.shape) = (1.9, (SHAPE.1, SHAPE.0));
+        assert!((1976..=1984).contains(&app.fineness()), "{}", app.fineness());
+    }
+
+    #[test]
+    fn a_pixel_of_the_encoder_is_no_other_shape() {
+        assert!(is_same_shape(SHAPE, (744, 1600)));
+        assert!(is_same_shape(SHAPE, (968, 2080)));
+        assert!(!is_same_shape(SHAPE, (738, 1600)));
+        assert!(!is_same_shape(SHAPE, (1600, 744)));
     }
 }

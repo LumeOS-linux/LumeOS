@@ -360,6 +360,8 @@ pub enum Message {
     MenuClose,
     MenuPrewarm,
     MenuNav(menu::MenuNav),
+    /// The row of the ⋯ menu that the pointer went to, or that it left them.
+    MenuPoint(Option<menu::MenuItem>),
     MenuFrame,
     MenuPopupClosed(iced::window::Id),
     FromMenu(Box<Message>),
@@ -2098,6 +2100,7 @@ impl App {
             }
             Message::MenuPrewarm => return self.menu_prewarm(),
             Message::MenuNav(nav) => return self.menu_nav(nav),
+            Message::MenuPoint(item) => self.menu_point(item),
             Message::MenuFrame => return self.menu_frame(),
             Message::MenuPopupClosed(id) => {
                 if self.menu_popup == Some(id) {
@@ -2261,7 +2264,7 @@ impl App {
                 Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
                 None => {}
             },
-            Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::WindowMenu => return lume_ui::shell::window::menu(self.core.main_window_id()),
             Message::ToggleMaximize => {
                 if let Some(id) = self.core.main_window_id() {
                     return iced::window::toggle_maximize(id);

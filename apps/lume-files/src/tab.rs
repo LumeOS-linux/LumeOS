@@ -2146,12 +2146,17 @@ impl Tab {
 
     /// The scroll offset that brings row `row` into view, if it is not.
     /// `inset`: what the toolbar (and the list's header) covers of the pane;
-    /// the rows start under it.
-    pub fn scroll_for_row(&self, row: usize, rows: &crate::rows::Rows, inset: f32) -> Option<f32> {
+    /// the rows start under it. `clear`: how far under that the row is to be,
+    /// the first one with all there is over it; None: right there.
+    pub fn scroll_for_row(&self, row: usize, rows: &crate::rows::Rows, inset: f32, clear: Option<f32>) -> Option<f32> {
         if self.viewport_h <= 0.0 {
             return None;
         }
-        let top = rows.top(row);
+        let top = match clear {
+            Some(_) if row == 0 => 0.0,
+            Some(clear) => (rows.top(row) - clear).max(0.0),
+            None => rows.top(row),
+        };
         let bottom = inset + rows.top(row + 1);
         if top < self.scroll_y {
             Some(top)

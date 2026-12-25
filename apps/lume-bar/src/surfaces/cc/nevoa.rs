@@ -131,6 +131,12 @@ fn ringed(s: widget::button::Style, ring: Color) -> widget::button::Style {
     widget::button::Style { border_width: c.focus_gap, border_color: Color::TRANSPARENT, outline_width: c.focus_w, outline_color: ring, ..s }
 }
 
+/// How far out of a control its ring goes.
+pub(super) fn ring_reach() -> f32 {
+    let c = &tokens::now().control;
+    c.focus_gap + c.focus_w
+}
+
 /// A button of `content` on `plate`.
 pub(in crate::surfaces) fn pressable<'a, M: Clone + 'static>(look: &Look, content: impl Into<Element<'a, M>>, plate: Plate, radius: f32, msg: M) -> Element<'a, M> {
     widget::button::custom(content).padding(0).class(plate.class(radius, look.focus_ink())).on_press(msg).into()
@@ -267,6 +273,15 @@ pub(super) fn tile<'a>(shared: &Shared<'a>, slot: TileSlot) -> Element<'a, Msg> 
 /// A tile while the controls are edited: its grip at the right, its badge
 /// over the corner.
 pub(super) fn edited_tile<'a>(shared: &Shared<'a>, slot: TileSlot, badge_hot: bool, grip_hot: bool, hot: bool, held: bool) -> Element<'a, Msg> {
+    edited(shared, slot, badge_hot, grip_hot, hot, held, false)
+}
+
+/// The one that is dragged: over the others, which do not show through it.
+pub(super) fn dragged_tile<'a>(shared: &Shared<'a>, slot: TileSlot) -> Element<'a, Msg> {
+    edited(shared, slot, false, false, false, true, true)
+}
+
+fn edited<'a>(shared: &Shared<'a>, slot: TileSlot, badge_hot: bool, grip_hot: bool, hot: bool, held: bool, over: bool) -> Element<'a, Msg> {
     let look = &shared.look;
     let radius = tile_radius();
     let w = slot_width(slot.span);
@@ -276,6 +291,7 @@ pub(super) fn edited_tile<'a>(shared: &Shared<'a>, slot: TileSlot, badge_hot: bo
         (_, true) => Plate { rest: plate.hover, ..plate },
         _ => plate,
     };
+    let plate = if over { Plate { rest: lume_ui::palette::over(look.sheet.solid, plate.rest, plate.rest.a), ..plate } } else { plate };
     let lone_on = slot.span == 1 && tile_toggled(slot.id, shared);
     let grip = match (lone_on, grip_hot) {
         (true, _) => plate.ink,

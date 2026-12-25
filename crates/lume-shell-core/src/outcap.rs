@@ -31,7 +31,7 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum
 use crate::capture::ext_protocol::{
     ext_image_capture_source_v1::ExtImageCaptureSourceV1,
     ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1},
-    ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1},
+    ext_image_copy_capture_manager_v1::{ExtImageCopyCaptureManagerV1, Options},
     ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
     ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
 };
@@ -102,8 +102,9 @@ struct State {
 /// Captures the outputs called `names` (`wl_output.name`, the connector), in
 /// that order. Blocking: run it off the UI thread. An error when the
 /// compositor lacks the protocols, an output is gone, rotated, or did not
-/// answer in `timeout`: the caller has another way.
-pub fn capture_outputs(names: &[String], timeout: Duration) -> Result<Vec<OutputShot>, String> {
+/// answer in `timeout`: the caller has another way. With `pointer` the
+/// compositor draws it in, as it is there and then.
+pub fn capture_outputs(names: &[String], pointer: bool, timeout: Duration) -> Result<Vec<OutputShot>, String> {
     let deadline = Instant::now() + timeout;
     let conn = Connection::connect_to_env().map_err(|e| format!("wayland: {e}"))?;
     let mut queue: EventQueue<State> = conn.new_event_queue();
@@ -118,6 +119,7 @@ pub fn capture_outputs(names: &[String], timeout: Duration) -> Result<Vec<Output
         return Err("no ext-image-copy-capture for outputs".into());
     };
 
+    let options = if pointer { Options::PaintCursors } else { Options::None };
     let mut live = Vec::with_capacity(names.len());
     for (i, name) in names.iter().enumerate() {
         let Some(output) = state.outputs.iter().find(|o| &o.name == name).and_then(|o| o.output.clone()) else {
@@ -125,7 +127,7 @@ pub fn capture_outputs(names: &[String], timeout: Duration) -> Result<Vec<Output
             return Err(format!("no wl_output {name}"));
         };
         let source = sources.create_source(&output, &qh, ());
-        let session = copier.create_session(&source, ext_image_copy_capture_manager_v1::Options::None, &qh, i);
+        let session = copier.create_session(&source, options, &qh, i);
         state.grabs.push(Grab::default());
         live.push(Live { source, session, frame: None, buffer: None, map: None });
     }

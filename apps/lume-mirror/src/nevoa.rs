@@ -13,7 +13,7 @@ use lume_ui::shell::sheet::sheet;
 use lume_ui::shell::window::reach;
 use lume_ui::shell::{focus, stop};
 use lume_ui::text::{self as ui_text, Style};
-use lume_ui::{appear, sidebar, tokens};
+use lume_ui::{appear, tokens};
 
 use crate::view::{self, ICON, Notice, Press, Tool, Who};
 
@@ -43,16 +43,15 @@ const RULE: Size = Size::new(1.0, 12.0);
 const RULE_GAP: f32 = 4.0;
 const GLYPH: f32 = 17.0;
 
-/// `notice`, `alpha` opaque, on the window's glass.
+/// `notice`, `alpha` opaque, on [`plate`].
 pub fn notice<'a, M: Clone + 'static>(
     notice: Notice,
     who: Who<'a>,
-    look: &Palette,
+    p: &Palette,
     alpha: f32,
     time: Duration,
     on: impl Fn(Press) -> M,
 ) -> Element<'a, M> {
-    let p = sidebar::on_glass(look);
     let ring = || widget::motion(view::svg(view::icon!("ring"), ICON, p.fg_subtle, 0.0)).opacity(RING).into();
     let drawn = |bytes| view::svg(bytes, ICON, p.fg_subtle, 0.0);
     let icon: Element<'a, M> = match notice {
@@ -81,7 +80,7 @@ pub fn notice<'a, M: Clone + 'static>(
         .class(cosmic::style::Text::Color(p.fg_subtle));
     let buttons = notice.buttons(who).into_iter().map(|(label, main, press)| {
         let kind = if main { Kind::Primary } else { Kind::Neutral };
-        button(label, p).size(Tall::Large).kind(kind).width(Length::Fill).on_press(on(press)).view()
+        button(label, *p).size(Tall::Large).kind(kind).width(Length::Fill).on_press(on(press)).view()
     });
     let block = widget::column::with_children(vec![
         container(icon).center_x(Length::Fill).into(),
@@ -104,11 +103,16 @@ fn last_two_together(text: String) -> String {
     text.rsplit_once(' ').map(|(start, last)| format!("{start}\u{a0}{last}")).unwrap_or(text)
 }
 
-/// What the notices are on, `share` of itself: as clear as the windows' glass
-/// is. All of the window, with no corner and no line of its own: those are the
-/// compositor's, and two of each would show what is behind between them.
-pub fn plate<'a, M: 'a>(look: &Palette, focused: bool, share: f32) -> Element<'a, M> {
-    view::fill(Some(view::faded(sidebar::sheet(look, focused), share)), Border::default())
+/// What the notices are on, `share` of itself. All of the window, with no
+/// corner and no line of its own: those are the compositor's, and two of each
+/// would show what is behind between them.
+pub fn plate<'a, M: 'a>(look: &Palette, share: f32) -> Element<'a, M> {
+    view::fill(Some(view::faded(ground(look), share)), Border::default())
+}
+
+/// A page's: solid, however clear the windows are.
+fn ground(look: &Palette) -> Color {
+    look.window.page
 }
 
 /// How high the capsules are.
@@ -138,7 +142,12 @@ pub fn bar_surface(width: f32) -> (Size, Rectangle) {
 
 /// The window's two on the left, the phone's keys on the right. The buttons
 /// know by themselves when the pointer is on them.
-pub fn bar<'a, M: Clone + 'static>(look: &Palette, live: bool, on: impl Fn(Tool) -> M + Copy + 'a) -> Element<'a, M> {
+pub fn bar<'a, M: Clone + 'static>(
+    look: &Palette,
+    live: bool,
+    dark: bool,
+    on: impl Fn(Tool) -> M + Copy + 'a,
+) -> Element<'a, M> {
     // On the popups' material, where there is one.
     let p = if look.popup_opacity.is_some() { look.popup_look(look.popup_tone()) } else { *look };
     let capsule = |keys: Vec<Element<'a, M>>, p: Palette| -> Element<'a, M> {
@@ -167,6 +176,7 @@ pub fn bar<'a, M: Clone + 'static>(look: &Palette, live: bool, on: impl Fn(Tool)
     ];
     if live {
         let phone = |bytes, name, tool| key(bytes, name, square, own, &inked, on(tool));
+        let (screen, does) = view::panel(dark);
         // See-through, as a menu's: a card's is opaque, and over what is behind the glass it is
         // lost or stands out.
         let rule = inked.control.line;
@@ -183,6 +193,7 @@ pub fn bar<'a, M: Clone + 'static>(look: &Palette, live: bool, on: impl Fn(Tool)
                 phone(view::icon!("recents"), "Recent Apps", Tool::Recents),
                 container(rule).padding([0.0, RULE_GAP]).into(),
                 phone(view::icon!("rotate"), "Rotate", Tool::Rotate),
+                phone(screen, does, Tool::Panel),
             ],
             p,
         ));
@@ -274,7 +285,7 @@ mod tests {
         }
     }
 
-    /// Each of the six would be one, as any button is.
+    /// Each of the seven would be one, as any button is.
     #[test]
     fn tab_has_nowhere_to_stop_on_the_capsules() {
         if !on() {
@@ -282,13 +293,25 @@ mod tests {
         }
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
-        let mut all: Element<'static, Tool> = bar(&Palette::new(true, Color::WHITE, 1.0), true, |tool| tool);
+        let mut all: Element<'static, Tool> = bar(&Palette::new(true, Color::WHITE, 1.0), true, true, |tool| tool);
         let mut tree = Tree::new(&all);
         tree.diff(&mut all);
         let node = all.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, bar_surface(374.0).0));
         let mut stops = Stops(0);
         all.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut stops);
         assert_eq!(stops.0, 0);
+    }
+
+    #[test]
+    fn the_notices_are_on_a_page_however_clear_the_windows_are() {
+        if !on() {
+            return;
+        }
+        for (dark, page) in [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::WHITE)] {
+            for opacity in [0.2, 0.7, 1.0] {
+                assert_eq!(ground(&Palette::new(dark, Color::WHITE, opacity)), page);
+            }
+        }
     }
 
     #[test]
@@ -321,7 +344,7 @@ mod tests {
     fn the_capsules_of_the_narrowest_phone_do_not_meet() {
         let t = tokens::now();
         let window = 2.0 * t.window.button + 2.0 * PAD;
-        let phone = 4.0 * t.control.height + RULE.width + 2.0 * RULE_GAP + 2.0 * PAD;
+        let phone = 5.0 * t.control.height + RULE.width + 2.0 * RULE_GAP + 2.0 * PAD;
         assert!(window + phone < view::BAR_MIN_W, "{window} + {phone}");
     }
 }

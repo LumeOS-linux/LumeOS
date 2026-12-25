@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Routines
+Comment=When something happens, do something, and put it back after
+Exec=lume-routines
+Icon=preferences-system-time
+Categories=Utility;Settings;
+Keywords=automation;routine;when;schedule;
+StartupWMClass=org.lumeos.Routines
+StartupNotify=false

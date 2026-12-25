@@ -151,6 +151,12 @@ pub fn scaled_px(px: f32) -> f32 {
     px * lume_ui::text::scale()
 }
 
+/// The size of what is in a fixed-width letter, an address: in the new look it
+/// follows the size the user picked, as the words beside it.
+pub fn code_px(px: f32) -> f32 {
+    if nevoa() { scaled_px(px) } else { px }
+}
+
 /// Text at `px` (logical pixels at the 13 px baseline, scaled by
 /// `lume_ui::text::scale()`), in `color`, with `weight`.
 pub fn text<'a, M: 'a>(s: impl Into<Cow<'a, str>> + 'a, px: f32, color: Color, weight: Weight) -> widget::Text<'a, cosmic::Theme> {
@@ -1575,7 +1581,7 @@ pub fn line_button<'a, M: Clone + 'static>(
     on_press: Option<M>,
     look: &Look,
 ) -> Element<'a, M> {
-    let button = widget::button::custom(row).padding(0).width(Length::Fill).class(veil_class(corners, look)).on_press_maybe(on_press);
+    let button = widget::button::custom(crate::names::in_a_button(row)).padding(0).width(Length::Fill).class(veil_class(corners, look)).on_press_maybe(on_press);
     focus::ring(button, corners, &look.palette).inside().into()
 }
 
@@ -2785,9 +2791,10 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for EdgeFadeScroll<'a, M>
         }
 
         // On glass there is no plate to fade into: more of it would only show
-        // as a band. What scrolled away ends at a hairline.
+        // as a band. What scrolled away ends at a hairline, and in the new look
+        // at nothing: it is cut there.
         if self.plate.a < 1.0 {
-            if top > 0.0 {
+            if top > 0.0 && !nevoa() {
                 let ink = if theme.cosmic().is_dark { Color::WHITE } else { Color::BLACK };
                 renderer.with_layer(visible_bounds, |renderer| {
                     renderer.fill_quad(
@@ -2971,6 +2978,108 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TopDivider<'a, M> {
         translation: cosmic::iced::Vector,
     ) -> Option<cosmic::iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
         self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+/// `parts` in a row, `spacing` apart, where the last has what it asks for: what
+/// the room lacks is taken from the first of them.
+pub fn last_whole<'a, M: 'a>(parts: Vec<Element<'a, M>>, spacing: f32) -> Element<'a, M> {
+    Element::new(LastWhole { parts, spacing })
+}
+
+struct LastWhole<'a, M> {
+    parts: Vec<Element<'a, M>>,
+    spacing: f32,
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for LastWhole<'_, M> {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Shrink, Length::Shrink)
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.parts.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(&mut self.parts);
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let room = limits.max();
+        let mut left = (room.width - self.spacing * self.parts.len().saturating_sub(1) as f32).max(0.0);
+        // The last has what it asks for, and the first what is left.
+        let mut nodes: Vec<_> = self.parts.iter_mut().zip(&mut tree.children).rev().map(|(part, tree)| {
+            let node = part.as_widget_mut().layout(tree, renderer, &layout::Limits::new(Size::ZERO, Size::new(left, room.height)));
+            left = (left - node.size().width).max(0.0);
+            node
+        }).collect();
+        nodes.reverse();
+        let height = nodes.iter().map(|n| n.size().height).fold(0.0, f32::max);
+        let mut x = 0.0;
+        let nodes = nodes.into_iter().map(|node| {
+            let size = node.size();
+            let at = cosmic::iced::Point::new(x, (height - size.height) / 2.0);
+            x += size.width + self.spacing;
+            node.move_to(at)
+        });
+        let nodes: Vec<_> = nodes.collect();
+        layout::Node::with_children(Size::new((x - self.spacing).max(0.0), height), nodes)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        for ((part, tree), layout) in self.parts.iter().zip(&tree.children).zip(layout.children()) {
+            part.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+        }
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        for ((part, tree), layout) in self.parts.iter_mut().zip(&mut tree.children).zip(layout.children()) {
+            part.as_widget_mut().operate(tree, layout, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn cosmic::iced::advanced::Clipboard,
+        shell: &mut cosmic::iced::advanced::Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        for ((part, tree), layout) in self.parts.iter_mut().zip(&mut tree.children).zip(layout.children()) {
+            part.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: cosmic::iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> cosmic::iced::mouse::Interaction {
+        let parts = self.parts.iter().zip(&tree.children).zip(layout.children());
+        parts.map(|((part, tree), layout)| part.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)).max().unwrap_or_default()
     }
 }
 

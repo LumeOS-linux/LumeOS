@@ -209,13 +209,20 @@ impl Sidebar {
         Task::none()
     }
 
-    pub fn view(&self, current: Option<&Path>, look: &Look, now: Instant) -> Element<'_, crate::Message> {
+    /// The room to leave for it: coming in, all it is to have, and going out,
+    /// what it still takes.
+    pub fn wanted(&self, now: Instant) -> f32 {
+        if self.open { WIDTH } else { self.width(now) }
+    }
+
+    /// `most`: as much as there is for it, in the set `nevoa`.
+    pub fn view(&self, current: Option<&Path>, look: &Look, now: Instant, most: f32) -> Element<'_, crate::Message> {
         let width = self.width(now);
         if width <= 0.0 {
             return widget::Space::new().into();
         }
         if let Some(p) = &look.nevoa {
-            return self.nevoa(width, current, look, p);
+            return self.nevoa(width, current, look, p, most);
         }
         let mut rows: Vec<Element<'_, crate::Message>> = Vec::new();
         if let Some(root) = &self.root {
@@ -258,15 +265,30 @@ impl Sidebar {
         widget::row::with_children(vec![column.into(), line.into()]).into()
     }
 
-    /// In the set `nevoa`, where the window's bar is over it.
-    fn nevoa(&self, width: f32, current: Option<&Path>, look: &Look, p: &Palette) -> Element<'_, crate::Message> {
+    /// The first of its titles.
+    fn first(&self) -> Option<&str> {
+        if self.root.is_some() { Some(&self.title) } else { (!self.recent.is_empty()).then_some("Recent") }
+    }
+
+    /// In the set `nevoa` the first title is on the window's bar.
+    pub fn head(&self, focused: bool, p: &Palette, most: f32) -> Element<'_, crate::Message> {
+        let p = lume_ui::sidebar::over_glass(p, lume_ui::sidebar::sheet(p, focused));
+        let title = self.first().map(|title| nevoa::heading(title, &p));
+        // As wide as it is when open: it slides with the list.
+        widget::container(widget::row::with_capacity(1).push_maybe(title)).padding([0.0, PAD + nevoa::TITLE_IN]).width(Length::Fixed(WIDTH.min(most))).into()
+    }
+
+    /// In the set `nevoa`, where the window's bar is over it, with its first
+    /// title ([`Self::head`]).
+    fn nevoa(&self, width: f32, current: Option<&Path>, look: &Look, p: &Palette, most: f32) -> Element<'_, crate::Message> {
         let mut entries = Vec::new();
         if let Some(root) = &self.root {
-            entries.push(Entry::Title(&self.title));
             self.places(root, 0, current, &mut entries);
         }
         if !self.recent.is_empty() {
-            entries.push(Entry::Title("Recent"));
+            if self.root.is_some() {
+                entries.push(Entry::Title("Recent"));
+            }
             entries.extend(self.recent.iter().map(|entry| {
                 let on = self.root.is_none() && current == Some(entry.path.as_path());
                 Entry::Place { label: &entry.name, folder: None, depth: 0, on, press: Message::Open(entry.path.clone()) }
@@ -274,10 +296,10 @@ impl Sidebar {
         }
         let list = widget::container(nevoa::side_list(entries, look.focused, p))
             .padding([0.0, PAD, PAD, PAD])
-            .width(Length::Fixed(WIDTH));
+            .width(Length::Fixed(WIDTH.min(most)));
         let ground = lume_ui::sidebar::sheet(p, look.focused);
         widget::container(lume_ui::scroll::thin(list).height(Length::Fill))
-            .width(width)
+            .width(width.min(most))
             .height(Length::Fill)
             .clip(true)
             .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
@@ -442,6 +464,23 @@ fn items(folder: &Path) -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What it stands on is not given to another before it is gone.
+    #[test]
+    fn its_room_is_kept_until_it_is_out() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut s = Sidebar::new(None);
+        assert_eq!(s.wanted(t0), 0.0);
+        (s.open, s.slide) = (true, Slide::going(0.0, WIDTH, t0));
+        assert_eq!([0, 20, 1000].map(|ms| s.wanted(at(ms))), [WIDTH; 3], "coming in");
+        (s.open, s.slide) = (false, Slide::going(WIDTH, 0.0, t0));
+        assert_eq!(s.wanted(t0), WIDTH, "told to close");
+        for ms in [20, 60, 120, 180] {
+            assert!(s.wanted(at(ms)) > 0.0 && s.wanted(at(ms)) == s.width(at(ms)), "{ms} ms out");
+        }
+        assert_eq!(s.wanted(at(1000)), 0.0, "out");
+    }
 
     #[test]
     fn a_project_is_shown_from_its_top_and_folders_come_first() {

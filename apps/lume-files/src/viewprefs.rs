@@ -278,6 +278,8 @@ impl Column {
 
 /// The narrowest a column can be dragged to, px.
 pub const MIN_COLUMN_W: f32 = 48.0;
+/// The narrowest a search's folders are before another column gives way.
+const LOCATION_LEAST_W: f32 = 96.0;
 
 /// The list's columns: their order, which are shown, and their widths.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -288,6 +290,9 @@ pub struct Columns {
     /// Columns dragged to a width of their own; the others take their
     /// content's (GtkColumnView's natural width).
     resized: u32,
+    /// Those there is no room for now ([`Columns::fitted`]), and while one is
+    /// dragged ([`Columns::hold`]); never kept.
+    gone: u32,
 }
 
 impl Default for Columns {
@@ -312,6 +317,7 @@ impl Columns {
             visible: 0,
             widths: Column::ALL.map(Column::default_width),
             resized: 0,
+            gone: 0,
         };
         cols.order.copy_from_slice(&list[..COLUMN_COUNT]);
         for n in visible {
@@ -322,10 +328,21 @@ impl Columns {
         cols
     }
 
+    /// Those that have gone from `seen` do not come back until [`Self::let_go`]:
+    /// the one that is dragged stays under the pointer.
+    pub fn hold(&mut self, seen: &Columns) {
+        self.gone = seen.gone;
+    }
+
+    pub fn let_go(&mut self) {
+        self.gone = 0;
+    }
+
     /// Same visibility and order, keeping this one's widths.
     pub fn with_widths_of(mut self, other: &Columns) -> Self {
         self.widths = other.widths;
         self.resized = other.resized;
+        self.gone = other.gone;
         self
     }
 
@@ -394,7 +411,43 @@ impl Columns {
     /// result's folder.
     pub fn shown(&self, place: Place) -> Vec<Column> {
         let own = self.configurable(place).filter(|&c| self.get(c));
-        (place == Place::Search).then_some(Column::Location).into_iter().chain(own).collect()
+        let all = (place == Place::Search).then_some(Column::Location).into_iter().chain(own);
+        all.filter(|c| self.gone & (1 << c.index()) == 0).collect()
+    }
+
+    /// The narrowest `col` is while the others are shown.
+    fn least(&self, col: Column) -> f32 {
+        let w = self.width(col);
+        if col == Column::Location { w.min(LOCATION_LEAST_W) } else { w }
+    }
+
+    /// These in `room`, what the names leave of the list. The last one goes
+    /// first, the one it is sorted by after the others, and where a search
+    /// found each after them all.
+    pub fn fitted(mut self, place: Place, room: f32, sorted: SortBy) -> Self {
+        let mut shown = self.shown(place);
+        while shown.iter().map(|&c| self.least(c)).sum::<f32>() > room {
+            let stays = |c: &Column| (*c == Column::Location, c.sort_by() == sorted);
+            let Some(at) = (0..shown.len()).rev().min_by_key(|&i| stays(&shown[i])) else { break };
+            self.gone |= 1 << shown.remove(at).index();
+        }
+        if shown.contains(&Column::Location) {
+            let w = self.width(Column::Location).min(self.widest(Column::Location, place, room));
+            self = self.with_natural(Column::Location, w);
+        }
+        self
+    }
+
+    /// Whether a search has no room for where each was found, the last column
+    /// to go ([`Self::fitted`]).
+    pub fn folder_goes(&self, room: f32) -> bool {
+        self.gone & (1 << Column::Location.index()) != 0 || self.least(Column::Location) > room
+    }
+
+    /// The widest `col` can be in `room` with the others that are shown.
+    pub fn widest(&self, col: Column, place: Place, room: f32) -> f32 {
+        let others: f32 = self.shown(place).into_iter().filter(|&c| c != col).map(|c| self.least(c)).sum();
+        (room - others).max(MIN_COLUMN_W)
     }
 
     /// The names of the columns shown in `place`, Name first, as Nautilus
@@ -543,6 +596,44 @@ mod tests {
         assert_eq!(cols.shown(Place::Search), [Column::Location, Column::Size, Column::Modified]);
         assert_eq!(cols.visible_names(Place::Folder), names(&["name", "size", "date_modified"]));
         assert_eq!(cols.order_names(Place::Folder)[..4], names(&["name", "size", "type", "owner"])[..]);
+    }
+
+    /// In less room they go from the last on, the one it is sorted by after the
+    /// others and a search's folders after all, and come back as they went.
+    #[test]
+    fn columns_give_way_in_order() {
+        use Column::{Location, Modified, Size};
+        let cols = Columns::default();
+        // As it is made narrower, each set of them there is.
+        let sets = |place: Place, by: SortBy| {
+            let mut sets: Vec<Vec<Column>> = Vec::new();
+            for room in (-50..=700).rev().map(|r| r as f32) {
+                let fitted = cols.fitted(place, room, by);
+                let shown = fitted.shown(place);
+                let wide: f32 = shown.iter().map(|&c| fitted.width(c)).sum();
+                assert!(shown.is_empty() || wide <= room, "{place:?}, {room}: {shown:?} are {wide} wide");
+                assert_eq!(fitted.visible_names(place), cols.visible_names(place));
+                if sets.last() != Some(&shown) {
+                    sets.push(shown);
+                }
+            }
+            sets
+        };
+        let folder = |by| sets(Place::Folder, by);
+        assert_eq!(folder(SortBy::Name), [vec![Size, Modified], vec![Size], vec![]]);
+        assert_eq!(folder(SortBy::Size), [vec![Size, Modified], vec![Size], vec![]]);
+        assert_eq!(folder(SortBy::Modified), [vec![Size, Modified], vec![Modified], vec![]]);
+        let search = |by| sets(Place::Search, by);
+        assert_eq!(search(SortBy::Name), [vec![Location, Size, Modified], vec![Location, Size], vec![Location], vec![]]);
+        assert_eq!(search(SortBy::Modified), [vec![Location, Size, Modified], vec![Location, Modified], vec![Location], vec![]]);
+        // The folders are narrower before another goes, and no less than that.
+        let least = LOCATION_LEAST_W + cols.width(Size) + cols.width(Modified);
+        let of = |room: f32| cols.fitted(Place::Search, room, SortBy::Name);
+        assert_eq!((of(least).shown(Place::Search).len(), of(least).width(Location)), (3, LOCATION_LEAST_W));
+        assert_eq!(of(least + 40.0).width(Location), LOCATION_LEAST_W + 40.0);
+        assert_eq!(of(2000.0), cols);
+        // One is dragged as wide as leaves the names theirs.
+        assert_eq!(cols.widest(Size, Place::Folder, 400.0), 400.0 - cols.width(Modified));
     }
 
     #[test]

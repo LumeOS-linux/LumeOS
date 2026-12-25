@@ -26,6 +26,64 @@ use super::*;
 /// Tests that write the sandbox's `lume-connect/universal.json` take turns.
 pub(crate) static UNIVERSAL_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The size of the letters is one for the whole process: who measures with it
+/// holds it as it is, and who changes it is alone meanwhile.
+static LETTERS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// How this thread holds [`LETTERS`]: once, however many ask in it.
+enum Held {
+    AsItIs(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>),
+    Alone(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>),
+}
+
+thread_local! {
+    static HELD: std::cell::RefCell<(usize, Option<Held>)> = const { std::cell::RefCell::new((0, None)) };
+}
+
+/// Until it is dropped, nobody changes the size of the letters. Of one thread.
+pub(crate) struct Letters(std::marker::PhantomData<*const ()>);
+
+pub(crate) fn letters() -> Letters {
+    HELD.with_borrow_mut(|(times, held)| {
+        *times += 1;
+        held.get_or_insert_with(|| Held::AsItIs(LETTERS.read().unwrap_or_else(std::sync::PoisonError::into_inner)));
+    });
+    Letters(std::marker::PhantomData)
+}
+
+impl Drop for Letters {
+    fn drop(&mut self) {
+        HELD.with_borrow_mut(|(times, held)| {
+            *times -= 1;
+            if *times == 0 {
+                *held = None;
+            }
+        });
+    }
+}
+
+/// Alone with the size of the letters, which goes back to what it was: to be
+/// asked for before anything that measures.
+struct OwnLetters {
+    was: f32,
+    _held: Letters,
+}
+
+fn own_letters() -> OwnLetters {
+    HELD.with_borrow_mut(|(times, held)| {
+        assert_eq!(*times, 0, "asked for after something that measures");
+        *times = 1;
+        *held = Some(Held::Alone(LETTERS.write().unwrap_or_else(std::sync::PoisonError::into_inner)));
+    });
+    OwnLetters { was: lume_ui::text::scale(), _held: Letters(std::marker::PhantomData) }
+}
+
+impl Drop for OwnLetters {
+    fn drop(&mut self) {
+        lume_ui::text::set_scale(self.was);
+    }
+}
+
 pub(crate) fn sandbox() -> PathBuf {
     static ONCE: Once = Once::new();
     let dir = std::env::temp_dir().join(format!("lume-settings-test-{}", std::process::id()));
@@ -159,6 +217,7 @@ struct Bench {
     cache: Cache,
     now: Instant,
     cursor: mouse::Cursor,
+    _letters: Letters,
 }
 
 impl Bench {
@@ -167,6 +226,7 @@ impl Bench {
     }
 
     fn with_look(section: Section, dark: bool) -> Self {
+        let letters = letters();
         let dir = sandbox();
         let mut store = Store::open(dir.join("settings.json"));
         store.allow_create();
@@ -206,6 +266,7 @@ impl Bench {
             cache: Cache::default(),
             now: Instant::now(),
             cursor: mouse::Cursor::Unavailable,
+            _letters: letters,
         }
     }
 
@@ -643,6 +704,7 @@ fn pages_stay_within_layer_budget_and_constant_with_list_size() {
 }
 
 fn draw_element_layers(element: Element<'_, ()>, size: Size) -> Vec<SimLayer> {
+    let _letters = letters();
     let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
     let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
     let mut ui = UserInterface::build(element, size, Cache::default(), &mut renderer);
@@ -1747,6 +1809,7 @@ fn a_list_goes_to_its_chosen_row_before_it_is_drawn() {
 #[test]
 fn a_long_name_leaves_its_marks_whole() {
     use cosmic::iced::advanced::{layout::Limits, widget::Tree};
+    let _letters = letters();
     let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
     let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
     let lay = |head: f32| {
@@ -1769,6 +1832,7 @@ fn a_long_name_leaves_its_marks_whole() {
 #[test]
 fn the_rows_of_a_card_are_as_tall_as_the_tokens_say_in_the_new_look() {
     use cosmic::iced::advanced::{layout::Limits, widget::Tree};
+    let _letters = letters();
     let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
     let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
     let look = Look::new(false, Color::from_rgb8(0x25, 0x63, 0xEB));
@@ -1802,6 +1866,7 @@ fn the_number_of_a_slider_keeps_its_room() {
     if !widgets::nevoa() {
         return;
     }
+    let _letters = letters();
     let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
     let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
     let lay = |says: &str| {
@@ -1820,6 +1885,7 @@ fn the_number_of_a_slider_keeps_its_room() {
 #[test]
 fn what_is_in_a_card_begins_where_it_asks() {
     use cosmic::iced::advanced::{layout::Limits, widget::Tree};
+    let _letters = letters();
     let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
     let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
     let look = Look::new(false, Color::from_rgb8(0x25, 0x63, 0xEB));
@@ -2074,7 +2140,7 @@ fn sheets_snapshot() {
         (Section::Appearance, "cor"),
         (Section::Decorations, "cor"),
     ];
-    let was = lume_ui::text::scale();
+    let _alone = own_letters();
     for (look, dark, letters, size) in
         [("claro", false, 1.0, (1100, 760)), ("escuro", true, 1.0, (1100, 760)), ("grande", false, 1.4, (1100, 760)), ("minima", true, 1.4, (900, 600))]
     {
@@ -2095,7 +2161,6 @@ fn sheets_snapshot() {
             std::fs::write(format!("{out}/{}-{which}-{look}-{}x{}.rgba", section.info().id, size.0, size.1), px).unwrap();
         }
     }
-    lume_ui::text::set_scale(was);
 }
 
 /// In the new look an app's row is as tall as the list counts it, its two lines
@@ -2210,32 +2275,32 @@ fn word_in_the_bar(b: &mut Bench, of: &'static str) -> Option<Rectangle> {
     b.operate(Find(of, None))
 }
 
-/// In the new look back and forward are in the window's corner, by its menu,
-/// on every page and at any width; the title begins with the page. The rest
-/// of the bar is the window's, pressed twice to maximize it, but not an arrow
-/// that leads nowhere.
+/// What the window says to two presses `at` a place.
+fn press_twice(b: &mut Bench, at: Point) -> Vec<Message> {
+    b.cursor = mouse::Cursor::Available(at);
+    let _ = b.send(Event::Mouse(mouse::Event::CursorMoved { position: at }));
+    // Its answer is read, and not given to the program: it goes nowhere.
+    let id = b.app.win.expect("window id");
+    let mut messages = Vec::new();
+    let mut ui = UserInterface::build(b.app.view_window(id), b.size, std::mem::take(&mut b.cache), &mut b.renderer);
+    let twice = [mouse::Event::ButtonPressed, mouse::Event::ButtonReleased, mouse::Event::ButtonPressed].map(|e| Event::Mouse(e(mouse::Button::Left)));
+    let _ = ui.update(&twice, b.cursor, &mut b.renderer, &mut clipboard::Null, &mut messages);
+    b.cache = ui.into_cache();
+    messages
+}
+
+/// In the new look back and forward open the page's side of the bar, on every
+/// page and at any width. The rest of the bar is the window's, pressed
+/// twice to maximize it, but not an arrow that leads nowhere.
 #[test]
-fn back_and_forward_are_in_the_corner() {
+fn back_and_forward_are_where_the_page_begins() {
     if !widgets::nevoa() {
         return;
     }
     // On the line of the window's buttons, whatever the bar's height is.
     let y = lume_ui::shell::window::height() / 2.0;
     let w = &lume_ui::tokens::now().window;
-    let (back, forward_at) = (w.pad_x + w.button + w.gap, w.pad_x + w.button + w.gap + NAV_BTN + 2.0);
-    let press_twice = |b: &mut Bench, x: f32| {
-        let at = Point::new(x, y);
-        b.cursor = mouse::Cursor::Available(at);
-        let _ = b.send(Event::Mouse(mouse::Event::CursorMoved { position: at }));
-        // Its answer is read, and not given to the program: it goes nowhere.
-        let id = b.app.win.expect("window id");
-        let mut messages = Vec::new();
-        let mut ui = UserInterface::build(b.app.view_window(id), b.size, std::mem::take(&mut b.cache), &mut b.renderer);
-        let twice = [mouse::Event::ButtonPressed, mouse::Event::ButtonReleased, mouse::Event::ButtonPressed].map(|e| Event::Mouse(e(mouse::Button::Left)));
-        let _ = ui.update(&twice, b.cursor, &mut b.renderer, &mut clipboard::Null, &mut messages);
-        b.cache = ui.into_cache();
-        messages
-    };
+    let (back, forward_at) = (SIDEBAR_W + w.lead_x, SIDEBAR_W + w.lead_x + NAV_BTN + 2.0);
     for (section, first) in [(Section::Wifi, "Wi-Fi"), (Section::About, "General"), (Section::Displays, "Displays")] {
         for (width, maximized) in [(900.0, false), (1100.0, false), (2560.0, true)] {
             let mut b = Bench::new(section);
@@ -2248,7 +2313,7 @@ fn back_and_forward_are_in_the_corner() {
                 let case = format!("{section:?} {width} {lit}");
                 let ends = |from: f32| [from + 0.5, from + NAV_BTN - 0.5];
                 for (x, forward) in [(ends(back)[0], false), (ends(back)[1], false), (ends(forward_at)[0], true), (ends(forward_at)[1], true)] {
-                    let said = press_twice(&mut b, x);
+                    let said = press_twice(&mut b, Point::new(x, y));
                     match (lit, forward) {
                         (true, false) => assert!(matches!(said[..], [Message::Back, Message::Back]), "{case} {x}: {said:?}"),
                         (true, true) => assert!(matches!(said[..], [Message::Forward, Message::Forward]), "{case} {x}: {said:?}"),
@@ -2256,11 +2321,150 @@ fn back_and_forward_are_in_the_corner() {
                     }
                 }
                 let title = word_in_the_bar(&mut b, first).expect("the title");
-                assert!((title.x - 274.0).abs() < 0.6, "{case}: {title:?}");
+                let after = lume_ui::shell::window::title_at(2.0 * NAV_BTN + NAV_GAP);
+                assert!((title.x - after).abs() <= 0.5, "{case}: {title:?}, and not from {after}");
             }
-            let between = press_twice(&mut b, 200.0);
-            assert!(matches!(between[..], [Message::Lights(lume_ui::lights::Event::Press(lume_ui::lights::Light::Zoom))]), "{section:?} {width}: {between:?}");
+            // The search, over the sidebar, has the presses on it.
+            let search = press_twice(&mut b, Point::new(200.0, y));
+            assert!(search.is_empty(), "{section:?} {width}: {search:?}");
+            // Over the page, and by the search over the sidebar, not on it.
+            for x in [width - 200.0, SIDEBAR_W - NAV_PAD_X / 2.0] {
+                let free = press_twice(&mut b, Point::new(x, y));
+                assert!(matches!(free[..], [Message::Lights(lume_ui::lights::Event::Press(lume_ui::lights::Light::Zoom))]), "{section:?} {width} {x}: {free:?}");
+            }
         }
+    }
+}
+
+/// In the new look the title begins right after the arrows on every page: with
+/// the page it is in, on one that is in another. It ends before the window's
+/// buttons, and the name of the page it is in is what is cut for that.
+#[test]
+fn the_title_is_right_after_the_arrows() {
+    if !widgets::nevoa() {
+        return;
+    }
+    let _alone = own_letters();
+    let w = &lume_ui::tokens::now().window;
+    for letters in [1.0, 18.0 / 13.0] {
+        lume_ui::text::set_scale(letters);
+        for section in sections::ALL.iter().map(|i| i.section) {
+            // How wide each name is where there is room for all of it.
+            let mut whole = Vec::new();
+            // The last is of a window no one can make.
+            for width in [2560.0, 1100.0, 900.0, SIDEBAR_W + 390.0] {
+                let mut b = Bench::new(section);
+                b.size = Size::new(width, 700.0);
+                let _ = b.draw();
+                // Once drawn: the window says there how wide its sidebar is.
+                let begins = lume_ui::shell::window::title_at(2.0 * NAV_BTN + NAV_GAP);
+                let here = word_in_the_bar(&mut b, section.info().label).expect("the title");
+                let first = section.parent().map_or(here, |on| word_in_the_bar(&mut b, on.info().label).expect("the page it is in"));
+                let right = here.x + here.width;
+                let buttons = width - w.pad_x - 3.0 * w.button;
+                let case = format!("{section:?} {letters} {width}: {first:?} to {here:?}");
+                assert!((first.x - begins).abs() <= 0.5 && right <= buttons - w.title_end + 0.5, "{case}");
+                if whole.is_empty() {
+                    whole = vec![first.width, here.width];
+                }
+                // The page's own name is cut only where the other has no room.
+                assert!(here.width >= whole[1] - 0.5 || section.parent().is_none() || first.width < 1.0, "{case}, of {whole:?}");
+                if width >= 900.0 {
+                    assert!(first.width >= whole[0] - 0.5 && here.width >= whole[1] - 0.5, "{case}, of {whole:?}");
+                }
+                // Pressed twice where it is written it moves the window, or
+                // goes to the page it is in; past it, it moves the window.
+                let past = Point::new((right + buttons) / 2.0, here.center_y());
+                for (at, up) in [(here.center(), None), (first.center(), section.parent()), (past, None)] {
+                    let said = press_twice(&mut b, at);
+                    match up {
+                        Some(_) if first.width < 1.0 => {}
+                        Some(on) => assert!(matches!(said[..], [Message::Select(a), Message::Select(c)] if a == on && c == on), "{case}: {said:?}"),
+                        None => assert!(matches!(said[..], [Message::Lights(lume_ui::lights::Event::Press(lume_ui::lights::Light::Zoom))]), "{case}: {said:?}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// In the new look the search is over the sidebar, on the line of the title,
+/// and it takes the presses on it. What it finds keeps its place under the bar.
+#[test]
+fn the_search_is_on_the_line_of_the_title() {
+    use cosmic::iced::core::widget::{Id, Operation, operation::{Focusable, Outcome}};
+    if !widgets::nevoa() {
+        return;
+    }
+    struct Field(Option<Rectangle>);
+    impl Operation<Rectangle> for Field {
+        fn traverse(&mut self, on: &mut dyn FnMut(&mut dyn Operation<Rectangle>)) {
+            on(self);
+        }
+        fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, _: &mut dyn Focusable) {
+            if id.is_some_and(|id| *id == SEARCH_ID.clone().into()) {
+                self.0 = Some(bounds);
+            }
+        }
+        fn finish(&self) -> Outcome<Rectangle> {
+            self.0.map_or(Outcome::None, Outcome::Some)
+        }
+    }
+    let _alone = own_letters();
+    let bar = lume_ui::shell::window::height();
+    for letters in [1.0, 18.0 / 13.0] {
+        lume_ui::text::set_scale(letters);
+        for query in ["", "wi"] {
+            let mut b = Bench::new(Section::Displays);
+            let _ = b.app.update(Message::Query(query.into()));
+            let _ = b.draw();
+            let field = b.operate(Field(None)).expect("the search");
+            assert!((field.center_y() - bar / 2.0).abs() <= 1.0, "{letters} {query:?}: {field:?}");
+            assert!(field.y >= 0.0 && field.y + field.height <= bar && field.x + field.width <= SIDEBAR_W, "{letters} {query:?}: {field:?}");
+            assert!(press_twice(&mut b, field.center()).is_empty(), "{letters} {query:?}: a press on it moves the window");
+        }
+    }
+}
+
+/// In the new look nothing is drawn over a page at its top, and a scrolled one
+/// goes into its own colour under the bar.
+#[test]
+fn a_scrolled_page_melts_under_the_bar() {
+    use cosmic::iced::{Background, Gradient};
+    if !widgets::nevoa() {
+        return;
+    }
+    let (bar, high) = (lume_ui::shell::window::height(), lume_ui::tokens::now().window.melt_h);
+    let veils = |b: &mut Bench| -> Vec<(Rectangle, Color)> {
+        let cosmic::Renderer::Secondary(ts) = &mut b.renderer else { panic!("expected tiny-skia") };
+        let of = |quads: &[(cosmic::iced::advanced::renderer::Quad, Background)]| -> Vec<(Rectangle, Color)> {
+            quads.iter().filter_map(|(quad, bg)| match bg {
+                Background::Gradient(Gradient::Linear(g)) if quad.bounds.x >= SIDEBAR_W && (quad.bounds.y - (bar - 1.0)).abs() < 0.5 => {
+                    Some((quad.bounds, g.stops[0].expect("a stop").color))
+                }
+                _ => None,
+            }).collect()
+        };
+        ts.layers().iter().flat_map(|layer| of(&layer.quads)).collect()
+    };
+    for section in [Section::Displays, Section::DateTime, Section::General] {
+        let mut b = Bench::new(section);
+        b.size = Size::new(900.0, 400.0);
+        let _ = b.draw();
+        let _ = b.frame(16);
+        assert!(veils(&mut b).is_empty(), "{section:?}: at its top");
+        b.cursor = mouse::Cursor::Available(Point::new(600.0, 300.0));
+        for _ in 0..3 {
+            let _ = b.wheel(-1.0);
+        }
+        b.now = Instant::now() + Duration::from_secs(2);
+        for _ in 0..3 {
+            let _ = b.frame(16);
+        }
+        let (offset, _) = b.app.ctx.page_scroll.get();
+        let found = veils(&mut b);
+        assert!(offset >= high, "{section:?}: scrolled {offset}");
+        assert!(matches!(found[..], [(of, color)] if (of.height - high - 1.0).abs() < 0.01 && color == b.app.ctx.look.palette.window.page), "{section:?}: {found:?}");
     }
 }
 
@@ -2272,7 +2476,7 @@ fn arrows_snapshot() {
     let out = "/tmp/lume-settings-folhas";
     let _ = std::fs::remove_dir_all(out);
     std::fs::create_dir_all(out).unwrap();
-    let was = lume_ui::text::scale();
+    let _alone = own_letters();
     for scale in [16.0 / 15.0, 1.5] {
         for dark in [false, true] {
             for (scene, section, lit, size, letters) in [
@@ -2293,7 +2497,7 @@ fn arrows_snapshot() {
                 }
                 b.scale = scale;
                 if scene == "ponteiro" {
-                    b.cursor = mouse::Cursor::Available(Point::new({ let w = &lume_ui::tokens::now().window; w.pad_x + w.button + w.gap + NAV_BTN / 2.0 }, lume_ui::shell::window::height() / 2.0));
+                    b.cursor = mouse::Cursor::Available(Point::new({ let w = &lume_ui::tokens::now().window; SIDEBAR_W + w.lead_x + NAV_BTN / 2.0 }, lume_ui::shell::window::height() / 2.0));
                 }
                 let _ = b.draw();
                 let (w, h) = ((size.0 * scale).round() as u32, (size.1 * scale).round() as u32);
@@ -2303,5 +2507,4 @@ fn arrows_snapshot() {
             }
         }
     }
-    lume_ui::text::set_scale(was);
 }

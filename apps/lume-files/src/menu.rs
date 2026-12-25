@@ -408,6 +408,12 @@ pub fn folder_rows<'a>(
     rows
 }
 
+/// The views, over the folder's rows where the bar has no room for them.
+pub fn views_rows<'a>(tab: &Tab) -> Vec<Row<'a>> {
+    let view = |label, view| Row::check(label, "", tab.view == view, Message::SetView(view));
+    vec![Row::Section("View"), view("As List", View::List), view("As Icons", View::Grid), Row::Separator]
+}
+
 /// The sorts a place offers, each a check that leaves the menu open.
 fn sort_rows<'a>(tab: &Tab) -> Vec<Row<'a>> {
     let sort = tab.sort;
@@ -648,13 +654,17 @@ pub fn popup_main<'a>(
     prefs: &ViewPrefs,
     alt: bool,
     allow_new_window: bool,
+    with_views: bool,
 ) -> PopupCard<'a> {
-    let rows = match menu.kind {
+    let mut rows = match menu.kind {
         Kind::Item => item_rows(tab, starred, open_with, menu.sub, allow_new_window),
         Kind::Empty => empty_rows(tab, menu.sub, alt),
         Kind::Folder => folder_rows(tab, bookmarks, menu.sub, allow_new_window),
         Kind::View => view_rows(tab, prefs),
     };
+    if with_views && menu.kind == Kind::Folder {
+        rows.splice(0..0, views_rows(tab));
+    }
     let width = menu_ui::natural_width(&rows);
     let natural_h = menu_ui::row_top(&rows, rows.len()) + menu_ui::metrics::CARD_PAD;
     let cap = (natural_h > POPUP_MAX_H).then_some(POPUP_MAX_H);
