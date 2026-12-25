@@ -64,7 +64,7 @@ pub enum InApp {
     Confirm,
     /// A file that may run, `what`, of the folder `near`.
     OpenProgram,
-    /// In the terminal `what`: `keys`, with `text` as what the Dive wrote in the line, or `text` with a line break in it. No text: nobody
+    /// In `what`, a terminal or an app that commands one: `keys`, with `text` as what the Dive wrote in the line, or `text` with a line break in it. No text: nobody
     /// knows what is there.
     RunLine,
     /// `text`, of `near` lines, goes to `what`, where a line break may send.
@@ -329,11 +329,12 @@ pub mod pt {
             InApp::Paste => format!("Colo em {} o que foi copiado ou recortado? Não consigo ver o que é nem o caminho.", named("um lugar sem nome")),
             InApp::Confirm => format!("Confirmo a janela {}? Não consigo ver o arquivo nem a pasta.", named("que está na frente")),
             InApp::RunLine => {
-                let place = named("que está na frente");
+                // A terminal, or an app that commands one or an agent.
+                let place = format!("{}? Ali o que está escrito pode rodar como comando.", named("algo sem nome"));
                 match (keys_of(question), question.text.as_deref().filter(|text| !text.trim().is_empty()).map(both_ends)) {
-                    (None, Some(text)) => format!("Escrevo e rodo no terminal {place}: «{text}»? Confira na tela o que já está lá."),
-                    (Some(keys), Some(text)) => format!("Aperto {keys} no terminal {place}? Eu escrevi ali: «{text}». Confira na tela o que vai rodar."),
-                    (keys, None) => format!("Aperto {} no terminal {place}? Não sei o que está escrito na linha: confira na tela.", keys.unwrap_or_else(|| "uma tecla".into())),
+                    (None, Some(text)) => format!("Escrevo em {place} O texto: «{text}». Confira na tela o que já está lá."),
+                    (Some(keys), Some(text)) => format!("Aperto {keys} em {place} Eu escrevi: «{text}». Confira na tela."),
+                    (keys, None) => format!("Aperto {} em {place} Não sei o que está na linha: confira na tela.", keys.unwrap_or_else(|| "uma tecla".into())),
                 }
             }
             InApp::WriteLines => {

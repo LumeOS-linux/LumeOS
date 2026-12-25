@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use lume_dive_core::config::Asks as When;
 use lume_dive_core::question::{Does, InApp};
-use lume_dive_core::safety::{SETTINGS_OFF, is_settings_file, is_terminal};
+use lume_dive_core::safety::{AGENTS_OFF, SETTINGS_OFF, TERMINALS_OFF, is_settings_file, is_terminal};
 use lume_dive_core::keys;
 use lume_wm::{DiveInputOp, DiveMouseButton, WmAction, WmState, WmWindow};
 use tokio::sync::Mutex;
@@ -35,6 +35,28 @@ pub(crate) const HELD: &str = "refused: this needs the user's yes, and nobody ca
 pub(crate) const TOGETHER: &str = "refused: two things in one step need the user's yes. Nothing was sent; do them one at a time";
 const NOT_KNOWN: &str = "refused: the direct Dive does not do this to a window or to the desktop";
 const HAS_CONTROLS: &str = "refused: the text has signs that are keys and not letters. Nothing was typed";
+
+/// Whether what is written in a window may run: a terminal, or an app that commands one or an agent. The other programs that the old Dive
+/// keeps its hands off are only ones that it does not know, and the rules for all apps are for them.
+pub(crate) fn runs_commands(w: &WmWindow) -> bool {
+    matches!(hands_off(w), Some(TERMINALS_OFF | AGENTS_OFF))
+}
+
+/// `keys` as people call them.
+fn spoken(keys: &[&str]) -> String {
+    let called = |key: &&str| match *key {
+        "Return" | "KP_Enter" => "Enter".to_string(),
+        "Escape" => "Esc".into(),
+        "space" => "Espaço".into(),
+        key if keys::is_ctrl(key) => "Ctrl".into(),
+        key if keys::is_shift(key) => "Shift".into(),
+        key if keys::is_alt(key) => "Alt".into(),
+        key if keys::is_super(key) => "Super".into(),
+        key if key.len() == 1 => key.to_uppercase(),
+        key => key.into(),
+    };
+    if keys.is_empty() { "uma tecla que não sei qual é".into() } else { keys.iter().map(called).collect::<Vec<_>>().join("+") }
+}
 
 /// What is about to go out. The names are those of `porta.rs`, which is where all of it goes by.
 pub(crate) enum Vai<'a> {
@@ -321,7 +343,7 @@ struct Seen {
     /// None for the bar, the launcher and the desktop, which describe nothing.
     window: Option<WmWindow>,
     scene: Option<Arc<Scene>>,
-    /// In a terminal a line runs. Of a program that nobody knows this is not known, and that is no no.
+    /// See [`runs_commands`].
     runs: bool,
     asked: String,
     when: When,
@@ -347,8 +369,7 @@ impl Seen {
             None if window.is_some() => tokio::time::timeout(READS_WITHIN, actions::scene_of(shared, &wm)).await.ok().filter(|scene| scene.window_id == id),
             None => None,
         };
-        // Why the old Dive keeps its hands off: a terminal, an app that commands one, or a program that nobody can name.
-        let runs = window.as_ref().is_some_and(|w| hands_off(w).is_some_and(|why| why != SETTINGS_OFF));
+        let runs = window.as_ref().is_some_and(runs_commands);
         Self { client, wm, window, scene, runs, asked, when }
     }
 
@@ -393,7 +414,7 @@ impl Seen {
 
     /// What is asked about `keys` in the window that has the keyboard.
     async fn keys(&self, names: &[&str], ops: &[DiveInputOp], hands: &Hands, focus: Focus) -> Result<Option<Subject>, String> {
-        let said = if names.is_empty() { "uma tecla que não sei qual é".to_string() } else { names.join("+") };
+        let said = spoken(names);
         if self.runs {
             if self.when == When::AlwaysButTerminals || is_quiet_in_a_terminal(names) {
                 return Ok(None);
@@ -768,6 +789,15 @@ mod tests {
     }
 
     #[test]
+    fn only_a_terminal_and_what_commands_one_run_what_is_written() {
+        let of = |app_id: &str| runs_commands(&WmWindow { app_id: app_id.into(), ..WmWindow::default() });
+        assert!(of("foot") && of("org.gnome.Console") && of("asterly-pyxis"));
+        // Nobody knows what these are, and that makes them no terminals.
+        assert!(!of("firefox") && !of("com.exemplo.Notas") && !of(""));
+        assert_eq!((spoken(&["Control_L", "Return"]), spoken(&["Super_L", "q"]), spoken(&["Delete"])), ("Ctrl+Enter".into(), "Super+Q".into(), "Delete".into()));
+    }
+
+    #[test]
     fn what_is_held_counts() {
         let held = Presas { teclas: vec!["Control_L".into()], botao: false, ponteiro: Some((5.0, 6.0)) };
         assert_eq!(acts_of(&combo(&["enter"]), &held), [Act::Keys(vec!["Control_L", "Return"])]);
@@ -876,9 +906,9 @@ mod tests {
         let hands = |line: Option<&str>| Hands { window: "1".into(), line: line.map(Into::into), all: false };
         let asked = async |there: &Seen, line| there.keys(&["Return"], &enter, &hands(line), Focus::Unknown).await.unwrap();
         let known = asked(&there, Some("rm -r fotos")).await.unwrap();
-        assert_eq!(line(&known), "Aperto Return no terminal «ana@casa»? Eu escrevi ali: «rm -r fotos». Confira na tela o que vai rodar.");
+        assert_eq!(line(&known), "Aperto Enter em «ana@casa»? Ali o que está escrito pode rodar como comando. Eu escrevi: «rm -r fotos». Confira na tela.");
         let unknown = asked(&there, None).await.unwrap();
-        assert_eq!(line(&unknown), "Aperto Return no terminal «ana@casa»? Não sei o que está escrito na linha: confira na tela.");
+        assert_eq!(line(&unknown), "Aperto Enter em «ana@casa»? Ali o que está escrito pode rodar como comando. Não sei o que está na linha: confira na tela.");
         // The yes for one line is none for another.
         assert!(!crate::confirm::tests::still_stands(&known, &asked(&there, Some("rm -r /")).await.unwrap()) && crate::confirm::tests::still_stands(&known, &known.clone()));
         // The end of a long one is where it may do its harm.

@@ -977,7 +977,7 @@ pub fn closing(st: &SharedState, action: &WmAction, by_user: bool) -> Result<Opt
 /// runs inside.
 pub(crate) fn closing_always(st: &SharedState, id: &str) -> Result<Option<Subject>, String> {
     let window = st.wm_state.windows.iter().find(|w| w.id == id).ok_or(WINDOW_GONE)?;
-    if !has_unsaved(window) && hands_off(window).is_none() {
+    if !has_unsaved(window) && !crate::pergunta::runs_commands(window) {
         return Ok(None);
     }
     close_asks(st, window, is_window_blocked(&window.app_id, &window.title, &st.config)).map(Some)
