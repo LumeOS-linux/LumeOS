@@ -205,7 +205,7 @@ pub struct DiveConfig {
 pub enum Asks {
     #[default]
     Always,
-    /// As always, but not about what it writes and runs in a terminal.
+    /// What it does in a terminal is not decided yet. Until then it asks as always does.
     AlwaysButTerminals,
     Never,
 }

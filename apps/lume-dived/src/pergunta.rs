@@ -109,7 +109,7 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
     if when == When::Never {
         return Ok(Resposta::Livre);
     }
-    let Some(first) = weigh(shared, vai, cena, when).await? else {
+    let Some(first) = weigh(shared, vai, cena).await? else {
         remembers(shared, vai).await;
         return Ok(Resposta::Livre);
     };
@@ -126,7 +126,7 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
                 Some(subject) => Some(subject),
                 None => {
                     is_allowed(vai, &shared.lock().await.wm_state)?;
-                    weigh(shared, vai, None, when).await?
+                    weigh(shared, vai, None).await?
                 }
             };
             match (now, yes) {
@@ -149,7 +149,7 @@ pub(crate) async fn solta(shared: &Arc<Mutex<SharedState>>, ponto: (f64, f64), j
     if when == When::Never {
         return Ok(());
     }
-    let seen = Seen::of(shared, janela, None, when).await;
+    let seen = Seen::of(shared, janela, None).await;
     match seen.drop_on(ponto).await {
         Some(_) => Err(HELD.into()),
         None => Ok(()),
@@ -346,11 +346,10 @@ struct Seen {
     /// See [`runs_commands`].
     runs: bool,
     asked: String,
-    when: When,
 }
 
 impl Seen {
-    async fn of(shared: &Arc<Mutex<SharedState>>, id: &str, scene: Option<Arc<Scene>>, when: When) -> Self {
+    async fn of(shared: &Arc<Mutex<SharedState>>, id: &str, scene: Option<Arc<Scene>>) -> Self {
         if scene.is_none() {
             refresh_windows(shared).await;
         }
@@ -370,7 +369,7 @@ impl Seen {
             None => None,
         };
         let runs = window.as_ref().is_some_and(runs_commands);
-        Self { client, wm, window, scene, runs, asked, when }
+        Self { client, wm, window, scene, runs, asked }
     }
 
     fn focused(&self) -> Option<&Element> {
@@ -416,7 +415,7 @@ impl Seen {
     async fn keys(&self, names: &[&str], ops: &[DiveInputOp], hands: &Hands, focus: Focus) -> Result<Option<Subject>, String> {
         let said = spoken(names);
         if self.runs {
-            if self.when == When::AlwaysButTerminals || is_quiet_in_a_terminal(names) {
+            if is_quiet_in_a_terminal(names) {
                 return Ok(None);
             }
             return self.own(InApp::RunLine, Kind::Other, (self.title(), String::new(), hands.line.clone()), ops, Some(said)).await.map(Some);
@@ -543,8 +542,7 @@ impl Seen {
         let whole = || (self.title(), String::new(), Some(all.to_string()));
         if self.runs {
             // A line that is not run yet does nothing, and one key may answer what a program waits for.
-            let quiet = !has_lines(all) && !is_one_key(all) || self.when == When::AlwaysButTerminals;
-            return if quiet { Ok(None) } else { self.own(InApp::RunLine, Kind::Other, whole(), &op, None).await.map(Some) };
+            return if !has_lines(all) && !is_one_key(all) { Ok(None) } else { self.own(InApp::RunLine, Kind::Other, whole(), &op, None).await.map(Some) };
         }
         let editor = self.window.as_ref().is_some_and(lumeos_apps::is_editor);
         if hands.all && (focus == Focus::Lines || editor) {
@@ -593,7 +591,7 @@ fn of_lumeos(window: &WmWindow, ops: &[DiveInputOp], asked: &str) -> Result<Rule
 }
 
 /// What has to be asked about `vai`, as the screen is now.
-async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc<Scene>>, when: When) -> Result<Option<Subject>, String> {
+async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc<Scene>>) -> Result<Option<Subject>, String> {
     match vai {
         Vai::Brilho | Vai::Cena { .. } => Ok(None),
         Vai::Varios(_) => Err(TOGETHER.into()),
@@ -611,14 +609,14 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
         }
         Vai::Programa { bin, args } => Ok(is_a_command(bin, args).then(|| Subject::of_program(args.last().map_or(bin, String::as_str), bin, &[&[bin.to_string()], *args].concat()))),
         Vai::Texto { tudo, janela, .. } => {
-            let seen = Seen::of(shared, janela, cena, when).await;
+            let seen = Seen::of(shared, janela, cena).await;
             let hands = shared.lock().await.confirm.hands(janela);
             let focus = seen.focus().await;
             seen.text(tudo, &hands, focus).await
         }
         Vai::Arrasto { pontos, janela, .. } => {
             let Some(to) = pontos.last() else { return Ok(None) };
-            let seen = Seen::of(shared, janela, cena, when).await;
+            let seen = Seen::of(shared, janela, cena).await;
             let Some(name) = seen.drop_on(*to).await else { return Ok(None) };
             // The points say where from and where to: another drag is another question.
             let ops: Vec<DiveInputOp> = pontos.iter().map(|&(x, y)| DiveInputOp::PointerMoveAbs { x, y }).collect();
@@ -629,7 +627,7 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
             if acts.is_empty() {
                 return Ok(None);
             }
-            let seen = Seen::of(shared, janela, cena, when).await;
+            let seen = Seen::of(shared, janela, cena).await;
             let hands = shared.lock().await.confirm.hands(janela);
             let mut focus = seen.focus().await;
             let mut asks = None;
@@ -893,15 +891,15 @@ mod tests {
     }
 
     /// Of what was read, without a compositor to read it from.
-    async fn seen(shared: &Arc<Mutex<SharedState>>, window: Option<WmWindow>, runs: bool, when: When) -> Seen {
+    async fn seen(shared: &Arc<Mutex<SharedState>>, window: Option<WmWindow>, runs: bool) -> Seen {
         let st = shared.lock().await;
-        Seen { client: st.scene_client.clone(), wm: st.wm_state.clone(), window, scene: None, runs, asked: String::new(), when }
+        Seen { client: st.scene_client.clone(), wm: st.wm_state.clone(), window, scene: None, runs, asked: String::new() }
     }
 
     #[tokio::test]
     async fn the_question_of_a_terminal_shows_what_the_dive_wrote() {
         let shared = room("terminal", When::Always).await;
-        let there = seen(&shared, Some(terminal()), true, When::Always).await;
+        let there = seen(&shared, Some(terminal()), true).await;
         let enter = combo(&["enter"]);
         let hands = |line: Option<&str>| Hands { window: "1".into(), line: line.map(Into::into), all: false };
         let asked = async |there: &Seen, line| there.keys(&["Return"], &enter, &hands(line), Focus::Unknown).await.unwrap();
@@ -919,15 +917,13 @@ mod tests {
         for text in ["ls\n", "y", "a\tb"] {
             assert!(there.text(text, &hands(Some("")), Focus::Unknown).await.unwrap().is_some(), "{text:?}");
         }
-        let free = seen(&shared, Some(terminal()), true, When::AlwaysButTerminals).await;
-        assert!(asked(&free, Some("ls")).await.is_none() && free.text("ls\n", &hands(None), Focus::Unknown).await.unwrap().is_none());
     }
 
     #[tokio::test]
     async fn a_text_is_asked_about_where_a_line_sends_or_a_letter_is_a_shortcut() {
         let shared = room("text", When::Always).await;
         let page = WmWindow { id: "2".into(), app_id: "firefox".into(), title: "Correio".into(), ..WmWindow::default() };
-        let there = seen(&shared, Some(page), false, When::Always).await;
+        let there = seen(&shared, Some(page), false).await;
         let fresh = Hands::default().of("2");
         let asked = async |text: &str, hands: &Hands, focus| there.text(text, hands, focus).await.unwrap().map(|asks| line(&asks));
         assert_eq!(asked("Bom dia, Ana", &fresh, Focus::Lines).await, None);
