@@ -3457,7 +3457,7 @@ pub const NOT_ASKED_FOR: &str = "refused: this window does not say what is in it
 
 /// Refuses keys that would go to a terminal: to `field`, or to one that is too small to be listed.
 /// `true` when nobody can tell, in a window where it could be one.
-async fn may_be_terminal(client: &SceneClient, scene: &Scene, field: Option<&Element>) -> Result<bool, String> {
+pub(crate) async fn may_be_terminal(client: &SceneClient, scene: &Scene, field: Option<&Element>) -> Result<bool, String> {
     // Where a test has no app to ask, what is there is no terminal, unless the test is about that.
     #[cfg(test)]
     if !tests::TERMINAL_UNTOLD.get() && !client.has_app().await {

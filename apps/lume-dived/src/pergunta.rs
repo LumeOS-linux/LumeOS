@@ -6,9 +6,10 @@
 //! and what a yes covers are in `confirm.rs`; which words tell of what are in `risk.rs`.
 //!
 //! With `always_never_terminal` whatever gives the system a command is turned down and not asked about: a terminal, an app that has one or
-//! that commands agents, and a box that runs a line.
+//! that commands agents, a box that runs a line, and a window whose program nobody can tell. Where a page does not say whether it has a
+//! terminal inside, the question says that it may.
 //!
-//! What it cannot see: a box of that kind that is no window, a terminal in a page that does not say that it is one, a button that says one
+//! What it cannot see: a box of that kind that is no window, a terminal in a page that says it is something else, a button that says one
 //! thing and does another, one drawn inside a drawing, and a page that acts by itself.
 
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use std::time::Duration;
 
 use lume_dive_core::config::Asks as When;
 use lume_dive_core::question::{Does, InApp};
-use lume_dive_core::safety::{AGENTS_OFF, SETTINGS_OFF, TERMINALS_OFF, commands_agents, is_settings_file, is_terminal};
+use lume_dive_core::safety::{AGENTS_OFF, SETTINGS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_settings_file, is_terminal};
 use lume_dive_core::keys;
 use lume_wm::{DiveInputOp, DiveMouseButton, WmAction, WmState, WmWindow};
 use tokio::sync::Mutex;
@@ -60,7 +61,7 @@ fn is_run_box(name: &str) -> bool {
 
 /// Why nothing of the Dive goes to `w` where the user wants it out of terminals.
 fn takes_commands(w: &WmWindow) -> Option<&'static str> {
-    commanded_by(w).or_else(|| is_run_box(&w.app_id).then_some(TERMINALS_OFF))
+    commanded_by(w).or_else(|| is_run_box(&w.app_id).then_some(TERMINALS_OFF)).or_else(|| hands_off(w).filter(|why| *why == UNKNOWN_PROGRAM))
 }
 
 /// `keys` as people call them.
@@ -388,15 +389,21 @@ impl Seen {
         }
     }
 
-    /// The same for what has the keyboard: a page may have a terminal inside. One that does not tell that it is one is a limit of this.
-    async fn may_type(&self) -> Result<(), String> {
+    /// The same for what has the keyboard: a page may have a terminal inside. `true`: it does not say whether that is one, and then
+    /// nothing goes there without a question.
+    async fn may_type(&self) -> Result<bool, String> {
         self.may_reach()?;
-        let Some(scene) = self.scene.as_ref().filter(|_| self.never) else { return Ok(()) };
-        let is_one = match self.focused() {
-            Some(element) if self.client.terminal(element).await == Terminal::Yes => true,
-            _ => self.client.terminal_in(scene, crate::scene::STATE_FOCUSED).await == Terminal::Yes,
-        };
-        if is_one { Err(TERMINALS_OFF.into()) } else { Ok(()) }
+        if !self.never {
+            return Ok(false);
+        }
+        // A window that could not be read tells nothing, and a browser may show a terminal.
+        let Some(scene) = &self.scene else { return Ok(self.window.as_ref().is_some_and(|w| actions::is_browser(&w.app_id))) };
+        actions::may_be_terminal(&self.client, scene, self.focused()).await.map_err(|_| TERMINALS_OFF.into())
+    }
+
+    /// The question about what goes to a page where a terminal may have the keyboard.
+    async fn in_a_doubt(&self, text: Option<&str>, keys: Option<String>, ops: &[DiveInputOp]) -> Result<Option<Subject>, String> {
+        self.own(InApp::MayBeTerminal, Kind::Other, (self.title(), String::new(), text.map(Into::into)), ops, keys).await.map(Some)
     }
 
     async fn of(shared: &Arc<Mutex<SharedState>>, id: &str, scene: Option<Arc<Scene>>) -> Self {
@@ -539,6 +546,9 @@ impl Seen {
         if self.never && terminal == Terminal::Yes {
             return Err(TERMINALS_OFF.into());
         }
+        if self.never && terminal == Terminal::Untold && in_page && button == DiveMouseButton::Middle {
+            return self.in_a_doubt(None, None, ops).await;
+        }
         // To click where a terminal inside a page takes its keys runs nothing.
         let field = element.is_editable() || terminal == Terminal::Yes;
         // The middle button pastes in a field, closes a tab, and opens a link beside the others.
@@ -668,7 +678,9 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
         Vai::Texto { tudo, janela, .. } => {
             let seen = Seen::of(shared, janela, cena).await.kept_out(never);
             let hands = shared.lock().await.confirm.hands(janela);
-            seen.may_type().await?;
+            if seen.may_type().await? {
+                return seen.in_a_doubt(Some(tudo), None, &[DiveInputOp::TypeText { text: tudo.to_string() }]).await;
+            }
             let focus = seen.focus().await;
             seen.text(tudo, &hands, focus).await
         }
@@ -689,9 +701,7 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
             }
             let seen = Seen::of(shared, janela, cena).await.kept_out(never);
             seen.may_reach()?;
-            if acts.iter().any(|act| !matches!(act, Act::Press { .. })) {
-                seen.may_type().await?;
-            }
+            let in_doubt = acts.iter().any(|act| !matches!(act, Act::Press { .. })) && seen.may_type().await?;
             let hands = shared.lock().await.confirm.hands(janela);
             let mut focus = seen.focus().await;
             let mut asks = None;
@@ -703,6 +713,8 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
                         focus = Focus::Unknown;
                         found
                     }
+                    Act::Keys(names) if in_doubt => seen.in_a_doubt(None, Some(spoken(names)), ops).await?,
+                    Act::Text(text) if in_doubt => seen.in_a_doubt(Some(text), None, ops).await?,
                     Act::Keys(names) => seen.keys(names, ops, &hands, focus).await?,
                     Act::Text(text) => seen.text(text, &hands, focus).await?,
                 };
@@ -729,18 +741,17 @@ fn commands_without_a_window(vai: &Vai<'_>, wm: &WmState) -> Option<&'static str
         Vai::Entrada { janela, .. } | Vai::Arrasto { janela, .. } | Vai::Texto { janela, .. } => return of_commands(wm, janela),
         _ => {}
     }
-    let is_one = |w: &WmWindow| hands_off(w) == Some(TERMINALS_OFF);
-    let touches = match vai {
+    let is_one = |w: &WmWindow| hands_off(w).filter(|why| matches!(*why, TERMINALS_OFF | UNKNOWN_PROGRAM));
+    match vai {
         // An app that commands agents may still come to the front: that says nothing to it.
         Vai::Janela(
             A::CloseWindow { id } | A::FocusWindow { id } | A::RestoreWindow { id } | A::MinimizeWindow { id } | A::ToggleFloat { id } | A::ToggleFullscreen { id }
             | A::MoveWindowToWorkspace { id, .. } | A::MoveWindowToOutput { id, .. },
-        ) => wm.windows.iter().any(|w| w.id == *id && is_one(w)),
-        Vai::Mata { janelas } => janelas.iter().any(is_one),
-        Vai::Programa { bin, args } => starts_a_command(bin, args),
-        _ => false,
-    };
-    touches.then_some(TERMINALS_OFF)
+        ) => wm.windows.iter().find(|w| w.id == *id).and_then(is_one),
+        Vai::Mata { janelas } => janelas.iter().find_map(is_one),
+        Vai::Programa { bin, args } => starts_a_command(bin, args).then_some(TERMINALS_OFF),
+        _ => None,
+    }
 }
 
 /// What opens an installed app by the name of its entry.
@@ -1086,17 +1097,58 @@ mod tests {
         assert_eq!(antes(&shared, &Vai::Entrada { ops: &moves, presas: &held, janela: SCREEN }, None).await, Ok(Resposta::Livre));
     }
 
+    /// A program of the system for a window to belong to: the Dive leaves the others alone.
+    struct Runs(std::process::Child);
+
+    impl Runs {
+        fn new() -> Self {
+            Self(std::process::Command::new("sleep").arg("60").spawn().unwrap())
+        }
+    }
+
+    impl Drop for Runs {
+        fn drop(&mut self) {
+            let _ = self.0.kill().and_then(|()| self.0.wait());
+        }
+    }
+
+    /// A page that does not say whether it has a terminal: nothing goes there without a question, and the question says why.
+    #[tokio::test]
+    async fn where_a_page_may_have_a_terminal_everything_is_asked_about() {
+        let shared = room("may-be-terminal", When::AlwaysNeverTerminal).await;
+        let runs = Runs::new();
+        let page = WmWindow { id: "2".into(), app_id: "firefox".into(), title: "Painel".into(), pid: runs.0.id(), ..WmWindow::default() };
+        let calm = WmWindow { app_id: "com.exemplo.Notas".into(), ..page.clone() };
+        let there = seen(&shared, Some(page.clone()), false).await.kept_out(true);
+        assert_eq!(there.may_type().await, Ok(true));
+        assert_eq!(seen(&shared, Some(page.clone()), false).await.may_type().await, Ok(false), "the other settings ask as they did");
+        assert_eq!(seen(&shared, Some(calm), false).await.kept_out(true).may_type().await, Ok(false), "no browser");
+        let asked = async |text: Option<&str>, keys: Option<&str>| line(&there.in_a_doubt(text, keys.map(Into::into), &combo(&["enter"])).await.unwrap().unwrap());
+        assert_eq!(asked(Some("ls"), None).await, "Escrevo «ls» em «Painel»? Aqui pode ser um terminal, e o que está escrito pode rodar como comando.");
+        assert_eq!(asked(None, Some("Enter")).await, "Aperto Enter em «Painel»? Aqui pode ser um terminal, e o que está escrito pode rodar como comando.");
+        assert!(asked(None, None).await.starts_with("Colo o que foi copiado em «Painel»? Aqui pode ser um terminal"));
+        // All the way: also a key that goes by itself elsewhere, and a text without a line break.
+        shared.lock().await.wm_state.windows.push(page);
+        let free = Presas::default();
+        let up = combo(&["up"]);
+        for vai in [Vai::Entrada { ops: &up, presas: &free, janela: "2" }, Vai::Texto { tudo: "bom dia", presas: &free, janela: "2" }] {
+            let subject = weigh(&shared, &vai, None, true).await.unwrap().expect("a question");
+            assert!(line(&subject).contains("Aqui pode ser um terminal"), "{}", line(&subject));
+        }
+    }
+
     /// The setting that keeps the Dive out of terminals turns down what gives a command, and never asks about it.
     #[tokio::test]
     async fn where_the_user_wants_it_out_of_terminals_it_is_turned_down_without_a_question() {
         let shared = room("never-terminal", When::AlwaysNeverTerminal).await;
         let mut cards = cards(&*shared.lock().await);
         let box_ = WmWindow { id: "2".into(), app_id: "org.kde.krunner".into(), title: "KRunner".into(), ..WmWindow::default() };
-        let code = WmWindow { id: "3".into(), app_id: "code".into(), title: "main.rs".into(), ..WmWindow::default() };
-        shared.lock().await.wm_state.windows.extend([box_, code]);
+        let runs = Runs::new();
+        let code = WmWindow { id: "3".into(), app_id: "code".into(), title: "main.rs".into(), pid: runs.0.id(), ..WmWindow::default() };
+        let nobody = WmWindow { id: "4".into(), app_id: "com.exemplo.Notas".into(), title: "Notas".into(), ..WmWindow::default() };
+        shared.lock().await.wm_state.windows.extend([box_, code, nobody]);
         let free = Presas::default();
-        for janela in ["1", "2", "3"] {
-            let why = if janela == "3" { AGENTS_OFF } else { TERMINALS_OFF };
+        for (janela, why) in [("1", TERMINALS_OFF), ("2", TERMINALS_OFF), ("3", AGENTS_OFF), ("4", UNKNOWN_PROGRAM)] {
             // Also what would go without a question where the Dive may ask.
             for ops in [combo(&["enter"]), combo(&["up"]), vec![typed("ls")], vec![DiveInputOp::PointerScroll { dx: 0.0, dy: 9.0 }]] {
                 assert_eq!(antes(&shared, &Vai::Entrada { ops: &ops, presas: &free, janela }, None).await.unwrap_err(), why, "{janela} {ops:?}");
@@ -1110,6 +1162,7 @@ mod tests {
         for action in [WmAction::FocusWindow { id: "1".into() }, WmAction::CloseWindow { id: "1".into() }] {
             assert_eq!(antes(&shared, &Vai::Janela(&action), None).await.unwrap_err(), TERMINALS_OFF, "{action:?}");
         }
+        assert_eq!(antes(&shared, &Vai::Janela(&WmAction::FocusWindow { id: "4".into() }), None).await.unwrap_err(), UNKNOWN_PROGRAM);
         assert_eq!(antes(&shared, &Vai::Janela(&WmAction::FocusWindow { id: "3".into() }), None).await, Ok(Resposta::Livre));
         assert_eq!(antes(&shared, &Vai::Mata { janelas: &[terminal()] }, None).await.unwrap_err(), TERMINALS_OFF);
         assert_eq!(antes(&shared, &Vai::Programa { bin: "foot", args: &[] }, None).await.unwrap_err(), TERMINALS_OFF);

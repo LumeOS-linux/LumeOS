@@ -71,6 +71,8 @@ pub enum InApp {
     WriteLines,
     /// `text` goes to `what`, which does not say that a field has the keyboard.
     WriteBlind,
+    /// `text` or `keys` go to `what`, a page that does not say whether a terminal has the keyboard. Neither: what was copied is pasted there.
+    MayBeTerminal,
     /// A click or `keys` in `what`, which tells nothing of what it does.
     PressBlind,
     /// What is dragged is let go over `what`.
@@ -345,6 +347,14 @@ pub mod pt {
                 format!("Escrevo {lines} em {}? Ali a quebra de linha pode enviar. O texto: «{}».{}", named("um campo sem nome"), both_ends(question.text.as_deref().unwrap_or_default()), site_of(question))
             }
             InApp::WriteBlind => format!("Escrevo «{}» em {}? Não vejo um campo ali, e uma letra solta pode ser um atalho.{}", both_ends(question.text.as_deref().unwrap_or_default()), named("um lugar sem nome"), site_of(question)),
+            InApp::MayBeTerminal => {
+                let what = match (question.text.as_deref().filter(|text| !text.trim().is_empty()), keys_of(question)) {
+                    (Some(text), _) => format!("Escrevo «{}»", both_ends(text)),
+                    (None, Some(keys)) => format!("Aperto {keys}"),
+                    (None, None) => "Colo o que foi copiado".into(),
+                };
+                format!("{what} em {}? Aqui pode ser um terminal, e o que está escrito pode rodar como comando.{}", named("uma página sem nome"), site_of(question))
+            }
             InApp::PressBlind => match keys_of(question) {
                 Some(keys) => format!("Aperto {keys} em {}? Não sei o que isso faz ali.", named("algo que não é uma janela")),
                 None => format!("Clico num ponto de {}? Não sei o que há ali.", named("algo que não é uma janela, como a barra")),
