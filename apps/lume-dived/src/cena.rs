@@ -1121,8 +1121,16 @@ impl Photo {
             let all: Vec<[u8; 3]> = (0..side).flat_map(|dy| (0..side).map(move |dx| (left + dx, top + dy))).filter_map(|(x, y)| photo.get(x, y)).collect();
             Some(all.iter().map(|pixel| pixel.iter().map(|part| f64::from(*part)).sum::<f64>() / 3.0).sum::<f64>() / all.len().max(1) as f64)
         };
-        let cells = (0..down).flat_map(|row| (0..across).map(move |column| (column, row)));
-        cells.filter(|cell| mean(self, *cell).zip(mean(now, *cell)).is_some_and(|(was, is)| (was - is).abs() > OTHER)).take(FEW + 1).count() <= FEW
+        let (mut both, mut others) = (0, 0);
+        for cell in (0..down).flat_map(|row| (0..across).map(move |column| (column, row))) {
+            match (mean(self, cell), mean(now, cell)) {
+                (Some(was), Some(is)) => (both, others) = (both + 1, others + usize::from((was - is).abs() > OTHER)),
+                (None, None) => {}
+                _ => return false,
+            }
+        }
+        // What is on neither of them was not compared.
+        both > 0 && others <= FEW
     }
 
     pub(crate) async fn of(frame: CapturedFrame) -> Option<Self> {
@@ -1438,6 +1446,9 @@ pub(crate) mod tests {
         let window = Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 };
         let many: Vec<_> = (0..12).map(|i| (100 + 16 * i, 300, NAO)).collect();
         assert!(was.is_alike(&photo(&[(100, 100, SIM)]), window) && !was.is_alike(&photo(&many), window));
+        assert!(!was.is_alike(&was, Rect { x: 2000.0, ..window }), "a window on another screen is on no picture");
+        let half = Photo { pixels: RgbImage::from_pixel(400, 600, image::Rgb([250; 3])), x: 0.0, y: 0.0, scale: 1.0 };
+        assert!(!was.is_alike(&half, window), "and what only one of them has is not the same");
     }
 
     fn photo_of(shapes: &[Shape]) -> Photo {

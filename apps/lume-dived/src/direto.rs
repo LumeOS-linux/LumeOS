@@ -1653,6 +1653,8 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
         Err(why) => {
             this.in_doubt = !surely_nothing(&why);
             this.broken = Some(format!("{:?} failed: {why}", line.said));
+            // The rest of the reply does not run. What it held would go along with the next click of the user.
+            this.let_go = hands.let_go(shared).await.or(this.let_go.take());
         }
     }
 }
