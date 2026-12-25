@@ -84,7 +84,7 @@ impl Fit {
         let (t, tool) = (&tokens::now().window, tokens::now().control.height);
         let end = window::title_room().right;
         // The page's side of the bar with no name in it.
-        let bare = |tools: f32| t.lead_x + tool + t.lead_gap + end + t.gap + tools + t.gap + 3.0 * t.button + t.pad_x;
+        let bare = |tools: f32| t.lead_x + tool + t.lead_gap + end + t.gap + tools + t.gap + window::buttons_w();
         let more = tool;
         let find = more + APART + tool + BETWEEN;
         // The magnifier is by itself there, and parted from them here.
@@ -655,7 +655,7 @@ mod tests {
                 let page = width as f32 - fit.beside.min(beside);
                 let tools = [(fit.files, 106.0), (fit.find, 42.0)].into_iter().map(|(on, w)| if on { w } else { 0.0 }).sum::<f32>() + 30.0;
                 let words = if fit.edited { name + edited } else if fit.name { NAME_LEAST.min(name) } else { 0.0 };
-                let taken = t.lead_x + 30.0 + t.lead_gap + 4.0 + t.gap + tools + t.gap + 3.0 * t.button + t.pad_x + words;
+                let taken = t.lead_x + 30.0 + t.lead_gap + 4.0 + t.gap + tools + t.gap + window::buttons_w() + words;
                 assert!(taken <= page + 0.01, "{taken} in {page}: {what}");
                 assert!((!fit.edited || fit.files) && (!fit.files || fit.find) && (!fit.find || fit.name), "{what}");
                 // The sidebar gives way after the magnifier, and the name after it.

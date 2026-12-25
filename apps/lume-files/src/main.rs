@@ -4999,8 +4999,7 @@ impl App {
 
     /// Where the three buttons of the window begin, in the new look.
     fn window_buttons_x(&self) -> f32 {
-        let t = &lume_ui::tokens::now().window;
-        self.window_w - t.pad_x - 3.0 * t.button - t.gap
+        self.window_w - lume_ui::shell::window::buttons_w() - lume_ui::tokens::now().window.gap
     }
 
     /// What the bar has for the title and what is after it, up to the window's

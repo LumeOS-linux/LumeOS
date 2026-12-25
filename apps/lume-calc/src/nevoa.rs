@@ -80,7 +80,7 @@ fn least_width_with(letters: f32) -> f32 {
         .iter()
         .map(|label| text::width(label, Style::Control.font_emphasized(), letters) + 2.0 * t.small_pad_x)
         .sum();
-    (2.0 * w.pad_x + MODES_IN + 3.0 * w.button + w.gap + modes + t.gap + 2.0 * t.inset).ceil()
+    (w.pad_x + MODES_IN + window::buttons_w() + w.gap + modes + t.gap + 2.0 * t.inset).ceil()
 }
 
 /// The keys' size in a window of `size` with `aside` taken by the history.

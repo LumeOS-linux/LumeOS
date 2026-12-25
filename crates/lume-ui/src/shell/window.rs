@@ -19,10 +19,12 @@
 //! ```
 
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::rc::Rc;
 
 use cosmic::Element;
 use cosmic::iced::advanced::layout::{self, Layout};
-use cosmic::iced::advanced::widget::{Operation, Tree, Widget};
+use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Shell, mouse, overlay, renderer};
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
@@ -38,9 +40,13 @@ use crate::text::{self, Style};
 use crate::{sidebar, tokens, unified};
 
 macro_rules! glyph {
-    ($path:literal) => {
+    ($view:literal, $width:literal, $path:literal) => {
         concat!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d=""##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox=""##,
+            $view,
+            r#""><path fill="none" stroke="currentColor" stroke-width=""#,
+            $width,
+            r#"" stroke-linecap="round" stroke-linejoin="round" d=""#,
             $path,
             r#""/></svg>"#
         )
@@ -48,13 +54,12 @@ macro_rules! glyph {
     };
 }
 
-const MINIMIZE: &[u8] = glyph!("M6 17.5h12");
-const MAXIMIZE: &[u8] =
-    glyph!("M8 5.5h8a2.5 2.5 0 0 1 2.5 2.5v8a2.5 2.5 0 0 1-2.5 2.5H8A2.5 2.5 0 0 1 5.5 16V8A2.5 2.5 0 0 1 8 5.5z");
-const RESTORE: &[u8] = glyph!(
-    "M8.5 8.5h6a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-6a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2zM10 5.5h6.5A2.5 2.5 0 0 1 19 8v6.5"
-);
-pub(crate) const CLOSE: &[u8] = glyph!("M7 7l10 10M17 7L7 17");
+const MINIMIZE: &[u8] = glyph!("3 3 18 18", "3.2", "M6 12h12");
+const MAXIMIZE: &[u8] = glyph!("3 3 18 18", "3.2", "M6.5 6.5h11v11h-11z");
+const RESTORE: &[u8] = glyph!("3 3 18 18", "3.2", "M6 10h8v8h-8zM11 6h7v7");
+const CLOSE_WINDOW: &[u8] = glyph!("3 3 18 18", "3.2", "M7 7l10 10M17 7L7 17");
+/// The × of what is not a window, and is always seen.
+pub(crate) const CLOSE: &[u8] = glyph!("0 0 24 24", "2", "M7 7l10 10M17 7L7 17");
 
 /// What the bar tells its app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +120,7 @@ fn buttons_y_of(t: &lume_tokens::set::Window) -> f32 {
 /// What the window's three buttons have of the bar, from its right end.
 pub fn buttons_w() -> f32 {
     let t = &tokens::now().window;
-    t.pad_x + 3.0 * t.button
+    t.button_end + 3.0 * t.button
 }
 
 /// Where the first control of the page's side of the bar begins in the window:
@@ -290,16 +295,17 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
         }
         items.push(middle);
         items.extend(self.end);
+        let lit = Rc::new(Cell::new(false));
         let buttons = in_order(self.buttons).map(|light| {
             let (glyph, name) = match light {
                 Light::Minimize => (MINIMIZE, "Minimize"),
                 Light::Zoom if self.maximized => (RESTORE, "Restore"),
                 Light::Zoom => (MAXIMIZE, "Maximize"),
-                Light::Close => (CLOSE, "Close"),
+                Light::Close => (CLOSE_WINDOW, "Close"),
             };
             // The corner of the screen closes a maximized window.
-            let edge = if self.maximized && light == Light::Close { t.pad_x } else { 0.0 };
-            let button = frame_button(glyph, name, ink, active, light, Shape::of_window(t, high, edge), &p, on(Event::Lights(lights::Event::Press(light))));
+            let edge = if self.maximized && light == Light::Close { t.button_end } else { 0.0 };
+            let button = frame_button(glyph, name, active, light, Shape::of_window(t, edge), lit.clone(), &p, on(Event::Lights(lights::Event::Press(light))));
             if light != Light::Zoom {
                 return button;
             }
@@ -307,12 +313,15 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
             // As a menu's: when the button goes down, wherever it comes up.
             hold(widget::mouse_area(button).on_right_press(menu.clone()), menu.clone())
         });
-        let buttons: Element<'a, M> = widget::row::with_children(buttons.collect::<Vec<Element<'a, M>>>()).into();
+        let buttons = widget::row::with_children(buttons.collect::<Vec<Element<'a, M>>>());
+        let buttons: Element<'a, M> = Element::new(Lit { content: buttons.into(), lit });
+        // At the top, however tall the bar is.
+        let buttons: Element<'a, M> = widget::container(buttons).height(Length::Fill).into();
         // All the rest is what fills, so it is they that are given their room first.
         let rest = widget::row::with_children(items).spacing(t.gap).height(Length::Fill).align_y(Alignment::Center);
         let rest = widget::container(rest).width(Length::Fill).height(Length::Fill).clip(true);
         let row = widget::row::with_children(vec![rest.into(), buttons]).spacing(t.gap).height(Length::Fill).align_y(Alignment::Center);
-        let right = if self.maximized && self.buttons.contains(&Light::Close) { 0.0 } else { t.pad_x };
+        let right = if self.maximized && self.buttons.contains(&Light::Close) { 0.0 } else { t.button_end };
         let row = widget::container(row).padding(Padding { left: t.pad_x, right, ..Padding::ZERO }).width(Length::Fill);
         let first = widget::container(self.side.unwrap_or_else(|| widget::Space::new().into())).width(side).center_y(Length::Fill).clip(true);
         let row = widget::row::with_children(vec![first.into(), row.into()]).height(high);
@@ -341,35 +350,24 @@ fn in_order(of: &[Light]) -> impl Iterator<Item = Light> + '_ {
     [Light::Minimize, Light::Zoom, Light::Close].into_iter().filter(move |l| of.contains(l))
 }
 
-/// A button's disc under the pointer and pressed, and its glyph then.
+/// The plate of a control under the pointer and pressed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Veils {
     hover: Color,
     pressed: Color,
-    /// None: as at rest.
-    ink: Option<Color>,
 }
 
 impl Veils {
-    fn of(p: &Palette, light: Light) -> Veils {
-        let w = &p.window;
-        if light == Light::Close {
-            Veils { hover: w.close_hover, pressed: w.close_pressed, ink: Some(w.on_close) }
-        } else {
-            Veils { hover: w.disc_hover, pressed: w.disc_pressed, ink: None }
-        }
-    }
-
     /// Of a control of the app's own.
     fn own(p: &Palette) -> Veils {
-        Veils { hover: p.control.fill_2, pressed: p.window.pressed, ink: None }
+        Veils { hover: p.control.fill_2, pressed: p.window.pressed }
     }
 
     /// Of a control whose menu is open: its glyph, its disc at rest, and the
     /// rest; as a button that is chosen.
     fn open(p: &Palette) -> (Color, Option<Color>, Veils) {
         let look = button::Look::new(button::Kind::Chosen, p);
-        (look.icon, Some(look.rest[0]), Veils { hover: look.hover[0], pressed: look.pressed[0], ink: None })
+        (look.icon, Some(look.rest[0]), Veils { hover: look.hover[0], pressed: look.pressed[0] })
     }
 }
 
@@ -409,26 +407,67 @@ fn glyph_button<'a, M: Clone + 'static>(
     if open { button } else { focus::tip(button, name, palette) }
 }
 
-/// One of the window's own.
+/// The colour of one of the window's own, and that `times` as light.
+fn colour(p: &Palette, light: Light) -> Color {
+    match light {
+        Light::Minimize => p.window.minimize,
+        Light::Zoom => p.window.maximize,
+        Light::Close => p.window.close,
+    }
+}
+
+fn times(c: Color, k: f32) -> Color {
+    Color { r: (c.r * k).min(1.0), g: (c.g * k).min(1.0), b: (c.b * k).min(1.0), a: c.a }
+}
+
+/// One of the window's own: a dot of its colour, whose glyph is seen while the
+/// pointer is on any of them (`lit`) or the keyboard on it.
 #[allow(clippy::too_many_arguments)]
 fn frame_button<'a, M: Clone + 'static>(
     glyph: &'static [u8],
     name: &'static str,
-    ink: Color,
     active: bool,
     light: Light,
     shape: Shape,
+    lit: Rc<Cell<bool>>,
     p: &Palette,
     on_press: M,
 ) -> Element<'a, M> {
     let t = &tokens::now().window;
-    // Its colour is the button's, which changes under the pointer.
+    // Its colour is the button's.
     let mut icon = widget::icon::from_svg_bytes(glyph);
     icon.symbolic = true;
     let icon = widget::icon::icon(icon).size(t.glyph.round() as u16);
-    let rest = if active { p.window.disc } else { p.window.disc_off };
+    let shown = Rc::new(Cell::new(false));
+    let glyph = Element::new(Shown { content: icon.into(), shown: shown.clone() });
+    let held_at = t.button_held.get(p.dark);
+    let (fill, off, ink, radius) = (colour(p, light), p.window.button_off, p.window.on_button, shape.radius);
+    // Asked right before what is in the button is drawn.
+    let style = move |fill: Color, show: bool, shown: &Cell<bool>| {
+        shown.set(show);
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(fill));
+        s.border_radius = radius.into();
+        s.text_color = Some(ink);
+        s.icon_color = Some(ink);
+        s
+    };
+    let (rest, over, held) = (shown.clone(), shown.clone(), shown);
+    let button = widget::button::custom(widget::container(glyph).center_x(shape.plate.width).center_y(shape.plate.height))
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |focused, _| {
+                let show = lit.get() || focused;
+                style(if active || show { fill } else { off }, show, &rest)
+            }),
+            disabled: Box::new(move |_| widget::button::Style::new()),
+            hovered: Box::new(move |_, _| style(times(fill, t.button_lit), true, &over)),
+            pressed: Box::new(move |_, _| style(times(fill, held_at), true, &held)),
+        })
+        .on_press(on_press);
+    let button = focus::ring(focus::called(button, name.into()), radius, p).in_bar();
     // The keyboard has the compositor's own for what they do.
-    stop::out(disc(icon.into(), name.into(), ink, Some(rest), Veils::of(p, light), p, shape, on_press), p)
+    stop::out(Element::new(Reach { content: button.into(), size: shape.reach, at: shape.at }), p)
 }
 
 /// Where a button is pressed, and what is seen of it: its middle is `at`, or
@@ -442,12 +481,11 @@ struct Shape {
 }
 
 impl Shape {
-    /// Of one of the window's own, pressed from the whole of the `line` they are
-    /// in and seen [`buttons_y`] from its top. `edge`: what it takes of the bar
-    /// past its end.
-    fn of_window(t: &lume_tokens::set::Window, line: f32, edge: f32) -> Shape {
+    /// Of one of the window's own, [`buttons_y`] from the top. `edge`: what it
+    /// takes of the bar past its end.
+    fn of_window(t: &lume_tokens::set::Window, edge: f32) -> Shape {
         Shape {
-            reach: Size::new(t.button + edge, line),
+            reach: Size::new(t.button + edge, t.bar_h),
             at: Some(Point::new(t.button / 2.0, buttons_y_of(t))),
             plate: Size::new(t.disc, t.disc),
             radius: t.disc / 2.0,
@@ -475,14 +513,13 @@ fn disc<'a, M: Clone + 'static>(
         s.icon_color = Some(ink);
         s
     };
-    let over = veils.ink.unwrap_or(ink);
     let button = widget::button::custom(widget::container(glyph).center_x(shape.plate.width).center_y(shape.plate.height))
         .padding(0)
         .class(cosmic::style::Button::Custom {
             active: Box::new(move |_, _| style(rest, ink)),
             disabled: Box::new(move |_| style(None, ink)),
-            hovered: Box::new(move |_, _| style(Some(veils.hover), over)),
-            pressed: Box::new(move |_, _| style(Some(veils.pressed), over)),
+            hovered: Box::new(move |_, _| style(Some(veils.hover), ink)),
+            pressed: Box::new(move |_, _| style(Some(veils.pressed), ink)),
         })
         .on_press(on_press);
     let button = focus::ring(focus::called(button, name), radius, p).in_bar();
@@ -695,6 +732,156 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Plated<'_, M> {
     }
 }
 
+/// The glyph of one of the window's buttons, drawn while it is to be seen.
+struct Shown<'a, M> {
+    content: Element<'a, M>,
+    shown: Rc<Cell<bool>>,
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Shown<'_, M> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let node = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        layout::Node::with_children(node.size(), vec![node])
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        if let (true, Some(at)) = (self.shown.get(), layout.children().next()) {
+            self.content.as_widget().draw(&tree.children[0], renderer, theme, style, at, cursor, viewport);
+        }
+    }
+}
+
+/// The window's buttons, which are told as they are drawn whether the pointer is
+/// on any of them.
+struct Lit<'a, M> {
+    content: Element<'a, M>,
+    lit: Rc<Cell<bool>>,
+}
+
+/// Whether it was, when last asked.
+#[derive(Default)]
+struct WasLit(bool);
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Lit<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<WasLit>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(WasLit::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let node = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        layout::Node::with_children(node.size(), vec![node])
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
+        let Some(at) = layout.children().next() else { return };
+        self.content.as_widget_mut().operate(&mut tree.children[0], at, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        let over = cursor.is_over(layout.bounds());
+        let was = tree.state.downcast_mut::<WasLit>();
+        if was.0 != over {
+            was.0 = over;
+            shell.request_redraw();
+        }
+        let Some(at) = layout.children().next() else { return };
+        self.content.as_widget_mut().update(&mut tree.children[0], event, at, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        let Some(at) = layout.children().next() else { return mouse::Interaction::default() };
+        self.content.as_widget().mouse_interaction(&tree.children[0], at, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.lit.set(cursor.is_over(layout.bounds()));
+        let Some(at) = layout.children().next() else { return };
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, at, cursor, viewport);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        let at = layout.children().next()?;
+        self.content.as_widget_mut().overlay(&mut tree.children[0], at, renderer, viewport, translation)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let parts = [&self.content];
+        let of = parts.iter().zip(layout.children()).zip(&tree.children);
+        cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
+    }
+}
+
 /// `content` with its middle `at`, or in that of `size`, pressed from anywhere
 /// in it.
 struct Reach<'a, M> {
@@ -822,15 +1009,13 @@ mod tests {
     fn the_buttons_are_where_they_are_in_every_window() {
         let set = set("nevoa");
         let t = &set.window;
-        let from_the_end = [0.0, 1.0, 2.0].map(|n| t.pad_x + (n + 0.5) * t.button);
-        assert_eq!((from_the_end, t.bar_h / 2.0), ([17.0, 49.0, 81.0], 17.0));
-        assert_eq!((t.bar_h, t.bar_h_tools, t.disc, t.glyph), (34.0, 44.0, 24.0, 12.0));
+        let from_the_end = [0.0, 1.0, 2.0].map(|n| t.button_end + (n + 0.5) * t.button);
+        assert_eq!((from_the_end, buttons_y_of(t)), ([20.0, 42.0, 64.0], 17.0));
+        assert_eq!((t.bar_h, t.bar_h_tools, t.disc, t.glyph), (34.0, 44.0, 14.0, 9.0));
         // The end of the bar is the button's or nobody's, and the disc stays.
-        for high in [t.bar_h, t.bar_h_tools] {
-            for (edge, wide) in [(0.0, 32.0), (t.pad_x, 33.0)] {
-                let shape = Shape::of_window(t, high, edge);
-                assert_eq!((shape.reach, shape.at), (Size::new(wide, high), Some(Point::new(16.0, 17.0))));
-            }
+        for (edge, wide) in [(0.0, 22.0), (t.button_end, 31.0)] {
+            let shape = Shape::of_window(t, edge);
+            assert_eq!((shape.reach, shape.at), (Size::new(wide, 34.0), Some(Point::new(11.0, 17.0))));
         }
         // As much over a control as under it.
         for tool in [t.tool_h, set.tab.track_h, set.segmented.small_height] {
@@ -865,11 +1050,66 @@ mod tests {
             let shot = renderer.screenshot(Size::new(300, 60), 1.0, Color::BLACK);
             let page = p.window.page.into_rgba8();
             let drawn = |x: usize, y: usize| (0..3).any(|c| shot[4 * (y * 300 + x) + c].abs_diff(page[c]) > 8);
-            for middle in [283_usize, 251, 219] {
-                let rows: Vec<_> = (0..34).filter(|&y| (middle - 13..middle + 13).any(|x| drawn(x, y))).collect();
-                let columns: Vec<_> = (middle - 16..middle + 16).filter(|&x| (0..34).any(|y| drawn(x, y))).collect();
+            for middle in [280_usize, 258, 236] {
+                let rows: Vec<_> = (0..34).filter(|&y| (middle - 10..middle + 10).any(|x| drawn(x, y))).collect();
+                let columns: Vec<_> = (middle - 11..middle + 11).filter(|&x| (0..34).any(|y| drawn(x, y))).collect();
                 let ends = |of: &[usize]| [of[0], of[of.len() - 1] + 1];
-                assert_eq!((ends(&rows), ends(&columns)), ([5, 29], [middle - 12, middle + 12]), "plain {plain}, maximized {maximized}");
+                assert_eq!((ends(&rows), ends(&columns)), ([10, 24], [middle - 7, middle + 7]), "plain {plain}, maximized {maximized}");
+            }
+        }
+    }
+
+    /// Dots of a colour each; with the pointer on any of them, or between two,
+    /// the three have their glyph and the one it is on is lighter; without the
+    /// focus they are gray until then.
+    #[test]
+    fn the_glyphs_come_with_the_pointer_on_any_of_them() {
+        use cosmic::iced::advanced::renderer::Headless;
+        let set = tokens::now();
+        if !set.nevoa() {
+            return;
+        }
+        let _alone = sidebar::DECLARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
+        for dark in [true, false] {
+            let p = Palette::of(set, dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
+            // What is in the middle of each, where its glyph is not (the one that
+            // maximizes has nothing there), and whether something is written on it.
+            let seen = |active: bool, pointer: Option<Point>| {
+                let mut bar = super::bar(lights::State { active, ..Default::default() }, p, |e: Event| e).view();
+                let all = Size::new(300.0, 60.0);
+                let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+                let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+                let mut tree = Tree::new(&bar);
+                tree.diff(&mut bar);
+                let node = bar.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, all));
+                let style = renderer::Style { icon_color: p.fg, text_color: p.fg, scale_factor: 1.0 };
+                let cursor = pointer.map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
+                bar.as_widget().draw(&tree, &mut renderer, &cosmic::theme::Theme::dark(), &style, Layout::new(&node), cursor, &Rectangle::with_size(all));
+                let shot = renderer.screenshot(Size::new(300, 60), 1.0, Color::BLACK);
+                let at = move |x: usize, y: usize| <[u8; 3]>::try_from(&shot[4 * (y * 300 + x)..][..3]).unwrap();
+                [236_usize, 258, 280].map(|x| {
+                    let fill = at(x, 11);
+                    let written = (x - 4..x + 4).flat_map(|x| (13..21).map(move |y| (x, y))).filter(|&(x, y)| (0..3).any(|c| at(x, y)[c].abs_diff(fill[c]) > 40)).count();
+                    (fill, written > 3)
+                })
+            };
+            let page = p.window.page;
+            let near = |a: [u8; 3], b: Color| (0..3).all(|c| a[c].abs_diff(b.into_rgba8()[c]) <= 3);
+            let all = [Light::Minimize, Light::Zoom, Light::Close].map(|light| colour(&p, light));
+            for (n, (fill, written)) in seen(true, None).into_iter().enumerate() {
+                assert!(near(fill, all[n]) && !written, "dark {dark}, {n}: {fill:?} {written}");
+            }
+            for (fill, written) in seen(false, None) {
+                assert!(near(fill, over(page, p.window.button_off, p.window.button_off.a)) && !written, "dark {dark}: {fill:?} {written}");
+            }
+            for active in [true, false] {
+                for (on, x) in [236.0, 258.0, 280.0].into_iter().enumerate() {
+                    for (n, (fill, written)) in seen(active, Some(Point::new(x, 3.0))).into_iter().enumerate() {
+                        let asks = if n == on { times(all[n], set.window.button_lit) } else { all[n] };
+                        assert!(near(fill, asks) && written, "dark {dark}, active {active}, on {on}, {n}: {fill:?} {written}");
+                    }
+                }
             }
         }
     }
@@ -896,10 +1136,9 @@ mod tests {
             assert_eq!(press(true, plain, Point::new(899.5, 0.5)), closes);
             assert!(press(false, plain, Point::new(899.5, 0.5)).is_empty());
             // The disc is in one place in both.
-            let high = if plain { set.window.bar_h } else { set.window.bar_h_tools };
             for maximized in [true, false] {
-                assert_eq!(press(maximized, plain, Point::new(883.0, high / 2.0)), closes);
-                assert_eq!(press(maximized, plain, Point::new(867.5, high - 0.5)), closes);
+                assert_eq!(press(maximized, plain, Point::new(880.0, 17.0)), closes);
+                assert_eq!(press(maximized, plain, Point::new(869.5, 33.5)), closes);
             }
         }
     }
@@ -992,8 +1231,8 @@ mod tests {
         let _alone = sidebar::DECLARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
         let p = Palette::of(set, true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
-        let y = set.window.bar_h_tools / 2.0;
-        let button = |from_the_end: f32| Point::new(900.0 - set.window.pad_x - (from_the_end + 0.5) * set.window.button, y);
+        let y = buttons_y();
+        let button = |from_the_end: f32| Point::new(900.0 - set.window.button_end - (from_the_end + 0.5) * set.window.button, y);
         let (close, zoom, minimize, bare) = (button(0.0), button(1.0), button(2.0), Point::new(450.0, y));
         let down = |b| cosmic::iced::Event::Mouse(mouse::Event::ButtonPressed(b));
         let up = |b| cosmic::iced::Event::Mouse(mouse::Event::ButtonReleased(b));
@@ -1030,7 +1269,7 @@ mod tests {
         sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
         let p = Palette::of(set, true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
         let t = &set.window;
-        let zoom = Point::new(900.0 - t.pad_x - 1.5 * t.button, t.bar_h_tools / 2.0);
+        let zoom = Point::new(900.0 - t.button_end - 1.5 * t.button, buttons_y());
         let away = Point::new(450.0, t.bar_h_tools / 2.0);
         let touch = |event| cosmic::iced::Event::Touch(event);
         let (one, two) = (Finger(1), Finger(2));
@@ -1072,7 +1311,7 @@ mod tests {
             for width in [320.0, 360.0, 520.0, 900.0] {
                 let press = |from_the_end: f32| {
                     let bar = super::bar(lights::State::default(), p, |e| e).start(word("start")).nav(word("nav")).title("A window").end(word("end"));
-                    let at = Point::new(width - t.pad_x - (from_the_end + 0.5) * t.button, t.bar_h_tools / 2.0);
+                    let at = Point::new(width - t.button_end - (from_the_end + 0.5) * t.button, buttons_y());
                     let of = |event| (at, cosmic::iced::Event::Mouse(event));
                     let (down, up) = (mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left));
                     says_in(bar, width, &[of(down), of(up)]).concat()
@@ -1159,16 +1398,19 @@ mod tests {
             let p = Palette::of(&set, dark, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
             let bar = p.window.page;
             assert_eq!(bar.a, 1.0);
-            for (rest, ink) in [(p.window.disc, p.fg), (p.window.disc_off, p.fg_subtle)] {
-                assert!(contrast(ink, over(bar, rest, rest.a)) >= 4.5, "dark {dark}, at rest");
+            let t = &set.window;
+            let dots = [Light::Minimize, Light::Zoom, Light::Close].map(|light| colour(&p, light));
+            for dot in dots {
+                for (n, on) in [1.0, t.button_lit, t.button_held.get(dark)].map(|k| times(dot, k)).into_iter().enumerate() {
+                    assert!((n > 0) == (on != dot) && contrast(p.window.on_button, on) >= 4.5, "dark {dark}: {:.2}", contrast(p.window.on_button, on));
+                }
             }
-            for light in [None, Some(Light::Minimize), Some(Light::Close)] {
-                let v = light.map_or_else(|| Veils::own(&p), |light| Veils::of(&p, light));
-                for veil in [v.hover, v.pressed] {
-                    for ink in [p.fg, p.fg_subtle] {
-                        let (ink, under) = (v.ink.unwrap_or(ink), over(bar, veil, veil.a));
-                        assert!(contrast(ink, under) >= 3.0, "dark {dark} {light:?}: {:.2}", contrast(ink, under));
-                    }
+            assert!(dots[0] != dots[1] && dots[1] != dots[2] && p.window.button_off.a < 0.5);
+            let v = Veils::own(&p);
+            for veil in [v.hover, v.pressed] {
+                for ink in [p.fg, p.fg_subtle] {
+                    let under = over(bar, veil, veil.a);
+                    assert!(contrast(ink, under) >= 3.0, "dark {dark}: {:.2}", contrast(ink, under));
                 }
             }
             // One whose menu is open: a sign, in any accent.
@@ -1180,8 +1422,6 @@ mod tests {
                     assert!(contrast(ink, under) >= 3.0, "dark {dark} {accent:?}: {:.2}", contrast(ink, under));
                 }
             }
-            let (close, rest) = (Veils::of(&p, Light::Close), Veils::own(&p));
-            assert!(close.hover != rest.hover && close.pressed != close.hover);
         }
     }
 }

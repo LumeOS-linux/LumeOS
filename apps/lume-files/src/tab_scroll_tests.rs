@@ -777,7 +777,7 @@ fn the_corner_closes_only_a_maximized_window() {
             said.iter().any(|m| matches!(m, Message::Lights(Of::Press(Light::Close))))
         };
         assert_eq!(press(Point::new(SIZE.width - 0.5, 0.5)), maximized, "the corner");
-        assert!(press(Point::new(SIZE.width - 17.0, look::bar_h() / 2.0)), "maximized {maximized}: the button");
+        assert!(press(Point::new(SIZE.width - 20.0, 17.0)), "maximized {maximized}: the button");
     }
 }
 
@@ -818,7 +818,7 @@ fn nothing_in_the_bar_is_at_the_window_s_top() {
             sim.cache = ui.into_cache();
             let on_page: Vec<_> = bar.0.iter().filter(|at| at.x >= sim.app.content_x()).collect();
             // Back, forward and the search, at least: the rest goes where there is no room.
-            assert!(on_page.len() >= 3, "{open} {w}: {on_page:?}");
+            assert!(on_page.len() >= if w < 1000.0 { 3 } else { 5 }, "{open} {w}: {on_page:?}");
             for at in on_page {
                 assert!(at.y >= 8.0 && at.y + at.height <= high - 8.0, "{open} {w}: {at:?}");
                 assert!((at.center_y() - high / 2.0).abs() <= 1.0, "{open} {w}: {at:?} is off the line");
@@ -826,8 +826,8 @@ fn nothing_in_the_bar_is_at_the_window_s_top() {
             for maximized in [false, true] {
                 sim.app.maximized = maximized;
                 for (n, light) in [Light::Close, Light::Zoom, Light::Minimize].into_iter().enumerate() {
-                    for y in [0.5, high / 2.0, high - 0.5] {
-                        let at = Point::new(w - 17.0 - 32.0 * n as f32, y);
+                    for y in [0.5, 17.0, 33.5] {
+                        let at = Point::new(w - 20.0 - 22.0 * n as f32, y);
                         let mut said = Vec::new();
                         for event in [mouse::Event::CursorMoved { position: at }, mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
                             let mut ui = UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);

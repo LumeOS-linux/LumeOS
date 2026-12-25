@@ -24,24 +24,22 @@ use crate::look::{Look, mix};
 use crate::sections;
 
 /// The three buttons of a small window's bar, as `lume_ui::shell::window`'s
-/// are: minimize, maximize and close, lines alone, each in a square of `size`.
-/// They end at `right`, in the middle of `y`; gives the width they take.
-pub fn window_signs(frame: &mut canvas::Frame<cosmic::Renderer>, right: f32, y: f32, size: f32, ink: Color) -> f32 {
-    let k = size / 24.0;
-    let at = |i: f32, x: f32, down: f32| Point::new(right - size * (3.0 - i) + x * k, y - size / 2.0 + down * k);
-    let line = canvas::Stroke::default().with_color(ink).with_width(2.0 * k).with_line_cap(canvas::LineCap::Round);
-    let minimize = canvas::Path::line(at(0.0, 6.0, 17.5), at(0.0, 18.0, 17.5));
-    let maximize = canvas::Path::rounded_rectangle(at(1.0, 5.5, 5.5), Size::new(13.0 * k, 13.0 * k), Radius::from(2.5 * k));
-    let close = canvas::Path::new(|b| {
-        for (from, to) in [((7.0, 7.0), (17.0, 17.0)), ((17.0, 7.0), (7.0, 17.0))] {
-            b.move_to(at(2.0, from.0, from.1));
-            b.line_to(at(2.0, to.0, to.1));
-        }
-    });
-    for sign in [minimize, maximize, close] {
-        frame.stroke(&sign, line);
+/// are: minimize, maximize and close, a dot each of `colours` ([`signs`]), in a
+/// square of `size`. They end at `right`, in the middle of `y`; gives the width
+/// they take.
+pub fn window_signs(frame: &mut canvas::Frame<cosmic::Renderer>, right: f32, y: f32, size: f32, colours: [Color; 3]) -> f32 {
+    let t = &tokens::now().window;
+    for (i, of) in colours.into_iter().enumerate() {
+        let middle = Point::new(right - size * (2.5 - i as f32), y);
+        frame.fill(&canvas::Path::circle(middle, size * t.disc / t.button / 2.0), of);
     }
     3.0 * size
+}
+
+/// The colours of those three, in a window that has the focus or not.
+pub fn signs(look: &Look, focused: bool) -> [Color; 3] {
+    let w = &look.palette.window;
+    if focused { [w.minimize, w.maximize, w.close] } else { [w.button_off; 3] }
 }
 
 /// What is on the desktop, under the bar.
@@ -273,8 +271,8 @@ impl Scene {
         let page = [x + side, y + 40.0, w - side, h - 40.0];
         pen.quad(page, Radius { top_left: tokens::now().sheet.card_radius, ..Radius::default() }, l.content_bg, Shadow::default());
         pen.words(x + side + 84.0, y + 20.0, 96.0, l.fg);
-        for i in 0..3 {
-            pen.flat([x + w - 106.0 + 38.0 * i as f32, y + 15.0, 10.0, 10.0], 3.0, l.fg_subtle);
+        for (i, of) in signs(l, true).into_iter().enumerate() {
+            pen.flat([x + w - 71.0 + 22.0 * i as f32, y + 13.0, 14.0, 14.0], 7.0, of);
         }
         pen.flat([x + 10.0, y + 48.0, side - 20.0, 30.0], 12.0, control.fill_2);
         pen.words(x + 42.0, y + 63.0, 90.0, l.fg_subtle);

@@ -687,6 +687,7 @@ impl Page {
             accent: look.accent,
             fg: look.fg,
             fg_subtle: look.fg_subtle,
+            signs: [false, true].map(|focused| mini::signs(look, focused)),
             shadows: preview_shadows(&self.current, look.dark),
         })
         .width(Length::Fill)
@@ -1084,6 +1085,8 @@ struct SandboxCanvas {
     accent: Color,
     fg: Color,
     fg_subtle: Color,
+    /// Of the window's buttons, without the focus and with it.
+    signs: [[Color; 3]; 2],
     /// How opaque the shadow of the focused window is, and the one of the other.
     shadows: [f32; 2],
 }
@@ -1409,9 +1412,9 @@ impl SandboxCanvas {
             divider,
         );
 
-        // The new look's buttons are signs, at the right; today's are dots.
+        // The new look's buttons are at the right, today's at the left.
         let new = widgets::nevoa();
-        let signs_w = if new { mini::window_signs(frame, rect.x + rect.width - 6.0, rect.y + title_h * 0.5, 13.0, self.fg_subtle) } else { 0.0 };
+        let signs_w = if new { mini::window_signs(frame, rect.x + rect.width - 6.0, rect.y + title_h * 0.5, 13.0, self.signs[usize::from(is_focused)]) } else { 0.0 };
         let dots = if is_focused {
             [
                 Color::from_rgb8(0xFF, 0x5F, 0x56),

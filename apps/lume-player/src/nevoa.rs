@@ -119,8 +119,8 @@ fn framed(event: window::Event) -> Message {
 
 /// Before the title, as wide as the window's three buttons after it: it is in
 /// the middle of the window.
-fn balance(button: f32) -> f32 {
-    3.0 * button
+fn balance(t: &lume_tokens::set::Window) -> f32 {
+    3.0 * t.button + t.button_end - t.pad_x
 }
 
 fn bar(app: &App) -> Element<'_, Message> {
@@ -130,7 +130,7 @@ fn bar(app: &App) -> Element<'_, Message> {
     window::bar(app.lights, p, framed)
         .maximized(app.core.window.is_maximized)
         .plain()
-        .start(widget::Space::new().width(balance(t.button)))
+        .start(widget::Space::new().width(balance(t)))
         .tabs(widget::container(title).center_x(Length::Fill).center_y(Length::Fill))
         .view()
 }
@@ -702,8 +702,8 @@ mod tests {
     #[test]
     fn the_title_sits_in_the_window_middle() {
         let t = &lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set.window;
-        let left = t.pad_x + balance(t.button) + t.gap;
-        let right = t.gap + 3.0 * t.button + t.pad_x;
+        let left = t.pad_x + balance(t) + t.gap;
+        let right = t.gap + 3.0 * t.button + t.button_end;
         assert_eq!(left, right);
         // At the window's least width the title keeps some room.
         assert!(360.0 - left - right >= 80.0);
