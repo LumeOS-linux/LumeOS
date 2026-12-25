@@ -3207,6 +3207,61 @@ mod tests {
         }
     }
 
+    /// The page itself, just opened: the panel, which is in the middle, is
+    /// turned on, or one that mirrors it stops. All are back where they were put.
+    #[test]
+    fn turning_one_on_or_off_the_mirror_brings_the_others_home() {
+        use monitors::lume_wm::{WmOutput, WmOutputMode, WmState};
+        let dir = crate::harness::sandbox();
+        let put = [("eDP-7", 1920), ("HDMI-A-7", 0), ("DP-77", 3840)];
+        let path = monitors::lume_config_path();
+        assert!(path.starts_with(&dir), "never the file of who runs this: {}", path.display());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let specs: Vec<Spec> = put
+            .iter()
+            .map(|(name, x)| Spec { name: (*name).into(), mode: "1920x1080@60.00Hz".into(), x: *x, y: 0, scale: 1.0, transform: 0, disabled: false, mirror: None })
+            .collect();
+        std::fs::write(&path, serde_json::to_string(&specs).unwrap()).unwrap();
+        let out = |name: &str, x: i32| WmOutput {
+            name: name.into(),
+            x,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60.0,
+            scale: 1.0,
+            modes: vec![WmOutputMode { width: 1920, height: 1080, refresh_mhz: 60_000 }],
+            ..Default::default()
+        };
+        let told = |outputs, off, mirrored| WmState {
+            compositor: "lume-comp".into(),
+            outputs,
+            outputs_off: Some(off),
+            outputs_asleep: Some(Vec::new()),
+            outputs_mirrored: Some(mirrored),
+            ..Default::default()
+        };
+        // Without the panel, or with the first one on it, the others moved.
+        let dark = told(vec![out("HDMI-A-7", 0), out("DP-77", 1920)], vec![out("eDP-7", 0)], Vec::new());
+        let mirrors = told(vec![out("eDP-7", 0), out("DP-77", 1920)], Vec::new(), vec![WmOutput { mirror: Some("eDP-7".into()), ..out("HDMI-A-7", 0) }]);
+        for (state, which, msg) in [(dark, "eDP-7", Msg::Enabled(true)), (mirrors, "HDMI-A-7", Msg::Mirror(0))] {
+            let mut ctx = Ctx {
+                store: Store::open(dir.join("displays-homes.json")),
+                look: Look::new(true, Color::WHITE),
+                goto: None,
+                page_scroll: super::super::PageScroll::default(),
+            };
+            let (mut page, _reads) = Page::new(&ctx);
+            let _ = page.update(Msg::Read(monitors::monitors_at_home(&state), None), &mut ctx);
+            page.selected = page.index_of(which).unwrap();
+            let _ = page.update(msg, &mut ctx);
+            for (name, x) in put {
+                let m = page.pending.iter().find(|m| m.name == name).unwrap();
+                assert_eq!((m.x, m.y, m.disabled, m.mirror.as_deref()), (x, 0, false, None), "{name}, after {which}");
+            }
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn valid_scales_include_standard_fractional_and_exact_divisors() {
         let qhd = valid_scales(2560, 1440);
