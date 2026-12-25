@@ -2649,6 +2649,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Each mode and back: the three are where they were.
+    #[test]
+    fn a_layout_outlives_every_mode() {
+        let dir = std::env::temp_dir().join(format!("lume-layout-{}", std::process::id()));
+        let path = dir.join("monitors.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        // Names of its own: the homes are the process's.
+        let places = [("eDP-7", (0, 0), 1920, 1200), ("HDMI-A-7", (1920, 0), 1920, 1080), ("DP-77", (2300, 1080), 1920, 1080)];
+        let state = |specs: &[Spec]| {
+            let mut state = WmState { compositor: "lume-comp".into(), outputs_off: Some(Vec::new()), outputs_mirrored: Some(Vec::new()), outputs_asleep: Some(Vec::new()), ..Default::default() };
+            for (name, _, width, height) in places {
+                let s = specs.iter().find(|s| s.name == name).unwrap();
+                let modes = vec![lume_wm::WmOutputMode { width, height, refresh_mhz: 60_000 }];
+                let o = lume_wm::WmOutput { name: name.into(), x: s.x, y: s.y, width, height, refresh_hz: 60.0, scale: 1.0, modes, mirror: s.mirror.clone(), ..Default::default() };
+                let to = match (s.disabled, &s.mirror) {
+                    (true, _) => state.outputs_off.as_mut().unwrap(),
+                    (_, Some(_)) => state.outputs_mirrored.as_mut().unwrap(),
+                    _ => &mut state.outputs,
+                };
+                to.push(o);
+            }
+            state
+        };
+        let first: Vec<Spec> = places.map(|(name, (x, y), w, h)| Spec { name: name.into(), mode: format!("{w}x{h}@60.00Hz"), x, y, scale: 1.0, transform: 0, disabled: false, mirror: None }).into();
+        keep(&path, &first).unwrap();
+        let mut now = first.clone();
+        for mode in [Projection::External, Projection::Extend, Projection::Internal, Projection::Extend, Projection::Duplicate, Projection::Extend] {
+            let mut mons = Projectable::of(&state(&now)).monitors;
+            place_off(&mut mons, &path);
+            let homes = home_store().lock().unwrap().homes.clone();
+            now = pack_specs(&mons, projection_specs(&mons, &homes, mode).unwrap());
+            keep(&path, &now).unwrap();
+            println!("LAYOUT {mode:?}: {:?}", now.iter().map(|s| (s.name.as_str(), s.x, s.y, s.disabled)).collect::<Vec<_>>());
+            if mode == Projection::Extend {
+                assert_eq!(now.iter().map(|s| (s.x, s.y)).collect::<Vec<_>>(), places.map(|p| p.1), "after {mode:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// One that is off comes back in the mode it was saved with.
     #[test]
     fn one_that_is_off_keeps_its_mode() {

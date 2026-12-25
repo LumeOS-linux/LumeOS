@@ -620,6 +620,55 @@ mod tests {
         assert_eq!(decide(true, true, &gone, &Memory::default()), None);
     }
 
+    /// What the real `lume-comp` tells while it mirrors, and with the lid.
+    #[test]
+    fn it_reads_each_step_of_mirror_as_the_real_lume_comp_tells_it() {
+        use crate::monitors::{Projection, current_projection, monitors_from_wm, projection_specs, specs_to_wm_outputs};
+        let steps: Vec<(String, Vec<Monitor>)> = include_str!("../tests/mirror-estados.jsonl")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                let state: WmState = serde_json::from_value(v["state"].take()).unwrap();
+                assert!(state.outputs_mirrored.is_some());
+                (v["passo"].as_str().unwrap().to_string(), monitors_from_wm(&state))
+            })
+            .collect();
+        assert_eq!(steps.len(), 10);
+        let at = |name: &str| &steps.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name}")).1;
+        for (name, mode, known) in [
+            ("extend", Projection::Extend, 3),
+            ("mirror", Projection::Duplicate, 3),
+            ("mirror_um_dorme", Projection::Duplicate, 2),
+            ("mirror_para_extend", Projection::Extend, 3),
+            ("mirror_para_laptop_only", Projection::Internal, 3),
+            ("tampa_abre_compositor_primeiro", Projection::Duplicate, 3),
+            ("painel_apagado_pela_barra", Projection::External, 3),
+            ("tampa_abre_barra_primeiro", Projection::External, 3),
+            ("barra_refaz_o_espelho", Projection::Duplicate, 3),
+        ] {
+            println!("PASSO {name}: {:?}", at(name).iter().map(|m| (m.name.as_str(), m.disabled, m.mirror.as_deref(), m.x)).collect::<Vec<_>>());
+            assert_eq!((current_projection(at(name)), at(name).len()), (Some(mode), known), "{name}");
+        }
+        // The lid shut over Mirror, the bar first: the panel off, and the two on their own.
+        let (specs, ours) = decide(true, true, at("mirror"), &Memory::default()).unwrap();
+        assert!(specs.iter().all(|s| s.mirror.is_none()) && ours.remirror.len() == 2);
+        assert_eq!(decide(true, true, at("painel_apagado_pela_barra"), &ours), None);
+        // And opened: what goes out has them on the panel again.
+        let (specs, next) = decide(false, true, at("tampa_abre_barra_primeiro"), &ours).unwrap();
+        let asked = specs_to_wm_outputs(at("tampa_abre_barra_primeiro"), &specs);
+        assert_eq!(asked.iter().map(|o| (o.disabled, o.mirror.as_deref())).collect::<Vec<_>>(), [(false, None), (false, Some("eDP-1")), (false, Some("eDP-1"))]);
+        assert_eq!(next, Memory::default());
+        assert_eq!(decide(false, true, at("barra_refaz_o_espelho"), &next), None);
+        // `lume-comp` first: it does it all by itself, and is not undone.
+        assert_eq!(decide(true, true, at("tampa_fecha_compositor_primeiro"), &Memory::default()), None);
+        assert_eq!(decide(false, true, at("tampa_abre_compositor_primeiro"), &Memory::default()), None);
+        let homes = at("mirror").iter().map(|m| (m.name.clone(), (m.x, m.y))).collect();
+        let back = projection_specs(at("mirror"), &homes, Projection::Extend).unwrap();
+        assert!(back.iter().all(|s| s.mirror.is_none() && !s.disabled));
+        assert_eq!(back.iter().map(|s| s.x).collect::<Vec<_>>(), [0, 1920, 3840]);
+    }
+
     #[test]
     fn missing_upower_errors_are_recognized_for_owner_wait() {
         let service_unknown = zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown("not activatable".into())));
