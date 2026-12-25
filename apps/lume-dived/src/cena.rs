@@ -1472,6 +1472,17 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_scene_that_comes_again_once_it_is_drawn_is_left_out_and_is_no_failure() {
+        let (_cli, mind) = crate::direct::tests::writes("scene-again", &[&[PLACE, "press ctrl+s\n", THINGS, END], &[PLACE, THINGS, END]], false);
+        let (shared, _seen, task) = crate::direct::tests::turn_of("scene-again", "desenha e salva", mind).await;
+        DREW.take();
+        FAKE.set(Some(Fake::new(&[])));
+        let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+        assert!(ok && summary == "Desenhei o lugar.", "{summary}");
+        assert_eq!(DREW.take().len(), 8, "once");
+    }
+
+    #[tokio::test]
     async fn a_stop_ends_a_drawing_at_once() {
         let (_cli, mind) = crate::direct::tests::writes("scene-stop", &[&[PLACE]], true);
         let (shared, _seen, task) = crate::direct::tests::turn_of("scene-stop", "desenha", mind).await;

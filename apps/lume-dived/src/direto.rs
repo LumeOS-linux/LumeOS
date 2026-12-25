@@ -709,7 +709,8 @@ fn drew_nothing(said: &str) -> String {
 
 /// `so`, which the Dive knows, and then what the model says, unless that is only that all is done.
 fn after_what_is_so(so: &str, said: &str) -> String {
-    const BARE: &[&str] = &["pronto", "tudo pronto", "esta pronto", "prontinho", "feito", "tudo feito", "esta feito", "terminei", "conclui", "concluido", "tarefa concluida", "finalizado", "tudo certo", "ok", "fim", "done", "all done", "finished"];
+    const BARE: &[&str] = &["pronto", "tudo pronto", "esta pronto", "prontinho", "feito", "tudo feito", "esta feito", "terminei", "conclui", "concluido", "tarefa concluida", "finalizado", "tudo certo", "ok", "fim", "done", "all done", "finished",
+        "desenhei", "ja desenhei", "desenhei tudo", "desenhado", "esta desenhado", "tudo desenhado", "fiz o desenho", "desenho feito", "desenho pronto", "o desenho esta pronto", "drawn", "drawing done"];
     if said.trim().is_empty() || BARE.contains(&normalize_pt(said).as_str()) { so.into() } else { format!("{so} {}", said.trim()) }
 }
 
@@ -841,6 +842,10 @@ struct Round {
     drew: bool,
     /// The line that failed may have gone out all the same, whole or in part.
     in_doubt: bool,
+    /// The line that failed was of a scene, where none is taken: nothing of the drawing is there, whatever else ran.
+    no_scene: bool,
+    /// A scene of this request is on the board already: one that comes again is left out, and nothing failed.
+    has_drawn: bool,
 }
 
 impl Round {
@@ -889,7 +894,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let mut acted = false;
     // Where the app in front takes one: a drawing, from the picture right before it.
     let mut cena: Option<Cena> = None;
-    let mut takes_no_scene = false;
+    let (mut takes_no_scene, mut has_drawn) = (false, false);
     for round in 1usize.. {
         // Before each picture, and so before each input: the mark may be gone.
         if Allowed::here().is_none() {
@@ -964,7 +969,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             format!("{picture}Windows:\n{}{}{earlier}{before}{noted}{takes}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale))
         };
         let mut again = false;
-        let mut this = Round::default();
+        let mut this = Round { has_drawn, ..Round::default() };
         let mut spent = Spent::default();
         // Told at once, and then it gets the few seconds that a tunnel takes to come back.
         if !crate::session::keyper_takes_calls().await {
@@ -1093,7 +1098,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         );
         history.append(&mut this.ran.clone());
         remember(&mut notes, &this.notes);
-        undone = match (&this.broken, this.ran.is_empty()) {
+        undone = match (&this.broken, this.ran.is_empty() || this.no_scene) {
             (Some(_), false) => Some(Undone::InPart),
             (Some(_), true) => Some(undone.filter(|undone| *undone != Undone::InPart).unwrap_or(Undone::Nothing)),
             (None, false) => None,
@@ -1124,7 +1129,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                     "RESULT: your scene is drawn, all of it as you wrote it. {} command(s) that came with it did not run. If the task has more to do, do it now, and if not, write done.\n",
                     this.skipped
                 );
-                (failures, takes_no_scene, undone) = (0, true, None);
+                (failures, takes_no_scene, has_drawn, undone) = (0, true, true, None);
                 *drawing = None;
                 (seen, talk) = (Some(look.frame), Some(now));
                 continue;
@@ -1228,7 +1233,14 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
         _ => {}
     }
     if let Act::Draw(part) = line.act {
-        let Some(cena) = cena else { return };
+        let Some(cena) = cena else {
+            if this.has_drawn {
+                return;
+            }
+            this.no_scene = true;
+            this.broken = Some(format!("{:?} was not drawn: this board takes no scene now. Draw with the pointer and the keys instead", line.said));
+            return;
+        };
         if !std::mem::replace(&mut this.drew, true) {
             doing::now(shared, "Desenhando".into()).await;
             hands.let_go(shared).await;

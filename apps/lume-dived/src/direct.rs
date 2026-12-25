@@ -1158,7 +1158,8 @@ pub(crate) mod tests {
             ("lines-says-redone-in-part", vec![in_part, &["click 30 40"], says], 2, true, "Pronto.".to_string()),
             // nothing failed, and nothing was drawn
             ("lines-says-only", vec![says], 0, false, "Não desenhei nada.".to_string()),
-            ("lines-done-only", vec![&["done \"Desenhei.\""]], 0, false, "Não desenhei nada. Desenhei.".to_string()),
+            ("lines-done-only", vec![&["done \"Desenhei.\""]], 0, false, "Não desenhei nada.".to_string()),
+            ("lines-done-why", vec![&["done \"Já existe uma casa aqui.\""]], 0, false, "Não desenhei nada. Já existe uma casa aqui.".to_string()),
             ("lines-done-bare", vec![&["done \"Pronto.\""]], 0, false, "Não desenhei nada.".to_string()),
             ("lines-says-asks", vec![&["say \"Que cor?\""]], 0, true, "Que cor?".to_string()),
             ("lines-done-acted", vec![&["click 30 40"], &["done \"Desenhei.\""]], 1, true, "Desenhei.".to_string()),
@@ -1170,6 +1171,30 @@ pub(crate) mod tests {
             assert_eq!(sent(&seen).len(), inputs, "{name}");
             let ends: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| if let TurnFinished { ok, summary } = event { Some((ok, summary)) } else { None }).collect();
             assert_eq!(ends, vec![(fine, reads)], "{name}");
+        }
+    }
+
+    /// Where no scene is taken its lines are a failure that the model reads, also when another act ran before them.
+    #[tokio::test]
+    async fn by_lines_a_scene_that_nobody_takes_is_told_and_is_no_drawing() {
+        use lume_dive_core::protocol::DaemonEvent::TurnFinished;
+        let scene: &[&str] = &["click 30 40\nscene ilustracao\nfree red4 100 200 200 200 200 300 100 300\nend\ndone \"Desenhei.\""];
+        let done: &[&str] = &["done \"Desenhei.\""];
+        for (name, replies, inputs, fine, reads) in [
+            ("scene-nobody", vec![scene, done, done], 1, false, "Não terminei: o último passo não saiu."),
+            // it did as it was told
+            ("scene-by-hand", vec![scene, &["click 60 40"], done], 2, true, "Desenhei."),
+        ] {
+            let (cli, mind) = writes(name, &replies, false);
+            let (shared, seen, task) = turn_of(name, "desenha", mind).await;
+            let mut events = shared.lock().await.events_tx.subscribe();
+            tokio::time::timeout(Duration::from_secs(30), task).await.expect("it ends").unwrap();
+            assert_eq!(sent(&seen).len(), inputs, "{name}");
+            let ends: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| if let TurnFinished { ok, summary } = event { Some((ok, summary)) } else { None }).collect();
+            assert_eq!(ends, vec![(fine, reads.to_string())], "{name}");
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            let second = asked.lines().nth(1).unwrap();
+            assert!(second.contains("takes no scene now") && second.contains("Draw with the pointer"), "{name}: {second}");
         }
     }
 
