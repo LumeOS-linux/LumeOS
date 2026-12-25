@@ -1641,8 +1641,8 @@ struct Sheet {
     /// Its hairline, all around it.
     edge: Color,
     ink: Color,
-    /// Of the window's buttons.
-    signs: [Color; 3],
+    /// Of the window's buttons: the dot and its sign.
+    signs: (Color, Color),
     /// What stands for a line of words.
     line: Color,
     radius: f32,
@@ -1957,7 +1957,7 @@ impl StageCanvas {
         for (top, share) in [(30.0, 0.62), (43.0, 0.84), (56.0, 0.48), (69.0, 0.72)] {
             bar(12.0, top, share, 6.0, sheet.line);
         }
-        mini::window_signs(frame, x + w - 8.0 * k, y + 12.5 * k, 11.0 * k, sheet.signs.map(of));
+        mini::window_signs(frame, x + w - 8.0 * k, y + 12.5 * k, 11.0 * k, (of(sheet.signs.0), of(sheet.signs.1)));
     }
 
     /// A strip of the window the Genie bends: of its bar, or of its page (one

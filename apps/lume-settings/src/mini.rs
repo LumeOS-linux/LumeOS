@@ -24,22 +24,32 @@ use crate::look::{Look, mix};
 use crate::sections;
 
 /// The three buttons of a small window's bar, as `lume_ui::shell::window`'s
-/// are: minimize, maximize and close, a dot each of `colours` ([`signs`]), in a
+/// are: minimize, maximize and close, a dot with its sign ([`signs`]) in a
 /// square of `size`. They end at `right`, in the middle of `y`; gives the width
 /// they take.
-pub fn window_signs(frame: &mut canvas::Frame<cosmic::Renderer>, right: f32, y: f32, size: f32, colours: [Color; 3]) -> f32 {
+pub fn window_signs(frame: &mut canvas::Frame<cosmic::Renderer>, right: f32, y: f32, size: f32, (fill, ink): (Color, Color)) -> f32 {
     let t = &tokens::now().window;
-    for (i, of) in colours.into_iter().enumerate() {
-        let middle = Point::new(right - size * (2.5 - i as f32), y);
-        frame.fill(&canvas::Path::circle(middle, size * t.disc / t.button / 2.0), of);
+    let k = size / t.button;
+    let pen = canvas::Stroke::default().with_color(ink).with_width(t.sign_stroke * k).with_line_cap(canvas::LineCap::Round);
+    let middles = [2.5, 1.5, 0.5].map(|n| Point::new(right - size * n, y));
+    for middle in middles {
+        frame.fill(&canvas::Path::circle(middle, t.disc / 2.0 * k), fill);
+    }
+    let [minimize, maximize, close] = middles;
+    let (line, half, arm) = (t.sign_line / 2.0 * k, t.sign_square / 2.0 * k, t.sign_cross / 2.0 * k);
+    let by = |at: Point, x: f32, y: f32| at + Vector::new(x, y);
+    frame.stroke(&canvas::Path::line(by(minimize, -line, 0.0), by(minimize, line, 0.0)), pen);
+    frame.stroke(&canvas::Path::rectangle(by(maximize, -half, -half), Size::new(half * 2.0, half * 2.0)), pen);
+    for down in [-arm, arm] {
+        frame.stroke(&canvas::Path::line(by(close, -arm, -down), by(close, arm, down)), pen);
     }
     3.0 * size
 }
 
-/// The colours of those three, in a window that has the focus or not.
-pub fn signs(look: &Look, focused: bool) -> [Color; 3] {
+/// The dot and the sign of those three, in a window that has the focus or not.
+pub fn signs(look: &Look, focused: bool) -> (Color, Color) {
     let w = &look.palette.window;
-    if focused { [w.minimize, w.maximize, w.close] } else { [w.button_off; 3] }
+    if focused { (w.button, w.on_button) } else { (w.button_off, w.on_button_off) }
 }
 
 /// What is on the desktop, under the bar.
@@ -271,8 +281,25 @@ impl Scene {
         let page = [x + side, y + 40.0, w - side, h - 40.0];
         pen.quad(page, Radius { top_left: tokens::now().sheet.card_radius, ..Radius::default() }, l.content_bg, Shadow::default());
         pen.words(x + side + 84.0, y + 20.0, 96.0, l.fg);
-        for (i, of) in signs(l, true).into_iter().enumerate() {
-            pen.flat([x + w - 71.0 + 22.0 * i as f32, y + 13.0, 14.0, 14.0], 7.0, of);
+        let (dot, ink) = signs(l, true);
+        for i in 0..3 {
+            let (mx, my) = (x + w - 64.0 + 22.0 * i as f32, y + 20.0);
+            pen.flat([mx - 7.0, my - 7.0, 14.0, 14.0], 7.0, dot);
+            match i {
+                0 => pen.flat([mx - 3.4, my - 0.5, 6.8, 1.0], 0.5, ink),
+                1 => {
+                    pen.flat([mx - 3.0, my - 3.0, 6.0, 6.0], 0.5, ink);
+                    pen.flat([mx - 2.0, my - 2.0, 4.0, 4.0], 0.0, dot);
+                }
+                // Too small here for two lines: what they cross.
+                _ => {
+                    for step in -2..=2 {
+                        let step = step as f32 * 1.2;
+                        pen.flat([mx + step - 0.7, my + step - 0.7, 1.4, 1.4], 0.7, ink);
+                        pen.flat([mx + step - 0.7, my - step - 0.7, 1.4, 1.4], 0.7, ink);
+                    }
+                }
+            }
         }
         pen.flat([x + 10.0, y + 48.0, side - 20.0, 30.0], 12.0, control.fill_2);
         pen.words(x + 42.0, y + 63.0, 90.0, l.fg_subtle);
