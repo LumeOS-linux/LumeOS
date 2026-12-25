@@ -30,9 +30,8 @@ use crate::popup::Kind;
 use crate::view::Look;
 use crate::{App, Message, find, recent, sidebar};
 
-/// Where the menu and the list of recent documents end, from the window's
-/// right edge: under the bar's own controls, before the window's.
-pub const POPOVER_X: f32 = 130.0;
+/// Into the bar's last control, from its end.
+const POPOVER_IN: f32 = 4.0;
 /// From the bar to the menu under it.
 const MENU_GAP: f32 = 2.0;
 /// The room at the sides of the find bar and of a notice.
@@ -85,7 +84,7 @@ impl Fit {
         let (t, tool) = (&tokens::now().window, tokens::now().control.height);
         let end = window::title_room().right;
         // The page's side of the bar with no name in it.
-        let bare = |tools: f32| t.lead_x + tool + t.lead_gap + end + t.gap + tools + t.gap + 3.0 * t.button + t.pad_x;
+        let bare = |tools: f32| t.lead_x + tool + t.lead_gap + end + t.gap + tools + t.gap + window::buttons_w();
         let more = tool;
         let find = more + APART + tool + BETWEEN;
         // The magnifier is by itself there, and parted from them here.
@@ -193,7 +192,7 @@ pub fn sign<'a, M: 'a>(symbol: text::Text<'a>, on: bool, p: &Palette) -> Element
 /// One of the bar's, its sign as heavy as Files' are there.
 fn tool<'a>(icon: Symbol, name: &'static str, size: f32, on: bool, press: Message, p: &Palette) -> Element<'a, Message> {
     let side = tokens::now().control.height;
-    flat(sign(symbol(icon, size, Style::Body.weight()), on, p), name, (side, side), on, press, p).in_bar().into()
+    flat(sign(symbol(icon, size, Style::Body.weight()), on, p), name, (side, window::tool_h()), on, press, p).in_bar().into()
 }
 
 /// A chevron for a button, which takes no character for its icon.
@@ -387,13 +386,19 @@ pub fn under_bar<'a>(card: Element<'a, Message>, close: Message, nop: Message) -
     let card = widget::mouse_area(card).on_press(nop);
     widget::mouse_area(
         container(card)
-            .padding(Padding { top: menu_y(), right: POPOVER_X, ..Padding::ZERO })
+            .padding(Padding { top: menu_y(), right: popover_x(), ..Padding::ZERO })
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End),
     )
     .on_press(close)
     .into()
+}
+
+/// Where the menu and the list of recent documents end, from the window's
+/// right edge: under the bar's own controls, before the window's.
+pub fn popover_x() -> f32 {
+    window::buttons_w() + POPOVER_IN
 }
 
 /// From the window's top to the menu under its bar.
@@ -595,6 +600,18 @@ pub fn recent_list<'a>(search: widget::TextInput<'a, Message>, entries: Vec<&'a 
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_control_of_the_bar_has_8_over_it() {
+        if !tokens::now().nevoa() {
+            return;
+        }
+        let p = Palette::new(true, Color::WHITE, 1.0);
+        for tool in [tool(sym::PLUS, "New Tab", 14.0, false, Message::NewTab, &p), tool(sym::ELLIPSIS, "More", 16.0, true, Message::MenuToggle, &p)] {
+            let tall = window::size_of(tool).height;
+            assert!(tall > 0.0 && (window::height() - tall) / 2.0 >= 8.0, "{tall}");
+        }
+    }
+
     /// Told to close, what it may be as wide as is what it was.
     #[test]
     fn the_sidebar_slides_out_in_any_window() {
@@ -638,7 +655,7 @@ mod tests {
                 let page = width as f32 - fit.beside.min(beside);
                 let tools = [(fit.files, 106.0), (fit.find, 42.0)].into_iter().map(|(on, w)| if on { w } else { 0.0 }).sum::<f32>() + 30.0;
                 let words = if fit.edited { name + edited } else if fit.name { NAME_LEAST.min(name) } else { 0.0 };
-                let taken = t.lead_x + 30.0 + t.lead_gap + 4.0 + t.gap + tools + t.gap + 3.0 * t.button + t.pad_x + words;
+                let taken = t.lead_x + 30.0 + t.lead_gap + 4.0 + t.gap + tools + t.gap + window::buttons_w() + words;
                 assert!(taken <= page + 0.01, "{taken} in {page}: {what}");
                 assert!((!fit.edited || fit.files) && (!fit.files || fit.find) && (!fit.find || fit.name), "{what}");
                 // The sidebar gives way after the magnifier, and the name after it.

@@ -119,17 +119,19 @@ fn framed(event: window::Event) -> Message {
 
 /// Before the title, as wide as the window's three buttons after it: it is in
 /// the middle of the window.
-fn balance(button: f32) -> f32 {
-    3.0 * button
+fn balance(set: &tokens::Set) -> f32 {
+    let t = &set.window;
+    3.0 * t.button + t.button_end - t.pad_x
 }
 
 fn bar(app: &App) -> Element<'_, Message> {
-    let (t, p) = (&tokens::now().window, app.look);
+    let p = app.look;
     let ink = if app.lights.active { p.fg } else { p.fg_subtle };
     let title = one_line(text::emphasized(app.meta.window_title(), Style::Body)).class(cosmic::theme::Text::Color(ink));
     window::bar(app.lights, p, framed)
         .maximized(app.core.window.is_maximized)
-        .start(widget::Space::new().width(balance(t.button)))
+        .plain()
+        .start(widget::Space::new().width(balance(tokens::now())))
         .tabs(widget::container(title).center_x(Length::Fill).center_y(Length::Fill))
         .view()
 }
@@ -425,7 +427,7 @@ fn preview_layer<'a>(active: preview::Active, p: Palette) -> Element<'a, Message
 fn menu_layer(app: &App, of: Menu) -> Element<'_, Message> {
     let p = app.look;
     widget::responsive(move |size| {
-        let menu = menu::menu(lines(app, of), p).width(MENU_W);
+        let menu = menu::menu(lines(app, of), p).width(MENU_W).keys();
         // A film with many subtitles: its menu scrolls in the room there is.
         let room = size.height - OVER_CONTROLS - MARGIN;
         let menu = if menu.height() > room { menu.scroll_id(MENU_SCROLL.clone()).scroll((room - 2.0 * tokens::now().menu.card_pad).max(0.0)) } else { menu };
@@ -700,9 +702,10 @@ mod tests {
 
     #[test]
     fn the_title_sits_in_the_window_middle() {
-        let t = &lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set.window;
-        let left = t.pad_x + balance(t.button) + t.gap;
-        let right = t.gap + 3.0 * t.button + t.pad_x;
+        let t = &lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        let (balance, t) = (balance(t), &t.window);
+        let left = t.pad_x + balance + t.gap;
+        let right = t.gap + 3.0 * t.button + t.button_end;
         assert_eq!(left, right);
         // At the window's least width the title keeps some room.
         assert!(360.0 - left - right >= 80.0);

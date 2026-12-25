@@ -539,7 +539,7 @@ fn back_and_forward_never_move() {
         }
 
         fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
-            if bounds.y < 40.0 {
+            if bounds.y < look::bar_h() {
                 self.0.push((text.to_string(), bounds));
             }
         }
@@ -575,8 +575,9 @@ fn back_and_forward_never_move() {
             // An arrow does what it did, all over it; with nowhere to go it
             // does nothing, nor is it the bar, which drags the window and,
             // pressed twice, maximizes it.
+            let y = look::bar_h() / 2.0;
             let mut press = |x: f32, then: f32| {
-                let (at, then) = (Point::new(x, 20.0), Point::new(then, 20.0));
+                let (at, then) = (Point::new(x, y), Point::new(then, y));
                 let mut said = Vec::new();
                 let [down, up] = [mouse::Event::ButtonPressed, mouse::Event::ButtonReleased].map(|e| e(mouse::Button::Left));
                 let to = |position| mouse::Event::CursorMoved { position };
@@ -698,6 +699,7 @@ fn the_places_scroll_over_the_bar() {
     if !look::nevoa() {
         return;
     }
+    let line = look::bar_h() / 2.0;
     let folder = |n: usize| PathBuf::from(format!("/tmp/place {n:02}"));
     let mut sim = Sim::new();
     sim.app.bookmarks = (0..40).map(|n| (folder(n), format!("Place {n:02}"))).collect();
@@ -707,13 +709,13 @@ fn the_places_scroll_over_the_bar() {
     let after = favorites.places.len() - 32;
     locations.places.splice(0..0, favorites.places.split_off(after));
     sim.read(View::List, 40);
-    assert!((seen(&mut sim, "Favorites") - 20.0).abs() < 1.0, "it is on the line of the window's title");
-    assert_eq!(press(&mut sim, 20.0), (None, true), "on the title is the bar");
+    assert!((seen(&mut sim, "Favorites") - line).abs() < 1.0, "it is on the line of the window's title");
+    assert_eq!(press(&mut sim, line), (None, true), "on the title is the bar");
 
-    bring(&mut sim, "Place 03", 20.0);
+    bring(&mut sim, "Place 03", line);
     assert!(seen(&mut sim, "Favorites") < 0.0, "it went with the places");
-    assert_eq!(press(&mut sim, 20.0), (Some(folder(3)), false), "a place on the bar");
-    assert_eq!(drop_at(&mut sim, 20.0), Some(dnd::DropTo::Folder(folder(3))), "files let go on it");
+    assert_eq!(press(&mut sim, line), (Some(folder(3)), false), "a place on the bar");
+    assert_eq!(drop_at(&mut sim, line), Some(dnd::DropTo::Folder(folder(3))), "files let go on it");
     // It is the one shown: it has the plate, and its ink, over the bar's.
     sim.app.tab_mut().location = Location::Path(folder(3));
     sim.app.sync_plate();
@@ -735,9 +737,9 @@ fn the_places_scroll_over_the_bar() {
         let k = 4 * (y as usize * SIZE.width as usize + 12);
         (0..3).any(|c| shot[k + c] != side[c])
     };
-    assert_eq!([plated(20.0), plated(next)], [true, false], "the plate is not under the place shown");
+    assert_eq!([plated(line), plated(next)], [true, false], "the plate is not under the place shown");
     let between = (seen(&mut sim, "Place 03") + next) / 2.0;
-    assert!(between < 40.0, "{between} is under the bar");
+    assert!(between < look::bar_h(), "{between} is under the bar");
     assert_eq!(press(&mut sim, between), (None, true), "between two places is the bar");
 
     // Cut by the top of the window, what is left of it.
@@ -745,9 +747,101 @@ fn the_places_scroll_over_the_bar() {
     assert_eq!(press(&mut sim, 3.0), (Some(folder(5)), false), "a place that is cut");
     assert_eq!(drop_at(&mut sim, 3.0), Some(dnd::DropTo::Folder(folder(5))), "files let go on one that is cut");
 
-    bring(&mut sim, "Locations", 20.0);
+    bring(&mut sim, "Locations", line);
     assert!(seen(&mut sim, "Favorites") < 0.0 && seen(&mut sim, "Place 07") < 0.0);
-    assert_eq!(press(&mut sim, 20.0), (None, true), "on the second title is the bar too");
+    assert_eq!(press(&mut sim, line), (None, true), "on the second title is the bar too");
+}
+
+/// The corner of the screen closes a maximized window, and in one that is not
+/// it is the bar's: by what the compositor says, and not by what this app
+/// tells libcosmic.
+#[test]
+fn the_corner_closes_only_a_maximized_window() {
+    use lume_ui::lights::{Event as Of, Light};
+    if !look::nevoa() {
+        return;
+    }
+    let mut sim = sim(View::List);
+    for maximized in [false, true, false] {
+        sim.app.maximized = maximized;
+        // It says there that it is, whatever the window is.
+        sim.send(Message::None);
+        assert!(sim.app.core.window.is_maximized);
+        let mut press = |at: Point| {
+            let mut said = Vec::new();
+            for event in [mouse::Event::CursorMoved { position: at }, mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                let mut ui = UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+                let _ = ui.update(&[Event::Mouse(event)], mouse::Cursor::Available(at), &mut sim.renderer, &mut clipboard::Null, &mut said);
+                sim.cache = ui.into_cache();
+            }
+            said.iter().any(|m| matches!(m, Message::Lights(Of::Press(Light::Close))))
+        };
+        assert_eq!(press(Point::new(SIZE.width - 0.5, 0.5)), maximized, "the corner");
+        assert!(press(Point::new(SIZE.width - 20.0, 17.0)), "maximized {maximized}: the button");
+    }
+}
+
+/// All that is pressed in the bar has as much over it as under it, 8 at least,
+/// and the title and the first one of the places are on the same line, in any
+/// width and with the search open; the window's three buttons are there too.
+#[test]
+fn nothing_in_the_bar_is_at_the_window_s_top() {
+    use lume_ui::lights::{Event as Of, Light};
+    #[derive(Default)]
+    struct Bar(Vec<Rectangle>);
+    impl Operation for Bar {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+
+        fn focusable(&mut self, _: Option<&Id>, bounds: Rectangle, _: &mut dyn operation::Focusable) {
+            if bounds.y < look::bar_h() {
+                self.0.push(bounds);
+            }
+        }
+    }
+    if !look::nevoa() {
+        return;
+    }
+    let (high, mut sim) = (look::bar_h(), sim(View::List));
+    assert_eq!(high, 44.0);
+    for open in [false, true] {
+        if open {
+            sim.send(Message::SearchToggle);
+        }
+        for w in [520.0, 640.0, 1000.0, 1900.0] {
+            sim.app.window_w = w;
+            let size = Size::new(w, SIZE.height);
+            let mut bar = Bar::default();
+            let mut ui = UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);
+            ui.operate(&sim.renderer, &mut bar);
+            sim.cache = ui.into_cache();
+            let on_page: Vec<_> = bar.0.iter().filter(|at| at.x >= sim.app.content_x()).collect();
+            // Back, forward and the search, at least: the rest goes where there is no room.
+            assert!(on_page.len() >= if w < 1000.0 { 3 } else { 5 }, "{open} {w}: {on_page:?}");
+            for at in on_page {
+                assert!(at.y >= 8.0 && at.y + at.height <= high - 8.0, "{open} {w}: {at:?}");
+                assert!((at.center_y() - high / 2.0).abs() <= 1.0, "{open} {w}: {at:?} is off the line");
+            }
+            for maximized in [false, true] {
+                sim.app.maximized = maximized;
+                for (n, light) in [Light::Close, Light::Zoom, Light::Minimize].into_iter().enumerate() {
+                    for y in [0.5, 17.0, 33.5] {
+                        let at = Point::new(w - 20.0 - 22.0 * n as f32, y);
+                        let mut said = Vec::new();
+                        for event in [mouse::Event::CursorMoved { position: at }, mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                            let mut ui = UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);
+                            let _ = ui.update(&[Event::Mouse(event)], mouse::Cursor::Available(at), &mut sim.renderer, &mut clipboard::Null, &mut said);
+                            sim.cache = ui.into_cache();
+                        }
+                        let pressed = said.iter().any(|m| matches!(m, Message::Lights(Of::Press(of)) if *of == light));
+                        assert!(pressed, "{open} {w}, maximized {maximized}: {light:?} at {at:?}");
+                    }
+                }
+            }
+            sim.app.maximized = false;
+        }
+    }
 }
 
 /// The sidebar is of one tone from the top of the window to its foot, and the
@@ -980,7 +1074,7 @@ fn a_search_opens_over_the_bar_of_a_small_window() {
         }
 
         fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
-            if bounds.y < 40.0 {
+            if bounds.y < look::bar_h() {
                 self.0.push((text.to_string(), bounds));
             }
         }
@@ -1145,11 +1239,12 @@ fn names_are_read_in_a_narrow_window() {
                 before = shown.len();
                 // The folder under them.
                 let (_, folder) = words.iter().find(|(text, _)| text == long).expect("the folder");
-                let (_, told) = words
+                let told = words
                     .iter()
                     .find(|(text, _)| !text.starts_with('“') && (text.ends_with(" selected") || text.ends_with(" items")))
-                    .expect("how many there are");
-                assert!(folder.width >= 60.0 && folder.x + folder.width <= told.x, "{what}: {folder:?}, {told:?}");
+                    .map_or((String::new(), w), |(text, at)| (text.clone(), at.x));
+                assert_eq!(told.0.is_empty(), look::nevoa(), "{what}: {told:?}");
+                assert!(folder.width >= 60.0 && folder.x + folder.width <= told.1, "{what}: {folder:?}, {told:?}");
             }
         }
     }
@@ -1187,18 +1282,55 @@ fn the_folder_is_read_under_the_list() {
                     if let Some((_, at)) = count {
                         assert!(folder.x + folder.width <= at.x, "{what}: {folder:?}, {at:?}");
                     }
+                    if look::nevoa() {
+                        assert!(count.is_none(), "{what}: {count:?}");
+                        continue;
+                    }
                     // Nothing comes back in a smaller window.
                     let now = count.map_or(2, |(text, _)| usize::from(!text.ends_with(" available")));
                     assert!(now >= told, "{what}: {count:?} comes back");
                     told = now;
                 }
-                assert!(size > 13.0 || selected || told == 0, "{name}: at {size} there was room for all");
+                assert!(look::nevoa() || size > 13.0 || selected || told == 0, "{name}: at {size} there was room for all");
                 gave.push(told);
             }
         }
     }
-    assert!(gave.contains(&1), "the free space never went alone: {gave:?}");
+    assert!(look::nevoa() || gave.contains(&1), "the free space never went alone: {gave:?}");
     lume_ui::text::set_scale(was);
+}
+
+/// In the new look there is only the path under the folder: neither how many
+/// there are nor what is free, whatever is shown and chosen. A folder of the
+/// path is still pressed.
+#[test]
+fn only_the_path_is_under_the_folder() {
+    if !look::nevoa() {
+        return;
+    }
+    for view in [View::List, View::Grid] {
+        let mut sim = sim(view);
+        sim.app.tab_mut().free = Some(3_400_000_000);
+        sim.app.tab_mut().location = Location::Path(PathBuf::from("/tmp/some/folder"));
+        for selected in [false, true] {
+            sim.app.tab_mut().selected = if selected { [2].into() } else { Default::default() };
+            let words = words(&mut sim, SIZE.width);
+            let foot: Vec<_> = words.iter().filter(|(text, at)| (SIZE.height - 24.0..SIZE.height).contains(&at.center_y()) && at.x >= sim.app.content_x() && !text.is_empty() && !text.starts_with('“')).collect();
+            assert!(foot.iter().any(|(text, _)| text == "folder"), "{view:?}, {selected}: {words:?}");
+            assert!(foot.iter().all(|(text, _)| ["Filesystem", "/", "tmp", "some", "folder"].contains(&text.as_str())), "{view:?}, {selected}: {foot:?}");
+            let told = words.iter().find(|(text, _)| text.contains("available") || text.ends_with(" items") || text.contains(" of ") && text.ends_with(" selected"));
+            assert!(told.is_none(), "{view:?}, {selected}: {told:?}");
+            let at = foot.iter().find(|(text, _)| text == "some").expect("the folder it is in").1.center();
+            let mut said = Vec::new();
+            for event in [mouse::Event::CursorMoved { position: at }, mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                let mut ui = UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+                let _ = ui.update(&[Event::Mouse(event)], mouse::Cursor::Available(at), &mut sim.renderer, &mut clipboard::Null, &mut said);
+                sim.cache = ui.into_cache();
+            }
+            let gone = said.iter().any(|m| matches!(m, Message::Go(Location::Path(path)) if path.ends_with("some")));
+            assert!(gone, "{view:?}, {selected}: {said:?}");
+        }
+    }
 }
 
 /// Where a search has no room for the folders' column, each row has its own
@@ -1224,6 +1356,8 @@ fn a_search_says_where_with_no_room_for_the_column() {
     tab.append_search_items(scan_gen, items, viewprefs::Columns::default());
     let was = (lume_ui::text::scale(), cosmic::font::text_scale());
     let (mut under, mut column) = (0, 0);
+    // How far the words are from the middle of their row, on one line and on two.
+    let mut off: [Vec<f32>; 2] = Default::default();
     for size in [12.5_f32, 18.0, 24.0] {
         // Both, as `lume_ui::settings` does: a name is of libcosmic's body.
         lume_ui::text::set_scale(size / 13.0);
@@ -1257,10 +1391,17 @@ fn a_search_says_where_with_no_room_for_the_column() {
                 last = Some(name.y);
             }
             assert!(size > 13.0 || titled, "{what}: there is room for the column");
+            let (tab, name, folder) = (sim.app.tab(), at("Item 0000.txt")[0], at("Plans 0")[0]);
+            let rows = view::rows(tab, &layout, sim.app.content_w());
+            let middle = view::rows_inset(tab.view, sim.app.header_h()) + (rows.top(0) + rows.top(1)) / 2.0;
+            let end = if titled { name } else { folder };
+            off[usize::from(!titled)].push((name.y + end.y + end.height) / 2.0 - middle);
             if titled { column += 1 } else { under += 1 }
         }
     }
     assert!(under > 0 && column > 0, "{under} under, {column} beside");
+    let one = off[0][0];
+    assert!(off.iter().flatten().all(|off| (off - one).abs() < 2.0), "they are not in the middle: {off:?}");
     lume_ui::text::set_scale(was.0);
     cosmic::font::set_text_scale(was.1);
 }
@@ -1344,6 +1485,55 @@ fn a_dragged_column_leaves_the_others_and_the_names() {
     assert!(dragged > 0 && back > 0, "{dragged} dragged, and in {back} there was room for another");
 }
 
+/// The title in the bar is all of it, or no less than three of its letters.
+#[test]
+fn a_title_of_two_letters_is_none() {
+    if !look::nevoa() || !crate::test_home::alone("tab_scroll_tests::a_title_of_two_letters_is_none") {
+        return;
+    }
+    // Narrower than one can make it: with what the window's buttons take, there
+    // is room for a short name in the narrowest there is.
+    const NARROW: f32 = 469.0;
+    let mut sim = sim(View::List);
+    let was = lume_ui::text::scale();
+    let width = |title: &str| view::label_w(title, lume_ui::text::Style::Title3, true);
+    let mut gone = Vec::new();
+    for size in [12.5_f32, 18.0, 24.0] {
+        lume_ui::text::set_scale(size / 13.0);
+        for title in ["Many", "A folder of a name so long that it does not fit in the bar with the rest"] {
+            sim.app.tab_mut().title = title.into();
+            for w in std::iter::once(NARROW).chain((520..=1400).step_by(20).map(|w| w as f32)) {
+                sim.app.window_w = w;
+                // As the view says it, before the bar: the title is after the sidebar.
+                lume_ui::sidebar::declare(sim.app.core.main_window_id().unwrap(), sim.app.sidebar_w(), true);
+                let (said, fit) = (sim.app.bar_title(), sim.app.bar_fit());
+                let room = sim.app.bar_room() - fit.tools(sim.app.search_w());
+                let three: String = title.chars().take(3).chain(['…']).collect();
+                let reads = width(title) <= room || width(&three) <= room;
+                assert_eq!(said, if reads { title } else { "" }, "{size}, {title}, {w}: room for {room}");
+                if !reads {
+                    gone.push((size, title.len(), w));
+                }
+            }
+        }
+    }
+    // Without it the arrows and the tools are where they are with one, and a
+    // name of one letter is all there.
+    lume_ui::text::set_scale(18.0 / 13.0);
+    let bar = |sim: &mut Sim, title: &str| {
+        sim.app.tab_mut().title = title.into();
+        let words = words(sim, NARROW);
+        let bar = words.into_iter().filter(|(text, at)| at.y + at.height <= look::bar_h() && !text.is_empty() && text != title);
+        (sim.app.bar_title(), sim.app.bar_fit(), bar.map(|(text, at)| (text, at.x, at.width)).collect::<Vec<_>>())
+    };
+    let (none, one) = (bar(&mut sim, "Many"), bar(&mut sim, "M"));
+    assert_eq!((none.0.as_str(), one.0.as_str()), ("", "M"));
+    assert!(none.2.len() >= 5, "{none:?}");
+    assert_eq!((none.1, none.2), (one.1, one.2));
+    assert!(gone.contains(&(18.0, 4, NARROW)) && !gone.iter().any(|&(size, len, _)| size < 13.0 && len == 4), "{gone:?}");
+    lume_ui::text::set_scale(was);
+}
+
 /// The search that is not open says «Search» or is just its button, never a
 /// word that is cut, with any letters.
 #[test]
@@ -1383,7 +1573,7 @@ fn the_bar_gives_way_in_order() {
     for w in (520..=1200).rev().map(|w| w as f32) {
         // The page's part of the bar, after back and forward and up to the
         // window's buttons.
-        let room = w - (w * 0.22).clamp(180.0, 260.0) - 134.0 - 79.0 - title_clear();
+        let room = w - (w * 0.22).clamp(180.0, 260.0) - lume_ui::shell::window::buttons_w() - lume_ui::tokens::now().window.gap - 79.0 - title_clear();
         let fit = BarFit::of(room, 300.0);
         let title = room - fit.tools(fit.search.unwrap_or(BAR_GLYPH));
         assert!(title >= if fit.views { TITLE_MIN_W } else { 44.0 }, "{w}: {title} for the title, {fit:?}");

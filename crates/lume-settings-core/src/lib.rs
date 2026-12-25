@@ -17,6 +17,7 @@ pub mod idle;
 pub mod keybinds;
 pub mod multitasking;
 pub mod network;
+pub mod pair_key;
 pub mod power;
 pub mod shell_ipc;
 pub mod storage;

@@ -88,6 +88,7 @@ const MENU_GLYPH: f32 = 13.0;
 const PREFS_W: f32 = 680.0;
 const PREFS_H: f32 = 760.0;
 const PREFS_HEAD: f32 = 52.0;
+const PREFS_HEAD_X: f32 = 6.0;
 const PREFS_PAD: Padding = Padding { top: 18.0, right: 26.0, bottom: 26.0, left: 28.0 };
 /// Between two groups of them, and from the palettes to what is under them.
 const PREFS_GAP: f32 = 18.0;
@@ -374,10 +375,10 @@ impl App {
         } else if self.lume.chrome_mode == ChromeMode::Tabs || tabs.iter().count() > 1 {
             bar.tabs(self.nevoa_tabs(tabs, p, now))
         } else {
-            // In the middle of the window: the four buttons are at its right.
+            // In the middle of the window: the ⋯ and the three buttons are at its right.
             let title = one_line(title, Style::Subheadline, true).class(ink(if self.lights.active { p.fg } else { p.fg_subtle }));
-            let room = window::title_room();
-            bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: 4.0 * set.button + 2.0 * set.gap + room.right, ..room }))
+            let (room, more) = (window::title_room(), tokens::now().control.height);
+            bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: more + window::buttons_w() - set.pad_x + 2.0 * set.gap + room.right, ..room }))
         };
         // Without the focus it fades, as those of the window beside it.
         let look = if self.lights.active { *p } else { Palette { fg: p.fg_subtle, ..*p } };
@@ -395,7 +396,7 @@ impl App {
         let add = small(icons::add(), "New Tab", (side, FIND_GLYPH), false, Message::TabNew, &Palette { fg: ink, ..*p });
         // What `window::bar` has before the tabs, and after them with the ⋯.
         let w = &tokens::now().window;
-        let aside = [w.pad_x, w.pad_x + 4.0 * w.button + 2.0 * w.gap];
+        let aside = [w.pad_x, window::buttons_w() + tokens::now().control.height + 2.0 * w.gap];
         let strip = tabs::tabs(items, edges, *p).track(add, aside, lit).focused(self.lights.active).wrap(move |i, tab| match names.get(i) {
             Some((entity, name)) => tab_dnd::drop_zone(tab_dnd::drag_source(tab, pane, *entity, i, name.clone(), look), 1000 + i as u64, i),
             None => tab,
@@ -882,12 +883,12 @@ impl App {
         let pages = segmented(pages.into(), p).icons(vec![icons::half(), icons::prefs(), crate::menu::icon_keyboard()]);
         let head = widget::row::with_children(vec![
             // As wide as the button at the other end.
-            widget::Space::new().width(set.button).into(),
+            widget::Space::new().width(set.apart).into(),
             container(pages).center_x(Length::Fill).into(),
-            window::control(icons::close(), "Close", false, p, send(PrefsMsg::Close)),
+            window::apart(icons::close(), "Close", p, send(PrefsMsg::Close)),
         ])
         .align_y(Alignment::Center);
-        let head = container(head).center_y(PREFS_HEAD - 1.0).padding([0.0, set.pad_x]);
+        let head = container(head).center_y(PREFS_HEAD - 1.0).padding([0.0, PREFS_HEAD_X]);
         let body = match (page, &self.draft) {
             (Page::Appearance, Some(draft)) => self.nevoa_palette_editor(draft, &p),
             (Page::Appearance, None) => self.nevoa_appearance(&p),
@@ -1115,6 +1116,18 @@ impl App {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_control_of_the_bar_has_8_over_it() {
+        if !on() {
+            return;
+        }
+        let p = Palette::new(true, Color::WHITE, 1.0);
+        for tool in [window::control(icons::more(), "Terminal Menu", false, p, Message::MenuToggle), widget::Space::new().height(tokens::now().tab.track_h).into()] {
+            let tall = window::size_of(tool).height;
+            assert!(tall > 0.0 && (window::height() - tall) / 2.0 >= 8.0, "{tall}");
+        }
+    }
+
     /// The page's side of the bar begins where the sessions end, and counts
     /// them once: the title is 14 px in.
     #[test]
@@ -1130,7 +1143,8 @@ mod tests {
         let at = |what: &str| words.iter().find(|(said, _)| said == what).unwrap_or_else(|| panic!("{what} in {words:?}")).1;
         assert_eq!(at("SESSIONS").x, HEAD_IN);
         assert_eq!(at("A session").x, SIDE_W + 14.0);
-        assert!((at("SESSIONS").center_y() - 20.0).abs() <= 1.0 && (at("A session").center_y() - 20.0).abs() <= 1.0, "{words:?}");
+        let line = window::height() / 2.0;
+        assert!((at("SESSIONS").center_y() - line).abs() <= 1.0 && (at("A session").center_y() - line).abs() <= 1.0, "{words:?}");
         sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
     }
 

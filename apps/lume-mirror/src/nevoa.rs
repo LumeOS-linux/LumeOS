@@ -145,7 +145,7 @@ pub fn bar_surface(width: f32) -> (Size, Rectangle) {
 pub fn bar<'a, M: Clone + 'static>(
     look: &Palette,
     live: bool,
-    dark: bool,
+    dark: Option<bool>,
     on: impl Fn(Tool) -> M + Copy + 'a,
 ) -> Element<'a, M> {
     // On the popups' material, where there is one.
@@ -161,7 +161,7 @@ pub fn bar<'a, M: Clone + 'static>(
     let own = Veils { hover: c.fill_2, pressed: w.pressed, ink: inked.fg };
     let closes = Veils { hover: w.close_hover, pressed: w.close_pressed, ink: w.on_close };
     let disc =
-        Shape { reach: t.window.button, plate: t.window.disc, radius: t.window.disc / 2.0, glyph: t.window.glyph };
+        Shape { reach: t.window.apart, plate: t.window.apart_disc, radius: t.window.apart_disc / 2.0, glyph: t.window.apart_glyph };
     let square =
         Shape { reach: t.control.height, plate: t.control.height, radius: t.control.radius_small, glyph: GLYPH };
     let mut row = vec![
@@ -176,7 +176,6 @@ pub fn bar<'a, M: Clone + 'static>(
     ];
     if live {
         let phone = |bytes, name, tool| key(bytes, name, square, own, &inked, on(tool));
-        let (screen, does) = view::panel(dark);
         // See-through, as a menu's: a card's is opaque, and over what is behind the glass it is
         // lost or stands out.
         let rule = inked.control.line;
@@ -186,17 +185,15 @@ pub fn bar<'a, M: Clone + 'static>(
                 ..Default::default()
             })),
         );
-        row.push(capsule(
-            vec![
-                phone(view::icon!("back"), "Back", Tool::Back),
-                phone(view::icon!("home"), "Home", Tool::Home),
-                phone(view::icon!("recents"), "Recent Apps", Tool::Recents),
-                container(rule).padding([0.0, RULE_GAP]).into(),
-                phone(view::icon!("rotate"), "Rotate", Tool::Rotate),
-                phone(screen, does, Tool::Panel),
-            ],
-            p,
-        ));
+        let mut keys = vec![
+            phone(view::icon!("back"), "Back", Tool::Back),
+            phone(view::icon!("home"), "Home", Tool::Home),
+            phone(view::icon!("recents"), "Recent Apps", Tool::Recents),
+            container(rule).padding([0.0, RULE_GAP]).into(),
+            phone(view::icon!("rotate"), "Rotate", Tool::Rotate),
+        ];
+        keys.extend(dark.map(view::panel).map(|(screen, does)| phone(screen, does, Tool::Panel)));
+        row.push(capsule(keys, p));
     }
     // Tab is the phone's, or goes by the notice's buttons: never here.
     stop::out(container(widget::row::with_children(row)).padding(room()), &inked)
@@ -293,7 +290,8 @@ mod tests {
         }
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
-        let mut all: Element<'static, Tool> = bar(&Palette::new(true, Color::WHITE, 1.0), true, true, |tool| tool);
+        let look = Palette::new(true, Color::WHITE, 1.0);
+        let mut all: Element<'static, Tool> = bar(&look, true, Some(true), |tool| tool);
         let mut tree = Tree::new(&all);
         tree.diff(&mut all);
         let node = all.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, bar_surface(374.0).0));
@@ -317,7 +315,7 @@ mod tests {
     #[test]
     fn the_window_s_buttons_take_the_press_as_any_window_s_do_and_fit() {
         // Today's capsules are not these, and its buttons are as high as its bar.
-        assert!(!on() || tokens::now().window.button <= bar_h());
+        assert!(!on() || tokens::now().window.apart <= bar_h());
     }
 
     #[test]
@@ -326,7 +324,7 @@ mod tests {
         let name = view::short("Marina and Teo's Holiday Phone in the Kitchen", NAME_MOST);
         let who = Who { name: &name, is_kept: false, others: &[] };
         let wide = |s: &str| ui_text::width(s, Style::Body.font(), Style::Body.size());
-        for notice in [Why::Away, Why::Shizuku, Why::Failed].map(Notice::Off).into_iter().chain([Notice::Locked]) {
+        for notice in [Why::Away, Why::Shizuku, Why::NoKey, Why::Unproven, Why::Failed].map(Notice::Off).into_iter().chain([Notice::Locked]) {
             // As they are laid out: a line takes the words that fit.
             let text = last_two_together(notice.words(who).1);
             let mut lines = vec![String::new()];
@@ -343,7 +341,7 @@ mod tests {
     #[test]
     fn the_capsules_of_the_narrowest_phone_do_not_meet() {
         let t = tokens::now();
-        let window = 2.0 * t.window.button + 2.0 * PAD;
+        let window = 2.0 * t.window.apart + 2.0 * PAD;
         let phone = 5.0 * t.control.height + RULE.width + 2.0 * RULE_GAP + 2.0 * PAD;
         assert!(window + phone < view::BAR_MIN_W, "{window} + {phone}");
     }

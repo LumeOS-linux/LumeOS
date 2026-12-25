@@ -108,6 +108,11 @@ impl Row<'_> {
         Row::Action { label: Cow::Borrowed(label), icon: None, accel, message: Some(message), check: Some(checked) }
     }
 
+    /// Whether the keyboard stops on it, as the pointer lights it.
+    fn takes(&self) -> bool {
+        matches!(self, Row::Action { message: Some(_), .. } | Row::Sub { .. })
+    }
+
     fn has_lead(&self) -> bool {
         matches!(
             self,
@@ -148,6 +153,38 @@ pub fn natural_width(_rows: &[Row<'_>]) -> f32 {
     if look::nevoa() { NEW_W } else { FIXED_W }
 }
 
+/// Where a key takes the keyboard to in a card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Down,
+    Up,
+    First,
+    Last,
+}
+
+/// The row a key goes to from the one lit, past those that do nothing and
+/// around the ends.
+pub fn step(rows: &[Row<'_>], from: Option<u8>, step: Step) -> Option<u8> {
+    let takes = || (0..).zip(rows).filter(|(_, row)| row.takes()).map(|(i, _): (u8, _)| i);
+    let (first, last) = (takes().next(), takes().last());
+    match (step, from) {
+        (Step::Down, Some(from)) => takes().find(|&i| i > from).or(first),
+        (Step::Up, Some(from)) => takes().take_while(|&i| i < from).last().or(last),
+        (Step::First, _) | (Step::Down, None) => first,
+        (Step::Last, _) | (Step::Up, None) => last,
+    }
+}
+
+/// How far the rows of a card `height` tall scroll for `row` to be in their
+/// middle, if they do.
+pub fn scroll_for(rows: &[Row<'_>], row: u8, height: Option<f32>) -> Option<f32> {
+    // In the new look what is over the lines does not scroll with them.
+    let over = if look::nevoa() { rows.iter().take_while(|r| matches!(r, Row::Widget(..))).count() } else { 0 };
+    let (begins, over_h) = (row_top(rows, over), row_top(rows, over) - CARD_PAD);
+    let seen = height? - 2.0 * CARD_PAD - over_h;
+    Some((row_top(rows, usize::from(row)) - begins - (seen - ROW_H) / 2.0).max(0.0))
+}
+
 /// How far down the card row `index` starts (for a cascade beside it).
 pub fn row_top(rows: &[Row<'_>], index: usize) -> f32 {
     CARD_PAD
@@ -176,7 +213,7 @@ pub fn card<'a>(
     hover: Option<u8>,
     on_hover: impl Fn(Hover) -> Message + 'a,
 ) -> Element<'a, Message> {
-    card_capped(rows, width, hover, None, on_hover)
+    card_capped(rows, width, hover, None, None, on_hover)
 }
 
 pub fn card_capped<'a>(
@@ -184,10 +221,11 @@ pub fn card_capped<'a>(
     width: f32,
     hover: Option<u8>,
     max_height: Option<f32>,
+    scroll_id: Option<widget::Id>,
     on_hover: impl Fn(Hover) -> Message + 'a,
 ) -> Element<'a, Message> {
     if look::nevoa() {
-        return new_card(rows, width, hover, max_height, on_hover);
+        return new_card(rows, width, hover, max_height, scroll_id, on_hover);
     }
     let lead = rows.iter().any(Row::has_lead);
     let theme = cosmic::theme::active();
@@ -282,9 +320,13 @@ pub fn card_capped<'a>(
         column = column.push(widget::mouse_area(el).on_enter(on_hover(Hover::Enter(i as u8, opens))));
     }
     let body: Element<'a, Message> = match max_height {
-        Some(max_h) => widget::scrollable(column)
-            .height(Length::Fixed((max_h - 2.0 * CARD_PAD).max(ROW_H)))
-            .into(),
+        Some(max_h) => {
+            let rows = widget::scrollable(column).height(Length::Fixed((max_h - 2.0 * CARD_PAD).max(ROW_H)));
+            match scroll_id {
+                Some(id) => rows.id(id).into(),
+                None => rows.into(),
+            }
+        }
         None => column.into(),
     };
     let card = widget::container(body)
@@ -323,12 +365,23 @@ pub fn card_capped<'a>(
 
 /// The menu of `rows` as lume-ui draws it. One row is lit: the pointer's, or
 /// with the pointer out of the card the one whose submenu is open.
-fn new_card<'a>(rows: Vec<Row<'a>>, width: f32, hover: Option<u8>, max_height: Option<f32>, on_hover: impl Fn(Hover) -> Message + 'a) -> Element<'a, Message> {
+fn new_card<'a>(
+    rows: Vec<Row<'a>>,
+    width: f32,
+    hover: Option<u8>,
+    max_height: Option<f32>,
+    scroll_id: Option<widget::Id>,
+    on_hover: impl Fn(Hover) -> Message + 'a,
+) -> Element<'a, Message> {
     let left = on_hover(Hover::Exit);
     // The row there is over the lines is no line.
     let over = rows.iter().filter(|r| matches!(r, Row::Widget(..))).count();
     let menu = new_menu(rows, look::popup_palette(), width, hover.and_then(|row| usize::from(row).checked_sub(over)), max_height)
         .on_pointer(move |line| on_hover(Hover::Enter((line + over) as u8, None)));
+    let menu = match scroll_id {
+        Some(id) => menu.scroll_id(id),
+        None => menu,
+    };
     widget::mouse_area(menu)
         .on_press(Message::None)
         .on_right_press(Message::None)
@@ -388,7 +441,7 @@ fn new_menu<'a>(rows: Vec<Row<'a>>, palette: lume_ui::palette::Palette, width: f
 
 /// What choosing a row sends. A choice made in place (a sort, a toggle)
 /// leaves the menu open, as the Finder's view options do.
-fn chosen(message: Message) -> Message {
+pub fn chosen(message: Message) -> Message {
     match message {
         Message::MenuStay(inner) => *inner,
         message => Message::MenuAction(Box::new(message)),
@@ -440,6 +493,28 @@ mod tests {
             Row::sub_icon("Share", sym::EYE, Sub::Share, true),
             Row::action_icon("Open", sym::EYE, "Enter", Message::Open),
         ]
+    }
+
+    /// The keys stop where a press does something, and go around the ends.
+    #[test]
+    fn the_keys_go_from_row_to_row() {
+        let rows = rows();
+        let go = |from, to| step(&rows, from, to);
+        assert_eq!([go(None, Step::Down), go(Some(3), Step::Down), go(Some(5), Step::Down), go(Some(6), Step::Down)], [Some(3), Some(5), Some(6), Some(3)]);
+        assert_eq!([go(None, Step::Up), go(Some(6), Step::Up), go(Some(5), Step::Up), go(Some(3), Step::Up)], [Some(6), Some(5), Some(3), Some(6)]);
+        assert_eq!([go(Some(5), Step::First), go(Some(5), Step::Last)], [Some(3), Some(6)]);
+        // From one that is lit and does nothing.
+        assert_eq!([go(Some(4), Step::Down), go(Some(4), Step::Up)], [Some(5), Some(3)]);
+        assert_eq!(step(&[Row::disabled("No Templates", "")], None, Step::Down), None);
+        // One that scrolls has the row in sight.
+        let many: Vec<_> = (0..40).map(|_| Row::action("Open", "", Message::Open)).collect();
+        let seen = 200.0 - 2.0 * CARD_PAD;
+        for row in 0..40 {
+            let y = row_top(&many, usize::from(row)) - CARD_PAD;
+            let at = scroll_for(&many, row, Some(200.0)).expect("it scrolls").min(40.0 * ROW_H - seen);
+            assert!(at <= y && y + ROW_H <= at + seen, "{row}: {y} at {at}");
+        }
+        assert_eq!(scroll_for(&many, 3, None), None);
     }
 
     /// The popup is made as big as `row_top` says, before it is drawn.

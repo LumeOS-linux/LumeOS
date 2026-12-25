@@ -236,7 +236,7 @@ impl App {
         let card = if nevoa { self.nevoa_card(kind) } else { card_size(&rows(self, kind), width(kind)) };
         let (at, gravity) = match kind {
             Kind::Main if nevoa => {
-                let right = (self.window_width - crate::nevoa::POPOVER_X).max(card.width);
+                let right = (self.window_width - crate::nevoa::popover_x()).max(card.width);
                 (Point::new(right, crate::nevoa::menu_y()), Gravity::BottomLeft)
             }
             // Under the ⋯ (the last control before the `⌄`), its right edge
@@ -307,7 +307,7 @@ impl App {
     /// on it. Nothing while the material is off (the popup closes with it).
     pub(crate) fn popup_view(&self, popup: &Popup) -> Element<'_, Message> {
         if self.look().nevoa.is_some() {
-            return widget::container(self.nevoa_popup(popup.kind).view()).padding(margin()).into();
+            return widget::container(self.nevoa_popup(popup.kind).keys().view()).padding(margin()).into();
         }
         let Some(g) = self.material else {
             return widget::Space::new().into();

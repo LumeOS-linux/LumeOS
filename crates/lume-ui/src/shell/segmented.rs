@@ -18,7 +18,7 @@ use crate::tokens;
 /// The control with `items`: what each says, whether it is the one in use,
 /// and what pressing it sends.
 pub fn segmented<'a, M: Clone + 'static>(items: Vec<(Cow<'a, str>, bool, M)>, palette: Palette) -> Segmented<'a, M> {
-    Segmented { items, palette, small: false, fill: false, enabled: true, icons: Vec::new(), focused: None }
+    Segmented { items, palette, small: false, bar: false, fill: false, enabled: true, icons: Vec::new(), focused: None }
 }
 
 /// See [`segmented`].
@@ -27,6 +27,7 @@ pub struct Segmented<'a, M> {
     items: Vec<(Cow<'a, str>, bool, M)>,
     palette: Palette,
     small: bool,
+    bar: bool,
     fill: bool,
     enabled: bool,
     icons: Vec<Option<widget::icon::Handle>>,
@@ -51,6 +52,10 @@ impl Measures {
             (t.height, t.radius, t.thumb_radius, t.item_pad_x, t.text)
         };
         Measures { height, radius, thumb_radius, pad_x, text }
+    }
+
+    fn at_most(self, height: f32) -> Measures {
+        Measures { height: self.height.min(height), ..self }
     }
 }
 
@@ -97,6 +102,13 @@ impl<'a, M: Clone + 'static> Segmented<'a, M> {
         self
     }
 
+    /// In the window's bar, as tall as the controls there.
+    #[must_use]
+    pub fn in_bar(mut self) -> Self {
+        self.bar = true;
+        self
+    }
+
     /// As wide as there is, every item the same.
     #[must_use]
     pub fn fill(mut self) -> Self {
@@ -134,7 +146,7 @@ impl<'a, M: Clone + 'static> Segmented<'a, M> {
 
     pub fn view(self) -> Element<'a, M> {
         let (set, p) = (tokens::now(), self.palette);
-        let (t, m, d) = (&set.segmented, Measures::of(set, self.small), Drawn::new(set, &p, self.enabled));
+        let (t, m, d) = (&set.segmented, Measures::of(set, self.small).at_most(if self.bar { set.window.tool_h } else { f32::INFINITY }), Drawn::new(set, &p, self.enabled));
         let width = if self.fill { Length::FillPortion(1) } else { Length::Shrink };
         let enabled = self.enabled;
         let mut icons = self.icons.into_iter();

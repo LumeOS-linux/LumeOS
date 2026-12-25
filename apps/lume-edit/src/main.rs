@@ -1659,11 +1659,17 @@ impl App {
                 // On the material the ⋯ menu is a popup of its own (`popup.rs`).
                 if self.material.is_some() {
                     if self.popup_is(|k| *k == popup::Kind::Main) {
-                        return self.popup_close();
+                        let close = self.popup_close();
+                        return Task::batch([close, self.focus_text()]);
                     }
-                    return self.popup_open(popup::Kind::Main, iced::Point::ORIGIN);
+                    let open = self.popup_open(popup::Kind::Main, iced::Point::ORIGIN);
+                    return Task::batch([open, lume_ui::shell::focus::let_go()]);
                 }
-                self.menu_set(!self.menu);
+                let opens = !self.menu;
+                self.menu_set(opens);
+                if opens {
+                    return lume_ui::shell::focus::let_go();
+                }
             }
             Message::MenuClose => {
                 self.menu_set(false);
@@ -1672,11 +1678,26 @@ impl App {
             }
             Message::FromMenu(message) => {
                 self.menu_set(false);
+                // A row chosen by Enter had the keyboard, and goes with its
+                // popup; first, for what is chosen may give it to a field.
+                let back = if self.popup.is_some() {
+                    widget::text_input::focus(self.find.keyboard().unwrap_or(&self.text_box_id).clone())
+                } else {
+                    Task::none()
+                };
                 let close = self.popup_close();
-                return Task::batch([close, self.update(*message)]);
+                let then = self.update(*message);
+                return Task::batch([close, back.chain(then)]);
             }
             Message::Toggle(toggle) => self.toggle(toggle),
-            Message::Frame => self.menu_frame(),
+            Message::Frame => {
+                let was = self.menu;
+                self.menu_frame();
+                // The row with the keyboard is gone with the menu.
+                if was && !self.menu {
+                    return self.keyboard_back();
+                }
+            }
             Message::ApplyCursor => {
                 let doc = self.doc_mut();
                 if let Some(cursor) = doc.pending_cursor.take() {

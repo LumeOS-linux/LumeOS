@@ -1081,3 +1081,196 @@ fn a_press_on_the_list_s_header_ends_a_name_being_written() {
     sim.event(button(false));
     assert!(sim.app.tab().rename.is_none(), "the field is still open");
 }
+
+/// A listing on its way from the wheel: its time, and where it was at each frame.
+struct Gliding {
+    sim: Sim,
+    start: Instant,
+    ms: u64,
+    /// Until when it was there, and where.
+    went: Vec<(u64, f32)>,
+}
+
+impl Drop for Gliding {
+    fn drop(&mut self) {
+        cosmic::iced::widget::scroll_motion::set_test_clock(None);
+    }
+}
+
+impl Gliding {
+    const FRAME: u64 = 13;
+
+    /// Turned three notches with the pointer at `at`.
+    fn new(sim: Sim, at: Point) -> Self {
+        let mut this = Self { sim, start: Instant::now(), ms: 0, went: Vec::new() };
+        this.event(moved(at));
+        this.sim.at = at;
+        this.event(Event::Window(core_window::Event::RedrawRequested(this.start)));
+        for _ in 0..3 {
+            this.event(Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 } }));
+        }
+        this
+    }
+
+    fn event(&mut self, event: Event) {
+        cosmic::iced::widget::scroll_motion::set_test_clock(Some(self.start + Duration::from_millis(self.ms)));
+        self.sim.event(event);
+    }
+
+    fn y(&mut self) -> f32 {
+        self.sim.look().pane.unwrap().1.y
+    }
+
+    fn frames(&mut self, ms: u64) {
+        for _ in 0..ms / Self::FRAME {
+            self.ms += Self::FRAME;
+            let y = self.y();
+            self.event(Event::Window(core_window::Event::RedrawRequested(self.start + Duration::from_millis(self.ms))));
+            if self.y() != y {
+                self.went.push((self.ms, y));
+            }
+        }
+    }
+
+    /// The items that may have been seen at the pointer for 100 ms up to now,
+    /// with the screen two frames behind.
+    fn seen(&mut self) -> Vec<Option<String>> {
+        let (y, since) = (self.y(), self.ms.saturating_sub(100 + 2 * Self::FRAME));
+        let ys: Vec<f32> = self.went.iter().filter(|(until, _)| *until >= since).map(|(_, y)| *y).chain([y]).collect();
+        ys.into_iter().map(|was| self.item(was)).collect()
+    }
+
+    /// The item at the pointer with the listing at `y`.
+    fn item(&mut self, y: f32) -> Option<String> {
+        let (at, pane) = (self.sim.at, self.sim.look().pane.unwrap().0);
+        let app = &self.sim.app;
+        let p = Point::new(at.x - pane.x, at.y - pane.y + y);
+        let pos = view::item_under(app.tab(), &app.effective_layout(), app.content_w(), app.header_h(), &app.prefs, p)?;
+        Some(app.tab().item_at(pos).unwrap().display_name.clone())
+    }
+
+    /// Whether the pointer is on the hair (0.4 px) under an icon's one line of
+    /// name that its row counts (`GRID_LINE`) and its button does not fill
+    /// (`GRID_TEXT_LINE`): a press there is on nothing, on a still listing too.
+    fn on_the_hair(&mut self, y: f32) -> bool {
+        self.sim.app.tab().view == View::Grid && self.item(y).is_some() && self.item(y + 0.4).is_none()
+    }
+
+    fn click(&mut self, which: mouse::Button) {
+        self.event(Event::Mouse(mouse::Event::ButtonPressed(which)));
+        self.frames(60);
+        self.event(Event::Mouse(mouse::Event::ButtonReleased(which)));
+    }
+}
+
+/// Where the pointer is put: on the middle item, and by its edges.
+const OFF: [f32; 5] = [0.0, 6.0, -6.0, 12.0, -12.0];
+
+/// A press on a listing on its way chooses what it is on only if nothing else
+/// was seen there; or it stops the listing, and that is all. The next is as any.
+#[test]
+fn a_click_on_the_way_chooses_what_was_seen_or_only_stops_it() {
+    for view in [View::List, View::Grid] {
+        let (mut chose, mut only, mut hair) = (0, 0, 0);
+        for off in OFF {
+            for after in (0..=520).step_by(52) {
+                let mut sim = Sim::new(view, false);
+                let (kept, at) = (sim.shown()[0].0.clone(), sim.middle().1);
+                let pos = sim.pos(&kept);
+                sim.app.tab_mut().click(pos, false, false);
+                assert_eq!(sim.selected(), [kept.clone()]);
+                let mut list = Gliding::new(sim, Point::new(at.x, at.y + off));
+                list.frames(after);
+                let (seen, was, what) = (list.seen(), list.y(), format!("{view:?}, {off} px off, {after} ms after the wheel"));
+                let what = format!("{what}, the pointer at {:?}, the listing at {was}", list.sim.at);
+                if list.on_the_hair(was) {
+                    hair += 1;
+                    continue;
+                }
+                list.click(mouse::Button::Left);
+                assert_eq!(list.y(), was, "{what}: it went on under the button");
+                let chosen = list.sim.selected();
+                if seen[0].is_some() && seen.iter().all(|item| *item == seen[0]) {
+                    assert_eq!(chosen, [seen[0].clone().unwrap()], "{what}: the only one seen, {seen:?}");
+                    chose += 1;
+                } else if seen.len() > 1 {
+                    assert_eq!(chosen, [kept.clone()], "{what}: it was over {seen:?}");
+                    only += 1;
+                }
+                // The next one, 220 ms after the first.
+                list.frames(170);
+                assert_eq!(list.y(), was, "{what}: it went on");
+                list.sim.app.last_click = None;
+                let Some(now) = list.item(was) else { continue };
+                list.click(mouse::Button::Left);
+                assert_eq!(list.sim.selected(), [now], "{what}: the next click");
+            }
+        }
+        assert!(chose >= 10 && only >= 10 && hair <= 3, "{view:?}: {chose} chose, {only} only stopped it, {hair} on the hair");
+    }
+}
+
+/// And with it nothing is dragged, no box is drawn and no menu opens.
+#[test]
+fn a_press_that_only_stops_the_listing_begins_nothing() {
+    for view in [View::List, View::Grid] {
+        let mut tried = 0;
+        for after in [52, 91, 130, 169] {
+            let what = format!("{view:?}, {after} ms after the wheel");
+            let on_its_way = || {
+                let mut sim = Sim::new(view, false);
+                let at = sim.middle().1;
+                let mut list = Gliding::new(sim, at);
+                list.frames(after);
+                let seen = list.seen();
+                seen.iter().any(|item| *item != seen[0]).then_some((list, at))
+            };
+            // On the one item all the way: a press is that one's.
+            let Some((mut list, at)) = on_its_way() else { continue };
+            tried += 1;
+            list.event(button(true));
+            for k in 1..12 {
+                let to = Point::new(at.x + 9.0 * k as f32, at.y + 7.0 * k as f32);
+                list.sim.at = to;
+                list.event(moved(to));
+            }
+            assert!(list.sim.board.0.is_empty() && list.sim.selected().is_empty(), "{what}: {:?} {:?}", list.sim.board.0, list.sim.selected());
+            list.event(button(false));
+            assert!(list.sim.selected().is_empty(), "{what}");
+            // One at a time: the next waits for the turn of this one.
+            drop(list);
+
+            let (mut list, _) = on_its_way().unwrap();
+            list.click(mouse::Button::Right);
+            assert!(list.sim.app.menu.is_none() && list.sim.selected().is_empty(), "{what}: a menu");
+            list.frames(300);
+            let y = list.y();
+            let now: Vec<String> = list.item(y).into_iter().collect();
+            list.click(mouse::Button::Right);
+            assert_eq!((list.sim.app.menu.is_some(), list.sim.selected()), (true, now), "{what}: the next one");
+        }
+        assert!(tried >= 2, "{view:?}: {tried} tried");
+    }
+}
+
+/// Two quick clicks on a listing on its way open nothing: the first only stops
+/// it, and is not half of a double one.
+#[test]
+fn a_double_click_on_the_way_opens_nothing() {
+    for view in [View::List, View::Grid] {
+        for after in [39, 78, 117] {
+            for apart in [91, 208] {
+                let mut sim = Sim::new(view, true);
+                let (at, here) = (sim.middle().1, sim.app.tab().location.clone());
+                let mut list = Gliding::new(sim, at);
+                list.frames(after);
+                for _ in 0..2 {
+                    list.event(button(true));
+                    list.event(button(false));
+                    list.frames(apart);
+                }
+                assert_eq!(list.sim.app.tab().location, here, "{view:?}, {after} ms after the wheel, {apart} ms apart");
+            }
+        }
+    }
+}

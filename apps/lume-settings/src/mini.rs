@@ -12,14 +12,45 @@ use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::widget::{Tree, Widget};
 use cosmic::iced::advanced::{Renderer as _, renderer};
 use cosmic::iced::border::Radius;
+use cosmic::iced::widget::canvas;
 use cosmic::iced::widget::image::Handle;
-use cosmic::iced::{Background, Border, Color, ContentFit, Length, Rectangle, Shadow, Size, Vector, mouse};
+use cosmic::iced::{Background, Border, Color, ContentFit, Length, Point, Rectangle, Shadow, Size, Vector, mouse};
 use cosmic::widget;
 use lume_settings_core::wallpapers;
+use lume_ui::palette::atop;
 use lume_ui::tokens;
 
 use crate::look::{Look, mix};
 use crate::sections;
+
+/// The three buttons of a small window's bar, as `lume_ui::shell::window`'s
+/// are: minimize, maximize and close, a dot with its sign ([`signs`]) in a
+/// square of `size`. They end at `right`, in the middle of `y`; gives the width
+/// they take.
+pub fn window_signs(frame: &mut canvas::Frame<cosmic::Renderer>, right: f32, y: f32, size: f32, (fill, ink): (Color, Color)) -> f32 {
+    let t = &tokens::now().window;
+    let k = size / t.button;
+    let pen = canvas::Stroke::default().with_color(ink).with_width(t.sign_stroke * k).with_line_cap(canvas::LineCap::Round);
+    let middles = [2.5, 1.5, 0.5].map(|n| Point::new(right - size * n, y));
+    for middle in middles {
+        frame.fill(&canvas::Path::circle(middle, t.disc / 2.0 * k), fill);
+    }
+    let [minimize, maximize, close] = middles;
+    let (line, half, arm) = (t.sign_line / 2.0 * k, t.sign_square / 2.0 * k, t.sign_cross / 2.0 * k);
+    let by = |at: Point, x: f32, y: f32| at + Vector::new(x, y);
+    frame.stroke(&canvas::Path::line(by(minimize, -line, 0.0), by(minimize, line, 0.0)), pen);
+    frame.stroke(&canvas::Path::rectangle(by(maximize, -half, -half), Size::new(half * 2.0, half * 2.0)), pen);
+    for down in [-arm, arm] {
+        frame.stroke(&canvas::Path::line(by(close, -arm, -down), by(close, arm, down)), pen);
+    }
+    3.0 * size
+}
+
+/// The dot and the sign of those three, in a window that has the focus or not.
+pub fn signs(look: &Look, focused: bool) -> (Color, Color) {
+    let w = &look.palette.window;
+    if focused { (w.button, w.on_button) } else { (w.button_off, w.on_button_off) }
+}
 
 /// What is on the desktop, under the bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,8 +281,25 @@ impl Scene {
         let page = [x + side, y + 40.0, w - side, h - 40.0];
         pen.quad(page, Radius { top_left: tokens::now().sheet.card_radius, ..Radius::default() }, l.content_bg, Shadow::default());
         pen.words(x + side + 84.0, y + 20.0, 96.0, l.fg);
+        let (dot, ink) = signs(l, true);
         for i in 0..3 {
-            pen.flat([x + w - 106.0 + 38.0 * i as f32, y + 15.0, 10.0, 10.0], 3.0, l.fg_subtle);
+            let (mx, my) = (x + w - 64.0 + 22.0 * i as f32, y + 20.0);
+            pen.flat([mx - 7.0, my - 7.0, 14.0, 14.0], 7.0, dot);
+            match i {
+                0 => pen.flat([mx - 3.4, my - 0.5, 6.8, 1.0], 0.5, ink),
+                1 => {
+                    pen.flat([mx - 3.0, my - 3.0, 6.0, 6.0], 0.5, ink);
+                    pen.flat([mx - 2.0, my - 2.0, 4.0, 4.0], 0.0, dot);
+                }
+                // Too small here for two lines: what they cross.
+                _ => {
+                    for step in -2..=2 {
+                        let step = step as f32 * 1.2;
+                        pen.flat([mx + step - 0.7, my + step - 0.7, 1.4, 1.4], 0.7, ink);
+                        pen.flat([mx + step - 0.7, my - step - 0.7, 1.4, 1.4], 0.7, ink);
+                    }
+                }
+            }
         }
         pen.flat([x + 10.0, y + 48.0, side - 20.0, 30.0], 12.0, control.fill_2);
         pen.words(x + 42.0, y + 63.0, 90.0, l.fg_subtle);
@@ -264,6 +312,7 @@ impl Scene {
             pen.words(x + 52.0, top + 17.0, [54.0, 74.0, 66.0, 132.0, 48.0, 62.0, 116.0, 90.0][i], l.fg);
             top += 34.0;
         }
+        let card = card_on(l);
         let (cx, cw) = (page[0] + 28.0, page[2] - 56.0);
         let mut top = page[1] + 24.0;
         let set = tokens::now();
@@ -271,7 +320,7 @@ impl Scene {
         for on in [false, true] {
             pen.words(cx + 6.0, top, 60.0, l.fg_subtle);
             top += 16.0;
-            pen.lined([cx, top, cw, 2.0 * row_h], set.group.radius, sheet.card_solid, sheet.line, Shadow::default());
+            pen.lined([cx, top, cw, 2.0 * row_h], set.group.radius, card, sheet.line, Shadow::default());
             pen.flat([cx + 15.0, top + row_h - 0.5, cw - 30.0, 1.0], 0.0, control.line);
             for (row, words) in [(0.0, 86.0), (row_h, 108.0)] {
                 let mid = top + row + row_h / 2.0;
@@ -289,6 +338,12 @@ impl Scene {
             top += 2.0 * row_h + 30.0;
         }
     }
+}
+
+/// A card on the page, whole: the palette's may be a veil, whose colour alone is
+/// another.
+fn card_on(l: &Look) -> Color {
+    atop(l.palette.sheet.card_solid, Color { a: 1.0, ..l.content_bg })
 }
 
 /// A shadow straight under what casts it.
@@ -369,5 +424,21 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Over {
                 scene.draw(renderer, at);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Of the dark theme it is dark, and still told from the page.
+    #[test]
+    fn a_small_card_is_of_its_theme() {
+        for dark in [true, false] {
+            let l = Look::new(dark, Color::from_rgb8(0x00, 0x6E, 0xCE));
+            let (card, page) = (card_on(&l), l.content_bg);
+            assert!(card.a >= 1.0 && (card.r < 0.3) == dark, "dark {dark}: {card:?} on {page:?}");
+            assert!(!dark || card.r > page.r, "{card:?} on {page:?}");
+        }
     }
 }

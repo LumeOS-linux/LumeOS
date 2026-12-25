@@ -59,6 +59,8 @@ pub enum Notice {
 pub enum Why {
     Away,
     Shizuku,
+    NoKey,
+    Unproven,
     Failed,
     Stopped,
 }
@@ -93,6 +95,8 @@ impl Notice {
                 match why {
                     Why::Away | Why::Stopped => format!("Connect the {phone} by cable."),
                     Why::Shizuku => format!("Open Shizuku on your {phone} and start it."),
+                    Why::NoKey => format!("Connect the {phone} by cable once to secure it."),
+                    Why::Unproven => format!("Could not confirm this is your {phone}. Connect it by cable."),
                     Why::Failed => format!("Your {phone} answered, but its screen did not come."),
                 },
             ),
@@ -314,13 +318,13 @@ pub fn panel(dark: bool) -> (&'static [u8], &'static str) {
 }
 
 /// The capsules. `live`: the phone's screen shows, and has something to do
-/// with its keys. `dark`: its own panel is to be off.
+/// with its keys. `dark`: its own panel is to be off; `None` has no button for it.
 pub fn bar<'a, M: Clone + 'static>(
     look: &Palette,
     lights: lights::State,
     over: Option<u8>,
     live: bool,
-    dark: bool,
+    dark: Option<bool>,
     on: impl Fn(Tool) -> M + Copy + 'a,
 ) -> Element<'a, M> {
     if nevoa::on() {
@@ -373,15 +377,15 @@ pub fn bar<'a, M: Clone + 'static>(
                 ..Default::default()
             }),
         ));
-        let keys = widget::row::with_children(vec![
+        let mut keys = vec![
             key(0, icon!("back"), Tool::Back),
             key(1, icon!("home"), Tool::Home),
             key(2, icon!("recents"), Tool::Recents),
             container(line).padding([0.0, 4.0]).into(),
             key(3, icon!("rotate"), Tool::Rotate),
-            key(4, panel(dark).0, Tool::Panel),
-        ])
-        .align_y(Alignment::Center);
+        ];
+        keys.extend(dark.map(|dark| key(4, panel(dark).0, Tool::Panel)));
+        let keys = widget::row::with_children(keys).align_y(Alignment::Center);
         row.push(capsule(container(keys).padding([0.0, 4.0]).into()));
     }
     widget::row::with_children(row).height(BAR_H).into()
@@ -393,7 +397,7 @@ mod tests {
 
     #[test]
     fn every_notice_says_what_to_do_and_names_the_phone() {
-        let all = [Why::Away, Why::Shizuku, Why::Failed, Why::Stopped].map(Notice::Off);
+        let all = [Why::Away, Why::Shizuku, Why::NoKey, Why::Unproven, Why::Failed, Why::Stopped].map(Notice::Off);
         let who = Who { name: "Galaxy S22 Ultra", is_kept: false, others: &[] };
         for notice in all.into_iter().chain([Notice::Choose, Notice::Connecting, Notice::Locked]) {
             let (title, text) = notice.words(who);

@@ -388,8 +388,19 @@ pub struct WindowColors {
     /// Its gray with glass behind, opaque here, and the whole ink there.
     pub side_glass: Color,
     pub side_ink: Color,
-    /// A button's disc when pressed; the one that closes under the pointer
-    /// and pressed, and its × then.
+    /// Its three buttons at rest, under the pointer and pressed, the one that
+    /// closes then, and all of them in a window that has not the focus; and
+    /// their signs.
+    pub button: Color,
+    pub button_over: Color,
+    pub button_held: Color,
+    pub button_close_over: Color,
+    pub button_close_held: Color,
+    pub button_off: Color,
+    pub on_button: Color,
+    pub on_button_off: Color,
+    /// Of an app's own control in the bar, pressed; a close button that is not
+    /// one of those under the pointer and pressed, and its × then.
     pub pressed: Color,
     pub close_hover: Color,
     pub close_pressed: Color,
@@ -594,6 +605,14 @@ impl Palette {
                 side: paint(values.window.side),
                 side_glass: as_light(set.window.side_gray.get(dark) / 255.0),
                 side_ink: paint(values.window.side_ink),
+                button: paint(values.window.button),
+                button_over: paint(values.window.button_over),
+                button_held: paint(values.window.button_held),
+                button_close_over: paint(values.window.button_close_over),
+                button_close_held: paint(values.window.button_close_held),
+                button_off: paint(values.window.button_off),
+                on_button: paint(values.window.on_button),
+                on_button_off: paint(values.window.on_button_off),
                 pressed: paint(values.window.pressed),
                 close_hover: paint(values.window.close_hover),
                 close_pressed: paint(values.window.close_pressed),
@@ -1497,8 +1516,9 @@ impl Palette {
         for plate in [&mut c.top, &mut c.base, &mut c.hover, &mut c.pressed, &mut c.fill, &mut c.fill_2, &mut c.row_lit, &mut c.row_on, &mut c.row_on_hover, &mut c.row_on_pressed, &mut c.track, &mut c.thumb, &mut c.chosen] {
             *plate = was.weakened(*plate, READS);
         }
-        // Only a glyph is on this one.
-        self.window.pressed = was.weakened(self.window.pressed, SEEN);
+        // Only a glyph is on these.
+        let w = &mut self.window;
+        w.pressed = was.weakened(w.pressed, SEEN);
         let plain = |ink: Color| was.on_plates(ink, grounds, READS, false);
         self.fg_subtle = plain(self.fg_subtle);
         self.control.ink_3 = plain(self.control.ink_3);

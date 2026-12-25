@@ -31,6 +31,7 @@ use serde_json::{Map, Value, json};
 use super::Ctx;
 use crate::color_picker::{PickerMsg, PickerState};
 use crate::look::{Look, mix};
+use crate::mini;
 use crate::widgets::{
     self, card, card_flush, card_raw, group, label, page, row, small_button, stepper, switch_row,
     text,
@@ -686,6 +687,7 @@ impl Page {
             accent: look.accent,
             fg: look.fg,
             fg_subtle: look.fg_subtle,
+            signs: [false, true].map(|focused| mini::signs(look, focused)),
             shadows: preview_shadows(&self.current, look.dark),
         })
         .width(Length::Fill)
@@ -1083,6 +1085,8 @@ struct SandboxCanvas {
     accent: Color,
     fg: Color,
     fg_subtle: Color,
+    /// Of the window's buttons, without the focus and with it.
+    signs: [(Color, Color); 2],
     /// How opaque the shadow of the focused window is, and the one of the other.
     shadows: [f32; 2],
 }
@@ -1408,7 +1412,9 @@ impl SandboxCanvas {
             divider,
         );
 
-        // Traffic light dots.
+        // The new look's buttons are at the right, today's at the left.
+        let new = widgets::nevoa();
+        let signs_w = if new { mini::window_signs(frame, rect.x + rect.width - 6.0, rect.y + title_h * 0.5, 13.0, self.signs[usize::from(is_focused)]) } else { 0.0 };
         let dots = if is_focused {
             [
                 Color::from_rgb8(0xFF, 0x5F, 0x56),
@@ -1423,7 +1429,7 @@ impl SandboxCanvas {
             };
             [muted, muted, muted]
         };
-        for (i, dot_color) in dots.into_iter().enumerate() {
+        for (i, dot_color) in dots.into_iter().enumerate().filter(|_| !new) {
             frame.fill(
                 &Path::circle(Point::new(rect.x + 12.0 + i as f32 * 10.5, rect.y + title_h * 0.5), 3.2),
                 dot_color,
@@ -1437,7 +1443,7 @@ impl SandboxCanvas {
         };
         frame.fill_text(canvas::Text {
             content: title.to_string(),
-            position: Point::new(rect.x + 47.0, rect.y + title_h * 0.5),
+            position: Point::new(rect.x + if new { 12.0 } else { 47.0 }, rect.y + title_h * 0.5),
             color: if is_focused { self.fg } else { self.fg_subtle },
             size: Pixels(10.5),
             font: widgets::font(Weight::Semibold),
@@ -1451,7 +1457,7 @@ impl SandboxCanvas {
             let pill_w = 50.0;
             let pill_h = 15.0;
             let pill = Rectangle::new(
-                Point::new(rect.x + rect.width - pill_w - 7.0, rect.y + (title_h - pill_h) * 0.5),
+                Point::new(rect.x + rect.width - pill_w - 7.0 - signs_w, rect.y + (title_h - pill_h) * 0.5),
                 Size::new(pill_w, pill_h),
             );
             frame.fill(&rrect(pill, pill_h * 0.5), self.accent);

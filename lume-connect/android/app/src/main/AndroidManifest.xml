@@ -23,12 +23,14 @@
         tools:ignore="ScopedStorage" />
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
         tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
 
     <application
         android:name=".LumeApp"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:label="@string/app_name"
@@ -159,6 +161,25 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_clipsync_info" />
         </receiver>
+
+        <!-- The pair's own key, agreed over the cable: for adb only (DUMP, and the uid is looked at). -->
+        <provider
+            android:name=".pair.PairProvider"
+            android:authorities="${applicationId}.pair"
+            android:exported="true"
+            android:grantUriPermissions="false"
+            android:permission="android.permission.DUMP" />
+
+        <!-- And its question to the person. The computer opens it; nothing may draw over it. -->
+        <activity
+            android:name=".pair.PairActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:permission="android.permission.DUMP"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Lume" />
 
         <provider
             android:name="rikka.shizuku.ShizukuProvider"

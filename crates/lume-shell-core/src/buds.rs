@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use futures_util::{Stream, StreamExt};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -23,9 +24,25 @@ use crate::dbus::Changes;
 use crate::hypr::publish;
 use crate::shell;
 
+/// What is known of the Bluetooth of this computer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Bluetooth {
+    /// BlueZ was asked and did not answer yet.
+    #[default]
+    Unread,
+    /// Nobody answered in time. It is asked again.
+    Silent,
+    /// BlueZ answered, and there is no adapter.
+    NoAdapter,
+    Off,
+    On,
+}
+
 /// State of the Galaxy Buds 3 Pro (`Buds.qml`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct State {
+    /// Unless it is on, no `mac` does not say that there are no earbuds.
+    pub bluetooth: Bluetooth,
     pub mac: String,
     pub name: String,
     pub connected: bool,
@@ -66,6 +83,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            bluetooth: Bluetooth::Unread,
             mac: String::new(),
             name: String::new(),
             connected: false,
@@ -103,6 +121,7 @@ enum Cmd {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct BluezInfo {
+    bluetooth: Bluetooth,
     mac: String,
     name: String,
     connected: bool,
@@ -282,14 +301,18 @@ fn foreign_buds_process(mac: &str, own_pids: &[u32]) -> bool {
     false
 }
 
-async fn read_bluez_buds(conn: &zbus::Connection) -> BluezInfo {
+/// `None`: BlueZ gave no answer.
+async fn read_bluez_buds(conn: &zbus::Connection) -> Option<BluezInfo> {
     let proxy = zbus::fdo::ObjectManagerProxy::builder(conn)
         .destination("org.bluez")
         .and_then(|b| b.path("/"))
         .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No));
-    let Ok(builder) = proxy else { return BluezInfo::default() };
-    let Ok(om) = builder.build().await else { return BluezInfo::default() };
-    let objects = om.get_managed_objects().await.unwrap_or_default();
+    let objects = proxy.ok()?.build().await.ok()?.get_managed_objects().await.ok()?;
+    let powered = objects
+        .values()
+        .filter_map(|ifaces| ifaces.iter().find(|(name, _)| name.as_str() == "org.bluez.Adapter1"))
+        .map(|(_, adapter)| crate::dbus::b(adapter, "Powered"));
+    let bluetooth = bluetooth_of(powered);
     for ifaces in objects.values() {
         let ifaces: HashMap<&str, &HashMap<String, OwnedValue>> =
             ifaces.iter().map(|(k, v)| (k.as_str(), v)).collect();
@@ -298,42 +321,116 @@ async fn read_bluez_buds(conn: &zbus::Connection) -> BluezInfo {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| crate::dbus::s(d, "Name"));
         if is_buds_3_pro(&name) {
-            return BluezInfo {
+            return Some(BluezInfo {
+                bluetooth,
                 mac: crate::dbus::s(d, "Address"),
                 name,
                 connected: crate::dbus::b(d, "Connected"),
-            };
+            });
         }
     }
-    BluezInfo::default()
+    Some(BluezInfo { bluetooth, ..BluezInfo::default() })
+}
+
+/// From whether each adapter has power.
+fn bluetooth_of(powered: impl Iterator<Item = bool>) -> Bluetooth {
+    powered.fold(Bluetooth::NoAdapter, |all, on| if on || all == Bluetooth::On { Bluetooth::On } else { Bluetooth::Off })
+}
+
+/// How long BlueZ has to answer, and how long until it is asked again after that.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
+
+/// The first answer to `ask`, or that there was none `within` that time.
+async fn answered<F: Future<Output = Option<BluezInfo>>>(ask: impl Fn() -> F, within: Duration, again: Duration) -> BluezInfo {
+    let asks = async {
+        loop {
+            if let Some(info) = ask().await {
+                return info;
+            }
+            tokio::time::sleep(again).await;
+        }
+    };
+    let silent = BluezInfo { bluetooth: Bluetooth::Silent, ..BluezInfo::default() };
+    tokio::time::timeout(within, asks).await.unwrap_or(silent)
+}
+
+/// Tells what `ask` answers, at the beginning and after each signal. After a silence it is asked once more, for as long as
+/// that takes, which is for a service that is only slow. Then nothing is asked until a signal comes: a question starts the
+/// service, also for who stopped it. Whether anybody still listens, once there are no more signals.
+async fn follow<F: Future<Output = Option<BluezInfo>>>(
+    ask: impl Fn() -> F,
+    mut signals: impl Stream<Item = ()> + Unpin,
+    mut tell: impl FnMut(BluezInfo) -> bool,
+    (within, again): (Duration, Duration),
+) -> bool {
+    let mut info = answered(&ask, within, again).await;
+    loop {
+        let silent = info.bluetooth == Bluetooth::Silent;
+        if !tell(info) {
+            return false;
+        }
+        let late = if silent { ask().await } else { None };
+        info = match late {
+            Some(info) => info,
+            None => {
+                if signals.next().await.is_none() {
+                    return true;
+                }
+                match ask().await {
+                    Some(info) => info,
+                    None => {
+                        // What it said before holds no more.
+                        if !silent && !tell(BluezInfo::default()) {
+                            return false;
+                        }
+                        answered(&ask, within, again).await
+                    }
+                }
+            }
+        };
+    }
+}
+
+/// When BlueZ says that something changed, and when it is there again: one that has nothing to tell yet says only that.
+async fn bluez_signals(conn: &zbus::Connection) -> Option<impl Stream<Item = ()> + Unpin + use<>> {
+    let changes = Changes::new(conn, "org.bluez", Duration::from_millis(200)).await?;
+    let bus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+    let owners = bus.receive_name_owner_changed_with_args(&[(0, "org.bluez")]).await.ok()?;
+    let signals = futures_util::stream::unfold((changes, owners), |(mut changes, mut owners)| async move {
+        loop {
+            tokio::select! {
+                change = changes.next() => { change?; break }
+                owner = owners.next() => if owner?.args().is_ok_and(|owner| owner.new_owner().is_some()) { break },
+            }
+        }
+        Some(((), (changes, owners)))
+    });
+    Some(Box::pin(signals))
 }
 
 async fn bluez_watcher(tx: mpsc::UnboundedSender<BluezInfo>) {
     let mut last: Option<BluezInfo> = None;
+    // Whether anybody still listens.
+    let mut tell = |info: BluezInfo| {
+        let news = last.as_ref() != Some(&info);
+        last = Some(info.clone());
+        !news || tx.send(info).is_ok()
+    };
     loop {
-        let Ok(conn) = zbus::Connection::system().await else {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            continue;
-        };
-        let info = read_bluez_buds(&conn).await;
-        if last.as_ref() != Some(&info) {
-            last = Some(info.clone());
-            if tx.send(info).is_err() {
+        let Ok(Ok(conn)) = tokio::time::timeout(ANSWERS_WITHIN, zbus::Connection::system()).await else {
+            // Without the bus there is nothing to start by asking.
+            if !tell(BluezInfo { bluetooth: Bluetooth::Silent, ..BluezInfo::default() }) {
                 return;
             }
-        }
-        let Some(mut changes) = Changes::new(&conn, "org.bluez", Duration::from_millis(200)).await else {
+            tokio::time::sleep(ANSWERS_WITHIN).await;
+            continue;
+        };
+        let Some(signals) = bluez_signals(&conn).await else {
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         };
-        while changes.next().await.is_some() {
-            let info = read_bluez_buds(&conn).await;
-            if last.as_ref() != Some(&info) {
-                last = Some(info.clone());
-                if tx.send(info).is_err() {
-                    return;
-                }
-            }
+        if !follow(|| read_bluez_buds(&conn), signals, &mut tell, (ANSWERS_WITHIN, Duration::from_millis(500))).await {
+            return;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -690,6 +787,7 @@ async fn run_service(
             Some(info) = bz_rx.recv() => {
                 let was_connected = state.connected;
                 let mac_changed = state.mac != info.mac;
+                state.bluetooth = info.bluetooth;
                 state.mac = info.mac;
                 state.name = info.name;
                 state.connected = info.connected;
@@ -1010,6 +1108,130 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bluetooth_is_on_when_any_adapter_has_power() {
+        for (powered, is) in [
+            (&[][..], Bluetooth::NoAdapter),
+            (&[false][..], Bluetooth::Off),
+            (&[true][..], Bluetooth::On),
+            (&[true, false][..], Bluetooth::On),
+            (&[false, true][..], Bluetooth::On),
+        ] {
+            assert_eq!(bluetooth_of(powered.iter().copied()), is, "{powered:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_nobody_answering_in_time_is_told_as_silence() {
+        let (within, again) = (Duration::from_millis(200), Duration::from_millis(5));
+        let none = BluezInfo { bluetooth: Bluetooth::NoAdapter, ..BluezInfo::default() };
+        // an answer is told at once, whatever it says
+        let began = Instant::now();
+        assert_eq!(answered(|| std::future::ready(Some(none.clone())), within, again).await, none);
+        assert!(began.elapsed() < within);
+        // one that comes after some failures as well
+        let asked = std::cell::Cell::new(0);
+        let third = || {
+            asked.set(asked.get() + 1);
+            std::future::ready((asked.get() == 3).then(|| none.clone()))
+        };
+        assert_eq!(answered(third, within, again).await, none);
+        // failures alone, and one that never ends
+        assert_eq!(answered(|| std::future::ready(None), within, again).await.bluetooth, Bluetooth::Silent);
+        assert_eq!(answered(std::future::pending, within, again).await.bluetooth, Bluetooth::Silent);
+    }
+
+    /// A question starts the service, so nobody keeps asking one that does not answer.
+    #[tokio::test]
+    async fn after_a_silence_nothing_is_asked_until_the_service_is_back() {
+        let (asked, there) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+        let on = BluezInfo { bluetooth: Bluetooth::On, ..BluezInfo::default() };
+        let ask = || {
+            asked.set(asked.get() + 1);
+            std::future::ready(there.get().then(|| on.clone()))
+        };
+        let (signal, heard) = mpsc::unbounded_channel();
+        let signals = Box::pin(futures_util::stream::unfold(heard, |mut heard| async move { heard.recv().await.map(|()| ((), heard)) }));
+        let told = std::cell::RefCell::new(Vec::new());
+        let tell = |info: BluezInfo| {
+            told.borrow_mut().push(info.bluetooth);
+            true
+        };
+        let user = async {
+            let until = async |many: usize| {
+                let there = async {
+                    while told.borrow().len() < many {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(3), there).await.expect("it is told");
+            };
+            until(1).await;
+            assert_eq!(told.borrow()[..], [Bluetooth::Silent]);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let quiet = asked.get();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(asked.get(), quiet, "nothing is asked while it is silent");
+            there.set(true);
+            signal.send(()).unwrap();
+            until(2).await;
+            assert_eq!((told.borrow()[..].to_vec(), asked.get()), (vec![Bluetooth::Silent, Bluetooth::On], quiet + 1));
+            // it goes away: what it said holds no more, and it is quiet again
+            there.set(false);
+            signal.send(()).unwrap();
+            until(4).await;
+            assert_eq!(told.borrow()[2..], [Bluetooth::Unread, Bluetooth::Silent]);
+            drop(signal);
+        };
+        let follows = follow(ask, signals, tell, (Duration::from_millis(60), Duration::from_millis(5)));
+        let (listens, ()) = tokio::join!(follows, user);
+        assert!(listens, "only the signals ended");
+    }
+
+    /// One that was only slow is heard without any signal.
+    #[tokio::test]
+    async fn an_answer_that_comes_after_the_time_is_told() {
+        let asked = std::cell::Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                Some(BluezInfo { bluetooth: Bluetooth::Off, ..BluezInfo::default() })
+            }
+        };
+        let mut told = Vec::new();
+        let tell = |info: BluezInfo| {
+            told.push(info.bluetooth);
+            told.len() < 2
+        };
+        let listens = follow(ask, futures_util::stream::pending(), tell, (Duration::from_millis(40), Duration::from_millis(5))).await;
+        assert!(!listens);
+        assert_eq!((told, asked.get()), (vec![Bluetooth::Silent, Bluetooth::Off], 2));
+    }
+
+    #[tokio::test]
+    async fn what_bluez_says_is_published_also_without_earbuds() {
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (bz_tx, bz_rx) = mpsc::unbounded_channel();
+        let (watch_tx, mut rx) = watch::channel(State::default());
+        assert_eq!(rx.borrow().bluetooth, Bluetooth::Unread);
+        let svc = tokio::spawn(async move {
+            run_service(cmd_rx, bz_rx, &watch_tx, Duration::from_millis(20), Duration::from_millis(80), None).await;
+        });
+        // the last one is an answer that came late: it corrects what was told
+        for bluetooth in [Bluetooth::Silent, Bluetooth::Off, Bluetooth::NoAdapter, Bluetooth::On] {
+            bz_tx.send(BluezInfo { bluetooth, ..BluezInfo::default() }).unwrap();
+            let told = async {
+                while rx.borrow().bluetooth != bluetooth {
+                    rx.changed().await.unwrap();
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(3), told).await.unwrap_or_else(|_| panic!("{bluetooth:?} is published"));
+            assert!(rx.borrow().mac.is_empty() && !rx.borrow().connected);
+        }
+        svc.abort();
+    }
+
+    #[test]
     fn a_failed_swap_says_why_only_where_it_is_known() {
         let says = |answer: Value| swap_failed(&answer);
         assert_eq!(says(serde_json::json!({ "ok": false, "error": NO_ANSWER })), "The swap failed\nThere was no answer. Try again.");
@@ -1082,6 +1304,7 @@ mod tests {
         });
 
         let connected = BluezInfo {
+            bluetooth: Bluetooth::On,
             mac: "AA:BB:CC:DD:EE:01".into(),
             name: "Galaxy Buds3 Pro".into(),
             connected: true,
@@ -1194,6 +1417,7 @@ mod tests {
 
         bz_tx
             .send(BluezInfo {
+                bluetooth: Bluetooth::On,
                 mac: "AA:BB:CC:DD:EE:02".into(),
                 name: "Galaxy Buds3 Pro".into(),
                 connected: true,
@@ -1283,6 +1507,7 @@ mod tests {
 
         bz_tx
             .send(BluezInfo {
+                bluetooth: Bluetooth::On,
                 mac: "AA:BB:CC:DD:EE:03".into(),
                 name: "Galaxy Buds3 Pro".into(),
                 connected: true,

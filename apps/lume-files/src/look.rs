@@ -310,18 +310,19 @@ pub fn new_button<'a>(label: impl Into<Cow<'a, str>>, act: Act, message: Option<
 /// A button that is only its glyph until the pointer is on it, `side` square.
 pub fn glyph_button<'a>(glyph: impl Into<Element<'a, Message>>, side: f32, message: Option<Message>) -> Element<'a, Message> {
     let p = palette();
-    glyph_button_in(p, p.control.ink_3, glyph, side, false, message)
+    glyph_button_in(p, p.control.ink_3, glyph, [side; 2], false, message)
 }
 
-/// The same, on the window's bar; `open` while the menu it opens is.
+/// The same, on the window's bar, `width` wide; `open` while the menu it opens
+/// is.
 pub fn bar_button<'a>(
     glyph: impl Into<Element<'a, Message>>,
-    side: f32,
+    width: f32,
     open: bool,
     message: Option<Message>,
 ) -> Element<'a, Message> {
     let p = palette();
-    glyph_button_in(p, bar_off(&p), glyph, side, open, message)
+    glyph_button_in(p, bar_off(&p), glyph, [width, bar_control_h()], open, message)
 }
 
 /// A glyph on the bar with nothing to do: as every control that is off. Not a
@@ -335,12 +336,12 @@ fn glyph_button_in<'a>(
     p: Palette,
     off: Color,
     glyph: impl Into<Element<'a, Message>>,
-    side: f32,
+    [width, height]: [f32; 2],
     open: bool,
     message: Option<Message>,
 ) -> Element<'a, Message> {
     let ring = glass_accent(&p);
-    let radius = lume_ui::tokens::now().control.radius_small.min(side / 2.0);
+    let radius = lume_ui::tokens::now().control.radius_small.min(width.min(height) / 2.0);
     let ink = if message.is_some() { p.fg } else { off };
     let style = move |veil: Option<cosmic::iced::Color>, focused: bool| {
         let mut s = widget::button::Style::new();
@@ -354,7 +355,7 @@ fn glyph_button_in<'a>(
         }
         s
     };
-    widget::button::custom(widget::container(glyph).center_x(side).center_y(side))
+    widget::button::custom(widget::container(glyph).center_x(width).center_y(height))
         .padding(0)
         .class(cosmic::style::Button::Custom {
             active: Box::new(move |focused, _| style(open.then_some(p.control.hover), focused)),
@@ -490,10 +491,20 @@ pub fn field_of(input: TextInput<'_, Message>, wrong: bool) -> TextInput<'_, Mes
     if nevoa() { lume_ui::shell::field::field(input, wrong, palette()) } else { input }
 }
 
+/// The same on the bar, as tall as the controls there.
+pub fn field_on_bar(input: TextInput<'_, Message>, wrong: bool) -> TextInput<'_, Message> {
+    if nevoa() { lume_ui::shell::field::on_bar(input, wrong, palette()) } else { input }
+}
+
 /// The bar along the window's top, over the sidebar and the folder; none in
 /// today's look, whose toolbar is over the folder.
 pub fn bar_h() -> f32 {
     if nevoa() { lume_ui::shell::window::height() } else { 0.0 }
+}
+
+/// How tall a control on it is.
+pub fn bar_control_h() -> f32 {
+    lume_ui::shell::window::tool_h()
 }
 
 /// The strip of the tabs, when there are any.
@@ -510,7 +521,7 @@ pub fn over_items() -> f32 {
 /// group.
 pub fn choice<'a>(glyph: impl Into<Element<'a, Message>>, chosen: bool, message: Message) -> Element<'a, Message> {
     let (p, t) = (palette(), &lume_ui::tokens::now().segmented);
-    let (radius, h) = (t.thumb_radius, t.height - 2.0 * t.gap);
+    let (radius, h) = (t.thumb_radius, bar_control_h() - 2.0 * t.gap);
     let ink = if chosen { p.fg } else { p.subtle_on(p.control.track) };
     let style = move |over: bool| {
         let mut s = widget::button::Style::new();
@@ -561,7 +572,7 @@ pub fn closed_field<'a>(content: impl Into<Element<'a, Message>>, width: f32, me
         s.text_color = Some(ink);
         s
     };
-    widget::button::custom(widget::container(content).center_y(t.height).padding([0.0, t.pad_x]))
+    widget::button::custom(widget::container(content).center_y(bar_control_h()).padding([0.0, t.pad_x]))
         .padding(0)
         .width(width)
         .class(cosmic::style::Button::Custom {
@@ -583,14 +594,14 @@ pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32, short: bool) -
     let ink = p.subtle_on(p.control.fill);
     let magnifier = field_glyph(sym::MAGNIFYINGGLASS).class(cosmic::style::Text::Color(ink));
     let line = lume_ui::text::Style::Body.line_height();
-    let clear = glyph_button_in(p, bar_off(&p), field_glyph(sym::XMARK_CIRCLE_FILL), line, false, Some(Message::SearchInput(String::new())));
+    let clear = glyph_button_in(p, bar_off(&p), field_glyph(sym::XMARK_CIRCLE_FILL), [line; 2], false, Some(Message::SearchInput(String::new())));
     let input = widget::text_input("Search", query)
         .id(id)
         .on_input(Message::SearchInput)
         .on_submit(|_| Message::SearchSubmit);
     let input = if short && !query.is_empty() { input } else { input.leading_icon(magnifier.into()) };
     let input = if query.is_empty() { input } else { input.trailing_icon(clear) };
-    field(input).width(width)
+    field_on_bar(input, false).width(width)
 }
 
 /// A glyph in the bar's field, no taller than the line that is typed: the

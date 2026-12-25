@@ -6,6 +6,7 @@
 //! and Wi-Fi waits for pairing with encryption.
 
 use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
@@ -133,42 +134,45 @@ pub fn parse_display_size(text: &str) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
-pub async fn display_size(serial: &str) -> Option<(u32, u32)> {
-    let out = Command::new(adb())
-        .args(["-s", serial, "shell", "dumpsys", "display"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()?;
+/// Asked with `adb`, for at most `wait`.
+pub async fn display_size(adb: &str, serial: &str, wait: Duration) -> Option<(u32, u32)> {
+    let out = output_in(wait, Command::new(adb).args(["-s", serial, "shell", "dumpsys", "display"])).await.filter(answered)?;
     parse_display_size(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// Android's pointer speed setting (`settings get system pointer_speed`,
-/// -7..=7); `None` when unset or unreadable.
+/// -7..=7; 0 when never set or set back); `None` when unreadable.
 pub fn parse_pointer_speed(text: &str) -> Option<i32> {
-    text.trim().parse::<i32>().ok().filter(|v| (-7..=7).contains(v))
+    match text.trim() {
+        "null" => Some(0),
+        t => t.parse::<i32>().ok().filter(|v| (-7..=7).contains(v)),
+    }
 }
 
-pub async fn pointer_speed(serial: &str) -> Option<i32> {
-    let out = Command::new(adb())
-        .args(["-s", serial, "shell", "settings", "get", "system", "pointer_speed"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()?;
+/// Asked with `adb`, for at most `wait`.
+pub async fn pointer_speed(adb: &str, serial: &str, wait: Duration) -> Option<i32> {
+    let args = ["-s", serial, "shell", "settings", "get", "system", "pointer_speed"];
+    let out = output_in(wait, Command::new(adb).args(args)).await.filter(answered)?;
     parse_pointer_speed(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// How long a read-only query that a decision waits on may take (a device
 /// that hangs must not hold the Sidecar check up).
-const QUERY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+pub const QUERY_WAIT: Duration = Duration::from_secs(3);
 
 /// `cmd`'s output, or nothing after [`QUERY_WAIT`] (the child is killed).
 async fn output_within(cmd: &mut Command) -> Option<std::process::Output> {
+    output_in(QUERY_WAIT, cmd).await
+}
+
+/// What a command that failed left on its output is no answer.
+fn answered(out: &std::process::Output) -> bool {
+    out.status.success()
+}
+
+async fn output_in(wait: Duration, cmd: &mut Command) -> Option<std::process::Output> {
     cmd.stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
-    tokio::time::timeout(QUERY_WAIT, cmd.output()).await.ok()?.ok()
+    tokio::time::timeout(wait, cmd.output()).await.ok()?.ok()
 }
 
 /// The name Android gives the device (Settings > About), if any.
@@ -291,7 +295,8 @@ mod tests {
     fn pointer_speed_is_read_only_when_sane() {
         assert_eq!(parse_pointer_speed("3\n"), Some(3));
         assert_eq!(parse_pointer_speed("-7"), Some(-7));
-        assert_eq!(parse_pointer_speed("null\n"), None);
+        assert_eq!(parse_pointer_speed("null\n"), Some(0));
+        assert_eq!(parse_pointer_speed(""), None);
         assert_eq!(parse_pointer_speed("12"), None);
     }
 }

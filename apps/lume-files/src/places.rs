@@ -478,7 +478,7 @@ pub fn view<'a>(
             };
             let title = section_title(section.title);
             column = column.push(if new && first {
-                // As tall as the bar is, and in the middle of it.
+                // As tall as the bar is, and on the line of the title.
                 widget::container(title).height(look::bar_h()).align_y(Alignment::Center).padding([0.0, 8.0, 2.0 * OVER, 8.0])
             } else {
                 widget::container(title).padding(pad)
@@ -789,7 +789,7 @@ fn row<'a>(
 }
 
 /// Rows of a sidebar bookmark's context menu.
-fn bookmark_menu_rows<'a>(menu: &BookmarkMenu, allow_new_window: bool) -> Vec<crate::menu_ui::Row<'a>> {
+pub fn bookmark_menu_rows<'a>(menu: &BookmarkMenu, allow_new_window: bool) -> Vec<crate::menu_ui::Row<'a>> {
     use crate::menu_ui::Row;
     use lume_ui::symbol::sym;
     let mut rows = vec![

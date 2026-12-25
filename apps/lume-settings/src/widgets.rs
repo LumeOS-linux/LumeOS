@@ -952,6 +952,11 @@ pub fn sheet_button<'a, M: Clone + 'static>(label: &'a str, kind: Kind, on_press
     button(label, look.palette).size(ButtonSize::Large).kind(kind).on_press_maybe(on_press).into()
 }
 
+/// One across all of the sheet, where there is no room for them beside each other.
+pub fn wide_sheet_button<'a, M: Clone + 'static>(label: &'a str, kind: Kind, on_press: Option<M>, look: &Look) -> Element<'a, M> {
+    button(label, look.palette).size(ButtonSize::Large).kind(kind).width(Length::Fill).on_press_maybe(on_press).into()
+}
+
 /// What a sheet says under its title, on as many lines as it takes.
 pub fn sheet_says<'a, M: 'a>(words: impl Into<Cow<'a, str>> + 'a, look: &Look) -> Element<'a, M> {
     styled::<M>(words, Style::Callout, false, look.fg_subtle).width(Length::Fill).into()
@@ -1963,16 +1968,20 @@ pub fn search_field<'a, M: Clone + 'static>(
 }
 
 /// `input` as a search is in the new look: the shared field, which shows the
-/// focus, a lens before the words and, with `clear`, a × after them.
-pub fn search_box<'a, M: Clone + 'static>(input: widget::TextInput<'a, M>, clear: Option<M>, look: &Look) -> Element<'a, M> {
+/// focus, a lens before the words and, with `clear`, a × after them. `in_bar`:
+/// as tall as what is in the window's bar.
+pub fn search_box<'a, M: Clone + 'static>(input: widget::TextInput<'a, M>, clear: Option<M>, in_bar: bool, look: &Look) -> Element<'a, M> {
     let faint = look.fg_subtle;
     let mut input = input.leading_icon(crate::icons::glyph("search", 14.0, faint)).width(Length::Fill);
     if let Some(clear) = clear {
-        let cross = widget::container(crate::icons::glyph("xmark", 11.0, faint)).center(18);
+        // No taller than the line: the field would grow with it.
+        let side = lume_ui::text::Style::Body.line_height().min(18.0);
+        let cross = widget::container(crate::icons::glyph("xmark", 11.0, faint)).center(side);
         let cross = widget::mouse_area(cross).interaction(cosmic::iced::mouse::Interaction::Pointer).on_press(clear);
         input = input.trailing_icon(cross.into());
     }
-    lume_ui::shell::field::field(input, false, look.palette).into()
+    let field = if in_bar { lume_ui::shell::field::on_bar } else { lume_ui::shell::field::field };
+    field(input, false, look.palette).into()
 }
 
 /// A search field `height` tall, styled with the same squircle capsule as the
@@ -1987,7 +1996,7 @@ pub fn search_field_sized<'a, M: Clone + 'static>(
 ) -> Element<'a, M> {
     if nevoa() {
         let input = widget::text_input(placeholder, value).on_input(on_input);
-        return search_box(input, on_clear.filter(|_| !value.is_empty()), look);
+        return search_box(input, on_clear.filter(|_| !value.is_empty()), false, look);
     }
     let radius = if height >= 28.0 { RADIUS_TOOLBAR } else { (height * 0.36).min(RADIUS_TOOLBAR) };
     let input_px = scaled_px(FONT_CTL);

@@ -1201,8 +1201,11 @@ fn list<'a>(
         let row = widget::row::with_capacity(10)
             .push(if tree { after_prefix(tree_prefix(tab, item, tree_indent(tab.item_depth(i), indent_most), true), icon) } else { icon })
             .push(name);
+        // In the middle of the plate, which is taller than two lines are.
+        let tall = if folder_under_name(tab, layout) { Length::Fill } else { Length::Shrink };
         let row = push_column_cells(row, tab, item, i, cols, place, true)
             .push(star_cell(item, starred, is_trash))
+            .height(tall)
             .align_y(Alignment::Center);
         let button = widget::button::custom(row)
             .width(Length::Fill)
@@ -1552,9 +1555,10 @@ pub fn items_in_rect(
     hit
 }
 
-/// Where the items are, for a drag (in the scrolled content, as
-/// `marquee::Marquee` sees it): asked only when a drag starts and when one
-/// moves over the pane, so the rows are measured once per view, lazily.
+/// Where the items are, for a drag, and for a press while the listing glides
+/// (in the scrolled content, as `marquee::Marquee` sees it): asked only then
+/// and when a drag moves over the pane, so the rows are measured once per view,
+/// lazily.
 struct Geometry<'a> {
     tab: &'a Tab,
     layout: Layout,
@@ -1668,6 +1672,13 @@ impl<'a> Geometry<'a> {
         let item = self.tab.item_at(pos)?;
         (item.metadata.is_dir() && item.path_opt().is_some()).then_some(pos)
     }
+}
+
+/// The item at `p` of the scrolled content, as [`items`] lays it out.
+#[cfg(test)]
+pub fn item_under(tab: &Tab, layout: &Layout, content_w: f32, top_inset: f32, prefs: &ViewPrefs, p: cosmic::iced::Point) -> Option<usize> {
+    let cols = sized_columns(tab, prefs.columns_of(tab), tab.sort);
+    Geometry::new(tab, *layout, content_w, top_inset, cols).item_at(p)
 }
 
 /// A sidebar row or a tab that files can be dropped onto: `to` takes them;
@@ -1860,9 +1871,14 @@ pub fn items<'a>(
         View::Grid => grid(tab, starred, layout, content_w, scale, top_inset, locked),
     };
     let tab_id = tab.id;
+    let geo = std::rc::Rc::new(Geometry::new(tab, *layout, content_w, top_inset, cols));
     let scroll = lume_ui::shell::fast_wheel::fast_wheel(body)
         .id(listing_id())
         .locked(locked)
+        .picks({
+            let geo = geo.clone();
+            move |p| geo.item_at(p)
+        })
         .pin(pin)
         .on_scroll(move |v: lume_ui::shell::fast_wheel::Viewport| Message::Scrolled(tab_id, v.absolute_offset().y, v.bounds().height))
         .width(Length::Fill)
@@ -1901,7 +1917,6 @@ pub fn items<'a>(
     // Drags out and drops in: not in a file chooser (no window given).
     let wrapped: Element<'a, Message> = match window {
         Some(window) => {
-            let geo = std::rc::Rc::new(Geometry::new(tab, *layout, content_w, top_inset, cols));
             let drag = (!tab.location.is_trash() || tab.is_starred()).then(|| file_drag(tab, geo.clone(), window, scale));
             wrapped.file_drag(drag).file_drop(Some(file_drop(tab, Some(geo)))).into()
         }
@@ -2294,25 +2309,27 @@ fn status_h() -> f32 {
 }
 
 /// Finder's bottom bar: the breadcrumb, then the item count and free space.
-/// They give way to the open folder's name: the free space first, then all.
+/// They give way to the open folder's name: the free space first, then all. In
+/// the new look there is just the breadcrumb.
 pub fn status_bar<'a>(tab: &'a Tab, content_w: f32) -> Element<'a, Message> {
     const GAP: f32 = 12.0;
     let pad = if look::nevoa() { [0.0, 16.0, 0.0, 10.0] } else { [3.0, 10.0, 3.0, 10.0] };
     let crumbs = Crumbs::of(tab);
     let beside = |count: &str| content_w - pad[1] - pad[3] - GAP - label_w(count, lume_ui::text::Style::Subheadline, false);
     // Other Locations is not a folder: its disks and servers are not counted.
-    let count = if tab.is_other_locations() && !tab.showing_search() {
+    let count = if look::nevoa() || tab.is_other_locations() && !tab.showing_search() {
         String::new()
     } else {
         let of = |free| count_text(tab.visible.len(), tab.selected.len(), free);
         [of(tab.free), of(None)].into_iter().find(|count| crumbs.reads(beside(count))).unwrap_or_default()
     };
-    let room = beside(&count);
+    let room = if look::nevoa() { content_w - pad[1] - pad[3] } else { beside(&count) };
     let crumb = crumbs.view(room);
+    let count = (!look::nevoa()).then(|| lume_ui::text::subheadline(count).class(cosmic::style::Text::Custom(crate::look::dim)));
     widget::container(
         widget::row::with_capacity(2)
             .push(widget::container(crumb).width(Length::Fill))
-            .push(lume_ui::text::subheadline(count).class(cosmic::style::Text::Custom(crate::look::dim)))
+            .push_maybe(count)
             .align_y(Alignment::Center)
             .spacing(GAP),
     )
@@ -2323,8 +2340,10 @@ pub fn status_bar<'a>(tab: &'a Tab, content_w: f32) -> Element<'a, Message> {
     .into()
 }
 
-/// What is selected, as Nautilus words it in its floating bar.
-fn selection_text(tab: &Tab) -> Option<String> {
+/// What is selected, as Nautilus words it in its floating bar, on one line of
+/// `room`: what is told of it goes first, then what is between the two ends of
+/// a name.
+fn selection_text(tab: &Tab, room: f32) -> Option<String> {
     let (mut folders, mut inside) = (0usize, Some(0usize));
     let (mut files, mut bytes) = (0usize, None::<u64>);
     let mut first = None;
@@ -2343,41 +2362,75 @@ fn selection_text(tab: &Tab) -> Option<String> {
     let first = first?;
     let s = |n: usize| if n == 1 { "" } else { "s" };
     let one = folders + files == 1;
-    let mut text = String::new();
-    if folders > 0 {
-        text += &if one { format!("“{first}” selected") } else { format!("{folders} folder{} selected", s(folders)) };
-        if let Some(n) = inside {
-            let of = if folders == 1 { "" } else { "a total of " };
-            text += &format!(" (containing {of}{n} item{})", s(n));
+    let say = |name: &str, more: bool| {
+        let mut text = String::new();
+        if folders > 0 {
+            text += &if one { format!("“{name}” selected") } else { format!("{folders} folder{} selected", s(folders)) };
+            if let Some(n) = inside.filter(|_| more) {
+                let of = if folders == 1 { "" } else { "a total of " };
+                text += &format!(" (containing {of}{n} item{})", s(n));
+            }
         }
-    }
-    if files > 0 {
-        text += &if one {
-            format!("“{first}” selected")
-        } else if folders > 0 {
-            format!(", {files} other item{} selected", s(files))
-        } else {
-            format!("{files} items selected")
-        };
-        if let Some(bytes) = bytes {
-            text += &format!(" ({})", crate::units::size(bytes));
+        if files > 0 {
+            text += &if one {
+                format!("“{name}” selected")
+            } else if folders > 0 {
+                format!(", {files} other item{} selected", s(files))
+            } else {
+                format!("{files} items selected")
+            };
+            if let Some(bytes) = bytes.filter(|_| more) {
+                text += &format!(" ({})", crate::units::size(bytes));
+            }
         }
+        text
+    };
+    let fits = |text: &String| label_w(text, lume_ui::text::Style::Body, false) <= room;
+    if let Some(text) = [true, false].map(|more| say(first, more)).into_iter().find(fits) {
+        return Some(text);
     }
-    Some(text)
+    if !one {
+        return Some(format!("{} items selected", folders + files));
+    }
+    // The most of its letters there is room for.
+    let letters: Vec<char> = first.chars().collect();
+    let (mut least, mut most) = (0, letters.len());
+    while most - least > 1 {
+        let kept = least + (most - least) / 2;
+        if fits(&say(&shortened(&letters, kept), false)) { least = kept } else { most = kept }
+    }
+    Some(say(&shortened(&letters, least), false))
+}
+
+/// `kept` letters of a name, of both its ends, or some less for none to be
+/// without the marks that are over it.
+fn shortened(letters: &[char], kept: usize) -> String {
+    let marks = |c: &char| {
+        matches!(*c, '\u{300}'..='\u{36f}' | '\u{20d0}'..='\u{20ff}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}')
+    };
+    let (mut head, mut tail) = (kept.div_ceil(2), letters.len() - kept / 2);
+    while head > 0 && letters.get(head).is_some_and(marks) {
+        head -= 1;
+    }
+    while letters.get(tail).is_some_and(marks) {
+        tail += 1;
+    }
+    letters[..head].iter().chain(&['…']).chain(&letters[tail..]).collect()
 }
 
 /// Nautilus's floating bar: what is selected, over the view's bottom right.
 /// Not while a name is written, which it could cover.
-pub fn selection_bar<'a>(tab: &'a Tab) -> Option<Element<'a, Message>> {
+pub fn selection_bar<'a>(tab: &'a Tab, content_w: f32) -> Option<Element<'a, Message>> {
+    const PAD: f32 = 11.0;
+    const LEFT: f32 = 4.0;
+    const RIGHT: f32 = 5.0;
     if tab.rename.is_some() {
         return None;
     }
-    let text = lume_ui::text::body(selection_text(tab)?)
-        .wrapping(text::Wrapping::None)
-        .ellipsize(text::Ellipsize::Middle(text::EllipsizeHeightLimit::Lines(1)));
+    let text = lume_ui::text::body(selection_text(tab, content_w - LEFT - RIGHT - 2.0 * PAD)?).wrapping(text::Wrapping::None);
     let bar = widget::container(text)
         .height(SELECTION_H)
-        .padding([0.0, 11.0, 1.0, 11.0])
+        .padding([0.0, PAD, 1.0, PAD])
         .align_y(Alignment::Center)
         .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
             if look::nevoa() {
@@ -2403,7 +2456,7 @@ pub fn selection_bar<'a>(tab: &'a Tab) -> Option<Element<'a, Message>> {
             .height(Length::Fill)
             .align_x(Alignment::End)
             .align_y(Alignment::End)
-            .padding([4.0, 5.0, SELECTION_BELOW, 4.0])
+            .padding([4.0, RIGHT, SELECTION_BELOW, LEFT])
             .into(),
     )
 }
@@ -2644,10 +2697,65 @@ mod tests {
     fn a_name_being_written_is_not_covered() {
         let mut tab = drag_tab(View::List);
         tab.click(1, false, false);
-        assert!(selection_bar(&tab).is_some());
+        assert!(selection_bar(&tab, 600.0).is_some());
         let from = tab.selected_paths().remove(0);
         tab.rename = Some(Rename { from, text: "f".into(), id: widget::Id::unique(), opened: std::time::Instant::now() });
-        assert!(selection_bar(&tab).is_none());
+        assert!(selection_bar(&tab, 600.0).is_none());
+    }
+
+    /// Where what is selected does not fit, only a name is cut, and after what
+    /// is told of it is gone.
+    #[test]
+    fn what_is_selected_is_cut_in_its_name() {
+        let _turn = crate::icons::PACE_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let width = |text: &str| label_w(text, lume_ui::text::Style::Body, false);
+        let mut tab = drag_tab(View::List);
+        let long = "01 Garden notes of the whole of the last year.txt";
+        let at = |tab: &Tab, dir: bool| tab.visible.iter().position(|&i| tab.items[i].metadata.is_dir() == dir).expect("one");
+        let (folder, file) = (at(&tab, true), at(&tab, false));
+        // Of ones that are there, for them to have what is told: `fake_item`'s do not.
+        let metadata = std::fs::metadata(std::env::current_exe().expect("this one")).expect("its size");
+        let bytes = format!(" ({})", crate::units::size(metadata.len()));
+        let inside = std::fs::metadata(std::env::temp_dir()).expect("a folder");
+        for (pos, metadata, children_opt) in [(file, metadata, None), (folder, inside, Some(12))] {
+            let i = tab.visible[pos];
+            tab.items[i].metadata = cosmic_files::item::ItemMetadata::Path { metadata, children_opt };
+        }
+        for (pos, name, told) in [(folder, "A folder whose name is about as long as that", " (containing 12 items)"), (file, long, bytes.as_str())] {
+            let i = tab.visible[pos];
+            tab.items[i].display_name = name.into();
+            tab.click(pos, false, false);
+            let all = selection_text(&tab, f32::INFINITY).expect("one");
+            assert_eq!(all, format!("“{name}” selected{told}"));
+            let mut kept = usize::MAX;
+            for room in (120..=900).rev().map(|r| r as f32) {
+                let said = selection_text(&tab, room).expect("one");
+                assert!(width(&said) <= room, "{room}: {said}");
+                let (of, after) = said.strip_prefix('“').and_then(|t| t.split_once('”')).expect("a name");
+                assert!(after == " selected" || said == all, "{room}: {said}");
+                let (head, tail) = of.split_once('…').unwrap_or((of, ""));
+                assert!(name.starts_with(head) && name.ends_with(tail) && (of == name || of.contains('…')), "{room}: {said}");
+                assert!(of.chars().count() <= kept, "{room}: more of it in less room, {said}");
+                kept = of.chars().count();
+            }
+            assert!(kept < 20, "{name}: it was never cut");
+        }
+        tab.click(folder, false, false);
+        tab.click(file, true, false);
+        let all = selection_text(&tab, f32::INFINITY).expect("two");
+        assert!(all.contains("(containing 12 items)") && all.ends_with(&bytes), "{all}");
+        for room in [900.0, 250.0, 150.0] {
+            let said = selection_text(&tab, room).expect("two");
+            assert!(said.contains(" selected") && !said.contains('…') && width(&said) <= room, "{room}: {said}");
+        }
+        // A letter goes with what is over it.
+        let marked: Vec<char> = "rodape\u{301} e pe\u{301}".chars().collect();
+        for kept in 0..marked.len() {
+            let cut = shortened(&marked, kept);
+            let (head, tail) = cut.split_once('…').expect("cut");
+            assert!(!head.ends_with('e') || !"rodape\u{301} e pe\u{301}"[head.len()..].starts_with('\u{301}'), "{cut}");
+            assert!(!tail.starts_with('\u{301}'), "{cut}");
+        }
     }
 
     /// A column's title starts where its values do.

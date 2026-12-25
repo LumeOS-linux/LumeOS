@@ -6,6 +6,7 @@
 //! `lume_ui::palette`; what does not use lume-ui takes this crate, which
 //! depends on nothing.
 
+pub mod dots;
 mod types;
 pub use types::*;
 

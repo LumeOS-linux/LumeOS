@@ -102,7 +102,7 @@ impl App {
     pub(crate) fn menu_view(&self) -> Element<'_, Message> {
         let p = self.menu_anim.map(|a| a.value()).unwrap_or(1.0);
         if let Some(palette) = self.look().nevoa {
-            let card = lume_ui::appear(self.nevoa_menu(palette).view(), p, -6.0, 0.96);
+            let card = lume_ui::appear(self.nevoa_menu(palette).keys().view(), p, -6.0, 0.96);
             return crate::nevoa::under_bar(card, Message::MenuClose, Message::Nop);
         }
         let (numbers, line) = self.shows();

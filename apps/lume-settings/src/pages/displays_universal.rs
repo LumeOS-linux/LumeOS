@@ -169,6 +169,9 @@ pub enum Msg {
     Undo,
     UndoGone(u64),
     Enabled(String, bool),
+    /// On again a device where it was paused; and what went wrong, by its name.
+    Resume(String, String),
+    Resumed(String, Result<(), String>),
     /// How a paired device (its pairing id) comes in as a Sidecar display.
     Transport(String, Transport),
     /// The scene's width, when the tray's rows (so its height) change with it.
@@ -226,7 +229,12 @@ impl Tile {
     }
 
     fn paused(&self) -> bool {
-        self.state == Some(UniState::PausedSidecar) || !self.enabled
+        self.state == Some(UniState::PausedSidecar) || !self.enabled || self.paused_there()
+    }
+
+    /// Turned off on the device itself.
+    fn paused_there(&self) -> bool {
+        self.enabled && self.state == Some(UniState::Idle) && self.detail == uni::PAUSED_THERE
     }
 
     fn status(&self) -> Status {
@@ -280,6 +288,14 @@ impl Tile {
                 tr("Desligado", "Off"),
                 Glyph::Off,
                 Tone::Subtle,
+            );
+        }
+        if self.paused_there() {
+            return s(
+                tr("Pausado no aparelho", "Paused on the device").into(),
+                tr("Pausado no aparelho", "Paused on the device"),
+                Glyph::Pause,
+                Tone::Warn,
             );
         }
         if !self.on_cable && self.via == "wifi" {
@@ -345,6 +361,9 @@ pub struct Devices {
     cfg: Config,
     usb: Vec<Usb>,
     peers: Vec<Peer>,
+    /// `universal.json` as `cfg` has it: read again on the tick when it is
+    /// another one (the bar's «Turn Off» writes it too).
+    cfg_seen: Option<sidecar::Stamp>,
     state: uni::State,
     state_seen: Option<SystemTime>,
     scanning: bool,
@@ -601,6 +620,7 @@ impl Devices {
             cfg: Config::default(),
             usb: Vec::new(),
             peers: Vec::new(),
+            cfg_seen: None,
             state: uni::State::default(),
             state_seen: None,
             scanning: false,
@@ -642,6 +662,7 @@ impl Devices {
     /// and the note says why (a click must not wipe a file it cannot read).
     fn reload(&mut self) {
         let path = uni::default_path();
+        self.cfg_seen = sidecar::stamp_at(&path);
         match Config::load(&path) {
             Ok(cfg) => {
                 self.cfg = cfg;
@@ -665,6 +686,35 @@ impl Devices {
                 self.unreadable = Some(why);
             }
         }
+    }
+
+    /// What is changed is what is in the file now, not what was when the page
+    /// opened: somebody else may have turned a device off. `false` when the
+    /// area `m` names by its place is no longer the one that was shown.
+    fn is_current(&mut self, m: &Msg) -> bool {
+        let writes = matches!(
+            m,
+            Msg::Place { .. }
+                | Msg::Add { .. }
+                | Msg::Move { .. }
+                | Msg::Remove { .. }
+                | Msg::Unplace(_)
+                | Msg::Undo
+                | Msg::Enabled(..)
+        );
+        if !writes {
+            return true;
+        }
+        let area = |cfg: &Config| {
+            let (Msg::Move { serial, idx, .. } | Msg::Remove { serial, idx }) = m else {
+                return None;
+            };
+            let d = cfg.devices.iter().find(|d| d.serial == *serial)?;
+            d.links.get(*idx).cloned()
+        };
+        let shown = area(&self.cfg);
+        self.reload();
+        shown == area(&self.cfg)
     }
 
     /// lume-universal's state, when its file changed.
@@ -977,6 +1027,7 @@ impl Devices {
         match written {
             Ok(()) => {
                 self.cfg = next;
+                self.cfg_seen = sidecar::stamp_at(&path);
                 let told = uni::reload_lumed();
                 let tail = if told {
                     tr("Aplicado.", "Applied.")
@@ -1047,6 +1098,9 @@ impl Devices {
                 tr("Não há espaço livre ali.", "No free room there.").to_string(),
             )
         };
+        if !self.is_current(&msg) {
+            return Task::none();
+        }
         match msg {
             Msg::Found(usb, peers) => {
                 self.scanning = false;
@@ -1079,6 +1133,9 @@ impl Devices {
             }
             Msg::Rescan => return self.scan(),
             Msg::Tick => {
+                if sidecar::stamp_at(&uni::default_path()) != self.cfg_seen {
+                    self.reload();
+                }
                 self.read_state();
                 self.tick_sidecar();
             }
@@ -1200,6 +1257,27 @@ impl Devices {
                     self.undo = None;
                 }
             }
+            Msg::Resume(serial, name) => {
+                self.note = Some((false, format!("{name}: {}", tr("ligando…", "turning on…"))));
+                return Task::future(async move {
+                    let done = tokio::task::spawn_blocking(move || uni::resume(&serial))
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+                    Msg::Resumed(name, done.map_err(|e| e.to_string()))
+                });
+            }
+            Msg::Resumed(name, done) => {
+                self.read_state();
+                self.note = None;
+                if let Err(e) = done {
+                    log::warn!("turning on Universal Control: {e}");
+                    let why = tr(
+                        "não respondeu. Religue no aparelho.",
+                        "did not answer. Turn it on there.",
+                    );
+                    self.note = Some((true, format!("{name} {why}")));
+                }
+            }
             Msg::Enabled(serial, on) => {
                 let mut next = self.cfg.clone();
                 if let Some(d) = next.devices.iter_mut().find(|d| d.serial == serial) {
@@ -1305,9 +1383,16 @@ impl Devices {
                 );
                 right.push(chip.into());
                 if let Some(serial) = t.serial.clone() {
+                    let (paused, name) = (t.paused_there(), t.name.clone());
                     right.push(switch(
-                        t.enabled,
-                        move |on| Msg::Enabled(serial.clone(), on),
+                        t.enabled && !paused,
+                        move |on| {
+                            if on && paused {
+                                Msg::Resume(serial.clone(), name.clone())
+                            } else {
+                                Msg::Enabled(serial.clone(), on)
+                            }
+                        },
                         look,
                     ));
                 }
@@ -2928,6 +3013,41 @@ mod tests {
         ]
     }
 
+    /// The bar's «Turn Off» with this page open: it is seen, and what is
+    /// changed here next does not turn the device on again.
+    #[test]
+    fn a_device_turned_off_elsewhere_stays_off() {
+        let _turn = crate::harness::UNIVERSAL_FILE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = std::fs::create_dir_all(crate::harness::sandbox().join("lume-connect"));
+        let path = uni::default_path();
+        let ms = gr08();
+        let on = r#"{"devices":[{"serial":"S22","name":"S22","mode":"universal","links":[{"output":"DP-2","edge":"right","start":10.0,"end":60.0},{"output":"eDP-1","edge":"bottom","start":20.0,"end":70.0}]}]}"#;
+        std::fs::write(&path, on).unwrap();
+        let mut d = Devices::new();
+        let elsewhere = |change: &dyn Fn(&mut Device)| {
+            let mut cfg = Config::load(&path).unwrap();
+            change(&mut cfg.devices[0]);
+            cfg.save(&path).unwrap();
+        };
+        elsewhere(&|d| d.mode = Mode::Off);
+        // Before any tick.
+        let remove = |idx| Msg::Remove { serial: "S22".into(), idx };
+        let _ = d.update(remove(1), &ms);
+        let saved = Config::load(&path).unwrap();
+        assert_eq!((saved.devices[0].mode, saved.devices[0].links.len()), (Mode::Off, 1), "{:?}", d.note);
+        // On again, and the tick alone shows it.
+        elsewhere(&|d| d.mode = Mode::Universal);
+        let _ = d.update(Msg::Tick, &ms);
+        assert_eq!(d.cfg.devices[0].mode, Mode::Universal);
+        // An area that is another one by now is not the one that goes.
+        elsewhere(&|d| d.links[0].edge = Edge::Left.name().into());
+        let _ = d.update(remove(0), &ms);
+        assert_eq!(Config::load(&path).unwrap().devices[0].links.len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// One test (the file is one): off always goes through, an unreadable
     /// file is never written over, areas are added, moved and removed, and
     /// the last one removed unlinks the device.
@@ -3170,6 +3290,10 @@ mod tests {
         let st = look("active", "wifi", "touch only");
         assert!(st.text.starts_with("Wi-Fi · ") && st.limits.is_some());
         assert_eq!(look("idle", "wifi", "not allowed in the app").tone, Tone::Warn);
+        for link in ["wifi", ""] {
+            let st = look("idle", link, "paused on the device");
+            assert_eq!(st.short, tr("Pausado no aparelho", "Paused on the device"), "{link}");
+        }
         assert_ne!(look("idle", "", "not reachable").text, tr("Fora do cabo", "Not on the cable"));
         assert_eq!(look("idle", "", "not on the cable").text, tr("Fora do cabo", "Not on the cable"));
     }

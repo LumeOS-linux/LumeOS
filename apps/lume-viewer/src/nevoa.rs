@@ -32,7 +32,7 @@ pub fn bar_h() -> f32 {
 }
 
 const RULE: f32 = 1.0;
-/// A button of the bar, and its icon.
+/// How wide a button of the bar is, and its icon.
 const ITEM: f32 = 30.0;
 const ICON: f32 = 13.0;
 const ZOOM_W: f32 = 50.0;
@@ -43,7 +43,7 @@ const PLACE_GAP: f32 = 8.0;
 /// The menu, no narrower than this; and where, from the window's corner: under
 /// its button, or in full screen.
 const MENU_W: f32 = 272.0;
-const MENU_AT: (f32, f32) = (6.0, 130.0);
+const MENU_AT: (f32, f32) = (6.0, 4.0);
 const MENU_FULL: f32 = 12.0;
 const SMALL: f32 = 24.0;
 const CLOSE: f32 = 26.0;
@@ -66,11 +66,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
     };
     // Nothing under the bar: it would cover the glass there.
     let whole = widget::container(whole).width(Length::Fill).height(Length::Fill).class(fill_color(Color::TRANSPARENT, p.fg));
+    // Always in it: what is under the menu keeps its state, and the keyboard.
+    let mut layers = vec![whole.into()];
     if app.menu_open {
-        cosmic::iced::widget::Stack::with_children(vec![whole.into(), menu_view(app)]).into()
-    } else {
-        whole.into()
+        layers.push(menu_view(app));
     }
+    cosmic::iced::widget::Stack::with_children(layers).into()
 }
 
 fn framed(event: window::Event) -> Message {
@@ -165,7 +166,7 @@ fn icon<'a>(of: Symbol, size: f32) -> Element<'a, Message> {
 fn bar(app: &App) -> Element<'_, Message> {
     // What is written on the bar, as clear as it is.
     let p = sidebar::on_glass(&app.look);
-    let button = |of: Symbol, open: bool, message: Option<Message>| plain(icon(of, ICON), (ITEM, ITEM), open, message, p);
+    let button = |of: Symbol, open: bool, message: Option<Message>| plain(icon(of, ICON), (ITEM, window::tool_h()), open, message, p);
     let (at, total) = (app.nav.index(), app.nav.images().len());
     let has_image = app.viewport.image().is_some();
 
@@ -186,7 +187,7 @@ fn bar(app: &App) -> Element<'_, Message> {
         let percent = text::text(format!("{:.0}%", app.percent()), Style::Callout).font(text::tabular(Style::Callout.font()));
         bar = bar.end(widget::row::with_children(vec![
             button(sym::MINUS, false, has_image.then_some(Message::ZoomOut)),
-            plain(percent.wrapping(Wrapping::None).into(), (ZOOM_W, ITEM), false, has_image.then_some(Message::ZoomToggle), p),
+            plain(percent.wrapping(Wrapping::None).into(), (ZOOM_W, window::tool_h()), false, has_image.then_some(Message::ZoomToggle), p),
             button(sym::PLUS, false, has_image.then_some(Message::ZoomIn)),
         ]));
     }
@@ -264,6 +265,11 @@ fn notice(says: &str, undo: bool, p: Palette) -> Element<'_, Message> {
     widget::mouse_area(card).on_press(Message::Nop).into()
 }
 
+/// From the window's right to the menu's, under its button.
+fn menu_right() -> f32 {
+    window::buttons_w() + MENU_AT.1
+}
+
 /// How wide a menu that asks for `wide` is in a `window` this wide (0: not
 /// known yet), and how far from its right side: `right`, or nearer where it
 /// would go out at the left.
@@ -305,10 +311,10 @@ fn menu_view(app: &App) -> Element<'_, Message> {
     lines.push(item(screen, of, "F11", Message::Fullscreen).into());
     lines.push(item("Properties", sym::INFO_CIRCLE, "Alt+Enter", Message::Props(props::Message::Toggle)).into());
 
-    let (top, right) = if app.fullscreen { (MENU_FULL, MENU_FULL) } else { (bar_h() + MENU_AT.0, MENU_AT.1) };
+    let (top, right) = if app.fullscreen { (MENU_FULL, MENU_FULL) } else { (bar_h() + MENU_AT.0, menu_right()) };
     let (wide, right) = menu_in(app.window.width, wide.get(), right);
     // A press on the card stays there; anywhere else closes the menu.
-    let card = widget::mouse_area(menu::menu(lines, app.look).width(wide)).on_press(Message::Nop);
+    let card = widget::mouse_area(menu::menu(lines, app.look).width(wide).keys()).on_press(Message::Nop);
     let at = widget::container(card).padding(Padding { top, right, ..Padding::ZERO }).width(Length::Fill).height(Length::Fill);
     widget::mouse_area(at.align_x(Alignment::End)).on_press(Message::MenuClose).into()
 }
@@ -369,6 +375,18 @@ fn group<'a>(title: &'static str, rows: Vec<(&'static str, String)>, p: Palette)
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_control_of_the_bar_has_8_over_it() {
+        if !on() {
+            return;
+        }
+        let p = Palette::new(true, Color::WHITE, 1.0);
+        for tool in [plain(icon(sym::PLUS, ICON), (ITEM, window::tool_h()), false, Some(Message::ZoomIn), p), plain(icon(sym::PLUS, ICON), (ITEM, window::tool_h()), false, None, p)] {
+            let tall = window::size_of(tool).height;
+            assert!(tall > 0.0 && (window::height() - tall) / 2.0 >= 8.0, "{tall}");
+        }
+    }
+
     /// A button of what is open is not one of what is closed: at rest, under
     /// the pointer nor pressed; and it is seen on its plate.
     #[test]
@@ -398,7 +416,7 @@ mod tests {
         let t = &lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set.window;
         let fixed = |w: f32| {
             let zoom = if shows(w, ZOOM_FROM) { 2.0 * ITEM + ZOOM_W + t.gap } else { 0.0 };
-            t.lead_x + 2.0 * ITEM + 2.0 + t.lead_gap + zoom + 2.0 * ITEM + t.gap + t.title_end + 3.0 * t.button + t.pad_x
+            t.lead_x + 2.0 * ITEM + 2.0 + t.lead_gap + zoom + 2.0 * ITEM + t.gap + t.title_end + 3.0 * t.button + t.button_end
         };
         for w in [crate::view::MIN_WIDTH, ZOOM_FROM - 1.0, ZOOM_FROM, 1100.0] {
             let name = w - fixed(w);
@@ -461,11 +479,11 @@ mod tests {
     /// is room; and under its button unless it would go out.
     #[test]
     fn the_menu_stays_in_the_window() {
-        assert_eq!(menu_in(1100.0, MENU_W, MENU_AT.1), (MENU_W, MENU_AT.1));
-        assert_eq!(menu_in(0.0, 300.0, MENU_AT.1), (300.0, MENU_AT.1));
+        assert_eq!(menu_in(1100.0, MENU_W, menu_right()), (MENU_W, menu_right()));
+        assert_eq!(menu_in(0.0, 300.0, menu_right()), (300.0, menu_right()));
         for window in [crate::view::MIN_WIDTH, 420.0, 700.0] {
             for asks in [MENU_W, 330.0, 500.0] {
-                let (wide, right) = menu_in(window, asks, MENU_AT.1);
+                let (wide, right) = menu_in(window, asks, menu_right());
                 assert!(right >= MENU_FULL && wide + right <= window - MENU_FULL + 0.01, "{asks} in {window}: {wide} {right}");
                 assert!(wide == asks || asks > window - 2.0 * MENU_FULL, "{asks} in {window}: {wide}");
             }

@@ -835,8 +835,8 @@ pub enum Message {
     /// The window's state changed (or its size): libcosmic has just set
     /// its framed look back; take it away again once that has landed.
     Reframe,
-    /// A window went into full screen, or not.
-    Fullscreen(window::Id, bool),
+    /// What the compositor says a window is: full screen, maximized.
+    WindowMode(window::Id, lume_ui::window_state::Mode),
     /// Shell theme or UI font scale changed (`lume_ui::theme::subscription`).
     ThemeChanged,
     /// File chooser sheet actions (`--chooser`).
@@ -1062,6 +1062,9 @@ pub struct App {
     modifiers: Modifiers,
     window_w: f32,
     window_h: f32,
+    /// As the compositor says: `core.window.is_maximized` is always set here
+    /// ([`Application::update`]).
+    maximized: bool,
     scale: f32,
     /// The tab, the item (its path, or its name if it has none) and when.
     last_click: Option<(u64, PathBuf, Instant)>,
@@ -1718,9 +1721,10 @@ impl App {
                 }
             }
             Message::Reframe => return unframe_later(),
-            Message::Fullscreen(id, on) => {
+            Message::WindowMode(id, mode) => {
                 if self.core.main_window_id() == Some(id) {
-                    lume_ui::sidebar::set_fullscreen(on);
+                    lume_ui::sidebar::set_fullscreen(mode.fullscreen);
+                    self.maximized = mode.maximized;
                 }
                 return unframe_later();
             }
@@ -3364,6 +3368,7 @@ impl App {
             chooser::Event::ToggleFilterMenu => {
                 if let Some(ch) = &mut self.chooser {
                     ch.filter_menu_open = !ch.filter_menu_open;
+                    return if ch.filter_menu_open { lume_ui::shell::focus::let_go() } else { ch.after_filter_menu() };
                 }
                 Task::none()
             }
@@ -3372,7 +3377,8 @@ impl App {
                     ch.active_filter = idx;
                     ch.filter_menu_open = false;
                 }
-                self.sync_chooser_filter()
+                let back = self.chooser.as_ref().map_or_else(Task::none, chooser::ChooserState::after_filter_menu);
+                Task::batch([back, self.sync_chooser_filter()])
             }
             chooser::Event::ToggleChoiceBool(idx, on) => {
                 if let Some(ch) = &mut self.chooser
@@ -4404,6 +4410,87 @@ impl App {
         }
     }
 
+    /// The rows of the menu that is open.
+    fn menu_rows<'a>(&self, menu: &menu::ContextMenu) -> Vec<menu_ui::Row<'a>> {
+        menu::main_rows(
+            menu,
+            self.tab(),
+            &self.starred,
+            &self.bookmarks,
+            &self.open_with,
+            &self.prefs,
+            self.modifiers.alt(),
+            self.chooser.is_none(),
+            look::nevoa() && !self.bar_fit().views,
+        )
+    }
+
+    /// The arrows, Home and End go about the menu that is open, Enter and Space
+    /// choose, and Right and Left go into the submenu and out. None: the key is
+    /// none of these.
+    fn on_menu_key(&mut self, key: &Key) -> Option<Task<Message>> {
+        use menu_ui::{Row, Step};
+        let step = match key.as_ref() {
+            Key::Named(Named::ArrowDown) => Some(Step::Down),
+            Key::Named(Named::ArrowUp) => Some(Step::Up),
+            Key::Named(Named::Home) => Some(Step::First),
+            Key::Named(Named::End) => Some(Step::Last),
+            _ => None,
+        };
+        let chooses = matches!(key.as_ref(), Key::Named(Named::Enter) | Key::Character(" "));
+        let (into, out) = (*key == Key::Named(Named::ArrowRight), *key == Key::Named(Named::ArrowLeft));
+        if step.is_none() && !chooses && !into && !out {
+            return None;
+        }
+        let row_at = |rows: Vec<Row<'static>>, at: Option<u8>| at.and_then(|at| rows.into_iter().nth(usize::from(at)));
+        if let Some(menu) = &mut self.bookmark_menu {
+            let rows = places::bookmark_menu_rows(menu, self.chooser.is_none());
+            if let Some(step) = step {
+                menu.hover = menu_ui::step(&rows, menu.hover, step);
+            } else if chooses && let Some(Row::Action { message: Some(message), .. }) = row_at(rows, menu.hover) {
+                return Some(self.update(menu_ui::chosen(message)));
+            }
+            return Some(Task::none());
+        }
+        let mut menu = self.menu?;
+        let rows = self.menu_rows(&menu);
+        // The one whose submenu is open is lit, with the pointer out of the card.
+        let opener = rows.iter().position(|row| matches!(row, Row::Sub { open: true, .. })).and_then(|i| u8::try_from(i).ok());
+        let sub = menu.sub.filter(|_| menu.sub_hover.is_some());
+        let (pane, rows, lit) = match sub {
+            Some(sub) => (menu::Pane::Sub, menu::sub_rows(sub, self.tab(), &self.templates, &self.open_with), menu.sub_hover),
+            None => (menu::Pane::Main, rows, menu.hover.or(opener)),
+        };
+        let mut shows = None;
+        if let Some(step) = step {
+            let to = menu_ui::step(&rows, lit, step);
+            shows = to.and_then(|to| menu_ui::scroll_for(&rows, to, menu::cap_of(&rows)));
+            if sub.is_some() {
+                menu.sub_hover = to;
+            } else {
+                (menu.hover, menu.sub, menu.sub_hover) = (to, None, None);
+            }
+        } else if out {
+            if menu.sub.is_some() {
+                (menu.hover, menu.sub, menu.sub_hover) = (opener, None, None);
+            }
+        } else {
+            match row_at(rows, lit) {
+                Some(Row::Sub { sub, .. }) => {
+                    let first = menu_ui::step(&menu::sub_rows(sub, self.tab(), &self.templates, &self.open_with), None, Step::First);
+                    (menu.hover, menu.sub, menu.sub_hover) = (lit, Some(sub), first);
+                }
+                Some(Row::Action { message: Some(message), .. }) if chooses => return Some(self.update(menu_ui::chosen(message))),
+                _ => {}
+            }
+        }
+        self.menu = Some(menu);
+        Some(shows.map_or_else(Task::none, |y| {
+            let to = iced::widget::scrollable::AbsoluteOffset { x: None, y: Some(y) };
+            iced::widget::scrollable::scroll_to(pane.scroll_id(), to)
+        }))
+    }
+
     fn on_key(&mut self, mods: Modifiers, key: Key) -> Task<Message> {
         // Typing a path: ↑/↓ pick a suggestion (the field lets them through).
         if let Some(edit) = &mut self.path_edit {
@@ -4462,8 +4549,13 @@ impl App {
         if matches!(key.as_ref(), Key::Named(Named::Escape)) {
             return Task::none();
         }
-        // Under a menu, a key closes it and does nothing else.
+        // Under a menu, a key goes about it, or closes it and does nothing else.
         if self.menu.is_some() || self.bookmark_menu.is_some() {
+            if mods.is_empty()
+                && let Some(task) = self.on_menu_key(&key)
+            {
+                return task;
+            }
             self.menu = None;
             self.bookmark_menu = None;
             return Task::none();
@@ -4471,8 +4563,15 @@ impl App {
         if let Some(ch) = &mut self.chooser
             && ch.filter_menu_open
         {
+            // In `nevoa` its rows hear these before; what comes here they did
+            // not want.
+            use Named::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, End, Enter, Home};
+            let of_menu = matches!(key.as_ref(), Key::Named(ArrowDown | ArrowLeft | ArrowRight | ArrowUp | End | Enter | Home));
+            if look::nevoa() && mods.is_empty() && of_menu {
+                return Task::none();
+            }
             ch.filter_menu_open = false;
-            return Task::none();
+            return ch.after_filter_menu();
         }
 
         let ctrl = mods.control();
@@ -4900,8 +4999,7 @@ impl App {
 
     /// Where the three buttons of the window begin, in the new look.
     fn window_buttons_x(&self) -> f32 {
-        let t = &lume_ui::tokens::now().window;
-        self.window_w - t.pad_x - 3.0 * t.button - t.gap
+        self.window_w - lume_ui::shell::window::buttons_w() - lume_ui::tokens::now().window.gap
     }
 
     /// What the bar has for the title and what is after it, up to the window's
@@ -4922,7 +5020,8 @@ impl App {
     }
 
     /// The title in the bar, where it fits: a file chooser's says the folder
-    /// alone if it is too long with the rest, and a search open over it none.
+    /// alone if it is too long with the rest, and a search open over it none,
+    /// nor where there is room for less than three of its letters.
     fn bar_title(&self) -> String {
         let fit = self.bar_fit();
         if !fit.title {
@@ -4930,10 +5029,11 @@ impl App {
         }
         let title = self.toolbar_title();
         let room = self.bar_room() - fit.tools(self.search_w());
-        if self.chooser.is_some() && view::label_w(&title, lume_ui::text::Style::Title3, true) > room {
-            return self.tab().title.clone();
-        }
-        title
+        let width = |title: &str| view::label_w(title, lume_ui::text::Style::Title3, true);
+        let title = if self.chooser.is_some() && width(&title) > room { self.tab().title.clone() } else { title };
+        // The folder is under the list too: one or two letters of it say nothing.
+        let least: String = title.chars().take(3).chain(['…']).collect();
+        if width(&title) > room && width(&least) > room { String::new() } else { title }
     }
 
     /// The bar of the new look, along the whole of the window: the first title
@@ -5005,7 +5105,7 @@ impl App {
             frame::Event::Drag => Message::Drag,
             frame::Event::Zoom => Message::ToggleMaximize,
         });
-        bar.nav(nav).title(self.bar_title()).end(tools).view()
+        bar.maximized(self.maximized).nav(nav).title(self.bar_title()).end(tools).view()
     }
 
     /// Whether the window looks like the one in use. Its own menu is a surface
@@ -5207,6 +5307,7 @@ impl Application for App {
             modifiers: Modifiers::empty(),
             window_w: initial_w,
             window_h: initial_h,
+            maximized: false,
             scale: 1.0,
             last_click: None,
             drop_hover: None,
@@ -5301,7 +5402,7 @@ impl Application for App {
             }
             if ch.filter_menu_open {
                 ch.filter_menu_open = false;
-                return Task::none();
+                return ch.after_filter_menu();
             }
         }
         if self.menu.is_some() || self.bookmark_menu.is_some() {
@@ -5482,7 +5583,7 @@ impl Application for App {
             view::content_bg,
         );
         let mut item_layers = vec![items];
-        item_layers.extend(view::selection_bar(tab));
+        item_layers.extend(view::selection_bar(tab, self.content_w()));
         item_layers.push(header_col.width(Length::Fill).into());
         let items = iced::widget::Stack::with_children(item_layers).width(Length::Fill).height(Length::Fill);
         let mut main = widget::column::with_capacity(3).push(items);
@@ -5553,7 +5654,7 @@ impl Application for App {
         // Typing a path (Go to Folder): the field over the toolbar's middle,
         // its suggestions hanging under it over the folder.
         if let Some(edit) = &self.path_edit {
-            let field_h = if new { lume_ui::tokens::now().field.height } else { lume_ui::glass::CAPSULE_H };
+            let field_h = if new { look::bar_control_h() } else { lume_ui::glass::CAPSULE_H };
             let bar_h = if new { look::bar_h() } else { lume_ui::unified::STRIP_H };
             let top = (bar_h - field_h) / 2.0;
             // The new one leaves the window's buttons in sight, and is solid.
@@ -5741,7 +5842,10 @@ fn listened(event: Event, status: event::Status, window: window::Id) -> Option<M
         Event::Window(window::Event::Focused) => Some(Message::WindowFocus(window, true)),
         Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(window, false)),
         Event::Window(window::Event::Rescaled(scale)) => Some(Message::WindowScale(window, scale)),
-        event => lume_ui::sidebar::fullscreen_event(&event).map(|on| Message::Fullscreen(window, on)),
+        Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Window(
+            event::wayland::WindowEvent::WindowState(state),
+        ))) => Some(Message::WindowMode(window, lume_ui::window_state::Mode::from_state(state))),
+        _ => None,
     }
 }
 
@@ -6386,6 +6490,90 @@ mod args_tests {
         assert!(app.menu.is_none());
     }
 
+    /// The keys go about the item's menu and choose in it, and the folder hears
+    /// none of them.
+    #[test]
+    fn the_keys_go_about_a_menu() {
+        use menu_ui::Row;
+        fn press(app: &mut App, key: Named) -> menu::ContextMenu {
+            let _ = app.on_key(Modifiers::empty(), Key::Named(key));
+            assert!(app.tab().selected.len() == 1 && app.tab().cursor == app_with_a_choice().tab().cursor, "{key:?}: the folder heard it");
+            app.menu.expect("it stays open")
+        }
+        fn label(app: &App) -> String {
+            let menu = app.menu.expect("open");
+            match app.menu_rows(&menu).into_iter().nth(usize::from(menu.hover.expect("a row"))) {
+                Some(Row::Action { label, message: Some(_), .. }) => label.into_owned(),
+                Some(Row::Sub { label, .. }) => label.into(),
+                _ => panic!("it stops on a row that does nothing"),
+            }
+        }
+        fn go_to(app: &mut App, want: &str) {
+            for _ in 0..40 {
+                press(app, Named::ArrowDown);
+                if label(app) == want {
+                    return;
+                }
+            }
+            panic!("no {want}");
+        }
+        let open = |kind| {
+            let mut app = app_with_a_choice();
+            app.menu = Some(menu::ContextMenu::new(kind, Point::ORIGIN));
+            app
+        };
+        // Around the ends and back.
+        let mut app = open(menu::Kind::Item);
+        let first = press(&mut app, Named::ArrowDown).hover;
+        assert!(first.is_some());
+        let last = press(&mut app, Named::ArrowUp).hover;
+        assert!(last > first && press(&mut app, Named::ArrowDown).hover == first);
+        assert!(press(&mut app, Named::End).hover == last && press(&mut app, Named::Home).hover == first);
+        // Enter with no row lit is nothing; on one it is as a press on it.
+        let mut app = open(menu::Kind::Item);
+        assert_eq!(press(&mut app, Named::Enter).hover, None);
+        go_to(&mut app, "Rename");
+        let _ = app.on_key(Modifiers::empty(), Key::Named(Named::Enter));
+        assert!(app.menu.is_none() && app.tab().rename.is_some());
+        // Into a submenu and out of it, and choosing there.
+        let mut app = open(menu::Kind::Folder);
+        go_to(&mut app, "Sort By");
+        let on = app.menu.unwrap().hover;
+        assert!(press(&mut app, Named::ArrowLeft).sub.is_none());
+        let inside = press(&mut app, Named::ArrowRight);
+        assert_eq!((inside.sub, inside.sub_hover, inside.hover), (Some(menu_ui::Sub::SortBy), Some(0), on));
+        assert_eq!(press(&mut app, Named::ArrowRight).sub_hover, Some(0));
+        let next = press(&mut app, Named::ArrowDown);
+        assert_eq!((next.sub_hover, next.hover), (Some(1), on));
+        let back = press(&mut app, Named::ArrowLeft);
+        assert_eq!((back.sub, back.sub_hover, back.hover), (None, None, on));
+        assert_eq!(press(&mut app, Named::Enter).sub, Some(menu_ui::Sub::SortBy));
+        // Escape closes all of it.
+        let _ = app.on_escape();
+        assert!(app.menu.is_none() && app.tab().selected.len() == 1);
+        // One opened with the pointer goes as the arrows leave its row.
+        let mut app = open(menu::Kind::Folder);
+        go_to(&mut app, "Sort By");
+        let _ = app.update(Message::MenuSubToggle(menu_ui::Sub::SortBy));
+        let _ = app.update(Message::MenuHover(menu::Pane::Main, menu_ui::Hover::Exit));
+        let moved = press(&mut app, Named::ArrowDown);
+        assert!(moved.sub.is_none() && moved.hover > on);
+        // The other menus too.
+        for kind in [menu::Kind::Empty, menu::Kind::Folder, menu::Kind::View] {
+            let mut app = open(kind);
+            let first = press(&mut app, Named::ArrowDown).hover;
+            assert!(first.is_some() && press(&mut app, Named::ArrowDown).hover != first, "{kind:?}");
+        }
+        let mut app = app_with_a_choice();
+        app.bookmark_menu = Some(a_places_menu());
+        for _ in 0..3 {
+            let _ = app.on_key(Modifiers::empty(), Key::Named(Named::ArrowDown));
+        }
+        assert_eq!(app.bookmark_menu.as_ref().and_then(|m| m.hover), Some(2));
+        let _ = app.on_key(Modifiers::empty(), Key::Named(Named::Enter));
+        assert!(app.bookmark_menu.is_none() && app.bookmark_rename.is_some());
+    }
+
     #[test]
     fn a_key_under_a_places_menu_closes_it_and_no_more() {
         deaf_under(|app| app.bookmark_menu = Some(a_places_menu()));
@@ -6398,6 +6586,23 @@ mod args_tests {
             ch.filter_menu_open = true;
             app.chooser = Some(ch);
         });
+    }
+
+    /// In `nevoa` its rows have the arrows and Enter; a letter closes it.
+    #[test]
+    fn the_arrows_leave_the_choosers_filters_open() {
+        let mut app = app_with_a_choice();
+        let mut open = |key: Key| {
+            let mut ch = chooser_state();
+            ch.filter_menu_open = true;
+            app.chooser = Some(ch);
+            let _ = app.on_key(Modifiers::empty(), key);
+            app.chooser.as_ref().is_some_and(|c| c.filter_menu_open)
+        };
+        for key in [Named::ArrowDown, Named::ArrowUp, Named::Home, Named::End, Named::Enter] {
+            assert_eq!(open(Key::Named(key)), look::nevoa(), "{key:?}");
+        }
+        assert!(!open(Key::Character("a".into())));
     }
 
     /// Escape is told twice, in either order: one layer closes, and what is

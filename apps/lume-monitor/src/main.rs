@@ -398,7 +398,7 @@ impl cosmic::Application for App {
         }
         if let Some(lit) = self.menu {
             let (menu, x, y) = if look.nevoa {
-                let (x, y) = nevoa::MENU_AT;
+                let (x, y) = nevoa::menu_at();
                 (nevoa::scopes(self.table.scope, over::MENU_W, look), x, y)
             } else {
                 let menu = over::menu(self.table.scope, lit, look, Message::Scope, Message::MenuLit);
@@ -777,7 +777,7 @@ impl App {
             action(sym::INFO_CIRCLE, target.is_some().then_some(Message::Details(None))),
         ];
         let tabs = Tab::ALL.map(|tab| (tab.label().into(), tab == self.table.tab, Message::Tab(tab)));
-        let tabs = shell::segmented::segmented(tabs.into(), look.palette).view();
+        let tabs = shell::segmented::segmented(tabs.into(), look.palette).in_bar().view();
         let search = nevoa::search(self.search_row(), self.searching, nevoa::search_width(self.size.width), look);
         let search = mouse_area(search).on_press(Message::FocusSearch).into();
         nevoa::bar(self.lights, self.mode.maximized, look, self.title(Length::Fill), actions, tabs, search)
