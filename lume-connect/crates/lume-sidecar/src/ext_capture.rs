@@ -43,6 +43,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 };
 
 use crate::dmabuf::is_keyframe_au;
+use crate::pace::{Pace, QP_STEP};
 use crate::encoder::{EncodedUnit, IDLE_IDR_MIN_QUIET, IdrGate, idle_idr_wait};
 
 const GST_FD_MEMORY_FLAG_DONT_CLOSE: u32 = 1 << 2;
@@ -550,6 +551,7 @@ impl GstDmabufEncoder {
         width: u32,
         height: u32,
         bitrate_kbps: u32,
+        coarse: u32,
         fmt: FormatChoice,
     ) -> Result<Self, String> {
         gst::init().map_err(|e| format!("gst::init failed: {e}"))?;
@@ -568,7 +570,7 @@ impl GstDmabufEncoder {
         let qp = match codec {
             SidecarCodec::Hevc => base_qp + 3,
             SidecarCodec::H264 => base_qp,
-        };
+        } + coarse * QP_STEP;
 
         let enc_factory = dmabuf_encoder_factory(codec);
         let pipeline = gst::Pipeline::new();
@@ -1018,7 +1020,7 @@ pub fn headless_probe(
     for (i, b) in bufs.iter_mut().enumerate() {
         filled &= fill_test_picture(&mut b.bo, width, height, i as u32).is_ok();
     }
-    let encoder = GstDmabufEncoder::new(codec, width, height, 12_000, fmt)?;
+    let encoder = GstDmabufEncoder::new(codec, width, height, 12_000, 0, fmt)?;
     let mut report = ProbeReport {
         vapostproc_formats: va,
         format: fmt.drm_fourcc_str,
@@ -1219,6 +1221,7 @@ pub fn run_ext_capture_blocking(
     au_tx: mpsc::Sender<EncodedUnit>,
     idr_gate: Arc<IdrGate>,
     stop: Arc<AtomicBool>,
+    pace: Option<Arc<Pace>>,
 ) -> Result<(), String> {
     ensure_wayland_env();
     let conn = Connection::connect_to_env()
@@ -1305,13 +1308,10 @@ pub fn run_ext_capture_blocking(
             allocate_gbm_buffer(&gbm, &dmabuf, &qh, state.buf_width, state.buf_height, fmt)?,
             allocate_gbm_buffer(&gbm, &dmabuf, &qh, state.buf_width, state.buf_height, fmt)?,
         ];
-        let encoder = GstDmabufEncoder::new(
-            codec,
-            state.buf_width,
-            state.buf_height,
-            bitrate_kbps,
-            fmt,
-        )?;
+        let (width, height) = (state.buf_width, state.buf_height);
+        let encoder_for = |coarse| GstDmabufEncoder::new(codec, width, height, bitrate_kbps, coarse, fmt);
+        let mut coarse = pace.as_ref().map_or(0, |p| p.coarse());
+        let mut encoder = encoder_for(coarse)?;
 
         info!(
             %output_name,
@@ -1426,6 +1426,16 @@ pub fn run_ext_capture_blocking(
                     })
                     && idr_gate.take_if_ready(now)
                 {
+                    let wanted = pace.as_ref().map_or(0, |p| p.coarse());
+                    if wanted != coarse {
+                        match encoder_for(wanted) {
+                            Ok(new) => (encoder, coarse) = (new, wanted),
+                            Err(e) => {
+                                idle_enc_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
                     let ok = encoder.force_keyframe();
                     info!(
                         ok,
@@ -1447,6 +1457,9 @@ pub fn run_ext_capture_blocking(
                     ) {
                         Ok(unit) => {
                             last_pts_us = pts_us;
+                            if let Some(pace) = &pace {
+                                pace.sending(unit.data.len());
+                            }
                             if au_tx.blocking_send(unit).is_err() {
                                 stop.store(true, Ordering::Relaxed);
                                 break;
@@ -1513,34 +1526,46 @@ pub fn run_ext_capture_blocking(
             );
 
             // IMMEDIATELY arm the NEXT capture on the opposite buffer BEFORE encoding
-            // `ready_slot` (~0.05 ms) so Hyprland never misses a 60 Hz VSync!
+            // `ready_slot` (~0.05 ms) so Hyprland never misses a 60 Hz VSync! With a pace, only
+            // once the next frame may go: it then has the screen as it is at that moment.
             let next_slot = 1 - ready_slot;
             armed = next_slot;
             state.frame_ready = false;
             state.frame_failed = None;
             state.frame_pts_ns = None;
-            active_frame = session.create_frame(&qh, ());
-            active_frame.attach_buffer(&cap_bufs[next_slot].wl_buf);
             let stale = if slot_initialized[next_slot] {
                 next_buffer_damage(&damage_rects, state.buf_width, state.buf_height)
             } else {
                 None
             };
-            match stale {
-                Some(rects) => {
-                    for (x, y, w, h) in rects {
-                        active_frame.damage_buffer(x, y, w, h);
-                    }
+            let stale = stale.unwrap_or_else(|| vec![full_rect]);
+            let arm = || {
+                let frame = session.create_frame(&qh, ());
+                frame.attach_buffer(&cap_bufs[next_slot].wl_buf);
+                for &(x, y, w, h) in &stale {
+                    frame.damage_buffer(x, y, w, h);
                 }
-                None => {
-                    active_frame.damage_buffer(full_rect.0, full_rect.1, full_rect.2, full_rect.3)
+                frame.capture();
+                let sent = conn.flush();
+                (frame, sent)
+            };
+            if pace.is_none() {
+                let sent;
+                (active_frame, sent) = arm();
+                if let Err(e) = sent {
+                    warn!(error = %e, "Wayland flush failed while arming next frame");
+                    active_frame.destroy();
+                    break;
                 }
             }
-            active_frame.capture();
-            if let Err(e) = conn.flush() {
-                warn!(error = %e, "Wayland flush failed while arming next frame");
-                active_frame.destroy();
-                break;
+
+            let wanted = pace.as_ref().map_or(0, |p| p.coarse());
+            if wanted != coarse {
+                match encoder_for(wanted) {
+                    Ok(new) => (encoder, coarse) = (new, wanted),
+                    // The one there is goes on.
+                    Err(e) => warn!(error = %e, wanted, "no encoder for the way's rate"),
+                }
             }
 
             if idr_gate.take_if_ready(Instant::now()) {
@@ -1593,10 +1618,26 @@ pub fn run_ext_capture_blocking(
                         enc_frames = 0;
                         enc_win = Instant::now();
                     }
+                    if let Some(pace) = &pace {
+                        // Counted here and not when it is written: the next one may be taken
+                        // before that.
+                        pace.sending(unit.data.len());
+                    }
                     if au_tx.blocking_send(unit).is_err() {
                         stop.store(true, Ordering::Relaxed);
                         active_frame.destroy();
                         break;
+                    }
+                    if let Some(pace) = &pace {
+                        if !pace.wait(&stop) {
+                            break;
+                        }
+                        let sent;
+                        (active_frame, sent) = arm();
+                        if let Err(e) = sent {
+                            warn!(error = %e, "Wayland flush failed while arming next frame");
+                            break;
+                        }
                     }
                 }
                 Err(e) => {

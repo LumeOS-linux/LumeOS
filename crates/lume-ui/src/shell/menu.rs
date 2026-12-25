@@ -177,7 +177,7 @@ impl<'a, M> From<Item<'a, M>> for Line<'a, M> {
 
 /// The menu of `lines`. `palette` is the one its surface draws with.
 pub fn menu<'a, M: Clone + 'static>(lines: Vec<Line<'a, M>>, palette: Palette) -> Menu<'a, M> {
-    Menu { lines, palette, width: tokens::now().menu.width.into(), tall: false, marks_left: false, most: None, above: None, lit: None, on_pointer: None, scroll_id: None }
+    Menu { lines, palette, width: tokens::now().menu.width.into(), tall: false, marks_left: false, most: None, above: None, lit: None, on_pointer: None, scroll_id: None, keys: false }
 }
 
 /// How wide a menu has to be for a row of it, with an icon, to say all of its
@@ -203,6 +203,7 @@ pub struct Menu<'a, M> {
     lit: Option<usize>,
     on_pointer: Option<Box<dyn Fn(usize) -> M + 'a>>,
     scroll_id: Option<widget::Id>,
+    keys: bool,
 }
 
 /// A row when the pointer or the keyboard is on it.
@@ -300,6 +301,15 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
         self
     }
 
+    /// The arrows go to its lines from the moment it opens, not only once Tab
+    /// has come in to it. For one that is open by itself over the program, with
+    /// no field over its lines and no keys of the program's in it.
+    #[must_use]
+    pub fn keys(mut self) -> Self {
+        self.keys = true;
+        self
+    }
+
     /// How tall it is, to place it before it is drawn.
     pub fn height(&self) -> f32 {
         let lines: f32 = self.lines.iter().map(|l| l.height(self.tall)).sum();
@@ -319,7 +329,7 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
         let t = &tokens::now().menu;
         let (width, tall) = (self.width, self.tall);
         let (left, on, most, above) = (self.marks_left, self.lit, self.most, self.above);
-        let (on_pointer, scroll_id) = (self.on_pointer, self.scroll_id);
+        let (on_pointer, scroll_id, keys) = (self.on_pointer, self.scroll_id, self.keys);
         // Whose it is to say which line is lit: the program's or the pointer's.
         let told = on_pointer.is_some();
         let icons = self.lines.iter().any(|l| matches!(l, Line::Item(i) if i.icon.is_some() || (left && i.checked)));
@@ -358,7 +368,7 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
                 None => rows,
             };
             // Round what scrolls, to bring the row the keyboard goes to in sight.
-            let rows = stop::stop(rows, &p);
+            let rows = if keys { stop::open(rows, &p) } else { stop::stop(rows, &p) };
             match above {
                 Some((above, height)) => widget::column::with_capacity(2).push(container(above).height(height)).push(rows).into(),
                 None => rows,

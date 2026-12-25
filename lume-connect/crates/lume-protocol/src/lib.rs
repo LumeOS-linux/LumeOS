@@ -1,3 +1,5 @@
+pub mod relay_use;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -8,6 +10,50 @@ pub const MAX_CLIP_CHARS: usize = 1_000_000;
 /// (`{"host_ips": [..], "port": .., "protocol": ..}`); lumed hands the last one to every device
 /// that comes online.
 pub const SIDECAR_HOSTS_TOPIC: &str = "sidecar_hosts";
+
+/// The `bus` topic on which a device asks its desktop's Sidecar to meet it at the relay
+/// ([`SidecarMeet`]).
+pub const SIDECAR_MEET_TOPIC: &str = "sidecar_meet";
+
+/// "Meet me at the relay, in this stream session." Anybody on the bus may write one, the relay
+/// too: `mac` is what makes it the device's, with the key only the pair has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarMeet {
+    /// 32 letters and digits, used once.
+    pub session: String,
+    /// When, in ms since the epoch by the device's clock.
+    pub at_ms: u64,
+    /// HMAC-SHA256 of [`SidecarMeet::said`], in hex.
+    pub mac: String,
+}
+
+impl SidecarMeet {
+    /// What the MAC covers. The device's id is last: it is the only part of any length.
+    pub fn said(session: &str, at_ms: u64, device: &str) -> String {
+        format!("LMSM1 meet {session} {at_ms} {device}")
+    }
+
+    /// What the pair's key signs to make the key of the session, which the relay asks both for.
+    pub fn door(session: &str) -> String {
+        format!("LMSM1 door {session}")
+    }
+
+    pub fn is_session(s: &str) -> bool {
+        s.len() == 32 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+    }
+}
+
+/// What `lumed` hands `lume-sidecar` of a meeting it found true, on [`SIDECAR_MEET_SOCKET`].
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SidecarMeeting {
+    pub device: String,
+    pub session: String,
+    /// The pair's key for the Sidecar, in hex.
+    pub key: String,
+}
+
+/// Under `$XDG_RUNTIME_DIR`.
+pub const SIDECAR_MEET_SOCKET: &str = "lume-sidecar/meet.sock";
 
 /// The `bus` topic of the requests sealed with a device's own key. Between `lumed` and the app
 /// only: nobody else publishes on it, nor hears it.

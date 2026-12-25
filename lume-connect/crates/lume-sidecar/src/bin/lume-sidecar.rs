@@ -40,6 +40,11 @@ struct Cli {
     #[arg(long, env = "LUME_SIDECAR_ANNOUNCE")]
     announce: Option<String>,
 
+    /// The relay the devices away from home come through, as in `lumed`. Only one with a key made
+    /// over the cable does.
+    #[arg(long, env = "LUME_RELAY_URL")]
+    relay_url: Option<String>,
+
     /// Automatically configure `adb reverse` when an Android device is plugged in over USB.
     #[arg(long, default_value_t = true)]
     usb: bool,
@@ -198,7 +203,19 @@ async fn main() {
         Vec::new()
     };
 
-    let auth = ServerAuth::new(load_master_token(&cli));
+    let token = load_master_token(&cli);
+    // Kept open without a relay: nobody comes through it.
+    let (met_tx, met) = tokio::sync::mpsc::channel(1);
+    let relay_url = cli.relay_url.clone().filter(|url| !url.trim().is_empty());
+    if let (Some(url), Some(token)) = (relay_url, token.clone()) {
+        let met = met_tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = lume_sidecar::relay::listen(lume_sidecar::relay::Relay { url, token }, met).await {
+                warn!(error = %e, "no meetings at the relay");
+            }
+        });
+    }
+    let auth = ServerAuth::new(token);
 
     if let Some(Cmd::Connect {
         device,
@@ -278,7 +295,7 @@ async fn main() {
         }
     };
     let server_res = tokio::select! {
-        r = run_server(listener, auth) => r,
+        r = run_server(listener, auth, met) => r,
         _ = tokio::signal::ctrl_c() => {
             info!("received Ctrl-C, shutting down lume-sidecar");
             Ok(())

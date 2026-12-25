@@ -113,6 +113,9 @@ pub struct ClientHello {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuthChallenge {
     pub nonce: String,
+    /// Over the relay only: the server's ephemeral point, in hex (`auth::relay_secret`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
 }
 
 /// The client's nonce and `auth::client_mac`.
@@ -120,6 +123,9 @@ pub struct AuthChallenge {
 pub struct ClientAuth {
     pub nonce: String,
     pub mac: String,
+    /// Over the relay only: the client's ephemeral point, in hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<String>,
 }
 
 /// `auth::server_mac`: the server knows the token too.

@@ -89,9 +89,29 @@ pub fn server_mac(
     mac("server", token, server_nonce, client_nonce, channel, hello_digest)
 }
 
+/// What stands for the token over the relay, which knows the token itself: made of the key only
+/// this desktop and the device have (`Use::Sidecar` of `lume_secure::pair`) and of the ephemeral
+/// exchange of this connection, whose points go in the challenge and in the `ClientHello`. Without
+/// the key of the pair, whoever changes the points on the way makes no MAC that holds; and with it
+/// known one day, what was recorded before does not open.
+pub fn relay_secret(pair: &[u8; 32], shared: &[u8; 32], server_point: &[u8], client_point: &[u8]) -> String {
+    let salt = [server_point, client_point].concat();
+    let ikm = [shared.as_slice(), pair].concat();
+    hex::encode(lume_secure::hkdf_sha256(&salt, &ikm, b"LMSC3 relay", 32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same vector is in the app (`SidecarAuthTest`).
+    #[test]
+    fn the_secret_over_the_relay_is_the_same_as_the_apps() {
+        assert_eq!(
+            relay_secret(&[1; 32], &[2; 32], &[3; 65], &[4; 65]),
+            "8566f9016ad0249ec60a775a9b189f7933ca0e35f8358556f1f89c0d5b2de953"
+        );
+    }
 
     #[test]
     fn hmac_is_the_one_of_rfc_4231() {

@@ -1,12 +1,15 @@
-//! The power picker (`PowerOsd.qml`): Suspend · Hibernate · Restart · Shut Down
-//! in the middle of the focused screen, with exclusive keyboard focus while
+//! The power picker (`PowerOsd.qml`): Lock · Suspend · Hibernate · Log Out · Restart ·
+//! Shut Down in the middle of the focused screen, with exclusive keyboard focus while
 //! open and ONE accent plate that slides between the tiles.
+//!
+//! Super+Shift+E opens it with Log Out chosen (`lume-bar msg leave menu`): lume-comp asks for it,
+//! logs out if the shortcut is pressed again, or if no menu shows up within a second.
 //!
 //! Also holds the shared picker machinery reused by `projection_osd.rs`: tile
 //! geometry, palette roles, sliding plate animation, keyboard navigation, the
 //! three-layer card builder, and the post-exit action helper.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cosmic::Element;
 use cosmic::app::Task;
@@ -21,7 +24,8 @@ use lume_ui::text::Style as TextStyle;
 use lume_ui::{anim, palette, tokens};
 
 use super::kit;
-use super::logout::{Way, leave};
+use super::logout::{Way, leave, log_out_now};
+use super::system_menu::LOCK_CMD;
 use super::{Cx, Placement, Screen, Shared, Surface, run};
 use crate::Look;
 
@@ -33,9 +37,12 @@ const TILE_H: f32 = PLATE_H + 7.0 + 14.0;
 const GAP: f32 = 6.0;
 const PAD: f32 = 16.0;
 const HEAD_H: f32 = 26.0;
-pub(super) const TILE_COUNT: usize = 4;
-pub(super) const CARD_W: f32 =
-    TILE_COUNT as f32 * TILE_W + (TILE_COUNT - 1) as f32 * GAP + PAD * 2.0;
+
+/// The card of so many tiles.
+pub(super) const fn card_w(tiles: usize) -> f32 {
+    tiles as f32 * TILE_W + (tiles - 1) as f32 * GAP + PAD * 2.0
+}
+
 pub(super) const CARD_H: f32 = PAD + HEAD_H + TILE_H + PAD - 2.0;
 const PLATE_RADIUS: f32 = 14.0;
 const PLATE_INSET_X: f32 = (TILE_W - PLATE_W) / 2.0;
@@ -373,7 +380,8 @@ pub(super) fn picker_card<'a, M: Clone + 'static>(
     on_release: Option<fn(usize) -> M>,
     on_frame: fn(Instant) -> M,
 ) -> Element<'a, M> {
-    let row_w = tiles.len() as f32 * TILE_W + tiles.len().saturating_sub(1) as f32 * GAP;
+    let width = card_w(tiles.len());
+    let row_w = width - PAD * 2.0;
 
     let header = container(
         text(title)
@@ -453,24 +461,37 @@ pub(super) fn picker_card<'a, M: Clone + 'static>(
     let tiles_box = container(tiles_stack)
         .padding(Padding { top: 0.0, left: PAD, right: PAD, bottom: PAD - 2.0 });
 
-    lume_ui::pace::paced(column![header, tiles_box].width(CARD_W).height(CARD_H), picker.moving(), on_frame)
+    lume_ui::pace::paced(column![header, tiles_box].width(width).height(CARD_H), picker.moving(), on_frame)
 }
 
 // ---- PowerOsd ---------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Does {
+    Lock,
+    LogOut,
+    Power(PowerAction),
+}
+
 struct PowerOption {
     label: &'static str,
     icon: &'static str,
-    action: PowerAction,
+    does: Does,
 }
 
-// Least to most final; always opens on Suspend (index 0).
-const OPTIONS: [PowerOption; TILE_COUNT] = [
-    PowerOption { label: "Suspend", icon: "moon_zzz_fill", action: PowerAction::Suspend },
-    PowerOption { label: "Hibernate", icon: "ac_unit", action: PowerAction::Hibernate },
-    PowerOption { label: "Restart", icon: "arrow_counterclockwise", action: PowerAction::Reboot },
-    PowerOption { label: "Shut Down", icon: "power", action: PowerAction::PowerOff },
+// Least to most final; opens on Suspend, or on Log Out for its shortcut.
+const OPTIONS: [PowerOption; 6] = [
+    PowerOption { label: "Lock", icon: "lock_fill", does: Does::Lock },
+    PowerOption { label: "Suspend", icon: "moon_zzz_fill", does: Does::Power(PowerAction::Suspend) },
+    PowerOption { label: "Hibernate", icon: "ac_unit", does: Does::Power(PowerAction::Hibernate) },
+    PowerOption { label: "Log Out", icon: "login", does: Does::LogOut },
+    PowerOption { label: "Restart", icon: "arrow_counterclockwise", does: Does::Power(PowerAction::Reboot) },
+    PowerOption { label: "Shut Down", icon: "power", does: Does::Power(PowerAction::PowerOff) },
 ];
+const SUSPEND: usize = 1;
+const LOG_OUT: usize = 3;
+/// The menu that Super+Shift+E asked for is no use later: lume-comp logged out without it.
+const ASKED_MAX: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -483,6 +504,8 @@ pub enum Msg {
     Press(usize),
     Release(usize),
     CanHibernate(bool),
+    /// Super+Shift+E: with Log Out chosen.
+    Leaving,
 }
 
 fn map_key(cmd: KeyCmd) -> Msg {
@@ -501,13 +524,23 @@ pub struct PowerOsd {
     /// Updated from `logind`'s `CanHibernate` on every open.
     can_hibernate: bool,
     closing: bool,
+    /// When Super+Shift+E asked for it, until it opens.
+    asked: Option<Instant>,
+    /// It opened for Super+Shift+E: choosing Log Out here is the answer.
+    to_leave: bool,
+    open: bool,
 }
 
 impl PowerOsd {
     fn usable(&self, index: usize) -> bool {
         OPTIONS
             .get(index)
-            .is_some_and(|o| o.action != PowerAction::Hibernate || self.can_hibernate)
+            .is_some_and(|o| o.does != Does::Power(PowerAction::Hibernate) || self.can_hibernate)
+    }
+
+    fn step(&mut self, delta: isize, animated: bool) {
+        let usable: Vec<bool> = (0..OPTIONS.len()).map(|i| self.usable(i)).collect();
+        self.picker.step(delta, OPTIONS.len(), |i| usable[i], animated);
     }
 
     fn activate(&mut self, index: usize, cx: &mut Cx<'_, '_>) -> Task<Msg> {
@@ -517,37 +550,52 @@ impl PowerOsd {
         self.closing = true;
         self.picker.snap(index);
         cx.close();
-        let action = OPTIONS[index].action;
         // Asked first (surfaces/logout.rs).
-        if let Some(way) = Way::of(action) {
-            leave(way, cx);
-            return Task::none();
-        }
-        after_exit(cx.shared.animations, power::act(action))
+        let way = match OPTIONS[index].does {
+            Does::Lock => {
+                return after_exit(cx.shared.animations, async {
+                    lume_shell_core::detached::launch("sh", ["-c", LOCK_CMD]);
+                });
+            }
+            Does::LogOut if self.to_leave => {
+                log_out_now(cx);
+                return Task::none();
+            }
+            Does::LogOut => Way::LogOut,
+            Does::Power(action) => match Way::of(action) {
+                Some(way) => way,
+                None => return after_exit(cx.shared.animations, power::act(action)),
+            },
+        };
+        leave(way, cx);
+        Task::none()
     }
 }
 
 impl Surface for PowerOsd {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_power_osd";
-    const WIDTH: f32 = CARD_W;
+    const WIDTH: f32 = card_w(OPTIONS.len());
     const MAX_HEIGHT: f32 = CARD_H;
     const SERVICES: &'static [&'static str] = &[];
     const PLACEMENT: Placement = Placement::Center;
     const KEYBOARD_EXCLUSIVE: bool = true;
     const PIECE: Option<&'static str> = Some("power-menu");
-    const SHORTCUT: Option<(&'static str, &'static str)> = Some(("power-menu", "Power: suspend, hibernate, restart, shut down"));
+    const SHORTCUT: Option<(&'static str, &'static str)> = Some(("power-menu", "Power: lock, suspend, hibernate, log out, restart, shut down"));
 
     fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {
         self.closing = false;
+        self.open = true;
         self.picker.stop();
-        // Always open on Suspend so a stray Enter never costs more than a nap.
-        self.picker.snap(0);
+        self.to_leave = self.asked.take().is_some_and(|at| at.elapsed() < ASKED_MAX);
+        // On Suspend unless asked to leave, so a stray Enter never costs more than a nap.
+        self.picker.snap(if self.to_leave { LOG_OUT } else { SUSPEND });
         cosmic::task::future(async { Msg::CanHibernate(power::can_hibernate().await) })
     }
 
     fn on_close(&mut self) {
         self.closing = true;
+        self.open = false;
         self.picker.stop();
     }
 
@@ -556,8 +604,16 @@ impl Surface for PowerOsd {
             Msg::CanHibernate(can) => {
                 self.can_hibernate = can;
                 if !self.usable(self.picker.selected) {
-                    self.picker.snap(0);
+                    self.picker.snap(SUSPEND);
                 }
+            }
+            Msg::Leaving if self.closing || !self.open => {
+                self.asked = Some(Instant::now());
+                cx.open();
+            }
+            Msg::Leaving => {
+                self.to_leave = true;
+                self.picker.select(LOG_OUT, cx.shared.animations);
             }
             Msg::Frame(now) => self.picker.tick(now),
             Msg::Hover(i, on) => self.picker.set_hover(i, on),
@@ -572,22 +628,10 @@ impl Surface for PowerOsd {
                 cx.close();
             }
             Msg::Prev => {
-                let can_hibernate = self.can_hibernate;
-                self.picker.step(
-                    -1,
-                    OPTIONS.len(),
-                    |i| OPTIONS[i].action != PowerAction::Hibernate || can_hibernate,
-                    cx.shared.animations,
-                );
+                self.step(-1, cx.shared.animations);
             }
             Msg::Next => {
-                let can_hibernate = self.can_hibernate;
-                self.picker.step(
-                    1,
-                    OPTIONS.len(),
-                    |i| OPTIONS[i].action != PowerAction::Hibernate || can_hibernate,
-                    cx.shared.animations,
-                );
+                self.step(1, cx.shared.animations);
             }
             Msg::Activate => return self.activate(self.picker.selected, cx),
         }
@@ -617,11 +661,27 @@ impl Surface for PowerOsd {
     fn subscription(&self, open: bool) -> Subscription<Msg> {
         subscription(open, map_key)
     }
+
+    /// `lume-bar msg leave menu`, from lume-comp's Super+Shift+E.
+    fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
+        (verb == "leave" && arg == "menu").then_some(Msg::Leaving)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_opens_on_what_costs_least_unless_asked_to_leave() {
+        assert_eq!(OPTIONS[SUSPEND].does, Does::Power(PowerAction::Suspend));
+        assert_eq!(OPTIONS[LOG_OUT].does, Does::LogOut);
+        let menu = PowerOsd::default();
+        assert!(matches!(menu.ipc("leave", "menu"), Some(Msg::Leaving)));
+        assert!(menu.ipc("leave", "log-out").is_none(), "the card's");
+        // Only hibernating depends on the machine.
+        assert_eq!((0..OPTIONS.len()).filter(|&i| !menu.usable(i)).collect::<Vec<_>>(), [2]);
+    }
 
     #[test]
     fn a_plate_of_the_new_look_is_the_button_of_what_it_is() {

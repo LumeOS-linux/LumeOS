@@ -250,13 +250,9 @@ fn card_side(card_idx: usize, p: f32, w: f32) -> f32 {
     w * (1.0 - card_scale(card_idx, p)) * 0.5
 }
 
-/// Where the columns of [`NotificationDeck::drawn_columns`] begin, in radii
-/// of a card: by the last, a corner leaves open no more than a foot shows.
-const CORNER_STEPS: [f32; 4] = [0.0, 0.1, 0.25, 0.5];
-
 /// `area` cut in the columns `(x, top)`, mirrored about the middle of a card
 /// from `left`, `w` wide. The outer ones hold what is beside the card.
-fn column_clips(columns: &[(f32, f32)], area: Rectangle, left: f32, w: f32) -> Vec<Rectangle> {
+pub(super) fn column_clips(columns: &[(f32, f32)], area: Rectangle, left: f32, w: f32) -> Vec<Rectangle> {
     let (end, bottom) = (area.x + area.width, area.y + area.height);
     let mut clips = Vec::with_capacity(columns.len() * 2);
     let mut clip = |from: f32, to: f32, top: f32| {
@@ -388,16 +384,7 @@ impl<'a, M> NotificationDeck<'a, M> {
     /// glass. One column where nothing of those corners is open.
     fn drawn_columns(&self, card_idx: usize, lead: f32, w: f32, h_hdr: f32, h_cards: &[f32]) -> Vec<(f32, f32)> {
         let own = card_side(card_idx, self.card_progress(card_idx), w);
-        let r = super::nevoa::card_radius();
-        let mut columns: Vec<(f32, f32)> = Vec::with_capacity(CORNER_STEPS.len());
-        for step in CORNER_STEPS {
-            let x = own + r * step;
-            let top = self.drawn_from(card_idx, x, lead, w, h_hdr, h_cards);
-            if columns.last().is_none_or(|&(_, before)| top - before > 0.5) {
-                columns.push((x, top));
-            }
-        }
-        columns
+        super::nevoa::foot_columns(own, |x| self.drawn_from(card_idx, x, lead, w, h_hdr, h_cards))
     }
 
     /// Computes collapsed and expanded Y positions for card `i` (`0..n`).

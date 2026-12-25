@@ -5,21 +5,25 @@
 //! In `hoje` nothing here is drawn: the buttons keep the outline they had.
 
 use std::borrow::Cow;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use cosmic::Element;
 use cosmic::iced::advanced::clipboard::DndDestinationRectangles;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::widget::operation::Focusable;
+use cosmic::iced::advanced::widget::operation::focusable::unfocus;
 use cosmic::iced::advanced::widget::{Id, Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Renderer as _, Shell, mouse, overlay, renderer};
 use cosmic::iced::border::Radius;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Border, Color, Event, Length, Pixels, Rectangle, Shadow, Size, Vector};
 use cosmic::widget::{self, container};
 
 use crate::palette::{Palette, Place};
 use crate::shell::sheet;
-use crate::shell::tip::Tip;
+use crate::shell::tip::{Banded, Tip};
 use crate::text::{self, Style};
 use crate::tokens;
 
@@ -108,6 +112,83 @@ fn drawn(of: Rectangle, radius: Radius, out: f32, inside: bool, seen: &Rectangle
     }
     let [a, b, c, d]: [f32; 4] = radius.into();
     Drawn { bounds: round, radius: [a + out, b + out, c + out, d + out].into(), inside: false }
+}
+
+/// Takes the keyboard from what has it, for a menu that opens: its rows are
+/// next, by an arrow or Tab, and the button that opened it has no ring beside
+/// theirs. In `hoje`, whose menus take no arrows, it does nothing.
+pub fn let_go<T: Send + 'static>() -> cosmic::iced::Task<T> {
+    if tokens::now().nevoa() { cosmic::iced::runtime::task::widget(unfocus()) } else { cosmic::iced::Task::none() }
+}
+
+/// What had the keyboard when a menu opened, for Escape to give it back. With
+/// the pointer nothing had it, and nothing gets it.
+///
+/// By its place in the window: what is before it is to be the same when the
+/// menu goes, and the menu is after it.
+#[derive(Debug, Clone, Default)]
+pub struct Kept(Arc<Mutex<Option<usize>>>);
+
+impl Kept {
+    /// As [`let_go`], and knows what had it.
+    pub fn let_go<T: Send + 'static>(&self) -> cosmic::iced::Task<T> {
+        self.set(None);
+        if tokens::now().nevoa() { cosmic::iced::runtime::task::widget(self.taking()) } else { cosmic::iced::Task::none() }
+    }
+
+    /// Gives it back, once.
+    pub fn back<T: Send + 'static>(&self) -> cosmic::iced::Task<T> {
+        self.giving().map_or_else(cosmic::iced::Task::none, cosmic::iced::runtime::task::widget)
+    }
+
+    fn set(&self, at: Option<usize>) -> Option<usize> {
+        std::mem::replace(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner), at)
+    }
+
+    pub(crate) fn taking(&self) -> Take {
+        Take { kept: self.clone(), next: 0 }
+    }
+
+    pub(crate) fn giving(&self) -> Option<Give> {
+        self.set(None).map(|at| Give { at, next: 0 })
+    }
+}
+
+/// See [`Kept::let_go`].
+pub(crate) struct Take {
+    kept: Kept,
+    next: usize,
+}
+
+impl<T> Operation<T> for Take {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+        if state.is_focused() {
+            self.kept.set(Some(self.next));
+            state.unfocus();
+        }
+        self.next += 1;
+    }
+}
+
+/// See [`Kept::back`].
+pub(crate) struct Give {
+    at: usize,
+    next: usize,
+}
+
+impl<T> Operation<T> for Give {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+        if self.next == self.at { state.focus() } else { state.unfocus() }
+        self.next += 1;
+    }
 }
 
 /// Whether something has the keyboard.
@@ -338,15 +419,36 @@ pub(crate) fn called<'a, M: Clone + 'static>(button: widget::button::Button<'a, 
 /// `content` with `name` by it once the pointer or the keyboard has been on
 /// it for a while. In `hoje` there is none.
 pub fn tip<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: impl Into<Cow<'a, str>>, p: Palette) -> Element<'a, M> {
-    tip_of(content, name.into(), None, p)
+    tip_of(content, name.into(), None, false, p)
+}
+
+/// [`tip`], no wider than the [`band`] it is in and inside it: a name with no
+/// room there on one line goes on two, then ends in `…`.
+pub fn tip_within<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: impl Into<Cow<'a, str>>, p: Palette) -> Element<'a, M> {
+    tip_of(content, name.into(), None, true, p)
+}
+
+/// `content`, a card, as what the [`tip_within`]s in it keep to, from its left
+/// edge to its right one. Nothing else of it is other.
+pub fn band<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    Element::new(Banded(content.into()))
 }
 
 /// [`tip`], with `more` to be known of it under its name.
 pub fn tip_more<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: impl Into<Cow<'a, str>>, more: &'static str, p: Palette) -> Element<'a, M> {
-    tip_of(content, name.into(), Some(more), p)
+    tip_of(content, name.into(), Some(more), false, p)
 }
 
-fn tip_of<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: Cow<'a, str>, more: Option<&'static str>, mut p: Palette) -> Element<'a, M> {
+/// The most lines of a tip in a [`band`].
+const TIP_LINES: usize = 2;
+
+fn tip_of<'a, M: Clone + 'static>(
+    content: impl Into<Element<'a, M>>,
+    name: Cow<'a, str>,
+    more: Option<&'static str>,
+    within: bool,
+    mut p: Palette,
+) -> Element<'a, M> {
     if !p.nevoa {
         return content.into();
     }
@@ -354,6 +456,15 @@ fn tip_of<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: Cow<
     // Inside a program's own surface there is no glass to have behind it.
     (p.place, p.glass) = (Place::Solid, None);
     let line = |words: Cow<'a, str>, ink: Color| text::styled(words, Style::Readout, false).size(Pixels(text::px(t.text))).class(cosmic::style::Text::Color(ink));
+    let tall = within.then(|| {
+        let name = name.clone();
+        let tall = sheet::sheet(p, |p| {
+            let lines = line(name, p.fg).wrapping(Wrapping::WordOrGlyph).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(TIP_LINES)));
+            // As far from the edges as the one line is.
+            container(lines).padding([((t.height - Style::Readout.line_height()) / 2.0).max(0.0), t.pad_x])
+        });
+        tall.corners(t.radius).into()
+    });
     let sheet = sheet::sheet(p, |p| {
         let name = container(line(name, p.fg)).center_y(t.height);
         let words: Element<'a, M> = match more {
@@ -363,7 +474,7 @@ fn tip_of<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, name: Cow<
         };
         container(words).padding([0.0, t.pad_x])
     });
-    Element::new(Tip { content: content.into(), tip: sheet.corners(t.radius).into(), gap: t.gap, delay: Duration::from_millis(u64::from(t.delay_ms)) })
+    Element::new(Tip { content: content.into(), tip: sheet.corners(t.radius).into(), tall, gap: t.gap, delay: Duration::from_millis(u64::from(t.delay_ms)) })
 }
 
 #[cfg(test)]

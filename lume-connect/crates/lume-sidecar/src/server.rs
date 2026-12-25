@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use lume_protocol::SidecarCodec;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 
@@ -29,6 +29,7 @@ use crate::encoder::{
 };
 use crate::ext_capture;
 use crate::ext_shm::LatestFrameSlot;
+use crate::pace::{self, Pace};
 use crate::hypr::{SidecarDisplay, bind_touch_and_stylus_to_output, dispatch_gesture, recommended_scale};
 use crate::protocol::{
     AuthChallenge, AuthProof, BitrateControl, ClientAuth, ClientHello, FLAG_VIDEO_KEYFRAME,
@@ -49,6 +50,9 @@ pub struct ServerAuth {
     pub master_token: Option<String>,
     /// Ephemeral single-session tokens issued via `SidecarOffer`.
     pub session_tokens: Arc<RwLock<HashSet<String>>>,
+    /// Over the relay: the device and the pair's key for the Sidecar, and nothing else is let in
+    /// (`auth::relay_secret`). The relay has the token.
+    pair: Option<(String, [u8; 32])>,
 }
 
 impl ServerAuth {
@@ -56,7 +60,13 @@ impl ServerAuth {
         Self {
             master_token,
             session_tokens: Arc::new(RwLock::new(HashSet::new())),
+            pair: None,
         }
+    }
+
+    /// Only `device`, by the key it and this desktop agreed on over the cable.
+    pub(crate) fn of_pair(device: String, key: [u8; 32]) -> Self {
+        Self { pair: Some((device, key)), ..Self::new(None) }
     }
 
     pub async fn register_session_token(&self, token: String) {
@@ -181,7 +191,15 @@ async fn handshake_steps<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         .await
         .map_err(|e| format!("write preamble failed: {e}"))?;
     let server_nonce = crate::auth::new_nonce().map_err(|e| format!("no random nonce: {e}"))?;
-    send_json(writer, FrameType::AuthChallenge, &AuthChallenge { nonce: server_nonce.clone() })
+    let ephemeral = match auth.pair {
+        Some(_) => Some(lume_secure::Ephemeral::new().map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let challenge = AuthChallenge {
+        nonce: server_nonce.clone(),
+        point: ephemeral.as_ref().map(|e| hex::encode(e.public)),
+    };
+    send_json(writer, FrameType::AuthChallenge, &challenge)
         .await
         .map_err(|e| format!("write AuthChallenge failed: {e}"))?;
     let hello_frame = read_frame_up_to(reader, MAX_HANDSHAKE_FRAME_BYTES)
@@ -199,6 +217,25 @@ async fn handshake_steps<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             let _ = send_json(writer, FrameType::ServerHello, &refusal(String::new(), "unknown channel")).await;
             return Err(format!("unknown channel {other:?}"));
         }
+    };
+    // Over the relay only the pair's key counts, and only for its own device.
+    let of_pair;
+    let auth = match (&auth.pair, ephemeral) {
+        (Some((device, key)), Some(ephemeral)) => {
+            let public = ephemeral.public;
+            let point = hello
+                .auth
+                .as_ref()
+                .filter(|_| hello.device_id == *device)
+                .and_then(|a| hex::decode(a.point.as_ref()?).ok());
+            let secret = point.and_then(|point| {
+                let shared = ephemeral.agree(&point)?;
+                Some(crate::auth::relay_secret(key, &shared, &public, &point))
+            });
+            of_pair = ServerAuth::new(secret);
+            &of_pair
+        }
+        _ => auth,
     };
     // The MAC covers the whole hello, so nothing in it is acted on unless it came as sent.
     let proof = match &hello.auth {
@@ -365,7 +402,14 @@ impl Drop for Pending {
 /// - Secondary socket (`channel = "input"`): dedicated Touch / Stylus / Keyboard / Ping channel
 ///   attaching to the active `session_id`, preventing reverse traffic from triggering `adbd` Nagle
 ///   turnaround stalls on the video stream!
-pub async fn run_server(listener: TcpListener, auth: ServerAuth) -> std::io::Result<()> {
+///
+/// `relayed`: the devices that come over the relay ([`crate::relay`]), under the same rules: one
+/// session at a time, whichever way it came.
+pub async fn run_server(
+    listener: TcpListener,
+    auth: ServerAuth,
+    mut relayed: mpsc::Receiver<crate::relay::Relayed>,
+) -> std::io::Result<()> {
     let addr: SocketAddr = listener.local_addr()?;
     info!(%addr, "lume-sidecar server listening");
 
@@ -374,7 +418,23 @@ pub async fn run_server(listener: TcpListener, auth: ServerAuth) -> std::io::Res
     let gate = Gate::default();
 
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            Some(met) = relayed.recv() => {
+                let (active_cancel, active_input) = (active_cancel.clone(), active_input.clone());
+                tokio::spawn(async move {
+                    let auth = ServerAuth::of_pair(met.device.clone(), met.key);
+                    let from = Came::Relay(met.device, met.spent);
+                    info!(peer = %from, "Sidecar client connected");
+                    match handle_client(met.reader, met.writer, from, auth, active_cancel, active_input, None).await {
+                        Ok(()) => info!("Sidecar session over the relay ended cleanly"),
+                        Err(e) => warn!(error = %e, "Sidecar session over the relay ended with error"),
+                    }
+                });
+                continue;
+            }
+        };
+        let (stream, peer) = match accepted {
             Ok(accepted) => accepted,
             Err(e) => {
                 // Out of descriptors (EMFILE) or a connection reset before it was taken: wait a
@@ -413,7 +473,17 @@ pub async fn run_server(listener: TcpListener, auth: ServerAuth) -> std::io::Res
         tokio::spawn(async move {
             let _connection = connection;
             info!(%peer, "Sidecar client connected");
-            let result = handle_client(stream, peer, auth, active_cancel, active_input, pending).await;
+            let (reader, writer) = stream.into_split();
+            let result = handle_client(
+                reader,
+                writer,
+                Came::Straight(peer),
+                auth,
+                active_cancel,
+                active_input,
+                Some(pending),
+            )
+            .await;
             if let Err(e) = result {
                 if e.starts_with(PREAMBLE_FAILED) && e.contains("eof") {
                     // The app dials every address at once and closes the ones it does not keep.
@@ -428,15 +498,51 @@ pub async fn run_server(listener: TcpListener, auth: ServerAuth) -> std::io::Res
     }
 }
 
-async fn handle_client(
-    stream: TcpStream,
-    peer: SocketAddr,
+/// Where a client came from.
+enum Came {
+    Straight(SocketAddr),
+    /// This device, over the relay; and whether the month's allowance there is spent.
+    Relay(String, Arc<AtomicBool>),
+}
+
+impl Came {
+    fn transport(&self) -> crate::transport::Transport {
+        match self {
+            Came::Straight(peer) => crate::transport::transport_of_peer(peer.ip()),
+            Came::Relay(..) => crate::transport::Transport::Wifi,
+        }
+    }
+
+    fn address(&self) -> Option<&SocketAddr> {
+        match self {
+            Came::Straight(peer) => Some(peer),
+            Came::Relay(..) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Came {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Came::Straight(peer) => peer.fmt(f),
+            Came::Relay(device, _) => write!(f, "{device} over the relay"),
+        }
+    }
+}
+
+async fn handle_client<R, W>(
+    mut reader: R,
+    mut writer: W,
+    peer: Came,
     auth: ServerAuth,
     active_cancel: ActiveCancelSlot,
     active_input: ActiveInputSlot,
-    pending: Pending,
-) -> Result<(), String> {
-    let (mut reader, mut writer) = stream.into_split();
+    pending: Option<Pending>,
+) -> Result<(), String>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
 
     // Nothing else happens before both sides proved they know the token, and all that follows is
     // sealed (protocol 3).
@@ -529,7 +635,7 @@ async fn handle_client(
     // Checked before the session that is on is touched: a connection the wrong way is refused
     // and leaves it alone.
     let transport = settle_transport(&hello);
-    let came = crate::transport::transport_of_peer(peer.ip());
+    let came = peer.transport();
     let (session_stop, stop_notify) = match take_over(transport, came, &active_cancel).await {
         Ok(session) => session,
         Err(why) => {
@@ -634,7 +740,7 @@ async fn handle_client(
         }
     };
     // Universal Control leaves this device alone until the session ends.
-    let _universal_paused = crate::presence::Mark::new(&hello.device_id, &hello.device_name, hello.mode, &peer);
+    let _universal_paused = crate::presence::Mark::new(&hello.device_id, &hello.device_name, hello.mode, peer.address());
 
     // Under lume-comp (F16b `sidecar.sock`), touch and pen travel directly over the
     // compositor's socket with no `/dev/uinput` needed. Keep `InputInjector` only for
@@ -744,6 +850,7 @@ async fn handle_client(
     }
     let (wake_tx, _wake_rx) = watch::channel(0u64);
     let idr_gate = Arc::new(IdrGate::default());
+    let pace = matches!(peer, Came::Relay(..)).then(|| Arc::new(Pace::new(pace::RELAY)));
     let mut keep_au_tx: Option<mpsc::Sender<EncodedUnit>> = None;
     let mut capturer: Option<OutputCapturer> = None;
     let mut shm_slot: Option<LatestFrameSlot> = None;
@@ -756,6 +863,7 @@ async fn handle_client(
         let stop_bg = session_stop.clone();
         let idr_bg = idr_gate.clone();
         let bitrate = hello.bitrate_kbps;
+        let pace_bg = pace.clone();
         enc_thread = Some(
             std::thread::Builder::new()
                 .name("sidecar-ext-dmabuf".into())
@@ -767,6 +875,7 @@ async fn handle_client(
                         au_tx,
                         idr_bg,
                         stop_bg.clone(),
+                        pace_bg,
                     ) {
                         warn!(error = %e, "native ext_image_copy_capture DMA-BUF pipeline failed");
                         tell_pc("Sidecar sem vídeo", &format!("A captura e codificação na placa falhou: {e}"));
@@ -832,6 +941,7 @@ async fn handle_client(
         let enc_idr = idr_gate.clone();
         let enc_fps = display.fps;
         let enc_bitrate = hello.bitrate_kbps;
+        let enc_pace = pace.clone();
         enc_thread = Some(
             std::thread::Builder::new()
                 .name("sidecar-encode".into())
@@ -846,11 +956,18 @@ async fn handle_client(
                         enc_idr,
                         au_tx,
                         enc_stop,
+                        enc_pace,
                     );
                 })
                 .map_err(|e| format!("failed spawning encode worker: {e}"))?,
         );
     } else {
+        #[cfg(feature = "replay")]
+        if let Some(file) = std::env::var_os("LUME_SIDECAR_REPLAY") {
+            let size = std::env::var("LUME_SIDECAR_REPLAY_SIZE").ok().and_then(|s| s.parse().ok()).unwrap_or(25_000);
+            let (tx, stop, pace) = (au_tx.clone(), session_stop.clone(), pace.clone());
+            std::thread::spawn(move || crate::replay::run(file.as_ref(), size, tx, stop, pace));
+        }
         keep_au_tx = Some(au_tx);
     }
 
@@ -858,6 +975,7 @@ async fn handle_client(
     let writer_stop = session_stop.clone();
     let writer_notify = stop_notify.clone();
     let idr_writer = idr_gate.clone();
+    let over_relay = pace.is_some();
     let mut writer_task = tokio::spawn(async move {
         let mut seq: u32 = 0;
         let mut win_start = std::time::Instant::now();
@@ -875,6 +993,16 @@ async fn handle_client(
             tokio::select! {
                 biased;
                 Some(pong_payload) = pong_rx.recv() => {
+                    if over_relay {
+                        // The one connection there is: the device takes a Pong that waits for the
+                        // next change of the screen for a link that died.
+                        if writer.write_frame(FrameType::Pong, 0, &pong_payload).await.is_err()
+                            || writer.flush().await.is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     // Hold Pong and coalesce it into the exact same TCP write as the next VideoAu
                     // (within <=16.6 ms) so adbd's Nagle never stalls the next video frame by 40 ms!
                     pending_pong = Some(pong_payload);
@@ -952,6 +1080,28 @@ async fn handle_client(
         );
         writer_stop.store(true, Ordering::Relaxed);
         writer_notify.notify_waiters();
+    });
+
+    // The month's use of the relay, and a picture gone coarse in motion made sharp again when the
+    // screen is still.
+    let relay_task = pace.clone().map(|pace| {
+        let idr = idr_gate.clone();
+        let spent = match &peer {
+            Came::Relay(_, spent) => spent.clone(),
+            Came::Straight(_) => Arc::default(),
+        };
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(Duration::from_millis(250));
+            loop {
+                every.tick().await;
+                if spent.load(Ordering::Relaxed) {
+                    pace.spare();
+                }
+                if pace.sharpen() {
+                    idr.record_request();
+                }
+            }
+        })
     });
 
     // Reader loop: receives touch, stylus, pointer, keyboard, text, gestures, resize, ping
@@ -1136,7 +1286,11 @@ async fn handle_client(
                 let _ = pong_tx.try_send(frame.payload);
             }
             FrameType::Ack => {
-                // Lightweight Delayed-ACK breaker from client; no response needed.
+                // Over the relay, how much of the video the device has read. Otherwise a
+                // lightweight Delayed-ACK breaker: no response needed.
+                if let (Some(pace), Ok(total)) = (&pace, frame.payload.as_slice().try_into()) {
+                    pace.acked(u64::from_be_bytes(total));
+                }
             }
             _ => {}
         }
@@ -1158,6 +1312,9 @@ async fn handle_client(
     }
     if let Some(ref mut inj) = injector {
         inj.release_all();
+    }
+    if let Some(t) = relay_task {
+        t.abort();
     }
     if let Some(t) = dmabuf_task {
         t.abort();
@@ -1247,7 +1404,9 @@ fn encode_worker(
     idr_gate: Arc<IdrGate>,
     au_tx: mpsc::Sender<EncodedUnit>,
     stop: Arc<AtomicBool>,
+    pace: Option<Arc<Pace>>,
 ) {
+    let mut paced_kbps = 0;
     let mut encoder: Option<VideoEncoder> = None;
     let mut last_frame: Option<SharedFrame> = None;
     let mut last_pushed: Option<(u64, Instant)> = None;
@@ -1272,6 +1431,8 @@ fn encode_worker(
     while !stop.load(Ordering::Relaxed) {
         while let Ok(cmd) = ctrl_rx.try_recv() {
             match cmd {
+                // The way says the rate, not the device.
+                ControlCmd::SetBitrate(_) if pace.is_some() => {}
                 ControlCmd::SetBitrate(kbps) => {
                     bitrate_kbps = kbps;
                     if let Some(ref enc) = encoder {
@@ -1285,6 +1446,22 @@ fn encode_worker(
                     last_frame = None;
                     last_pushed = None;
                     last_real_frame_at = None;
+                }
+            }
+        }
+
+        // The slot keeps only the newest frame: what is taken after the wait is what the screen
+        // shows now.
+        if let Some(pace) = &pace {
+            if !pace.wait(&stop) {
+                break;
+            }
+            let kbps = pace.kbps();
+            if kbps.abs_diff(paced_kbps) > paced_kbps / 8 {
+                paced_kbps = kbps;
+                bitrate_kbps = kbps;
+                if let Some(ref enc) = encoder {
+                    enc.set_bitrate(kbps);
                 }
             }
         }
@@ -1406,6 +1583,7 @@ fn encode_worker(
                     let pflag_bg = pflag.clone();
                     let stop_bg = stop.clone();
                     let tx_bg = au_tx.clone();
+                    let pace_bg = pace.clone();
                     push_times = Arc::new(StdMutex::new(VecDeque::with_capacity(16)));
                     let times_bg = push_times.clone();
                     let j = std::thread::Builder::new()
@@ -1464,6 +1642,9 @@ fn encode_worker(
                                         win_enc_max_ms = 0.0;
                                         win_start = Instant::now();
                                     }
+                                }
+                                if let Some(pace) = &pace_bg {
+                                    pace.sending(unit.data.len());
                                 }
                                 if tx_bg.blocking_send(unit).is_err() {
                                     stop_bg.store(true, Ordering::Relaxed);
@@ -1589,7 +1770,7 @@ async fn commit_utf8_text(text: &str, injector: Option<&mut InputInjector>) {
 
 /// A desktop notification on the PC (best effort, never blocks the session): the tablet gets the
 /// same reason through `ServerHello.error` or the end of the session.
-fn tell_pc(summary: &str, body: &str) {
+pub(crate) fn tell_pc(summary: &str, body: &str) {
     let (summary, body) = (summary.to_string(), body.to_string());
     let _ = std::thread::Builder::new().name("sidecar-notify".into()).spawn(move || {
         let _ = std::process::Command::new("notify-send")

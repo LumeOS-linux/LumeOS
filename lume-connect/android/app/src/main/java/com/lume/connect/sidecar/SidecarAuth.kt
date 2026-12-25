@@ -75,6 +75,18 @@ object SidecarAuth {
     fun serverMac(token: String, serverNonce: String, clientNonce: String, channel: String, helloDigest: String): String =
         mac("server", token, serverNonce, clientNonce, channel, helloDigest)
 
+    /**
+     * What stands for the token over the relay, which knows the token: made of the key only this
+     * device and its desktop have ([com.lume.connect.pair.PairFormat.Use.SIDECAR]) and of the
+     * ephemeral exchange of this connection. `relay_secret` in `auth.rs`, with the same vector.
+     */
+    fun relaySecret(pair: ByteArray, shared: ByteArray, serverPoint: ByteArray, clientPoint: ByteArray): String =
+        hex(SidecarCipher.hkdfSha256(serverPoint + clientPoint, shared + pair, "LMSC3 relay".toByteArray(Charsets.US_ASCII), 32))
+
+    fun unhex(s: String): ByteArray? =
+        if (s.length % 2 != 0 || s.any { Character.digit(it, 16) < 0 }) null
+        else ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+
     /** The server proved it knows `token` (constant time). */
     fun serverProved(
         token: String,

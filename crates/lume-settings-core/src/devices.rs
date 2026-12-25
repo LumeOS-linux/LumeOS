@@ -44,7 +44,7 @@ pub const DIRECT_PORT: u16 = 4780;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LumeConnectState {
     pub daemon_running: bool,
-    /// systemd said it knows of no such service: there is nothing to start.
+    /// systemd said that there is no `lumed.service` here. Not known is not that.
     pub absent: bool,
     pub socket_exists: bool,
     pub relay_url: String,
@@ -414,25 +414,6 @@ fn systemctl_user_active(unit: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Whether a unit of the user's is running, and whether there is none of that
-/// name. Nothing is said to be missing when systemd did not answer.
-fn unit_state(unit: &str) -> (bool, bool) {
-    let said = Command::new("systemctl")
-        .args(["--user", "show", "-p", "LoadState", "-p", "ActiveState", unit])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default();
-    parse_unit_state(&said)
-}
-
-fn parse_unit_state(said: &str) -> (bool, bool) {
-    let is = |line: &str| said.lines().any(|l| l.trim() == line);
-    let running = ["active", "reloading", "refreshing"].iter().any(|s| is(&format!("ActiveState={s}")));
-    (running, !running && is("LoadState=not-found"))
-}
-
 /// Whether what went wrong is that lumed could not be asked, and not something
 /// it answered.
 pub fn unanswered(why: &str) -> bool {
@@ -444,6 +425,20 @@ const NO_WRITE: &str = "lumed write: ";
 const NO_READ: &str = "lumed read: ";
 const NO_REPLY: &str = "lumed closed connection without reply";
 const NO_JSON: &str = "lumed invalid JSON: ";
+
+/// Whether the user's systemd answers that it knows no such unit.
+fn unit_is_missing(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["--user", "show", "--property=LoadState", "--value", unit])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success() && says_missing(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn says_missing(load_state: &str) -> bool {
+    load_state.trim() == "not-found"
+}
 
 fn read_env_var(path: &PathBuf, keys: &[&str]) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
@@ -501,7 +496,8 @@ pub(crate) fn lumed_rpc(req: &Value, timeout: Duration) -> Result<Value, String>
 }
 
 fn read_lume_connect(store: &Store) -> LumeConnectState {
-    let (daemon_running, absent) = unit_state("lumed.service");
+    let daemon_running = systemctl_user_active("lumed.service");
+    let absent = !daemon_running && unit_is_missing("lumed.service");
     let socket_path = lume_socket_path();
     let socket_exists = socket_path.exists();
     let relay_url = read_env_var(&lume_env_path(), &["LUME_RELAY_URL", "RELAY_URL"]).unwrap_or_default();
@@ -1119,23 +1115,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_clear_answer_says_that_a_unit_is_not_there() {
+        assert!(says_missing("not-found\n"));
+        for other in ["", "loaded\n", "masked\n", "error\n", "bad-setting\n"] {
+            assert!(!says_missing(other), "{other:?}");
+        }
+    }
+
+    #[test]
     fn the_port_is_the_last_part_of_where_it_listens() {
         assert_eq!(port_of("0.0.0.0:4780"), Some(4780));
         assert_eq!(port_of("[::]:5000"), Some(5000));
         assert_eq!((port_of("0.0.0.0"), port_of("0.0.0.0:0"), port_of("host:port")), (None, None, None));
-    }
-
-    #[test]
-    fn a_service_is_missing_only_when_systemd_says_so() {
-        let said = |load: &str, active: &str| parse_unit_state(&format!("LoadState={load}\nActiveState={active}\n"));
-        assert_eq!(said("loaded", "active"), (true, false));
-        assert_eq!(said("loaded", "reloading"), (true, false));
-        assert_eq!(said("loaded", "failed"), (false, false));
-        assert_eq!(said("masked", "inactive"), (false, false));
-        assert_eq!(said("not-found", "inactive"), (false, true));
-        // Its file is gone and it still runs.
-        assert_eq!(said("not-found", "active"), (true, false));
-        assert_eq!(parse_unit_state(""), (false, false));
     }
 
     #[test]

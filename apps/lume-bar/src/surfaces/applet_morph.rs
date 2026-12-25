@@ -121,7 +121,7 @@ impl Feel {
 
 /// How far along `curve` the compositor is `u` of the way through (from rest),
 /// as `lume-comp` evaluates it (`animations::surface::Run::evaluate`).
-fn progress(curve: Curve, u: f32) -> f32 {
+pub(super) fn progress(curve: Curve, u: f32) -> f32 {
     let u = u.max(0.0);
     match curve {
         Curve::Spring => {

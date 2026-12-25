@@ -23,6 +23,8 @@ const MAX_CONNECTIONS: usize = 512;
 const MAX_STRANGERS: usize = 64;
 /// The longest frame, and the longest message: lume-mirror's records are no longer.
 const MAX_FRAME: usize = (16 << 20) + 64;
+/// See [`StreamJoinFrame::v`].
+const COUNTS: u32 = 2;
 /// A key of a session has 64 digits.
 const MIN_PEER_KEY: usize = 32;
 
@@ -33,27 +35,32 @@ struct StreamJoinFrame {
     #[serde(default)]
     token: String,
     session: String,
-    /// With the token: who else may join, whoever knows this key. Without it, that key. A phone
-    /// joins its lume-mirror session with it and never hears of the token.
+    /// The key of the session: whoever opens it, with the token, says it, and only who has it comes
+    /// in. A phone joins its lume-mirror session with it and never hears of the token.
     #[serde(default)]
     peer_key: Option<String>,
+    /// Of whoever opens it: 2 from the programs that count what they send through here against the
+    /// month's allowance (`relay_use` of `lume-protocol`). Those of before are not let in.
+    #[serde(default)]
+    v: u32,
 }
 
 /// The first one of a stream session, waiting for the other.
 struct StreamWaiter {
-    peer_key: Option<String>,
+    peer_key: String,
     tx: oneshot::Sender<WebSocketStream<TcpStream>>,
 }
 
 impl StreamWaiter {
-    fn admits(&self, key: Option<&str>) -> bool {
-        match (&self.peer_key, key) {
-            (Some(ours), Some(key)) => {
-                key.len() >= MIN_PEER_KEY && constant_time_eq(ours.as_bytes(), key.as_bytes())
-            }
-            _ => false,
-        }
+    fn admits(&self, key: &str) -> bool {
+        constant_time_eq(self.peer_key.as_bytes(), key.as_bytes())
     }
+}
+
+/// Who comes to a stream session.
+enum Place {
+    First(oneshot::Receiver<WebSocketStream<TcpStream>>),
+    Second(StreamWaiter),
 }
 
 #[derive(Clone)]
@@ -346,60 +353,47 @@ async fn handle_stream_join(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let session = join.session.trim().to_string();
     let trusted = constant_time_eq(join.token.as_bytes(), state.token.as_bytes());
-    let has_key = join.peer_key.as_deref().is_some_and(|key| key.len() >= MIN_PEER_KEY);
-    // Whoever waits is taken with the same look that admits the one who comes. Who has nothing
-    // to show does not hold up the others for it.
-    let peer_waiter = if !trusted && !has_key {
-        None
-    } else {
-        let mut map = state.streams.write().await;
-        let admits = |waiter: &StreamWaiter| waiter.admits(join.peer_key.as_deref());
-        if trusted || map.get(&session).is_some_and(admits) {
-            map.remove(&session)
-        } else {
-            None
-        }
-    };
-    if !trusted && peer_waiter.is_none() {
-        let _ = ws
-            .send(WsMessage::Text(
-                r#"{"type":"error","code":"unauthorized","msg":"invalid token"}"#.into(),
-            ))
-            .await;
-        return Err("invalid stream_join token".into());
-    }
-    drop(stranger);
+    // Nobody meets anybody without the key of the session, the token or not: both make it from the
+    // key they agreed on over the cable, which is not known here.
+    let key = join.peer_key.filter(|key| key.len() >= MIN_PEER_KEY);
     // ASCII: it is cut for the log.
-    if session.len() < 12 || session.len() > 128 || !session.is_ascii() {
-        let _ = ws
-            .send(WsMessage::Text(
-                r#"{"type":"error","code":"invalid_session","msg":"session id length invalid"}"#
-                    .into(),
-            ))
-            .await;
-        return Err("invalid stream session id".into());
-    }
-
-    if let Some(waiter) = peer_waiter {
-        // Second peer arrived — hand off our WebSocket directly to the first peer's bridge task.
-        if waiter.tx.send(ws).is_err() {
-            return Err("stream session peer vanished before bridge".into());
+    let is_name = (12..=128).contains(&session.len()) && session.is_ascii();
+    let place = match key {
+        Some(key) if is_name => {
+            // One look for both: of two that come together, one waits and the other finds it.
+            let mut map = state.streams.write().await;
+            match map.get(&session).map(|waiter| waiter.admits(&key)) {
+                Some(true) => map.remove(&session).map(Place::Second),
+                // Who waits keeps waiting.
+                Some(false) => None,
+                None if trusted && join.v >= COUNTS => {
+                    let (tx, rx) = oneshot::channel::<WebSocketStream<TcpStream>>();
+                    map.insert(session.clone(), StreamWaiter { peer_key: key, tx });
+                    Some(Place::First(rx))
+                }
+                None => None,
+            }
         }
-        return Ok(());
-    }
-
-    // First peer — register a oneshot waiter and wait up to STREAM_JOIN_TIMEOUT_SECS.
-    let (tx, rx) = oneshot::channel::<WebSocketStream<TcpStream>>();
-    {
-        let mut map = state.streams.write().await;
-        map.insert(
-            session.clone(),
-            StreamWaiter {
-                peer_key: join.peer_key,
-                tx,
-            },
-        );
-    }
+        _ => None,
+    };
+    let Some(place) = place else {
+        let said = if trusted && !is_name {
+            r#"{"type":"error","code":"invalid_session","msg":"session id length invalid"}"#
+        } else {
+            r#"{"type":"error","code":"unauthorized","msg":"no key of this session"}"#
+        };
+        let _ = ws.send(WsMessage::Text(said.into())).await;
+        return Err("stream_join refused".into());
+    };
+    drop(stranger);
+    let rx = match place {
+        // Hand off our WebSocket directly to the first peer's bridge task.
+        Place::Second(waiter) => {
+            return waiter.tx.send(ws).map_err(|_| "stream session peer vanished before bridge".into());
+        }
+        // Wait up to STREAM_JOIN_TIMEOUT_SECS.
+        Place::First(rx) => rx,
+    };
     info!(%addr, session_prefix = &session[..8], "stream peer waiting for rendezvous");
 
     let mut peer_ws = match tokio::time::timeout(Duration::from_secs(STREAM_JOIN_TIMEOUT_SECS), rx)
@@ -621,7 +615,7 @@ mod tests {
         let (mut ws_a, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
         let (mut ws_b, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
 
-        let join = r#"{"type":"stream_join","token":"secret123","session":"sess-0123456789abcdef"}"#;
+        let join = r#"{"type":"stream_join","token":"secret123","session":"sess-0123456789abcdef","peer_key":"0123456789abcdef0123456789abcdef","v":2}"#;
         ws_a.send(WsMessage::Text(join.into())).await.unwrap();
         ws_b.send(WsMessage::Text(join.into())).await.unwrap();
 
@@ -664,6 +658,7 @@ mod tests {
             let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
             let join = serde_json::json!({
                 "type": "stream_join", "token": "secret123", "session": format!("sess-0123456789-{i}"),
+                "peer_key": "0123456789abcdef0123456789abcdef", "v": 2,
             });
             ws.send(WsMessage::Text(join.to_string().into())).await.unwrap();
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -671,10 +666,32 @@ mod tests {
         }
         // A name that cannot be cut for the log.
         let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-        let join = serde_json::json!({"type": "stream_join", "token": "secret123", "session": "ééééééééé"});
+        let join = serde_json::json!({"type": "stream_join", "token": "secret123", "session": "ééééééééé", "peer_key": "0123456789abcdef0123456789abcdef"});
         ws.send(WsMessage::Text(join.to_string().into())).await.unwrap();
         let said = ws.next().await.unwrap().unwrap().into_text().unwrap().to_string();
         assert!(said.contains("invalid_session"), "{said}");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn two_that_come_together_meet() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(run_server(listener, "secret123".into()));
+        for i in 0..40 {
+            let come = async || {
+                let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+                let join = serde_json::json!({
+                    "type": "stream_join", "token": "secret123", "session": format!("sess-0123456789-{i}"),
+                    "peer_key": "0123456789abcdef0123456789abcdef", "v": 2,
+                });
+                ws.send(WsMessage::Text(join.to_string().into())).await.unwrap();
+                let said = tokio::time::timeout(Duration::from_secs(3), ws.next()).await;
+                said.unwrap().unwrap().unwrap().into_text().unwrap().to_string()
+            };
+            let (a, b) = tokio::join!(come(), come());
+            assert!(a.contains("stream_ready") && b.contains("stream_ready"), "{a} {b}");
+        }
         srv.abort();
     }
 
@@ -694,7 +711,7 @@ mod tests {
         let session = "sess-0123456789abcdef";
         let phone = |key: &str| serde_json::json!({"type": "stream_join", "session": session, "peer_key": key});
         let pc = serde_json::json!({
-            "type": "stream_join", "token": "secret123", "session": session, "peer_key": key,
+            "type": "stream_join", "token": "secret123", "session": session, "peer_key": key, "v": 2,
         });
         async fn answer(
             ws: &mut WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
@@ -705,11 +722,30 @@ mod tests {
         // Nobody opened the session yet.
         assert!(answer(&mut join(phone(key)).await).await.contains("unauthorized"));
 
+        // The token alone opens nothing, nor with a key that is none.
+        for key in [serde_json::Value::Null, "short".into()] {
+            let mut frame = pc.clone();
+            frame["peer_key"] = key;
+            assert!(answer(&mut join(frame).await).await.contains("unauthorized"));
+        }
+
+        // A lume-mirror of before: its key is a good one, and it counts nothing.
+        let mut frame = pc.clone();
+        frame.as_object_mut().unwrap().remove("v");
+        assert!(answer(&mut join(frame).await).await.contains("unauthorized"));
+
         let mut pc = join(pc).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         // Not the key, and the one who waits keeps waiting.
         for wrong in ["", "secret123", "0123456789abcdef0123456789abcdeX"] {
             assert!(answer(&mut join(phone(wrong)).await).await.contains("unauthorized"));
+        }
+        // Nor does the token come in where somebody waits, without the key or with another.
+        for key in [serde_json::Value::Null, "0123456789abcdef0123456789abcdeX".into()] {
+            let frame = serde_json::json!({
+                "type": "stream_join", "token": "secret123", "session": session, "peer_key": key,
+            });
+            assert!(answer(&mut join(frame).await).await.contains("unauthorized"));
         }
         let mut ws = join(phone(key)).await;
         assert!(answer(&mut ws).await.contains("stream_ready"));
