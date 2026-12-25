@@ -301,7 +301,7 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) ->
             return Ok(());
         }
         let Some(w) = daemon::in_front(&wm) else { return Err(Mudou::Janela) };
-        let rect = crate::scene::Rect { x: w.x.into(), y: w.y.into(), w: w.width.into(), h: w.height.into() };
+        let rect = lume_dive_lines::scene::Rect { x: w.x.into(), y: w.y.into(), w: w.width.into(), h: w.height.into() };
         return parece(shared, foto, Mudou::Imagem, |was, now| was.is_alike(now, rect)).await;
     };
     if let Some(cena) = &cena

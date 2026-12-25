@@ -16,11 +16,12 @@ use tokio::sync::Mutex;
 
 use crate::capture::{CapturedFrame, capture_screen};
 use crate::daemon::{self, SharedState, in_front, refresh_windows};
+use crate::porta::{De, Passe, Vai};
 use crate::scene::{Element, SceneClient};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
 use crate::worker_pool::WarmWorkerPool;
-use crate::{doing, refusal, sistema, trace, trava};
+use crate::{doing, porta, refusal, sistema, trace, trava};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
 const TELLS_EVERY: usize = 25;
@@ -788,6 +789,8 @@ struct Race {
     held: Option<(String, usize)>,
     /// Where the word that was taken back last begins.
     last: Option<usize>,
+    /// That of the text, for what takes a part of it back.
+    passe: Option<Arc<Passe>>,
 }
 
 impl Race {
@@ -1679,7 +1682,7 @@ pub(crate) mod tests {
         crate::actions::tests::describe_screen(Some(screen));
         let (all, now) = (words.clone(), Arc::clone(&seen));
         crate::scene::tests::FIELD.set(Some(Box::new(move || Some(race_shows(&now, &all, 13).0))));
-        let went = tokio::time::timeout(Duration::from_secs(20), daemon::as_task(&shared, write(&shared, TEXT, Some(400)))).await.unwrap();
+        let went = tokio::time::timeout(Duration::from_secs(20), daemon::as_task(&shared, write(&shared, TEXT, Some(400), false))).await.unwrap();
         assert_eq!(went, Ok(()));
         assert_eq!(race_shows(&seen, &words, 13), (String::new(), words.len()), "every word went through");
     }
@@ -1691,7 +1694,7 @@ pub(crate) mod tests {
         let shared = daemon::tests::acting(&sock);
         let began = Instant::now();
         let text = "a".repeat(3000);
-        let typing = daemon::as_task(&shared, write(&shared, &text, None));
+        let typing = daemon::as_task(&shared, write(&shared, &text, None, false));
         let _ = tokio::time::timeout(Duration::from_secs(2), typing).await;
         let went: usize = sent(&seen).iter().map(|op| op["text"].as_str().unwrap_or_default().len()).sum();
         let drawn = (began.elapsed().as_secs_f64() * 100.0) as usize;
@@ -1766,7 +1769,7 @@ pub(crate) mod tests {
                 }
                 shared.lock().await.wm_state = front("2");
             };
-            let (went, ()) = tokio::join!(daemon::as_task(&shared, write(&shared, "um texto que ainda vai longe", wpm)), goes);
+            let (went, ()) = tokio::join!(daemon::as_task(&shared, write(&shared, "um texto que ainda vai longe", wpm, false)), goes);
             let why = went.unwrap_err();
             assert!(why.starts_with("only the first ") && why.contains("of 28 characters"), "{why}");
             let to: Vec<_> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].clone()).collect();
@@ -1826,7 +1829,7 @@ pub(crate) mod tests {
             focused_window: Some("loses-focus".into()),
             ..WmState::default()
         };
-        assert!(daemon::as_task(&shared, write(&shared, "um texto que ainda vai longe", None)).await.is_err());
+        assert!(daemon::as_task(&shared, write(&shared, "um texto que ainda vai longe", None, false)).await.is_err());
         assert!(seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").all(|r| r["target_window_id"] == "loses-focus"));
     }
 
@@ -1854,7 +1857,7 @@ pub(crate) mod tests {
             wm.focused_window = Some("1".into());
             shared.lock().await.wm_state = wm;
         };
-        let (went, ()) = tokio::join!(daemon::as_task(&shared, write(&shared, "um texto que ainda vai longe", None)), goes);
+        let (went, ()) = tokio::join!(daemon::as_task(&shared, write(&shared, "um texto que ainda vai longe", None, false)), goes);
         assert_eq!(went.unwrap_err(), "only the first 6 of 28 characters were typed, and then: what they went to, as the launcher, closed or lost the keyboard");
         let to: Vec<_> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap().to_string()).collect();
         assert_eq!(to, ["menu-elsewhere", SCREEN, SCREEN, SCREEN, SCREEN], "none for the window that is there now");
@@ -1877,7 +1880,7 @@ pub(crate) mod tests {
         let went = |seen: &std::sync::Mutex<Vec<serde_json::Value>>| std::sync::Mutex::new(seen.lock().unwrap().iter().filter(|r| r["target_window_id"] == SCREEN).cloned().collect::<Vec<_>>());
         let (now, all) = (Arc::clone(&seen), words.clone());
         crate::scene::tests::FIELD.set(Some(Box::new(move || Some(race_shows(&went(&now), &all, 13).0))));
-        assert_eq!(daemon::as_task(&shared, write(&shared, TEXT, Some(400))).await, Ok(()));
+        assert_eq!(daemon::as_task(&shared, write(&shared, TEXT, Some(400), false)).await, Ok(()));
         let (stays, done) = race_shows(&went(&seen), &words, 13);
         assert!(done == 2 && stays.starts_with("brwn "), "it has a wrong word in it, which a window would have had taken back: {stays:?}, {done}");
         let backs = sent(&seen).iter().filter(|op| op["keys"][0] == "BackSpace").count();
