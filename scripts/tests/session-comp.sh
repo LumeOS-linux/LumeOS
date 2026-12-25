@@ -1078,6 +1078,7 @@ echo "$wrong"
     while time.monotonic() < dl and not restarted(rec): time.sleep(0.02)
     assert restarted(rec) == 1, "no session target: one of the interface does not go"
     time.sleep(0.3)
+    assert "does not end; going on" in (run / "lume-session" / "bar.log").read_text(), "not said in the log"
     assert " lume-bar " not in (rec / "pids.log").read_text(), "a second bar beside one that did not go"
     pids = wait_for_pids(rec / "pids.log", 5)
     proc.send_signal(signal.SIGKILL); proc.wait(timeout=5); assert_all_dead(pids, "uislice_deaf")
@@ -1092,6 +1093,21 @@ echo "$wrong"
         assert_all_dead(pids + [(k, "child of the session") for k in kids], f"uislice_end{sig}")
         time.sleep(3.5)
         assert restarted(rec) == 0, f"signal {sig}: the target of a session that is over came up"
+
+    #        The same with the portals being restarted already.
+    inner, env, rec, fbin = setup_ui_slice("uislice_late", srun_ok)
+    (fbin / "systemctl").write_text(
+        f'#!/usr/bin/env bash\nprintf "portal_sc %s\\n" "$*" >> "{rec}/events.log"\n'
+        'case "$*" in *try-restart*) sleep 0.3;; *daemon-reload*) sleep 0.6;; esac\n'
+    )
+    proc = subprocess.Popen([str(inner)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
+    pids = wait_for_pids(rec / "pids.log", 8)
+    dl = time.monotonic() + 5.0
+    while time.monotonic() < dl and "try-restart" not in (rec / "events.log").read_text(): time.sleep(0.01)
+    proc.send_signal(signal.SIGTERM); proc.communicate(timeout=8); assert_all_dead(pids, "uislice_late")
+    time.sleep(0.5)
+    events = (rec / "events.log").read_text()
+    assert "stop --no-block lume-comp-session.target" in events and restarted(rec) == 0, f"the target came up as the session ended: {events}"
     for s in ui_socks: s.close()
     print("[OK] lume-ui.slice: scoped order, no timeout leak, portals after UI, crash no-relaunch, hang/fail fallback, never holds back the session target")
 

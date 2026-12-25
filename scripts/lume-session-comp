@@ -226,6 +226,7 @@ if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
     PORTAL_DROPIN="$PORTAL_DROPIN_DIR/zz-lumeos.conf"
 fi
 _PORTAL_GUARD_PID=""
+_PORTALS_PID=""
 
 _cleanup_portal_dropin() {
     [[ -n "$PORTAL_DROPIN" ]] || return 0
@@ -269,6 +270,11 @@ _cleanup() {
     (( _CLEANING )) && return 0
     _CLEANING=1
 
+    # First: at its last lines it would bring back the target that is stopped here.
+    if [[ -n "$_PORTALS_PID" ]] && _is_live_own_child "$_PORTALS_PID"; then
+        kill -TERM "$_PORTALS_PID" 2>/dev/null || true
+        wait "$_PORTALS_PID" 2>/dev/null || true
+    fi
     _stop_session_target
     _cleanup_portal_dropin
     (( ${#_UI_MARKS[@]} > 0 )) && rm -f "${_UI_MARKS[@]}" 2>/dev/null || true
@@ -373,7 +379,10 @@ _watch_ui_slice_fallbacks() {
             fi
             # Half a second for it to go. One that stays is not waited for, nor given a second copy.
             for (( n = 0; n < 50; n++ )); do _is_live_own_child "$pid" || break; sleep 0.01 || true; done
-            if _is_live_own_child "$pid"; then done_flags[idx]=1; continue; fi
+            if _is_live_own_child "$pid"; then
+                echo "lume-session: process $pid does not end; going on without it" >> "$log"
+                done_flags[idx]=1; continue
+            fi
             wait "$pid" 2>/dev/null || true
             if [[ ! -e "$mark" ]]; then
                 off="${_UI_ARG_OFF[idx]}"; len="${_UI_ARG_LEN[idx]}"
@@ -853,7 +862,7 @@ rm -f "$_UI_DONE" 2>/dev/null || true
         systemctl --user restart lume-comp-session.target 2>/dev/null || true
     fi
 ) >"$LOGDIR/portals.log" 2>&1 &
-SESSION_PIDS+=("$!")
+_PORTALS_PID=$!
 
 _watch_ui_slice_fallbacks
 _UI_MARKS+=("$_UI_DONE")
