@@ -156,7 +156,8 @@ How to work:
 - Then the single most useful command immediately; speed matters.
 - Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
-- Write this in one reply: a click on a text field of the list, or type #N, then its text, then enter or ctrl+s to end it. Fill in a form the same way, field after field, with one enter at the end.
+- Write this in one reply: a click on a text field of the list and a type line, or type #N "text"; and after it enter or ctrl+s, only where the task needs that key. Fill in a form the same way, field after field.
+- Enter in a form or a message may send it: press it there only when the task says to send, search or confirm.
 - The keys that edit go in the same reply too, once the keyboard is in such a field: ctrl+a, ctrl+c, ctrl+x, ctrl+z, ctrl+y, backspace, delete, home, end, left and right. The last four also with ctrl or shift.
 - End the reply after anything else that changes the screen, and go on from the next picture: any other click or key, the enter or ctrl+s that ended a text, a drag, or a window that you close, move or bring to the front.
 - After open or sys abrir, the same reply may type one line of text, for the field in there that has the keyboard. Keys and clicks come in the next reply, from the next picture.
@@ -2549,6 +2550,8 @@ pub(crate) mod tests {
         assert!(rules.contains("at most 2000 characters") && rules.contains("done does not count when the line before it was refused"));
         assert!(rules.contains("the click and the type line in the same reply") && rules.contains("less one second") && rules.contains("never a higher one"));
         assert!(rules.contains("always Practice, never a race against other people") && rules.contains("One race is one"));
+        // To fill in is not to send, and to search is.
+        assert!(rules.contains("Enter in a form or a message may send it: press it there only when the task says to send, search or confirm.") && rules.contains("only where the task needs that key"));
         // The lines of a scene have an arrow and a box again, which no other app takes.
         let (by_hand, scene) = rules.split_once("\nScene (only where a turn says").unwrap();
         for gone in ["Never send", "delete, buy", "signature", "arrow X1", "box X Y"] {
