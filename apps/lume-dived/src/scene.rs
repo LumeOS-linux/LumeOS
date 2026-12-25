@@ -1288,6 +1288,11 @@ impl SceneClient {
         Some(self.states_of(element).await? >> STATE_EXPANDED & 1 == 1)
     }
 
+    /// Whether it has the keyboard, as a button does right after a click on it.
+    pub(crate) async fn is_focused(&self, element: &Element) -> Option<bool> {
+        Some(self.states_of(element).await? >> STATE_FOCUSED & 1 == 1)
+    }
+
     async fn states_of(&self, element: &Element) -> Option<u64> {
         read_states(&self.connection().await.ok()?, &element.obj).await
     }

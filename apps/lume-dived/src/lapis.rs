@@ -102,6 +102,8 @@ pub(crate) enum Sign {
     Helps,
     /// The colours of this button are open.
     Open(Names),
+    /// This button took the click before.
+    Took(Names),
     /// A text is being written.
     Writes,
 }
@@ -128,9 +130,8 @@ pub(crate) struct Lapis {
     is_solid: bool,
     /// The app told of the tool after the last thing that went out.
     told: bool,
-    /// Something of this drawing went out.
-    began: bool,
-    /// And after it the app was seen with nothing chosen, before the first colour that came next.
+    /// The app was seen with nothing chosen right before a colour that came after no change of the tool. Once is enough: the key of the tool
+    /// let go of the shape before in 60 of 60 (24/12/2026).
     was_let_go: bool,
     /// So many of the last things that went out to the board are shapes of this drawing: no more of them are ever taken back. Whether
     /// they came out there, the hands do not know.
@@ -148,7 +149,7 @@ impl Lapis {
     async fn seen_by(shared: &Arc<Mutex<SharedState>>, scene: Arc<Scene>, eyes: Eyes) -> Option<Self> {
         let board = Board::of(&scene)?;
         let window = daemon::in_front(&shared.lock().await.wm_state).filter(|w| scene.window_id.is_empty() || w.id == scene.window_id)?.id.clone();
-        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, told: false, began: false, was_let_go: false, drew: 0, by_corners: false })
+        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, told: false, was_let_go: false, drew: 0, by_corners: false })
     }
 
     /// Makes the app ready for the first shape. What the user is writing there is closed first.
@@ -162,6 +163,7 @@ impl Lapis {
     async fn gets_ready(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
         self.keys(shared, "escape").await?;
         shared.lock().await.open_line.take_if(|open| open.window == self.window);
+        self.tool = None;
         self.takes(shared, Tool::Rectangle).await?;
         if !self.locks(shared).await? {
             // They stayed before, and the key took that off.
@@ -271,7 +273,6 @@ impl Lapis {
             Err(_) => 0,
         };
         self.told = false;
-        self.began |= !went.as_ref().is_err_and(|missed| missed.nothing);
         if went.is_err() && Self::fits(shape, area) {
             // What is open or in hand now, only a new way by none can tell.
             self.tool = None;
@@ -399,8 +400,8 @@ impl Lapis {
         let fill = paint.map(|paint| paint.fill).filter(|fill| self.fill != Some(*fill));
         let line = Some(line).filter(|line| self.line != Some(*line));
         if fill.is_some() || line.is_some() {
-            // A colour is for what is chosen, and the shape before must not get it.
-            if self.began && !self.told && !std::mem::replace(&mut self.was_let_go, true) {
+            // A colour is for what is chosen, and neither the shape before nor one of the user must get it.
+            if !self.told && !std::mem::replace(&mut self.was_let_go, true) {
                 self.proves(shared, tool).await?;
             }
             if let Some(fill) = fill {
@@ -487,11 +488,18 @@ impl Lapis {
         Ok(())
     }
 
-    /// A button of the panel. Whether it is down no browser tells, and to press one that is down changes nothing.
+    /// A button of the panel. Whether it is down no browser tells, but the one that took the click has the keyboard (measured on 24/12/2026).
+    /// To press one that is down changes nothing, so one that did not take it gets one more.
     async fn presses(&mut self, shared: &Arc<Mutex<SharedState>>, names: Names) -> Result<(), Missed> {
         self.told = false;
         let at = named(&self.scene, names).map(|e| e.rect.center()).ok_or_else(|| before(format!("{:?} is not in the panel", names[0])))?;
-        self.send(shared, vec![click(at)]).await.map_err(before)
+        for _ in 0..2 {
+            self.send(shared, vec![click(at)]).await.map_err(before)?;
+            if self.becomes(shared, Sign::Took(names), true).await {
+                return Ok(());
+            }
+        }
+        Err(before(format!("{:?} did not take the click", names[0])))
     }
 
     // ---- what the app says ----
@@ -537,6 +545,10 @@ impl Lapis {
             Sign::Open(names) => {
                 let client = shared.lock().await.scene_client.clone();
                 client.is_open(named(&self.scene, names)?).await
+            }
+            Sign::Took(names) => {
+                let client = shared.lock().await.scene_client.clone();
+                client.is_focused(named(&self.scene, names)?).await
             }
             Sign::Helps => {
                 let (client, wm) = {
@@ -677,7 +689,7 @@ pub(crate) mod tests {
         locked: bool,
         /// Its tree tells what was there at the reading before.
         lags: bool,
-        /// A press of this key never comes to the page: after so many inputs, and after so many more of the same key.
+        /// A press of this key never comes to the page: after so many inputs, and after so many more of the same key. `click`: on the panel.
         loses: Arc<Shut<Option<(&'static str, usize, usize)>>>,
     }
 
@@ -725,6 +737,8 @@ pub(crate) mod tests {
         drew: Vec<String>,
         /// The buttons of the panel that were pressed.
         pressed: Vec<String>,
+        /// The last one of them, until something else takes the keyboard.
+        focus: Option<String>,
         /// A colour came while a shape was chosen, and that shape got it.
         repainted: bool,
         /// The key of the arrow came while it was in hand.
@@ -741,26 +755,25 @@ pub(crate) mod tests {
         fn after(seen: &Shut<Vec<Value>>, how: &Browser, until: usize) -> Self {
             let mut app = Self { tool: "v".into(), locked: how.locked, ..Self::default() };
             let mut loses = *how.loses.lock().unwrap();
+            let mut is_lost = |what: &str, n: usize| {
+                let Some((lost, from, after)) = loses.filter(|(lost, from, _)| *lost == what && n >= *from) else { return false };
+                loses = after.checked_sub(1).map(|after| (lost, from, after));
+                loses.is_none()
+            };
             for (n, op) in ops(seen).into_iter().enumerate().take(until) {
                 match op["type"].as_str().unwrap() {
                     "key_combo" => {
                         let keys: Vec<String> = op["keys"].as_array().unwrap().iter().map(|key| key.as_str().unwrap().to_lowercase()).collect();
                         let key = keys.join("+");
-                        if let Some((lost, from, after)) = loses
-                            && lost == key
-                            && n >= from
-                        {
-                            loses = after.checked_sub(1).map(|after| (lost, from, after));
-                            if loses.is_none() {
-                                continue;
-                            }
+                        if !is_lost(&key, n) {
+                            app.key(&key);
                         }
-                        app.key(&key);
                     }
                     "pointer_click" if op["x"].as_f64().unwrap() > Self::LEFT => app.click((op["x"].as_f64().unwrap(), op["y"].as_f64().unwrap())),
-                    "pointer_click" => {
+                    "pointer_click" if !is_lost("click", n) => {
                         let y = op["y"].as_f64().unwrap();
-                        app.pressed.extend(app.scene().elements.iter().find(|e| (e.rect.center().1 - y).abs() < 1.0).map(|e| e.name.clone()));
+                        app.focus = app.scene().elements.iter().find(|e| (e.rect.center().1 - y).abs() < 1.0).map(|e| e.name.clone());
+                        app.pressed.extend(app.focus.clone());
                     }
                     "pointer_button" if op["pressed"] == false => app.comes_out(),
                     _ => {}
@@ -878,6 +891,7 @@ pub(crate) mod tests {
         fn tells(&self, sign: Sign) -> bool {
             match sign {
                 Sign::Open(names) => self.open == Some(names[0]),
+                Sign::Took(names) => self.focus.as_deref() == Some(names[0]),
                 Sign::Helps => self.tool == "l" && self.corners.is_empty(),
                 Sign::Writes => self.writes,
             }
@@ -942,9 +956,10 @@ pub(crate) mod tests {
         let of = |key: &str, paint: Paint| match key {
             "r" => Shape::Rectangle { at, paint },
             "o" => Shape::Ellipse { at, paint },
+            "a" => Shape::Arrow { from: (400.0, 300.0), to: (600.0, 400.0), color: paint.line },
             _ => Shape::Polygon { points: vec![(400.0, 300.0), (600.0, 300.0), (500.0, 420.0)], paint },
         };
-        for (n, (first, then)) in [("r", "o"), ("o", "r"), ("r", "l"), ("l", "r"), ("o", "l"), ("l", "o")].into_iter().enumerate() {
+        for (n, (first, then)) in [("r", "o"), ("o", "r"), ("r", "l"), ("l", "r"), ("o", "l"), ("l", "o"), ("a", "o"), ("o", "a")].into_iter().enumerate() {
             for (m, (lost, after, paint, lags)) in [
                 (then, 0, BLUE, false),
                 (then, 0, BLUE, true),
@@ -1013,6 +1028,25 @@ pub(crate) mod tests {
         let missed = daemon::as_task(&shared, lapis.draw(&shared, &box_at(500.0, Paint::plain(Color::new(Hue::Red, 3))), &AREA)).await.unwrap_err();
         assert!(missed.nothing, "{missed:?}");
         assert_eq!(told(&seen, from), ["r"], "no colour and no stroke");
+    }
+
+    #[tokio::test]
+    async fn a_button_that_did_not_take_the_click_gets_one_more_and_without_it_nothing_is_drawn() {
+        for (lost, name) in [(0, "Architect"), (1, "Sharp")] {
+            let (sock, seen) = daemon::tests::fake_comp(&format!("lapis-click-{lost}"), "ok");
+            let shared = daemon::tests::acting(&sock);
+            let app = Browser::default();
+            app.will_lose("click", lost, &seen);
+            let mut lapis = app.opens(&shared, &seen).await;
+            daemon::as_task(&shared, lapis.ready(&shared)).await.unwrap();
+            assert_eq!(app.now(&seen).pressed, ["Architect", "Sharp"], "{name} was lost once");
+            assert_eq!(told(&seen, 0).iter().filter(|what| what.starts_with("click")).count(), 3);
+            // and one that never takes it
+            let sees = Arc::clone(&seen);
+            lapis.eyes = Eyes::Told(Box::new(move |sign| !matches!(sign, Sign::Took(names) if names[0] == name) && Browser::default().now(&sees).tells(sign)));
+            let missed = daemon::as_task(&shared, lapis.ready(&shared)).await.unwrap_err();
+            assert!(missed.nothing && missed.why.contains(name), "{missed:?}");
+        }
     }
 
     /// The panel of the tool before stays, and nothing says that it is an old one.
