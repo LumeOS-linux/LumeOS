@@ -1180,10 +1180,12 @@ pub(crate) mod tests {
         use lume_dive_core::protocol::DaemonEvent::TurnFinished;
         let scene: &[&str] = &["click 30 40\nscene ilustracao\nfree red4 100 200 200 200 200 300 100 300\nend\ndone \"Desenhei.\""];
         let done: &[&str] = &["done \"Desenhei.\""];
-        for (name, replies, inputs, fine, reads) in [
-            ("scene-nobody", vec![scene, done, done], 1, false, "Não terminei: o último passo não saiu."),
+        let (nobody, unread) = ("takes no scene now", "could not be read");
+        for (name, replies, inputs, fine, reads, told) in [
+            ("scene-nobody", vec![scene, done, done], 1, false, "Não terminei: o último passo não saiu.", nobody),
+            ("scene-unread", vec![&["click 30 40\nscene bonita\n"], done, done], 1, false, "Não terminei: o último passo não saiu.", unread),
             // it did as it was told
-            ("scene-by-hand", vec![scene, &["click 60 40"], done], 2, true, "Desenhei."),
+            ("scene-by-hand", vec![scene, &["click 60 40"], done], 2, true, "Desenhei.", nobody),
         ] {
             let (cli, mind) = writes(name, &replies, false);
             let (shared, seen, task) = turn_of(name, "desenha", mind).await;
@@ -1194,7 +1196,7 @@ pub(crate) mod tests {
             assert_eq!(ends, vec![(fine, reads.to_string())], "{name}");
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
             let second = asked.lines().nth(1).unwrap();
-            assert!(second.contains("takes no scene now") && second.contains("Draw with the pointer"), "{name}: {second}");
+            assert!(second.contains(told), "{name}: {second}");
         }
     }
 

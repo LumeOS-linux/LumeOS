@@ -1213,6 +1213,8 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
             if this.broken.is_some() {
                 this.skipped += 1;
             } else {
+                // The first line of a scene that did not begin.
+                this.no_scene = bad.said.trim_start().starts_with("scene ");
                 this.broken = Some(format!("the line {:?} could not be read: {}", bad.said, bad.why));
             }
             return;
