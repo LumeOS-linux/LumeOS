@@ -320,6 +320,13 @@ impl Notification {
             && !self.button_actions().is_empty()
     }
 
+    /// A question he asked to be asked: in front of the other apps too. Not one
+    /// that only never expires (a reminder, «restart to update»), which would
+    /// keep what comes from the rest out of sight for hours.
+    pub fn asks_first(&self) -> bool {
+        self.asks() && self.hint_bool("x-lume-pierce")
+    }
+
     /// True when this notification originates from a messaging/chat app (WhatsApp,
     /// Telegram, Slack, Teams, Discord, Signal).
     pub fn is_chat_app(&self) -> bool {

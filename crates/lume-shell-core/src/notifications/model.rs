@@ -507,7 +507,9 @@ impl Model {
 
     fn push_popup(&mut self, id: Id, screen: &str, now: i64, fx: &mut Vec<Effect>) {
         let Some(key) = self.key_of(id).cloned() else { return };
-        let asks: BTreeSet<Id> = self.store.values().filter(|n| n.asks()).map(|n| n.id).collect();
+        let of = |is: fn(&Notification) -> bool| self.store.values().filter(|n| is(n)).map(|n| n.id).collect::<BTreeSet<Id>>();
+        let (asks, first) = (of(Notification::asks), of(Notification::asks_first));
+        let asking = |p: &PopupSlot| p.members.iter().any(|x| first.contains(x));
         if let Some(p) = self.popups.iter_mut().find(|p| p.key == key) {
             let was_in = p.members.contains(&id);
             p.members.retain(|x| *x != id);
@@ -527,15 +529,14 @@ impl Model {
             for dropped in cut {
                 self.expire_if_transient(dropped, fx);
             }
-            self.popups.sort_by_key(|p| !p.members.iter().any(|x| asks.contains(x)));
+            self.popups.sort_by_key(|p| !asking(p));
             return;
         }
         self.popups.insert(0, PopupSlot { key: key.clone(), screen: screen.to_string(), members: vec![id], count: 1, touched: now });
-        let asking = |p: &PopupSlot| p.members.iter().any(|x| asks.contains(x));
         self.popups.sort_by_key(|p| !asking(p));
         // Over the cap: the LEAST RECENTLY ACTIVE pill goes, sparing the
-        // ones being read — not whichever sits last on screen. A question is
-        // the last to go: before one does, what just came does.
+        // ones being read — not whichever sits last on screen. A question he
+        // asked for is the last to go: before one does, what just came does.
         while self.popups.len() > MAX_POPUPS {
             let last = |p: &&PopupSlot| (asking(p), p.key == key, self.is_held(&p.key), p.touched);
             let Some(victim) = self.popups.iter().min_by_key(last).map(|p| p.key.clone()) else { return };
@@ -803,6 +804,24 @@ mod tests {
         // One more question: the oldest makes room.
         m.notify(question("Q4", "why"), 0, 4001, &[], "DP-1");
         assert_eq!(shown(&m), ["q2", "q3", "q4"]);
+    }
+
+    /// A reminder that waits for good keeps nobody else's news from him.
+    #[test]
+    fn one_that_only_never_expires_is_in_front_of_its_own_app_s_alone() {
+        let lasting = |app: &str| Notification { expire_timeout: 0, actions: vec![("later".into(), "Later".into())], ..n(app, "restart", "") };
+        let mut m = Model::new();
+        let (first, _) = m.notify(lasting("R1"), 0, 10, &[], "DP-1");
+        m.notify(n("R1", "news", ""), 0, 11, &[], "DP-1");
+        assert_eq!(m.state().popups[0].members[0].id, first as Id);
+        m.notify(n("Mail", "new", ""), 0, 12, &[], "DP-1");
+        assert_eq!(keys(&m), ["mail", "r1"]);
+        m.command(Command::DismissPopup("mail".into()), 0);
+        for (i, app) in ["R2", "R3"].into_iter().enumerate() {
+            m.notify(lasting(app), 0, 20 + i as i64, &[], "DP-1");
+        }
+        m.notify(n("Mail", "newer", ""), 0, 30, &[], "DP-1");
+        assert_eq!(keys(&m), ["mail", "r3", "r2"]);
     }
 
     #[test]
