@@ -70,6 +70,9 @@ object SidecarCipher {
 
     private fun be32(v: Int) = byteArrayOf((v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte())
 
+    /** What a frame of [payload] bytes takes on the wire. */
+    fun recordSize(payload: Int): Int = 4 + HEADER_LEN + payload + TAG_LEN
+
     private fun wornOut() = IOException("Chave do Sidecar gasta: a conexão é refeita")
 
     /** Seals frames in one direction. */

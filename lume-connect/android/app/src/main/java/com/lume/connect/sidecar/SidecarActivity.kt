@@ -94,6 +94,8 @@ import androidx.lifecycle.lifecycleScope
 import com.lume.connect.LumeApp
 import com.lume.connect.inuse.Road
 import com.lume.connect.inuse.Turn
+import com.lume.connect.pair.PairFormat
+import com.lume.connect.pair.PairRecord
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -177,7 +179,7 @@ class SidecarActivity : ComponentActivity() {
         streamLongEdge = SidecarResolution.longEdgeOf(params.width, params.height, physLongEdge())
         onBackPressedDispatcher.addCallback(this, lockBack)
         restoreLock(savedInstanceState)
-        val sidecarClient = SidecarClient(params)
+        val sidecarClient = SidecarClient(params, relay())
         client = sidecarClient
 
         inputController = SidecarInputController(
@@ -406,6 +408,7 @@ class SidecarActivity : ComponentActivity() {
 
     private fun roadOf(host: String): Road = when {
         host == SidecarTargets.USB_HOST -> Road.CABLE
+        host == SidecarRelay.HOST -> Road.RELAY
         SidecarHosts.isTailscale(host) -> Road.TAILNET
         else -> Road.WIFI
     }
@@ -581,6 +584,21 @@ class SidecarActivity : ComponentActivity() {
     /** The size the user picked last on this tablet; 1920 on the long edge until then. */
     private fun chosenLongEdge(): Int =
         getSharedPreferences(RES_PREFS, MODE_PRIVATE).getInt(RES_LONG_EDGE, SidecarResolution.DEFAULT_LONG_EDGE)
+
+    /** Only for the paired desktop: one that brought its own token is not met there. */
+    private fun relay(): SidecarRelay? {
+        if (intent.hasExtra(EXTRA_TOKEN)) return null
+        val app = application as LumeApp
+        val cfg = app.settings.load()
+        if (cfg.relayWssUrl.isBlank() || cfg.token.isBlank()) return null
+        return SidecarRelay(
+            url = cfg.relayWssUrl,
+            token = cfg.token,
+            deviceId = cfg.deviceId,
+            key = { PairRecord.of(this).forUse(PairFormat.Use.SIDECAR) },
+            ask = { app.connectionManager.publishBus(SidecarHosts.load(this)?.from, SidecarRelay.TOPIC, it) },
+        )
+    }
 
     /** The session to open, or why not (see [SidecarTargets.plan]). */
     private fun extractParams(intent: Intent): Any {

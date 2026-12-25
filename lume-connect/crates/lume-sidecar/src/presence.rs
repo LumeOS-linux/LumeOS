@@ -129,7 +129,8 @@ pub struct Mark {
 }
 
 impl Mark {
-    pub fn new(device_id: &str, device_name: &str, mode: SidecarMode, peer: &SocketAddr) -> Self {
+    /// `peer`: none for a session over the relay, which is told as one without the cable.
+    pub fn new(device_id: &str, device_name: &str, mode: SidecarMode, peer: Option<&SocketAddr>) -> Self {
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let session = Session {
             id,
@@ -140,8 +141,8 @@ impl Mark {
                 SidecarMode::Mirror => "mirror",
             }
             .into(),
-            origin: origin_of(peer).into(),
-            addr: peer.ip().to_string(),
+            origin: peer.map_or("wifi", origin_of).into(),
+            addr: peer.map_or_else(String::new, |p| p.ip().to_string()),
             since: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         };
         let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -179,8 +180,8 @@ mod tests {
         assert_eq!(read().pid, std::process::id());
         let usb: SocketAddr = "127.0.0.1:50000".parse().unwrap();
         let wifi: SocketAddr = "192.168.0.20:50000".parse().unwrap();
-        let a = Mark::new("tab", "Tab-S7-Lite", SidecarMode::Extend, &usb);
-        let b = Mark::new("s22", "Galaxy S22", SidecarMode::Mirror, &wifi);
+        let a = Mark::new("tab", "Tab-S7-Lite", SidecarMode::Extend, Some(&usb));
+        let b = Mark::new("s22", "Galaxy S22", SidecarMode::Mirror, Some(&wifi));
         let now = read();
         assert_eq!(now.v, 1);
         let got: Vec<_> = now.sessions.iter().map(|s| (s.device_id.as_str(), s.mode.as_str(), s.origin.as_str())).collect();

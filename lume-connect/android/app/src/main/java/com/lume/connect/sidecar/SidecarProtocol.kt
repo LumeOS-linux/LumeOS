@@ -1,6 +1,7 @@
 package com.lume.connect.sidecar
 
 import android.view.KeyEvent
+import com.lume.connect.pair.P256
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.DataInputStream
@@ -297,6 +298,19 @@ object SidecarProtocol {
         val reader: SidecarCipher.Reader
     )
 
+    /**
+     * Whether what answered on [sock] speaks the protocol: something that takes every connection
+     * (the sign-in page of a public network, `adb` with nothing behind it) does not.
+     */
+    fun speaks(sock: Socket, timeoutMs: Int = 1_500): Boolean = try {
+        sock.soTimeout = timeoutMs
+        DataOutputStream(sock.getOutputStream()).run { writePreamble(this); flush() }
+        readPreamble(DataInputStream(sock.getInputStream()))
+        true
+    } catch (e: IOException) {
+        false
+    }
+
     /** How long the whole handshake may take on a socket (see [handshakeOn]). */
     const val HANDSHAKE_TIMEOUT_MS = 6_000
 
@@ -313,29 +327,43 @@ object SidecarProtocol {
         hello: JSONObject,
         channel: String,
         timeoutMs: Int = HANDSHAKE_TIMEOUT_MS
-    ): Secured {
-        sock.soTimeout = timeoutMs
+    ): Secured = within(timeoutMs, { sock.soTimeout = it }) { handshake(input, output, token, hello, channel) }
+
+    private fun within(timeoutMs: Int, wait: (Int) -> Unit, shake: () -> Secured): Secured {
+        wait(timeoutMs)
         val reply = try {
-            handshake(input, output, token, hello, channel)
+            shake()
         } catch (e: SocketTimeoutException) {
             throw IOException("O host não respondeu ao handshake em ${timeoutMs / 1000.0} s", e)
         }
-        sock.soTimeout = 0
+        wait(0)
         return reply
     }
+
+    /** [handshake] at the relay: with the pair's key, never the token. */
+    fun handshakeOn(
+        way: SidecarRelay.Way,
+        input: DataInputStream,
+        output: DataOutputStream,
+        hello: JSONObject,
+        timeoutMs: Int = HANDSHAKE_TIMEOUT_MS
+    ): Secured = within(timeoutMs, { way.timeoutMs = it }) { handshake(input, output, "", hello, "video", way.pair) }
 
     /**
      * Protocol 3 up to the session's `ServerHello`: the server proves it knows `token` before
      * anything else goes on (the token itself is never sent), and the keys of the sealed stream
      * come from the handshake. Throws when the host refuses, can't prove it, speaks another
      * protocol, or its first sealed record does not open (the hello was changed on the way).
+     *
+     * With [pair], over the relay, the token is not used at all ([SidecarAuth.relaySecret]).
      */
     fun handshake(
         input: DataInputStream,
         output: DataOutputStream,
-        token: String,
+        paired: String,
         hello: JSONObject,
-        channel: String
+        channel: String,
+        pair: ByteArray? = null
     ): Secured {
         writePreamble(output)
         output.flush()
@@ -344,10 +372,19 @@ object SidecarProtocol {
         if (challenge.type != TYPE_AUTH_CHALLENGE) {
             throw IOException("Expected AuthChallenge, got ${challenge.type}")
         }
-        val serverNonce = JSONObject(String(challenge.payload, Charsets.UTF_8)).optString("nonce", "")
+        val said = JSONObject(String(challenge.payload, Charsets.UTF_8))
+        val serverNonce = said.optString("nonce", "")
         if (!SidecarAuth.isNonce(serverNonce)) throw IOException("Invalid AuthChallenge")
         val clientNonce = SidecarAuth.newNonce()
-        hello.put("auth", JSONObject().put("nonce", clientNonce).put("mac", SidecarAuth.MAC_PLACEHOLDER))
+        val auth = JSONObject().put("nonce", clientNonce).put("mac", SidecarAuth.MAC_PLACEHOLDER)
+        val token = if (pair == null) paired else {
+            val ours = P256.ephemeral()
+            val theirs = SidecarAuth.unhex(said.optString("point", "")) ?: ByteArray(0)
+            val shared = ours.agree(theirs) ?: throw SidecarRefused("O computador precisa de uma versão nova do Sidecar")
+            auth.put("point", SidecarAuth.hex(ours.public))
+            SidecarAuth.relaySecret(pair, shared, theirs, ours.public)
+        }
+        hello.put("auth", auth)
         // The MACs cover the whole hello (with the placeholder), the keys these exact bytes: what
         // the server reads is what the client sent, or it is refused.
         val maced = hello.toString().toByteArray(Charsets.UTF_8)

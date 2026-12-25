@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Native low-latency virtual-display Sidecar host for LumeOS (Hyprland + Wayland screencopy + GStreamer VA-API + uinput multitouch/stylus)"
 
+[features]
+# Trials of the way without a compositor or an encoder (src/replay.rs). Never installed.
+replay = []
+
 [dependencies]
 lume-protocol = { path = "../lume-protocol" }
 lume-secure = { path = "../lume-secure" }
@@ -12,6 +16,9 @@ lume-desktop = { path = "../lume-desktop" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
+rustls = { version = "0.23", features = ["ring"] }
+futures-util.workspace = true
 # The MAC comparison in constant time.
 subtle = "2.6"
 clap.workspace = true
@@ -37,5 +44,6 @@ name = "lume-sidecar"
 path = "src/bin/lume-sidecar.rs"
 
 [dev-dependencies]
+lume-relay = { path = "../lume-relay" }
 # Paused time for the handshake time-limit tests.
 tokio = { workspace = true, features = ["test-util"] }
