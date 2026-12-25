@@ -206,7 +206,8 @@ impl Routines {
         let heading = widget::row::with_children(vec![
             lined(text("Routines"), 15.0)
                 .size(lume_ui::text::px(12.0))
-                .font(cosmic::font::bold())
+                // A heading's bold, as "Display" and "Sound" beside it have.
+                .font(lume_ui::text::Style::Headline.font_emphasized())
                 .class(cosmic::style::Text::Color(look.fg))
                 .width(Length::Fill)
                 .into(),
