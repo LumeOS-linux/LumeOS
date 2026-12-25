@@ -3,8 +3,8 @@
 //!
 //! Right before each act three things have to be as in the picture: the window in front, the page in it with its address, and what the act
 //! lands on. What cannot be read any more counts as changed. An act that often changes the screen holds back all that comes after it until the
-//! next picture, for a look right after it may be too early, and no time that went by ends that. One thing does: the click was on a field
-//! that had not the keyboard, and that field has it now.
+//! next picture, for a look right after it may be too early, and no time that went by ends that. One thing does: the click was on a field, and
+//! that one has the keyboard now, and nothing else.
 //!
 //! Not seen: an app that takes a key only after it went on to something else, a talk that is another one under the same address and with the
 //! same field, and in an app that tells nothing of itself whatever a picture of it does not show.
@@ -20,7 +20,7 @@ use crate::capture::CapturedFrame;
 use crate::cena::Photo;
 use crate::daemon::{self, SharedState, refresh_windows};
 use crate::porta::{De, Presas, Vai};
-use crate::scene::{Element, Olhar, Scene, Still};
+use crate::scene::{ObjRef, Olhar, Scene, Still};
 use crate::trace;
 
 /// How long a field has to take the keyboard after a click on it. The time only ends the wait.
@@ -42,9 +42,12 @@ pub(crate) struct Visto {
 /// An act went out that may have changed the screen.
 #[derive(Clone)]
 struct Preso {
-    /// The field that it was a click on, unless that had the keyboard already.
-    campo: Option<Element>,
+    /// The field that it was for. Once that alone has the keyboard, what comes next is for it.
+    campo: Option<Campo>,
 }
+
+/// A field, and what it was called.
+type Campo = (ObjRef, String);
 
 /// Why it does not go out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,10 +235,11 @@ fn aperta(ops: &[DiveInputOp]) -> Option<(f64, f64)> {
 }
 
 impl Visto {
-    /// The field of the list at `at`, unless it had the keyboard: then to have it after the click proves nothing.
-    fn campo_em(&self, at: (f64, f64)) -> Option<Element> {
+    /// The field of the list at `at`. It may have the keyboard already, as in a talk that opens ready to write: a plain click there only puts
+    /// the caret, and a line that clicks and writes would be held back at each picture anew.
+    fn campo_em(&self, at: (f64, f64)) -> Option<Campo> {
         let field = self.cena.as_ref()?.elements_at(at.0, at.1).into_iter().next().filter(|e| e.is_editable())?;
-        self.olhar.as_ref().filter(|olhar| !olhar.has_the_keyboard(&field.obj)).map(|_| field.clone())
+        self.olhar.as_ref().map(|_| (field.obj.clone(), field.name.clone()))
     }
 }
 
@@ -253,6 +257,11 @@ pub(crate) async fn ainda(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: D
 pub(crate) async fn deixa(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) -> Result<(), String> {
     let began = Instant::now();
     let went = compara(shared, vai, de).await;
+    let took = began.elapsed();
+    // What it costs. The parts of a text and the strokes of a scene are many, and only the slow ones are told.
+    if went.is_ok() && (matches!(de, De::Ia) || took > Duration::from_millis(5)) {
+        trace::emit("direct.checked", json!({ "us": took.as_micros() as u64, "part": !matches!(de, De::Ia) }));
+    }
     if let Err(mudou) = went {
         trace::emit("direct.changed", json!({ "what": mudou.name(), "ms": began.elapsed().as_millis() as u64 }));
         return Err(mudou.says());
@@ -364,14 +373,14 @@ async fn agora(shared: &Arc<Mutex<SharedState>>, janela: &Option<String>, was: O
 
 /// The one way on after an act without a new picture: the click was on `campo`, and that has the keyboard now, in the same page. Then what comes
 /// next is for it.
-async fn prova(shared: &Arc<Mutex<SharedState>>, janela: &Option<String>, was: Option<&Olhar>, campo: &Element) -> Result<(), Mudou> {
+async fn prova(shared: &Arc<Mutex<SharedState>>, janela: &Option<String>, was: Option<&Olhar>, campo: &Campo) -> Result<(), Mudou> {
     let was = was.ok_or(Mudou::Ato)?;
     let by = Instant::now() + FOCUS_IN;
     loop {
         let (now, ..) = agora(shared, janela, Some(was)).await?;
         let now = now.ok_or(Mudou::Calado)?;
         was.compara(&now, false)?;
-        if now.is_only_in(&campo.obj, &campo.name) {
+        if now.is_only_in(&campo.0, &campo.1) {
             let mut st = shared.lock().await;
             if let Some(visto) = &mut st.visto {
                 (visto.preso, visto.olhar) = (None, Some(now));
@@ -421,6 +430,7 @@ mod tests {
     }
 
     use crate::porta;
+    use crate::scene::Element;
     use crate::scene::tests::{element, mostra};
     use lume_wm::DiveMouseButton::Left;
     use lume_wm::{WmState, WmWindow};
@@ -512,8 +522,11 @@ mod tests {
             ("comes", on(None, SITE, &[]), on(Some(&campo()), SITE, &[]), true),
             ("from-another", on(Some(&botao()), SITE, &[]), on(Some(&campo()), SITE, &[]), true),
             ("never", on(None, SITE, &[]), on(None, SITE, &[]), false),
-            // it had it, so that proves nothing of the click
-            ("had-it", on(Some(&campo()), SITE, &[]), on(Some(&campo()), SITE, &[]), false),
+            // a talk that opens ready to write
+            ("had-it", on(Some(&campo()), SITE, &[]), on(Some(&campo()), SITE, &[]), true),
+            ("had-it-and-lost-it", on(Some(&campo()), SITE, &[]), on(Some(&botao()), SITE, &[]), false),
+            ("had-it-other-page", on(Some(&campo()), SITE, &[]), on(Some(&campo()), Some("https://site.com/b"), &[]), false),
+            ("had-it-with-a-box", on(Some(&campo()), SITE, &[]), on(Some(&campo()), SITE, &["/box"]), false),
             ("other-page", on(None, SITE, &[]), on(Some(&campo()), Some("https://site.com/b"), &[]), false),
             ("with-a-box", on(None, SITE, &[]), on(Some(&campo()), SITE, &["/box"]), false),
             // the same object is another field by now
@@ -527,10 +540,16 @@ mod tests {
             } else {
                 sai(&mut *shared.lock().await, &Vai::Entrada { ops: &click(&campo()), presas: &Presas::default(), janela: "1" }, De::Ia);
             }
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            // One that had it already shows nothing to wait for.
+            let late = if name.starts_with("had-it") { 0 } else { 100 };
+            if late == 0 {
                 *tela.lock().unwrap() = then;
-            });
+            } else {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(late)).await;
+                    *tela.lock().unwrap() = then;
+                });
+            }
             let began = Instant::now();
             let went = vai(&shared, &texto()).await;
             assert_eq!(went.is_ok(), goes, "{name}: {went:?}");
