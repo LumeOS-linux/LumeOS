@@ -130,11 +130,6 @@ pub(crate) struct Lapis {
     is_solid: bool,
     /// The app told of the tool after the last thing that went out.
     told: bool,
-    /// The app was seen with nothing chosen right before a colour that came after no change of the tool. Once is enough before the first
-    /// shape, and once after it: the key of the tool let go of the shape before in 60 of 60 (24/12/2026).
-    was_let_go: bool,
-    /// Something of this drawing went out.
-    began: bool,
     /// So many of the last things that went out to the board are shapes of this drawing: no more of them are ever taken back. Whether
     /// they came out there, the hands do not know.
     drew: usize,
@@ -151,7 +146,7 @@ impl Lapis {
     async fn seen_by(shared: &Arc<Mutex<SharedState>>, scene: Arc<Scene>, eyes: Eyes) -> Option<Self> {
         let board = Board::of(&scene)?;
         let window = daemon::in_front(&shared.lock().await.wm_state).filter(|w| scene.window_id.is_empty() || w.id == scene.window_id)?.id.clone();
-        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, told: false, was_let_go: false, began: false, drew: 0, by_corners: false })
+        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, told: false, drew: 0, by_corners: false })
     }
 
     /// Makes the app ready for the first shape. What the user is writing there is closed first.
@@ -275,9 +270,6 @@ impl Lapis {
             Err(_) => 0,
         };
         self.told = false;
-        if !went.as_ref().is_err_and(|missed| missed.nothing) && !std::mem::replace(&mut self.began, true) {
-            self.was_let_go = false;
-        }
         if went.is_err() && Self::fits(shape, area) {
             // What is open or in hand now, only a new way by none can tell.
             self.tool = None;
@@ -406,9 +398,7 @@ impl Lapis {
         let line = Some(line).filter(|line| self.line != Some(*line));
         if fill.is_some() || line.is_some() {
             // A colour is for what is chosen, and neither the shape before nor one of the user must get it.
-            if !self.told && !std::mem::replace(&mut self.was_let_go, true) {
-                self.proves(shared, tool).await?;
-            }
+            self.proves(shared, tool).await?;
             if let Some(fill) = fill {
                 self.fill = None;
                 self.colors(shared, Paints::Fill, fill).await?;
@@ -1015,12 +1005,14 @@ pub(crate) mod tests {
         let mut lapis = app.opens(&shared, &seen).await;
         daemon::as_task(&shared, async {
             lapis.ready(&shared).await.unwrap();
-            lapis.draw(&shared, &box_at(300.0, BLUE), &AREA).await.unwrap();
+            for color in [BLUE, Paint::plain(Color::new(Hue::Green, 3)), BLUE] {
+                lapis.draw(&shared, &box_at(300.0, color), &AREA).await.unwrap();
+            }
         })
         .await;
         // The key that would let go of the shape never comes, and every other reading is without the buttons for what is chosen.
         let now = app.now(&seen);
-        assert!(now.selects && now.drew == ["r"]);
+        assert!(now.selects && now.drew == ["r"; 3]);
         let kept = now.scene();
         let mut part = kept.clone();
         part.elements.retain(|e| !["Duplicate", "Delete"].contains(&e.name.as_str()));
