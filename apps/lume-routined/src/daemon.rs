@@ -397,12 +397,13 @@ async fn answers(conn: zbus::Connection, shown: Arc<Mutex<HashMap<u32, AskKey>>>
                 Some(m) = invoked.next() => {
                     let Ok((id, action)) = m.body().deserialize::<(u32, String)>() else { continue };
                     let Some(key) = shown.lock().unwrap().remove(&id) else { continue };
-                    // Resident, so it would stay in the Notification Centre.
-                    close(&conn, id).await;
                     match action.strip_prefix('a').and_then(|i| i.parse::<usize>().ok()) {
                         Some(i) => { let _ = tx.send(Input::Answered(key, i)); }
                         None => { let _ = tx.send(Input::AskClosed(key)); }
                     }
+                    // Resident, so it would stay in the Notification Centre. After the answer: a
+                    // bar that does not come back must not lose it.
+                    close(&conn, id).await;
                 }
                 Some(m) = closed.next() => {
                     let Ok((id, _reason)) = m.body().deserialize::<(u32, u32)>() else { continue };
