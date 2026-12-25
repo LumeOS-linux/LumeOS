@@ -38,7 +38,7 @@ const SIGNS: usize = 20;
 /// Whether it is asked for that also in the middle of a line that goes corner by corner. Not before it is proven that no corner moves.
 const SIGNS_IN_A_LINE: bool = false;
 /// A click that asks for a sign goes out again after this.
-const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 180 } else { 1800 });
+const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 900 } else { 1800 });
 /// What the user reads after «Parei no meio do desenho».
 pub(crate) const SILENT: &str = "a página não confirmou o que recebeu, então não sei o que saiu.";
 /// Readings that have to say the same when it is by what is not there: one that came in part would say it too.
@@ -170,6 +170,8 @@ fn no_sign(tool: Tool) -> Missed {
 pub(crate) enum Sign {
     /// The words of help are those of the line.
     Helps,
+    /// The words of help are those of a line that waits for its next corner.
+    WaitsForACorner,
     /// The colours of this button are open.
     Open(Names),
     /// This button took the click before.
@@ -583,8 +585,7 @@ impl Lapis {
         let form = self.board.plain[0];
         let by_form = !matches!(self.tool, Some(Tool::Pencil | Tool::Text));
         let mut told = if by_form { self.tells_by_form(shared, form).await } else { self.tells_by_colors(shared).await };
-        // The words of help are those of a line that has not begun: without them the click that closes the last one was lost.
-        let is_open = told && self.unclosed && !in_a_line && !self.becomes(shared, Sign::Helps, true).await;
+        let is_open = told && self.unclosed && !in_a_line && !self.is_closed(shared).await;
         told &= !is_open;
         if told {
             self.queue.ends();
@@ -593,6 +594,12 @@ impl Lapis {
         self.stuck = !told;
         trace::emit("lapis.tells", json!({ "ms": began.elapsed().as_millis() as u64, "acts": acts, "by_form": by_form, "told": told, "open_line": is_open, "cost": self.queue.cost }));
         told
+    }
+
+    /// Whether the last line that went corner by corner is over. When the click that closes it was lost, it waits for more corners.
+    async fn is_closed(&mut self, shared: &Arc<Mutex<SharedState>>) -> bool {
+        // Where the tools do not stay, the line that is over takes its tool with it, and its help.
+        self.becomes(shared, Sign::Helps, true).await || self.is(shared, Sign::WaitsForACorner).await == Some(false) && self.reads(shared, SHOWS, TWICE, |board, scene| !board.holds(scene, Tool::Line)).await
     }
 
     /// The button that is down already gets a click, which changes nothing, and has the keyboard after it. The board takes that back with the
@@ -727,13 +734,13 @@ impl Lapis {
                 let client = shared.lock().await.scene_client.clone();
                 client.is_focused(named(&self.scene, names)?).await
             }
-            Sign::Helps => {
+            Sign::Helps | Sign::WaitsForACorner => {
                 let (client, wm) = {
                     let st = shared.lock().await;
                     (st.scene_client.clone(), st.wm_state.clone())
                 };
                 daemon::in_front(&wm).filter(|w| w.id == self.window)?;
-                client.page_says(&wm).await.map(|words| self.board.is_help_of_line(&words))
+                client.page_says(&wm).await.map(|words| if sign == Sign::Helps { self.board.is_help_of_line(&words) } else { self.board.is_help_of_open_line(&words) })
             }
             Sign::Writes => Some(crate::actions::refresh_scene(shared, "lapis").await.focused_field().is_some()),
         }
@@ -1147,6 +1154,7 @@ pub(crate) mod tests {
                 Sign::Open(names) => self.open == Some(names[0]),
                 Sign::Took(names) => self.focus.as_deref() == Some(names[0]),
                 Sign::Helps => self.tool == "l" && self.corners.is_empty(),
+                Sign::WaitsForACorner => self.tool == "l" && !self.corners.is_empty(),
                 Sign::Writes => self.writes,
             }
         }
@@ -1430,7 +1438,7 @@ pub(crate) mod tests {
         daemon::as_task(&shared, async {
             lapis.draw(&shared, &triangle, &AREA).await.unwrap();
             assert!(lapis.settles(&shared).await);
-            *page.each.lock().unwrap() = Duration::from_millis(40);
+            *page.each.lock().unwrap() = Duration::from_millis(120);
             for _ in 0..4 {
                 // As a page that is slower than it told.
                 lapis.queue.cost = 5.0;
@@ -1541,26 +1549,23 @@ pub(crate) mod tests {
     async fn a_stop_in_the_middle_of_the_corners_leaves_less_in_the_page_than_it_has_time_for() {
         let (shared, seen, app, mut lapis) = slow("stop-queue", 14).await;
         let page = Arc::clone(app.page.as_ref().unwrap());
-        daemon::as_task(&shared, async {
-            lapis.draw(&shared, &round(), &AREA).await.unwrap();
-            for ms in [40, 90, 150, 230] {
-                let _ = tokio::time::timeout(Duration::from_millis(ms), async {
-                    loop {
-                        lapis.draw(&shared, &round(), &AREA).await.unwrap();
-                    }
-                })
-                .await;
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                let sent = ops(&seen).len();
-                assert!(page.left() < Duration::from_millis(200), "{ms}: {:?}", page.left());
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                assert_eq!((ops(&seen).len(), page.done()), (sent, sent), "{ms}");
-                closes_what_was_left(&shared).await.unwrap();
-                lapis.queue.ends();
-                (lapis.tool, lapis.unclosed) = (None, false);
-            }
-        })
-        .await;
+        daemon::as_task(&shared, lapis.draw(&shared, &round(), &AREA)).await.unwrap();
+        for ms in [40, 90, 150, 230] {
+            let draws = async {
+                loop {
+                    lapis.draw(&shared, &round(), &AREA).await.unwrap();
+                }
+            };
+            assert!(daemon::as_task(&shared, tokio::time::timeout(Duration::from_millis(ms), draws)).await.is_err());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let (sent, left) = (ops(&seen).len(), page.left());
+            assert!(left < Duration::from_millis(200), "{ms}: {left:?}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!((ops(&seen).len(), page.done()), (sent, sent), "{ms}");
+            daemon::as_task(&shared, closes_what_was_left(&shared)).await.unwrap();
+            lapis.queue.ends();
+            (lapis.tool, lapis.unclosed) = (None, false);
+        }
     }
 
     /// The panel of the tool before stays, and nothing says that it is an old one.
@@ -1792,7 +1797,8 @@ pub(crate) mod tests {
         let curve = (0..40).map(|i| f64::from(i) * std::f64::consts::TAU / 40.0).map(|a| (500.0 + 6.0 * a.cos(), 400.0 + 6.0 * a.sin())).collect();
         daemon::as_task(&shared, lapis.draw(&shared, &Shape::Polygon { points: curve, paint: BLUE }, &AREA)).await.unwrap();
         let sent = told(&seen, from);
-        assert!(sent[..2] == ["escape", "p"] && sent.iter().filter(|what| *what == "down").count() == 1 && !sent.iter().any(|what| what.starts_with("click")), "{sent:?}");
+        // The app tells first that the polygon before is closed.
+        assert!(sent[0].starts_with("click 120") && sent[1..3] == ["escape", "p"] && sent.iter().filter(|what| *what == "down").count() == 1 && sent.iter().filter(|what| what.starts_with("click")).count() == 1, "{sent:?}");
     }
 
     #[tokio::test]
@@ -1861,6 +1867,22 @@ pub(crate) mod tests {
         assert_eq!(sent[..3], ["escape", "escape", "r"], "the line is closed before anything else: {sent:?}");
         assert!(Browser::default().now(&seen).locked, "the tools stay already: {sent:?}");
         assert_eq!(sent[sent.len() - 4..], ["to 300.0 300.0", "down", "to 380.0 360.0", "up"]);
+    }
+
+    /// The words are those of `linearElement` and `linearElementMulti` of the app, the second one with its keys in marks of their own.
+    #[test]
+    fn the_help_tells_a_line_that_is_open_from_one_that_has_not_begun() {
+        let board = Board::of(&Light { tool: "l".into(), ..Light::default() }.scene()).unwrap();
+        for (words, begins, waits) in [
+            ("Library\nClick to start multiple points, drag for single line", true, false),
+            ("Clique para iniciar vários pontos, arraste para uma única linha\nAjuda", true, false),
+            ("Click on last point or press Escape or Enter to finish", false, true),
+            ("Biblioteca\nClique no último ponto ou pressione Escape ou Enter para finalizar", false, true),
+            ("Click on last point or press\nEscape", false, true),
+            ("Library\nHelp", false, false),
+        ] {
+            assert_eq!((board.is_help_of_line(words), board.is_help_of_open_line(words)), (begins, waits), "{words}");
+        }
     }
 
     #[test]

@@ -79,6 +79,8 @@ struct Marks {
     chosen: Names,
     /// The words under the bar, which are all that tells the line from the rectangle.
     line: &'static [&'static str],
+    /// How they begin while a line is open.
+    open_line: &'static [&'static str],
 }
 
 const EXCALIDRAW: Board = Board {
@@ -102,6 +104,7 @@ const EXCALIDRAW: Board = Board {
         fills: &["Cross-hatch", "Hachura cruzada"],
         chosen: &["Duplicate", "Duplicar", "Delete", "Apagar", "Excluir"],
         line: &["Click to start multiple points, drag for single line", "Clique para iniciar vários pontos, arraste para uma única linha"],
+        open_line: &["Click on last point", "Clique no último ponto"],
     },
     again: &[Tool::Rectangle, Tool::Ellipse, Tool::Line, Tool::Pencil, Tool::Text],
     fill: ("g", &["Background", "Fundo", "Show background color picker", "Exibir seletor de cores do fundo"]),
@@ -159,6 +162,11 @@ impl Board {
     /// Whether the words of the page have the help of the line.
     pub(crate) fn is_help_of_line(&self, words: &str) -> bool {
         words.lines().any(|line| self.marks.line.contains(&line.trim()))
+    }
+
+    /// Whether the words of the page have the help of a line that waits for its next corner.
+    pub(crate) fn is_help_of_open_line(&self, words: &str) -> bool {
+        words.lines().any(|line| self.marks.open_line.iter().any(|begins| line.trim().starts_with(begins)))
     }
 
     /// Whether a window of this title shows one of them, by the title alone.
