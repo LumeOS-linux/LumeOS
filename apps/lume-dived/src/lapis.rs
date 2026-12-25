@@ -499,7 +499,8 @@ impl Lapis {
                 return Ok(());
             }
         }
-        Err(before(format!("{:?} did not take the click", names[0])))
+        trace::emit("lapis.pressed", json!({ "button": names[0], "took": false }));
+        if self.board.sure.contains(&names[0]) { Err(before(format!("{:?} did not take the click", names[0]))) } else { Ok(()) }
     }
 
     // ---- what the app says ----
@@ -1047,6 +1048,13 @@ pub(crate) mod tests {
             let missed = daemon::as_task(&shared, lapis.ready(&shared)).await.unwrap_err();
             assert!(missed.nothing && missed.why.contains(name), "{missed:?}");
         }
+        // what only changes how the shape looks holds nothing back
+        let (shared, seen, mut lapis) = taken("click-solid").await;
+        let sees = Arc::clone(&seen);
+        lapis.eyes = Eyes::Told(Box::new(move |sign| !matches!(sign, Sign::Took(["Solid", ..])) && Browser::default().now(&sees).tells(sign)));
+        daemon::as_task(&shared, lapis.draw(&shared, &box_at(300.0, BLUE), &AREA)).await.unwrap();
+        let now = Browser::default().now(&seen);
+        assert_eq!((now.pressed.iter().filter(|name| *name == "Solid").count(), now.drew), (2, vec!["r".to_string()]));
     }
 
     /// The panel of the tool before stays, and nothing says that it is an old one.

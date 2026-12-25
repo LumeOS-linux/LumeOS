@@ -46,6 +46,9 @@ pub(crate) struct Board {
     line: (&'static str, Names),
     /// Straight strokes, sharp corners. Pressed once, with [`Tool::Rectangle`].
     pub(crate) plain: &'static [Names],
+    /// The buttons of the panel that were seen to have the keyboard right after a click (24/12/2026), so without it nothing is drawn. Any
+    /// other one is pressed twice, and what it changes may be missing: that is how the shape looks, and not which one it is.
+    pub(crate) sure: &'static [&'static str],
     /// An even fill, which is there once there is a fill.
     pub(crate) solid: Names,
     pub(crate) middle: Names,
@@ -104,6 +107,7 @@ const EXCALIDRAW: Board = Board {
     fill: ("g", &["Background", "Fundo", "Show background color picker", "Exibir seletor de cores do fundo"]),
     line: ("s", &["Stroke", "Contorno", "Show stroke color picker", "Exibir seletor de cores do traço"]),
     plain: &[&["Architect", "Arquiteto"], &["Sharp", "Pontudo"]],
+    sure: &["Architect", "Sharp"],
     solid: &["Solid", "Sólido"],
     middle: &["Center", "Centralizar"],
     zoom: &["Zoom in", "Aumentar zoom"],
