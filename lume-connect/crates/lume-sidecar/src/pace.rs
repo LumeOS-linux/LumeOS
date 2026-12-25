@@ -8,7 +8,7 @@
 //! later frame was made from it.
 //!
 //! The rate follows the delay ([`Pace::acked`]), between [`Limits`]; when a frame takes too long
-//! to go out at that rate, the picture gets coarser ([`Pace::coarse`]), and sharp again once the
+//! to go out at that rate, or at what the way carries if that is less, the picture gets coarser ([`Pace::coarse`]), and sharp again once the
 //! screen is still.
 
 use std::collections::VecDeque;
@@ -34,7 +34,7 @@ const TOO_SLOW: Duration = Duration::from_millis(66);
 const ROOMY: Duration = Duration::from_millis(30);
 /// A change of coarseness makes the encoder start over with a keyframe: not often.
 const COARSE_EVERY: Duration = Duration::from_secs(3);
-pub const COARSEST: u32 = 3;
+pub const COARSEST: u32 = 4;
 /// How much each step of [`Pace::coarse`] adds to the encoder's quantizer.
 pub const QP_STEP: u32 = 4;
 /// The screen is still after this long without a frame.
@@ -68,7 +68,8 @@ struct State {
     changed: Instant,
     /// The next frame waits until then: the last one is still being paid for.
     due: Instant,
-    /// How long the last frames took to go out at the rate of then, smoothed.
+    /// How long the last frames took to go out at the rate of then or, where the way carried less,
+    /// at what it did; smoothed.
     frame_time: Duration,
     coarse: u32,
     coarse_at: Instant,
@@ -180,7 +181,8 @@ impl State {
         let takes = self.time_of(bytes);
         self.due = self.due.max(now) + takes.max(FRAME);
         self.last_sent = now;
-        self.frame_time = (self.frame_time * 7 + takes) / 8;
+        let slower = self.carries.map_or(1.0, |c| (self.kbps / c.max(1.0)).max(1.0));
+        self.frame_time = (self.frame_time * 7 + takes.mul_f64(slower)) / 8;
         if now - self.coarse_at < COARSE_EVERY {
             return;
         }
@@ -321,6 +323,20 @@ mod tests {
         assert_eq!(s.kbps, 1_500.0);
         assert!(worst < Duration::from_millis(1_500), "{worst:?}");
         assert!(frames > 60, "{frames}");
+    }
+
+    /// Of the frames a way loses too much to carry at the least rate, more and coarser ones.
+    #[test]
+    fn what_the_way_carries_says_how_coarse() {
+        let t0 = Instant::now();
+        let mut s = state(t0);
+        run(&mut s, t0, 450.0, Duration::from_millis(80), 7_400, 30, 0);
+        assert_eq!((s.kbps, s.coarse), (1_500.0, COARSEST));
+        // The same frames where the least rate fits, as with the month's allowance spent.
+        let mut s = state(t0);
+        (s.limits.most, s.kbps, s.coarse) = (1_500, 1_500.0, 3);
+        run(&mut s, t0, 20_000.0, Duration::from_millis(40), 7_400, 30, 0);
+        assert_eq!(s.coarse, 3);
     }
 
     /// The way gets narrow and then good again: the queue goes, and the rate comes back.
