@@ -72,15 +72,19 @@ async fn with_one_in_sight_or_a_locked_screen_nothing_goes_out() {
         ("private-behind", |st| st.wm_state.windows.push(vault()), SENT_NOTHING),
         ("private-in-front", |st| st.wm_state.windows[0].app_id = "org.keepassxc.KeePassXC".into(), SENT_NOTHING),
         ("private-by-title", |st| st.wm_state.windows[0].title = "Bitwarden - Firefox".into(), SENT_NOTHING),
-        // The one that only this user keeps private.
+        // The ones that only this user keeps private. Behind another one nothing else holds it back.
+        ("private-of-the-user-behind", |st| {
+            st.wm_state.windows.push(window("8", "org.caderno.App", (0, 0, 300, 300), false));
+            st.config.blocked_app_ids.push("caderno".into());
+        }, SENT_NOTHING),
         ("private-of-the-user", |st| st.config.blocked_app_ids.push("firefox".into()), SENT_NOTHING),
         ("private-locked", |_| AWAY.set(true), "a tela está desbloqueada"),
         ("private-not-told", |st| st.wm_state = WmState::default(), "não disse quais janelas"),
     ];
     for (name, before, says) in cases {
         let (ok, summary, told, inputs) = runs(name, before).await;
-        assert!(!ok && summary.contains(says), "{name}: {summary}");
         assert_eq!((told.as_str(), inputs), ("", 0), "{name}");
+        assert!(!ok && summary.contains(says), "{name}: {summary}");
     }
 }
 
