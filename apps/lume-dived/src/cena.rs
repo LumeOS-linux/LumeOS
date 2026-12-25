@@ -1140,7 +1140,10 @@ pub(crate) mod tests {
     impl Fake {
         pub(crate) fn new(fate: &[Fate]) -> Self {
             let fake = Self { paper: RgbImage::from_pixel(800, 600, image::Rgb([255; 3])), undos: Vec::new(), welcome: false, fate: fate.iter().copied().collect() };
+            COMING.take();
             fake.shows();
+            // It stands there before anybody asks for a drawing.
+            paints(Instant::now() + LATE.get());
             fake
         }
 
