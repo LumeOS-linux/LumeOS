@@ -1482,6 +1482,38 @@ pub(crate) mod tests {
         assert_eq!(DREW.take().len(), 8, "once");
     }
 
+    #[tokio::test]
+    async fn another_scene_after_the_first_is_told_to_be_for_the_pointer() {
+        let other = "scene ilustracao\nfree red4 700 100 800 100 750 200\nend\ndone \"Desenhei os dois.\"\n";
+        for (name, replies, fine) in [
+            ("scene-other", vec![&[PLACE, "press ctrl+s\n", THINGS, END][..], &[other], &["press a\n"], &["done \"Os dois.\"\n"]], true),
+            ("scene-other-insists", vec![&[PLACE, "press ctrl+s\n", THINGS, END][..], &[other], &["done \"Os dois.\"\n"], &["done \"Os dois.\"\n"]], false),
+        ] {
+            let (cli, mind) = crate::direct::tests::writes(name, &replies, false);
+            let (shared, _seen, task) = crate::direct::tests::turn_of(name, "desenha dois", mind).await;
+            DREW.take();
+            FAKE.set(Some(Fake::new(&[])));
+            let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+            assert!(ok == fine && (summary == "Os dois.") == fine, "{name}: {summary}");
+            assert_eq!(DREW.take().len(), 8, "{name}: the first one alone");
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert!(asked.lines().nth(2).unwrap().contains("takes no scene now"), "{name}");
+        }
+    }
+
+    /// An act before it changes nothing in that: the hands never got ready, and nothing was drawn.
+    #[tokio::test]
+    async fn a_scene_that_never_began_is_not_called_done() {
+        let done: &[&str] = &["done \"Desenhei.\"\n"];
+        for (name, first) in [("scene-never", ""), ("scene-never-acts", "press v\n")] {
+            let (_cli, mind) = crate::direct::tests::writes(name, &[&[first, PLACE, THINGS, END], done, done], false);
+            let (shared, _seen, task) = crate::direct::tests::turn_of(name, "desenha", mind).await;
+            FAKE.set(Some(Fake::new(&[Fate::Unready])));
+            let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+            assert!(!ok && summary == "Não terminei: o último passo não saiu.", "{name}: {summary}");
+        }
+    }
+
     /// Only a drawing that is there as a whole goes on to the rest of the task: of one with something missing the user reads that.
     #[tokio::test]
     async fn a_scene_that_came_out_in_part_is_not_called_done_by_the_same_scene_again() {

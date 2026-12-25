@@ -844,8 +844,10 @@ struct Round {
     in_doubt: bool,
     /// The line that failed was of a scene, where none is taken: nothing of the drawing is there, whatever else ran.
     no_scene: bool,
-    /// A scene of this request is on the board already: one that comes again is left out, and nothing failed.
-    has_drawn: bool,
+    /// The lines of a scene that went to the hands.
+    of_scene: Vec<String>,
+    /// Those of the scene of this request that is on the board already, all of it: one that comes again is left out, and nothing failed.
+    drawn: HashSet<String>,
 }
 
 impl Round {
@@ -894,7 +896,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let mut acted = false;
     // Where the app in front takes one: a drawing, from the picture right before it.
     let mut cena: Option<Cena> = None;
-    let (mut takes_no_scene, mut has_drawn) = (false, false);
+    let mut takes_no_scene = false;
+    // The lines of a scene: of the one that is under way, and of the one that is there as a whole.
+    let (mut of_scene, mut drawn): (Vec<String>, HashSet<String>) = (Vec::new(), HashSet::new());
     for round in 1usize.. {
         // Before each picture, and so before each input: the mark may be gone.
         if Allowed::here().is_none() {
@@ -969,7 +973,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             format!("{picture}Windows:\n{}{}{earlier}{before}{noted}{takes}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale))
         };
         let mut again = false;
-        let mut this = Round { has_drawn, ..Round::default() };
+        let mut this = Round { drawn: drawn.clone(), ..Round::default() };
         let mut spent = Spent::default();
         // Told at once, and then it gets the few seconds that a tunnel takes to come back.
         if !crate::session::keyper_takes_calls().await {
@@ -1097,6 +1101,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             }),
         );
         history.append(&mut this.ran.clone());
+        of_scene.append(&mut this.of_scene);
         remember(&mut notes, &this.notes);
         undone = match (&this.broken, this.ran.is_empty() || this.no_scene) {
             (Some(_), false) => Some(Undone::InPart),
@@ -1129,7 +1134,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                     "RESULT: your scene is drawn, all of it as you wrote it. {} command(s) that came with it did not run. If the task has more to do, do it now, and if not, write done.\n",
                     this.skipped
                 );
-                (failures, takes_no_scene, has_drawn, undone) = (0, true, true, None);
+                (failures, takes_no_scene, undone) = (0, true, None);
+                drawn.extend(of_scene.drain(..));
                 *drawing = None;
                 (seen, talk) = (Some(look.frame), Some(now));
                 continue;
@@ -1234,7 +1240,7 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
     }
     if let Act::Draw(part) = line.act {
         let Some(cena) = cena else {
-            if this.has_drawn {
+            if this.drawn.contains(&line.said) {
                 return;
             }
             this.no_scene = true;
@@ -1248,7 +1254,9 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
         }
         this.first_act.get_or_insert_with(|| asked.elapsed());
         this.in_doubt = true;
+        this.of_scene.push(line.said.clone());
         if let Err(why) = cena.part(shared, &line.said, part).await {
+            this.no_scene = !cena.began();
             this.broken = Some(if cena.began() { why } else { format!("this app takes no scene now ({why}). Draw with the pointer and the keys instead") });
         }
         return;
@@ -1844,7 +1852,7 @@ pub(crate) mod tests {
             crate::session::KEYPER_MISSES.set(misses);
             let (_cli, mind, at) = mute_at_first(name, "exit", "done \"Pronto.\"\n");
             std::fs::create_dir(at.join("first")).unwrap();
-            let (shared, seen, task) = direct::tests::turn_of(name, "desenha", mind).await;
+            let (shared, seen, task) = direct::tests::turn_of(name, "olha a tela", mind).await;
             let mut events = shared.lock().await.events_tx.subscribe();
             let began = Instant::now();
             let told = async {

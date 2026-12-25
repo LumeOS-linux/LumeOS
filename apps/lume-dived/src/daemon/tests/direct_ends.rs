@@ -59,6 +59,8 @@ async fn however_a_direct_request_ends_the_next_esc_is_for_the_app() {
         let cli = match how {
             How::Fails => FakeCli::saying(&name, "read -r l\nexit 1\n"),
             How::Asks | How::HasAsked => writes(&name, &[&["say \"Qual dos dois?\"\n"]], false).0,
+            // A drawing is done once something went out.
+            How::Done => writes(&name, &[&["press a\n"], &["done \"Pronto.\"\n"]], false).0,
             _ => writes(&name, &[&["done \"Pronto.\"\n"]], hangs).0,
         };
         shared.lock().await.config.claude_bin = Some(cli.bin.clone());
