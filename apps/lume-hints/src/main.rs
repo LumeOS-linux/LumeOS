@@ -1272,7 +1272,7 @@ mod tests {
             windows: vec![],
             focused_output: "HDMI-A-1".into(),
             focused_window: None,
-            popup_window: None,
+            ..Default::default()
         };
         let (name, bounds) = focused_output_bounds(&wm);
         assert_eq!(name, "HDMI-A-1");
@@ -1304,7 +1304,7 @@ mod tests {
                 windows: vec![],
                 focused_output: "DP-1".into(),
                 focused_window: None,
-                popup_window: None,
+                ..Default::default()
             };
             let (_, b) = focused_output_bounds(&wm_rot);
             assert_eq!((b.w, b.h), (expected_w, expected_h), "transform={transform}");

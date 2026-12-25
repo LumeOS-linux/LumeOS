@@ -1885,7 +1885,7 @@ mod tests {
             windows: vec![w1, w2, w3, w4],
             focused_output: "DP-1".into(),
             focused_window: Some("w2".into()),
-            popup_window: None,
+            ..Default::default()
         };
 
         let visible = visible_windows_for_query(&wm, Some("DP-1"));

@@ -13,6 +13,7 @@ pub use lume_comp::{DiveFailure, DiveLeaseClient, DiveStreamEvent, InputRefused,
 pub use protocol::{
     DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, DiveMouseButton, DiveReason, PopupTone, PopupTonesReply, TouchGesture,
     WmAction, WmEvent, WmLayerGeometry, WmLayerKeep, WmOutput, WmOutputMode, WmOutputSpec,
+    WmProjectionState, WmProjectionWait,
     WmRequest, WmResponse, WmState,
     WmWindow, WmWorkspace,
 };
@@ -165,6 +166,7 @@ mod tests {
             focused_output: "DP-1".into(),
             focused_window: Some("0xdeadbeef".into()),
             popup_window: Some(Some("0xdeadbeef".into())),
+            ..Default::default()
         };
 
         let resp = WmResponse { ok: true, state: Some(state.clone()), ..WmResponse::default() };
