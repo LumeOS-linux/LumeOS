@@ -1,6 +1,7 @@
 pub mod clipboard;
 mod image_head;
 pub mod pair_keys;
+pub mod sidecar_meet;
 mod pairing;
 mod sealed;
 
@@ -77,6 +78,7 @@ pub struct DaemonState {
     keys: Arc<PairKeys>,
     pairing: pairing::Pairing,
     sealed: sealed::Sealed,
+    meetings: Arc<sidecar_meet::Meetings>,
 }
 
 /// How a command may go.
@@ -107,6 +109,7 @@ impl DaemonState {
             hosts: Arc::new(RwLock::new(HashMap::new())),
             pairing: pairing::Pairing::new(&pc, keys.clone()),
             sealed: sealed::Sealed::default(),
+            meetings: Arc::default(),
             keys,
         }
     }
@@ -358,6 +361,20 @@ impl DaemonState {
             // Before what writes down every other one.
             Message::Bus { topic, payload, .. } if topic == lume_protocol::EXEC_SEAL_TOPIC => {
                 self.sealed.heard(payload);
+            }
+            // Nor this one: who reads the log has no use for it.
+            Message::Bus { from, topic, payload, .. } if topic == lume_protocol::SIDECAR_MEET_TOPIC => {
+                match self.meetings.heard(&self.keys, &from, payload) {
+                    Ok(meeting) => {
+                        tokio::spawn(async move {
+                            match sidecar_meet::hand_over(&default_runtime_dir(), &meeting).await {
+                                Ok(()) => info!(%from, "asked the Sidecar to meet the device at the relay"),
+                                Err(e) => warn!(%from, error = %e, "no Sidecar here to meet the device"),
+                            }
+                        });
+                    }
+                    Err(why) => warn!(%from, why, "a meeting with the Sidecar left out"),
+                }
             }
             Message::Bus {
                 from,
