@@ -710,7 +710,9 @@ async fn esc_twice_ends_an_answer_where_it_only_looks() {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(!Path::new("/proc").join(&model).exists(), "{name}: the program of the AI goes with it");
-        assert!(shared.lock().await.comp_turn.is_none(), "{name}: and the next Esc is for the app");
+        let st = shared.lock().await;
+        assert!(st.comp_turn.is_none() && !st.status.esc_ends_the_look, "{name}: and the next Esc is for the app");
+        drop(st);
         assert_eq!(asked_to_act(&seen), Vec::<Value>::new(), "{name}");
     }
     // Where it may act a request that only looks is as before.

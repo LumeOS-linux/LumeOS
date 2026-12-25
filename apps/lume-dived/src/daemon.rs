@@ -670,6 +670,7 @@ impl SharedState {
         self.cancel_turn_and_drop_lease(DivePhase::Idle, None);
         end_turn(self, turn, false, TURNED_OFF);
         self.comp_turn = None;
+        self.status.esc_ends_the_look = false;
         self.ear = None;
         self.mark_outside();
         // Nobody listens to lume-comp now: what acts waits for its next word.
@@ -1067,6 +1068,7 @@ impl SharedState {
     fn let_go_of_turn(&mut self) {
         let acted = self.outside_acted();
         self.turn_of_outside = None;
+        self.status.esc_ends_the_look = false;
         let Some(turn) = self.comp_turn.take().filter(|_| self.config.enabled) else { return };
         if acted && self.outside_may_act && !self.status.outside_shut {
             self.hear_outside(turn);
@@ -2288,8 +2290,11 @@ async fn open_comp_turn(shared: &Arc<Mutex<SharedState>>, turn: u64, since: Acce
     match opened {
         Ok(client) => {
             st.comp_turn = Some(hold(shared, client, turn, since));
-            // The window promises it only where it is so, and it is told of with the next status.
+            // The window promises it only where it is so, and as soon as it is.
             st.status.esc_ends_the_look = !st.acts_on_windows();
+            if st.status.esc_ends_the_look {
+                st.broadcast_status();
+            }
         }
         Err(err) if known => {
             if !st.turned_away(&err) {

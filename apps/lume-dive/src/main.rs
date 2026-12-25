@@ -969,7 +969,7 @@ impl DiveApp {
     /// How to stop it. Where the Dive may act, Esc twice does not reach a turn that only looks.
     fn footer_text(&self) -> &'static str {
         match self.status.mode {
-            DiveMode::Guide if self.status.only_looks_here => "Esc 2x or the Stop button ends the answer",
+            DiveMode::Guide if self.status.esc_ends_the_look => "Esc 2x or the Stop button ends the answer",
             DiveMode::Act if self.status.one_escape => "Esc aborts",
             DiveMode::Act => "Esc 2x aborts",
             DiveMode::Guide => "Stop button ends the answer",
@@ -1296,7 +1296,7 @@ const NOT_SENT: &str = "Nothing was sent.";
 const COMING_ON: &str = "Dive is starting. It waits for LumeOS to listen for Esc twice, which stops it, and does nothing in your windows until then.\n\
      If this stays, restart the computer.";
 /// The same where it only looks.
-const COMING_ON_TO_LOOK: &str = "O Dive está ligando e ainda não responde. Para parar uma resposta, aperte Esc duas vezes ou use o botão de parar, na janela do Dive.\n\
+const COMING_ON_TO_LOOK: &str = "O Dive está ligando e ainda não responde. Para parar uma resposta, use o botão de parar, na janela do Dive. Quando o balão disser, Esc duas vezes também para.\n\
      Se isto não sair daqui, reinicie o computador.";
 
 /// What goes to the AI, before the first of it does. Whoever changes what it tells of counts `TOLD` up, and the user is asked again.
@@ -1310,7 +1310,7 @@ const TELLS: &str = "O Dive está desligado. Antes de ligar, leia.\n\
      • textos que ele lê dos programas.\n\
      Gerenciadores de senhas que ele conhece (Bitwarden, KeePassXC, 1Password, Enpass, Senhas e Chaves): a janela deles nunca é enviada, e com um deles à vista ele não envia nada e avisa. Outros ele não reconhece, e talvez nem a extensão deles no navegador.\n\
      A tela do celular ou do tablet espelhada (Mirror, scrcpy) também: com ela à vista, ele não envia nada.\n\
-     Para parar uma resposta, aperte Esc duas vezes ou use o botão de parar, na janela do Dive.\n\
+     Para parar uma resposta, use o botão de parar, na janela do Dive. Quando o balão disser, Esc duas vezes também para.\n\
      Ligar o Dive também liga a acessibilidade do sistema: os outros programas da sua conta passam a poder ler o texto das janelas. Ao desligar o Dive, ela volta ao que era.";
 const UNDERSTOOD: &str = "Entendi, ligar";
 /// On the same button until the end of the text was in view: it is there, and takes no click.
@@ -3590,7 +3590,9 @@ mod tests {
         hud.status.mode = DiveMode::Guide;
         assert_eq!(hud.how_to_stop(), None);
         (hud.status.one_escape, hud.status.esc_ends_the_look) = (false, true);
-        assert_eq!(hud.current_bubble().as_deref(), Some("Esc duas vezes para"));
+        assert_eq!((hud.current_bubble().as_deref(), hud.footer_text()), (Some("Esc duas vezes para"), "Esc 2x or the Stop button ends the answer"));
+        hud.status.esc_ends_the_look = false;
+        assert_eq!((hud.how_to_stop(), hud.footer_text()), (None, "Stop button ends the answer"), "not promised where nobody listens");
         let _ = hud.update(in_window(DivePhase::Idle, "Notas"));
         assert_eq!(hud.how_to_stop(), None);
     }
@@ -3800,7 +3802,7 @@ mod tests {
         let _ = hud.update(event(DaemonEvent::HudVisibility { visible: true, toggled: false }));
         let _ = hud.update(event(coming(true)));
         assert_eq!((hud.current_bubble().as_deref(), hud.on_text()), (Some(COMING_ON_TO_LOOK), Some(COMING_ON_TO_LOOK)));
-        assert!([TELLS, COMING_ON_TO_LOOK].iter().all(|text| text.contains("aperte Esc duas vezes ou use o botão de parar")));
+        assert!([TELLS, COMING_ON_TO_LOOK].iter().all(|text| text.contains("use o botão de parar") && text.contains("Quando o balão disser, Esc duas vezes")));
         let _ = hud.update(event(coming(false)));
         assert_ne!(hud.current_bubble().as_deref(), Some(COMING_ON_TO_LOOK), "it goes once it is on");
     }
