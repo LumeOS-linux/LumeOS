@@ -551,7 +551,7 @@ const PT: Words = Words {
     on_battery: "Na bateria",
     full: "Carregada",
     no_batteries: "Sem baterias",
-    no_routines: "Sem rotinas: conecte o celular",
+    no_routines: "Nenhuma rotina do celular ainda",
     battery: "Bateria",
     pt: true,
 };
@@ -565,7 +565,7 @@ const EN: Words = Words {
     on_battery: "On battery",
     full: "Charged",
     no_batteries: "No batteries",
-    no_routines: "No routines: connect your phone",
+    no_routines: "No routines from your phone yet",
     battery: "Battery",
     pt: false,
 };

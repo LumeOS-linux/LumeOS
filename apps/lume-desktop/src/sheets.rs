@@ -757,7 +757,7 @@ mod tests {
         let sf = db.faces().any(|f| f.families.iter().any(|(name, _)| name == "SF Pro Text"));
         let room = if sf { 9.0 } else { 2.0 };
         let opt = usvg::Options { fontdb: std::sync::Arc::new(db), ..Default::default() };
-        let empty = Shown { own: None, devices: Vec::new(), gpu: None, history: Vec::new(), cpu: 0, mem: 0, ..full() };
+        let empty = Shown { own: None, devices: Vec::new(), gpu: None, history: Vec::new(), cpu: 0, mem: 0, routines: Vec::new(), no_routines: true, ..full() };
         for look in looks() {
             for (what, w, h) in SIZES {
                 usvg::Tree::from_str(&card(w, h, &look), &opt).expect("a card");
@@ -777,6 +777,16 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// There may be none with the phone connected too: nothing is asked of him.
+    #[test]
+    fn with_no_routines_it_says_only_that() {
+        let none = Shown { routines: Vec::new(), no_routines: true, ..full() };
+        for (words_pt, says) in [(true, "Nenhuma rotina do celular ainda"), (false, "No routines from your phone yet")] {
+            let drawn = parts(What::Routines, 360.0, 170.0, &looks()[0], &none, Lang { words_pt, ..Lang::default() });
+            assert!(drawn.base.contains(says), "{}", drawn.base);
         }
     }
 
