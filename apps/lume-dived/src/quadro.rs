@@ -35,6 +35,12 @@ pub(crate) struct Board {
     tools: &'static [(Tool, &'static str, Names)],
     /// The tool stays after a shape, and what was drawn is not selected: a colour chosen then is of the next shape alone.
     pub(crate) lock: (&'static str, Names),
+    /// What only the panel of some tools has. A browser that the Dive asks for its tree in the light mode never tells that a button is down
+    /// (`AXObject::Serialize` goes back before `SetCheckedState`), so what is there is all that tells the tool. Measured on 24/12/2026.
+    marks: Marks,
+    /// Tools whose key may go out again at once: it lets go of what is chosen and changes nothing else. With the arrow it would change the
+    /// kind of arrow, and what it does to the undos of the pencil nobody measured.
+    pub(crate) again: &'static [Tool],
     /// What opens the colours, and the button that tells whether they are open.
     fill: (&'static str, Names),
     line: (&'static str, Names),
@@ -56,6 +62,22 @@ pub(crate) struct Board {
     pub(crate) sizes: [Names; 2],
 }
 
+struct Marks {
+    /// Of all shapes with straight strokes: rectangle, ellipse, arrow and line, and neither pencil nor text.
+    form: Names,
+    /// Of those with corners: rectangle and line, and not the ellipse.
+    corners: Names,
+    arrow: Names,
+    pencil: Names,
+    text: Names,
+    /// The kinds of fill, as soon as there is one.
+    fills: Names,
+    /// There while something on the board is chosen, and then a colour would be for that.
+    chosen: Names,
+    /// The words under the bar, which are all that tells the line from the rectangle.
+    line: &'static [&'static str],
+}
+
 const EXCALIDRAW: Board = Board {
     title: "excalidraw",
     tools: &[
@@ -68,6 +90,17 @@ const EXCALIDRAW: Board = Board {
         (Tool::Selection, "v", &["Selection", "Seleção"]),
     ],
     lock: ("q", &["Keep selected tool active after drawing", "Manter ativa a ferramenta selecionada após desenhar"]),
+    marks: Marks {
+        form: &["Architect", "Arquiteto"],
+        corners: &["Sharp", "Pontudo"],
+        arrow: &["Sharp arrow", "Seta afiada"],
+        pencil: &["Constant", "Constante"],
+        text: &["Center", "Centralizar"],
+        fills: &["Cross-hatch", "Hachura cruzada"],
+        chosen: &["Duplicate", "Duplicar", "Delete", "Apagar", "Excluir"],
+        line: &["Click to start multiple points, drag for single line", "Clique para iniciar vários pontos, arraste para uma única linha"],
+    },
+    again: &[Tool::Rectangle, Tool::Ellipse, Tool::Line, Tool::Text],
     fill: ("g", &["Background", "Fundo", "Show background color picker", "Exibir seletor de cores do fundo"]),
     line: ("s", &["Stroke", "Contorno", "Show stroke color picker", "Exibir seletor de cores do traço"]),
     plain: &[&["Architect", "Arquiteto"], &["Sharp", "Pontudo"]],
@@ -84,8 +117,44 @@ const EXCALIDRAW: Board = Board {
 impl Board {
     /// The one that the window shows. It has to have all of its tools at hand: a small window hides them.
     pub(crate) fn of(scene: &Scene) -> Option<&'static Self> {
-        let title = scene.title.to_lowercase();
-        [&EXCALIDRAW].into_iter().find(|board| title.contains(board.title) && board.tools.iter().all(|(_, _, names)| named(scene, names).is_some()))
+        [&EXCALIDRAW].into_iter().find(|board| board.is_in(scene))
+    }
+
+    fn is_in(&self, scene: &Scene) -> bool {
+        scene.title.to_lowercase().contains(self.title) && self.tools.iter().all(|(_, _, names)| named(scene, names).is_some())
+    }
+
+    /// Whether no tool that draws is in hand and nothing on the board is chosen: then there is no panel at all.
+    pub(crate) fn rests(&self, scene: &Scene) -> bool {
+        self.is_in(scene) && [self.line.1, self.marks.form, self.marks.pencil, self.marks.text, self.marks.chosen].iter().all(|names| named(scene, names).is_none())
+    }
+
+    /// Whether the panel is the one of `tool`, with nothing on the board chosen. Two things it cannot tell. The rectangle and the line have
+    /// the same one: see [`Self::is_help_of_line`]. And the ellipse is known only by what is not there, so it takes two readings that
+    /// are the same or a panel that was closed before.
+    pub(crate) fn holds(&self, scene: &Scene, tool: Tool) -> bool {
+        let has = |names: Names| named(scene, names).is_some();
+        let marks = &self.marks;
+        let (form, corners, arrow, pencil, text) = (has(marks.form), has(marks.corners), has(marks.arrow), has(marks.pencil), has(marks.text));
+        let wanted = match tool {
+            Tool::Rectangle | Tool::Line => (true, true, false, false, false),
+            Tool::Ellipse => (true, false, false, false, false),
+            Tool::Arrow => (true, false, true, false, false),
+            Tool::Pencil => (false, false, false, true, false),
+            Tool::Text => (false, false, false, false, true),
+            Tool::Selection => return self.rests(scene),
+        };
+        self.is_in(scene) && has(self.line.1) && !has(marks.chosen) && (form, corners, arrow, pencil, text) == wanted
+    }
+
+    /// Whether the panel has the kinds of fill. The strokes have a `solid` of their own, which is there always.
+    pub(crate) fn has_a_fill(&self, scene: &Scene) -> bool {
+        named(scene, self.marks.fills).is_some()
+    }
+
+    /// Whether the words of the page have the help of the line.
+    pub(crate) fn is_help_of_line(&self, words: &str) -> bool {
+        words.lines().any(|line| self.marks.line.contains(&line.trim()))
     }
 
     /// Whether a window of this title shows one of them, by the title alone.

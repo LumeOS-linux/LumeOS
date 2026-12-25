@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The hands of a drawing: one simple shape at a time, by the keys and the pointer, in an app that `quadro.rs` knows. Before a stroke the
-//! app has to tell that it has the tool: with another one the same stroke would drag away what the user drew. Nothing waits here for its
+//! app has to tell that it has the tool: with another one the same stroke would drag away what the user drew. It tells by the panel that
+//! the tool opens, and that is a proof only after the panel was closed: so each change of the tool goes by way of none. Nothing waits here for its
 //! turn: a stop drops the future of the one shape, and all after it with it.
 
 use std::sync::Arc;
@@ -22,6 +23,9 @@ use crate::trace;
 const KEY: Duration = Duration::from_millis(40);
 /// The app shows a tool or a colour within this, or it is not chosen.
 const SHOWS: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 600 });
+/// The app closes the panel within this when a key gave the tool up. Longer only makes the first shape late: who is told too early that it
+/// stays open finds it closed before the first shape. (24/12/2026: the page took 25 to 41 ms to open one. How long the tree takes nobody measured.)
+const CLOSES: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 150 });
 /// A shape that two points make: nothing between them, and a frame on each side.
 const FORM: Pace = Pace { before: Duration::from_millis(17), after: Duration::from_millis(17), every: Duration::from_millis(12), rests: Duration::from_millis(20), stride: f64::INFINITY };
 /// Clicks in one batch. A stop comes between two of them.
@@ -88,11 +92,15 @@ fn after(why: impl Into<String>) -> Missed {
     Missed { nothing: false, why: why.into() }
 }
 
+fn no_sign(tool: Tool) -> Missed {
+    before(format!("the app does not say that it has the tool {tool:?}"))
+}
+
 /// What the app is asked before anything goes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sign {
-    /// A button is down or checked.
-    Is(Names),
+    /// The words of help are those of the line.
+    Helps,
     /// The colours of this button are open.
     Open(Names),
     /// A text is being written.
@@ -116,9 +124,15 @@ pub(crate) struct Lapis {
     fill: Option<Color>,
     line: Option<Color>,
     size: Option<Size>,
-    /// It was us who made the tools stay.
+    /// The key that makes the tools stay went out an odd number of times, so once more leaves it as the user had it.
     locked: bool,
     is_solid: bool,
+    /// The app told of the tool after the last thing that went out.
+    told: bool,
+    /// Something of this drawing went out.
+    began: bool,
+    /// And after it the app was seen with nothing chosen, before the first colour that came next.
+    was_let_go: bool,
     /// So many of the last things that went out to the board are shapes of this drawing: no more of them are ever taken back. Whether
     /// they came out there, the hands do not know.
     drew: usize,
@@ -135,7 +149,7 @@ impl Lapis {
     async fn seen_by(shared: &Arc<Mutex<SharedState>>, scene: Arc<Scene>, eyes: Eyes) -> Option<Self> {
         let board = Board::of(&scene)?;
         let window = daemon::in_front(&shared.lock().await.wm_state).filter(|w| scene.window_id.is_empty() || w.id == scene.window_id)?.id.clone();
-        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, drew: 0, by_corners: false })
+        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, told: false, began: false, was_let_go: false, drew: 0, by_corners: false })
     }
 
     /// Makes the app ready for the first shape. What the user is writing there is closed first.
@@ -149,19 +163,52 @@ impl Lapis {
     async fn gets_ready(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
         self.keys(shared, "escape").await?;
         shared.lock().await.open_line.take_if(|open| open.window == self.window);
-        self.takes(shared, Tool::Rectangle).await?;
-        let (key, names) = self.board.lock;
-        if !self.is(shared, Sign::Is(names)).await {
-            self.keys(shared, key).await?;
-            self.locked = true;
-            if !self.becomes(shared, Sign::Is(names), true).await {
-                return Err(before("the tools do not stay"));
+        for _ in 0..2 {
+            self.takes(shared, Tool::Rectangle).await?;
+            self.stays(shared).await?;
+            for names in self.board.plain {
+                self.presses(shared, names).await?;
             }
+            if self.holds(shared, Tool::Rectangle, 1).await {
+                self.told = true;
+                return Ok(());
+            }
+            // The panel closed late, so the tools stayed before. Or the user was at it.
+            if self.locked {
+                self.locks(shared).await?;
+            }
+            self.tool = None;
         }
-        // The panel came with the tool.
-        self.scene = crate::actions::refresh_scene(shared, "lapis").await;
-        for names in self.board.plain {
-            self.presses(shared, names).await?;
+        Err(before("the tools do not stay"))
+    }
+
+    /// Makes the tools stay after a shape. Whether they do no browser tells, but to take that off gives the tool up, and the panel closes.
+    async fn stays(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
+        self.locks(shared).await?;
+        if self.rests(shared, CLOSES).await {
+            self.locks(shared).await?;
+            self.tool = None;
+            self.takes(shared, Tool::Rectangle).await?;
+        }
+        Ok(())
+    }
+
+    async fn locks(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
+        self.keys(shared, self.board.lock.0).await?;
+        self.locked = !self.locked;
+        self.told = false;
+        Ok(())
+    }
+
+    /// Leaves the tools as the user had them, and none in hand. Without a proof of the tool nothing goes out: the key could do the reverse.
+    async fn unlocks(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
+        self.tool = None;
+        self.takes(shared, Tool::Rectangle).await?;
+        self.tool = None;
+        self.locks(shared).await?;
+        if !self.rests(shared, SHOWS).await {
+            // The user took it off meanwhile, and the key put it on again.
+            self.keys(shared, self.board.lock.0).await?;
         }
         Ok(())
     }
@@ -209,6 +256,7 @@ impl Lapis {
         let began = Instant::now();
         let mut ready = None;
         self.by_corners = false;
+        self.told = false;
         let went = Box::pin(self.draws(shared, shape, area, &mut ready)).await;
         self.drew = match &went {
             // Excalidraw writes down every corner by itself (`scheduleCapture` as the pointer leaves one): an undo would take the last
@@ -219,6 +267,12 @@ impl Lapis {
             // What the last thing on the board is now, nobody knows.
             Err(_) => 0,
         };
+        self.told = false;
+        self.began |= !went.as_ref().is_err_and(|missed| missed.nothing);
+        if went.is_err() && Self::fits(shape, area) {
+            // What is open or in hand now, only a new way by none can tell.
+            self.tool = None;
+        }
         let kind = match shape {
             Shape::Ellipse { .. } => "ellipse",
             Shape::Rectangle { .. } => "rectangle",
@@ -282,9 +336,9 @@ impl Lapis {
             Shape::Text { at: middle, text, color, size } => {
                 self.chooses(shared, Tool::Text, None, *color).await?;
                 if self.size != Some(*size) {
-                    self.scene = crate::actions::refresh_scene(shared, "lapis").await;
                     self.presses(shared, self.board.sizes[*size as usize]).await?;
                     self.presses(shared, self.board.middle).await?;
+                    self.proves(shared, Tool::Text).await?;
                     self.size = Some(*size);
                 }
                 *ready = Some(Instant::now());
@@ -312,6 +366,8 @@ impl Lapis {
     /// lost, this takes away the one before it. So it is only for a shape that is seen on the board.
     pub(crate) async fn undo(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
         self.drew = self.drew.checked_sub(1).ok_or_else(|| before("the last thing on the board is no shape of this drawing"))?;
+        // What comes back may come back chosen.
+        self.tool = None;
         self.keys(shared, "ctrl+z").await
     }
 
@@ -320,17 +376,16 @@ impl Lapis {
         if closes_what_was_left(shared).await.is_err() {
             return;
         }
-        if self.is(shared, Sign::Writes).await {
+        if self.is(shared, Sign::Writes).await == Some(true) {
             let _ = self.keys(shared, "escape").await;
             if !self.becomes(shared, Sign::Writes, false).await {
                 return;
             }
         }
-        // The user may have done it already, and the same key would make them stay again.
-        if std::mem::take(&mut self.locked) && self.is(shared, Sign::Is(self.board.lock.1)).await {
-            let _ = self.keys(shared, self.board.lock.0).await;
+        let left = if self.locked { self.unlocks(shared).await } else { self.lets_go(shared).await };
+        if let Err(missed) = left {
+            trace::emit("lapis.ends", json!({ "why": missed.why, "locked": self.locked }));
         }
-        let _ = self.keys(shared, self.board.tool(Tool::Selection).0).await;
         self.tool = None;
     }
 
@@ -338,43 +393,84 @@ impl Lapis {
 
     async fn chooses(&mut self, shared: &Arc<Mutex<SharedState>>, tool: Tool, paint: Option<Paint>, line: Color) -> Result<(), Missed> {
         self.takes(shared, tool).await?;
-        if let Some(paint) = paint
-            && self.fill != Some(paint.fill)
-        {
-            self.fill = None;
-            self.colors(shared, Paints::Fill, paint.fill).await?;
-            self.fill = Some(paint.fill);
-            if !self.is_solid {
-                self.scene = crate::actions::refresh_scene(shared, "lapis").await;
-                self.presses(shared, self.board.solid).await?;
-                self.is_solid = true;
+        let fill = paint.map(|paint| paint.fill).filter(|fill| self.fill != Some(*fill));
+        let line = Some(line).filter(|line| self.line != Some(*line));
+        if fill.is_some() || line.is_some() {
+            // A colour is for what is chosen, and the shape before must not get it.
+            if self.began && !self.told && !std::mem::replace(&mut self.was_let_go, true) {
+                self.proves(shared, tool).await?;
             }
+            if let Some(fill) = fill {
+                self.fill = None;
+                self.colors(shared, Paints::Fill, fill).await?;
+                if !self.is_solid {
+                    if !self.sees(shared, SHOWS, |board, scene| board.has_a_fill(scene)).await {
+                        return Err(before("the kinds of fill did not come"));
+                    }
+                    self.presses(shared, self.board.solid).await?;
+                    self.is_solid = true;
+                }
+                self.fill = Some(fill);
+            }
+            if let Some(line) = line {
+                self.line = None;
+                self.colors(shared, Paints::Line, line).await?;
+                self.line = Some(line);
+            }
+            // An escape that came after the colours were closed gave the tool up.
+            if !self.board.again.contains(&tool) {
+                self.tool = None;
+            }
+            self.takes(shared, tool).await?;
         }
-        if self.line != Some(line) {
-            self.line = None;
-            self.colors(shared, Paints::Line, line).await?;
-            self.line = Some(line);
+        self.proves(shared, tool).await
+    }
+
+    /// Sends the key of the tool. One that is in hand for sure gets it again, where that does no harm: what the shape before left chosen is let
+    /// go. Any other goes by way of none, as nothing but a panel that opens after our key tells whose it is.
+    async fn takes(&mut self, shared: &Arc<Mutex<SharedState>>, tool: Tool) -> Result<(), Missed> {
+        let key = self.board.tool(tool).0;
+        let is_again = self.board.again.contains(&tool);
+        if self.tool == Some(tool) && (is_again || tool == Tool::Pencil) {
+            self.told = false;
+            return if is_again { self.keys(shared, key).await } else { Ok(()) };
         }
+        self.tool = None;
+        self.lets_go(shared).await?;
+        self.keys(shared, key).await?;
+        // The ellipse is known by what is not there.
+        if !self.holds(shared, tool, if tool == Tool::Ellipse { 2 } else { 1 }).await || !self.helps(shared, tool).await {
+            return Err(no_sign(tool));
+        }
+        (self.tool, self.told) = (Some(tool), true);
         Ok(())
     }
 
-    async fn takes(&mut self, shared: &Arc<Mutex<SharedState>>, tool: Tool) -> Result<(), Missed> {
-        let (key, names) = self.board.tool(tool);
-        if self.tool != Some(tool) {
+    /// Nothing goes on before the app has told of the tool, with nothing chosen.
+    async fn proves(&mut self, shared: &Arc<Mutex<SharedState>>, tool: Tool) -> Result<(), Missed> {
+        if !self.told && !self.holds(shared, tool, 1).await {
             self.tool = None;
-            self.keys(shared, key).await?;
+            return Err(no_sign(tool));
         }
-        // Also when it should have it: the user may have taken another one meanwhile.
-        if !self.becomes(shared, Sign::Is(names), true).await {
-            self.tool = None;
-            return Err(before(format!("the app does not say that it has the tool {tool:?}")));
-        }
-        self.tool = Some(tool);
+        self.told = true;
         Ok(())
+    }
+
+    /// Gives up the tool and what is chosen. One escape closes only what is open.
+    async fn lets_go(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
+        self.told = false;
+        for _ in 0..3 {
+            self.keys(shared, "escape").await?;
+            if self.rests(shared, SHOWS).await {
+                return Ok(());
+            }
+        }
+        Err(before("the app does not let go of its tool"))
     }
 
     async fn colors(&mut self, shared: &Arc<Mutex<SharedState>>, paints: Paints, color: Color) -> Result<(), Missed> {
         let (key, names) = self.board.paints(paints);
+        self.told = false;
         self.keys(shared, key).await?;
         if !self.becomes(shared, Sign::Open(names), true).await {
             return Err(before("the colours did not open"));
@@ -390,39 +486,77 @@ impl Lapis {
         Ok(())
     }
 
-    /// A button of the panel, unless it is down already.
+    /// A button of the panel. Whether it is down no browser tells, and to press one that is down changes nothing.
     async fn presses(&mut self, shared: &Arc<Mutex<SharedState>>, names: Names) -> Result<(), Missed> {
-        if self.is(shared, Sign::Is(names)).await {
-            return Ok(());
-        }
+        self.told = false;
         let at = named(&self.scene, names).map(|e| e.rect.center()).ok_or_else(|| before(format!("{:?} is not in the panel", names[0])))?;
-        self.send(shared, vec![click(at)]).await.map_err(before)?;
-        if self.becomes(shared, Sign::Is(names), true).await { Ok(()) } else { Err(before(format!("{:?} did not go down", names[0]))) }
+        self.send(shared, vec![click(at)]).await.map_err(before)
     }
 
     // ---- what the app says ----
 
-    async fn is(&self, shared: &Arc<Mutex<SharedState>>, sign: Sign) -> bool {
+    /// Reads the app until it is so, and keeps what it read last. Another window in front is never so.
+    async fn sees(&mut self, shared: &Arc<Mutex<SharedState>>, within: Duration, is: impl Fn(&Board, &Scene) -> bool) -> bool {
+        let by = Instant::now() + within;
+        loop {
+            self.scene = crate::actions::refresh_scene(shared, "lapis").await;
+            if (self.scene.window_id.is_empty() || self.scene.window_id == self.window) && is(self.board, &self.scene) {
+                return true;
+            }
+            if Instant::now() >= by {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+    }
+
+    async fn rests(&mut self, shared: &Arc<Mutex<SharedState>>, within: Duration) -> bool {
+        self.sees(shared, within, Board::rests).await
+    }
+
+    /// So many readings one after the other have to say it.
+    async fn holds(&mut self, shared: &Arc<Mutex<SharedState>>, tool: Tool, times: usize) -> bool {
+        for time in 0..times {
+            if !self.sees(shared, if time == 0 { SHOWS } else { Duration::ZERO }, |board, scene| board.holds(scene, tool)).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The rectangle and the line differ only in the words of help.
+    async fn helps(&self, shared: &Arc<Mutex<SharedState>>, tool: Tool) -> bool {
+        !matches!(tool, Tool::Rectangle | Tool::Line) || self.becomes(shared, Sign::Helps, tool == Tool::Line).await
+    }
+
+    /// `None`: the app does not tell.
+    async fn is(&self, shared: &Arc<Mutex<SharedState>>, sign: Sign) -> Option<bool> {
         match &self.eyes {
             Eyes::App => {}
             #[cfg(test)]
-            Eyes::Told(tells) => return tells(sign),
+            Eyes::Told(tells) => return Some(tells(sign)),
         }
-        let client = shared.lock().await.scene_client.clone();
         match sign {
-            Sign::Is(names) | Sign::Open(names) => match named(&self.scene, names) {
-                Some(element) if matches!(sign, Sign::Is(_)) => client.is_down(element).await == Some(true),
-                Some(element) => client.is_open(element).await == Some(true),
-                None => false,
-            },
-            Sign::Writes => crate::actions::refresh_scene(shared, "lapis").await.focused_field().is_some(),
+            Sign::Open(names) => {
+                let client = shared.lock().await.scene_client.clone();
+                client.is_open(named(&self.scene, names)?).await
+            }
+            Sign::Helps => {
+                let (client, wm) = {
+                    let st = shared.lock().await;
+                    (st.scene_client.clone(), st.wm_state.clone())
+                };
+                daemon::in_front(&wm).filter(|w| w.id == self.window)?;
+                client.page_says(&wm).await.map(|words| self.board.is_help_of_line(&words))
+            }
+            Sign::Writes => Some(crate::actions::refresh_scene(shared, "lapis").await.focused_field().is_some()),
         }
     }
 
     async fn becomes(&self, shared: &Arc<Mutex<SharedState>>, sign: Sign, wanted: bool) -> bool {
         let by = Instant::now() + SHOWS;
         loop {
-            if self.is(shared, sign).await == wanted {
+            if self.is(shared, sign).await == Some(wanted) {
                 return true;
             }
             if Instant::now() >= by {
@@ -519,42 +653,7 @@ pub(crate) mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::actions::tests::describe_screen;
-
-    /// Excalidraw as far as the hands know it: what it is after the inputs that a fake lume-comp saw.
-    fn board(seen: &Shut<Vec<Value>>, sign: Sign) -> bool {
-        let (mut tool, mut lock, mut open, mut writes, mut down) = ("v".to_string(), false, None::<&str>, false, vec![]);
-        for op in ops(seen) {
-            if op["type"] == "pointer_click" {
-                writes = tool == "t" && op["x"].as_f64().unwrap() > 250.0;
-                down.push(op["y"].as_f64().unwrap());
-            } else if op["type"] == "key_combo" {
-                let keys: Vec<String> = op["keys"].as_array().unwrap().iter().map(|key| key.as_str().unwrap().to_lowercase()).collect();
-                match (keys.join("+").as_str(), open) {
-                    ("escape", _) => (open, writes) = (None, false),
-                    (_, Some(_)) => {}
-                    ("g", _) => open = Some("Background"),
-                    ("s", _) => open = Some("Stroke"),
-                    ("q", _) => lock = !lock,
-                    (key, _) if key.len() == 1 => tool = key.into(),
-                    _ => {}
-                }
-            }
-        }
-        match sign {
-            Sign::Is(["Keep selected tool active after drawing", ..]) => lock,
-            Sign::Is(names) => {
-                let of = [("Rectangle", "r"), ("Ellipse", "o"), ("Arrow", "a"), ("Line", "l"), ("Draw", "p"), ("Text", "t")];
-                of.iter().find(|(name, _)| *name == names[0]).map_or_else(|| BUTTONS.iter().position(|name| *name == names[0]).is_some_and(|i| down.contains(&place(i).1)), |(_, key)| tool == *key)
-            }
-            Sign::Open(names) => open == Some(names[0]),
-            Sign::Writes => writes,
-        }
-    }
-
-    const BUTTONS: [&str; 17] = [
-        "Rectangle", "Ellipse", "Arrow", "Line", "Draw", "Text", "Selection", "Keep selected tool active after drawing", "Background", "Stroke", "Architect", "Sharp", "Solid", "Center", "Medium", "Large", "Zoom in",
-    ];
+    use crate::actions::tests::{describe_app, describe_screen};
 
     /// The middle of a button.
     fn place(i: usize) -> (f64, f64) {
@@ -565,26 +664,338 @@ pub(crate) mod tests {
         seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).collect()
     }
 
-    fn shows(title: &str) {
-        let mut scene = Scene::empty(1, None, "");
-        scene.title = title.into();
-        scene.elements = BUTTONS.iter().enumerate().map(|(i, name)| crate::scene::tests::element(&format!("{name} — X"), place(i).0 - 20.0, place(i).1 - 10.0, false)).collect();
-        describe_screen(Some(scene));
-    }
-
     async fn taken(name: &str) -> (Arc<Mutex<SharedState>>, Arc<Shut<Vec<Value>>>, Lapis) {
         let (sock, seen) = daemon::tests::fake_comp(&format!("lapis-{name}"), "ok");
         let shared = daemon::tests::acting(&sock);
-        shows("Sem título - Excalidraw");
-        let sees = Arc::clone(&seen);
-        let mut lapis = daemon::as_task(&shared, async {
-            let scene = crate::actions::refresh_scene(&shared, "test").await;
-            Lapis::seen_by(&shared, scene, Eyes::Told(Box::new(move |sign| board(&sees, sign)))).await.expect("it is known")
-        })
-        .await;
+        let mut lapis = Browser::default().opens(&shared, &seen).await;
         assert!(ops(&seen).is_empty(), "to know the app takes no input");
         daemon::as_task(&shared, lapis.ready(&shared)).await.unwrap();
         (shared, seen, lapis)
+    }
+
+    /// How the browser of a test is not the best one.
+    #[derive(Default, Clone)]
+    struct Browser {
+        /// The user made the tools stay.
+        locked: bool,
+        /// Its tree tells what was there at the reading before.
+        lags: bool,
+        /// A press of this key never comes to the page: after so many inputs, and after so many more of the same key.
+        loses: Arc<Shut<Option<(&'static str, usize, usize)>>>,
+    }
+
+    impl Browser {
+        async fn opens(&self, shared: &Arc<Mutex<SharedState>>, seen: &Arc<Shut<Vec<Value>>>) -> Lapis {
+            let (shown, how, before) = (Arc::clone(seen), self.clone(), std::cell::Cell::new(0));
+            describe_app(move || {
+                let now = ops(&shown).len();
+                let until = if how.lags { before.replace(now) } else { now };
+                Light::after(&shown, &how, until).scene()
+            });
+            let (told, how) = (Arc::clone(seen), self.clone());
+            daemon::as_task(shared, async {
+                let scene = crate::actions::refresh_scene(shared, "test").await;
+                Lapis::seen_by(shared, scene, Eyes::Told(Box::new(move |sign| Light::after(&told, &how, usize::MAX).tells(sign)))).await.expect("it is known")
+            })
+            .await
+        }
+
+        fn now(&self, seen: &Shut<Vec<Value>>) -> Light {
+            Light::after(seen, self, usize::MAX)
+        }
+
+        fn will_lose(&self, key: &'static str, after: usize, seen: &Shut<Vec<Value>>) {
+            *self.loses.lock().unwrap() = Some((key, ops(seen).len(), after));
+        }
+    }
+
+    /// Excalidraw in a browser that was opened with `--force-renderer-accessibility=basic`, which is what the Dive asks for: that mode
+    /// never tells of a button that it is pressed or checked (`AXObject::Serialize` goes back before `SetCheckedState`). What it does tell
+    /// is what is there, what is open and what has the keyboard. The names for each tool are as Chromium 159 told them on 24/12/2026 with an
+    /// empty board. What a key does is from the source of the app.
+    #[derive(Default)]
+    struct Light {
+        tool: String,
+        locked: bool,
+        open: Option<&'static str>,
+        writes: bool,
+        /// Of a line that goes corner by corner.
+        corners: Vec<(f64, f64)>,
+        /// The shape that was drawn last is chosen.
+        selects: bool,
+        is_filled: bool,
+        /// The tool of each shape that came out.
+        drew: Vec<String>,
+        /// The buttons of the panel that were pressed.
+        pressed: Vec<String>,
+        /// A colour came while a shape was chosen, and that shape got it.
+        repainted: bool,
+        /// The key of the arrow came while it was in hand.
+        is_other_arrow: bool,
+    }
+
+    impl Light {
+        /// A click this close to the first corner closes the line.
+        const CLOSES: f64 = 8.0;
+        /// What is left of the board are the bar and the panel.
+        const LEFT: f64 = 250.0;
+
+        /// What it is once it got the first `until` inputs.
+        fn after(seen: &Shut<Vec<Value>>, how: &Browser, until: usize) -> Self {
+            let mut app = Self { tool: "v".into(), locked: how.locked, ..Self::default() };
+            let mut loses = *how.loses.lock().unwrap();
+            for (n, op) in ops(seen).into_iter().enumerate().take(until) {
+                match op["type"].as_str().unwrap() {
+                    "key_combo" => {
+                        let keys: Vec<String> = op["keys"].as_array().unwrap().iter().map(|key| key.as_str().unwrap().to_lowercase()).collect();
+                        let key = keys.join("+");
+                        if let Some((lost, from, after)) = loses
+                            && lost == key
+                            && n >= from
+                        {
+                            loses = after.checked_sub(1).map(|after| (lost, from, after));
+                            if loses.is_none() {
+                                continue;
+                            }
+                        }
+                        app.key(&key);
+                    }
+                    "pointer_click" if op["x"].as_f64().unwrap() > Self::LEFT => app.click((op["x"].as_f64().unwrap(), op["y"].as_f64().unwrap())),
+                    "pointer_click" => {
+                        let y = op["y"].as_f64().unwrap();
+                        app.pressed.extend(app.scene().elements.iter().find(|e| (e.rect.center().1 - y).abs() < 1.0).map(|e| e.name.clone()));
+                    }
+                    "pointer_button" if op["pressed"] == false => app.comes_out(),
+                    _ => {}
+                }
+            }
+            app
+        }
+
+        fn key(&mut self, key: &str) {
+            match key {
+                "escape" if self.open.is_some() => self.open = None,
+                "escape" if self.writes => {
+                    self.writes = false;
+                    self.comes_out();
+                }
+                "escape" | "enter" | "return" if !self.corners.is_empty() => {
+                    self.corners.clear();
+                    self.comes_out();
+                }
+                // With nothing begun it gives up the tool, also one that is locked, and what is chosen (`actionDeselect`).
+                "escape" => (self.tool, self.selects) = ("v".into(), false),
+                // Letters of a text, and those that choose a colour.
+                _ if self.writes => {}
+                _ if self.open.is_some() => {
+                    self.is_filled |= self.open == Some("Background");
+                    self.repainted |= self.selects;
+                }
+                "g" if self.has_a_background() => self.open = Some("Background"),
+                "s" if self.has_a_panel() => self.open = Some("Stroke"),
+                // To take the lock off chooses the tool that selects (`toggleLock`).
+                "q" => {
+                    if self.locked {
+                        self.tool = "v".into();
+                    }
+                    self.locked = !self.locked;
+                }
+                // In a line that is open no key chooses a tool.
+                // This one keeps what is chosen (`setActiveTool`).
+                "v" if self.corners.is_empty() => self.tool = key.into(),
+                "r" | "o" | "a" | "l" | "p" | "t" if self.corners.is_empty() => {
+                    self.is_other_arrow |= key == "a" && self.tool == "a";
+                    (self.tool, self.selects) = (key.into(), false);
+                }
+                _ => {}
+            }
+        }
+
+        fn click(&mut self, at: (f64, f64)) {
+            match self.tool.as_str() {
+                "t" => self.writes = true,
+                "l" if self.corners.len() > 2 && far(self.corners[0], at) < Self::CLOSES => {
+                    self.corners.clear();
+                    self.comes_out();
+                }
+                "l" => self.corners.push(at),
+                _ => {}
+            }
+        }
+
+        fn comes_out(&mut self) {
+            self.drew.push(self.tool.clone());
+            // The pencil stays by itself.
+            if !self.locked && self.tool != "p" {
+                (self.tool, self.selects) = ("v".into(), true);
+            }
+        }
+
+        fn has_a_panel(&self) -> bool {
+            self.tool != "v" || self.selects
+        }
+
+        fn has_a_background(&self) -> bool {
+            ["r", "o", "l", "p"].contains(&self.tool.as_str())
+        }
+
+        fn scene(&self) -> Scene {
+            const EXPANDED: u64 = 1 << 10;
+            const FOCUSED: u64 = 1 << 12;
+            let mut names = vec!["Keep selected tool active after drawing", "Hand (panning tool)", "Selection", "Rectangle", "Diamond", "Ellipse", "Arrow", "Line", "Draw", "Text", "Sticky note", "Eraser", "More tools", "Zoom: 100%", "Undo", "Redo", "Library", "Help"];
+            let has = |tools: &[&str]| tools.contains(&self.tool.as_str());
+            // `getShapeActionPredicates`, for a tool. What a selection adds is `Duplicate` and `Delete`.
+            for (is, more) in [
+                (self.has_a_panel(), &["Stroke"][..]),
+                (self.has_a_background(), &["Background"]),
+                (self.has_a_background() && self.is_filled, &["Hachure (Alt-Click)", "Cross-hatch", "Solid"]),
+                (has(&["r", "o", "a", "l", "p"]), &["Stroke width", "Thin", "Medium", "Bold"]),
+                (has(&["p"]), &["Pressure", "Constant", "Variable"]),
+                (has(&["r", "o", "a", "l"]), &["Stroke style", "Solid", "Dashed", "Dotted", "Sloppiness", "Architect", "Artist", "Cartoonist"]),
+                (has(&["r", "l"]), &["Edges", "Sharp", "Round"]),
+                (has(&["a"]), &["Arrow type", "Sharp arrow", "Curved arrow", "Elbow arrow", "arrowhead_start", "arrowhead_end"]),
+                (has(&["t"]), &["Show font picker", "Font size", "Small", "Medium", "Large", "Very large", "Text align", "Left", "Center", "Right"]),
+                (self.has_a_panel(), &["Opacity 100 0"]),
+                (has(&["r", "o", "a", "l", "t"]), &["Send to back — Ctrl+Shift+[", "Send backward — Ctrl+["]),
+                (self.selects, &["Duplicate", "Delete"]),
+            ] {
+                names.extend(is.then_some(more).into_iter().flatten().copied());
+            }
+            let mut scene = Scene::empty(1, None, "");
+            scene.title = "Sem título - Excalidraw".into();
+            scene.elements = names.iter().enumerate().map(|(i, name)| crate::scene::tests::element(name, place(i).0 - 20.0, place(i).1 - 10.0, false)).collect();
+            scene.elements.iter_mut().filter(|e| self.open.is_some_and(|open| open == e.name)).for_each(|e| e.states |= EXPANDED);
+            if self.writes {
+                let field = crate::scene::tests::element("", 500.0, 300.0, false);
+                scene.elements.push(crate::scene::Element { role: "entry", states: FOCUSED, ..field });
+            }
+            scene
+        }
+
+        /// What the hands ask for by itself.
+        fn tells(&self, sign: Sign) -> bool {
+            match sign {
+                Sign::Open(names) => self.open == Some(names[0]),
+                Sign::Helps => self.tool == "l" && self.corners.is_empty(),
+                Sign::Writes => self.writes,
+            }
+        }
+    }
+
+    /// No browser of a user tells which button is down.
+    #[tokio::test]
+    async fn a_browser_that_never_tells_of_a_pressed_button_is_drawn_in_all_the_same() {
+        let (at, ink, red) = (Rect { x: 400.0, y: 300.0, w: 200.0, h: 150.0 }, Color::new(Hue::Black, 3), Color::new(Hue::Red, 3));
+        let ends = || vec![(400.0, 300.0), (600.0, 300.0), (500.0, 420.0)];
+        // Without its first `q` the tools do not stay, and nobody can know.
+        for (locked, lags, lost) in [(false, false, None), (true, false, None), (false, true, None), (true, true, None), (false, false, Some("q")), (false, true, Some("q"))] {
+            let (sock, seen) = daemon::tests::fake_comp(&format!("lapis-light-{locked}-{lags}-{}", lost.is_some()), "ok");
+            let shared = daemon::tests::acting(&sock);
+            let app = Browser { locked, lags, ..Browser::default() };
+            if let Some(key) = lost {
+                app.will_lose(key, 0, &seen);
+            }
+            let case = format!("locked: {locked}, lags: {lags}, lost: {lost:?}");
+            let mut lapis = app.opens(&shared, &seen).await;
+            daemon::as_task(&shared, async {
+                assert_eq!(lapis.ready(&shared).await, Ok(()), "{case}");
+                for (shape, tool) in [
+                    (Shape::Rectangle { at, paint: BLUE }, "r"),
+                    (Shape::Rectangle { at, paint: Paint::plain(red) }, "r"),
+                    (Shape::Ellipse { at, paint: BLUE }, "o"),
+                    (Shape::Polygon { points: ends(), paint: BLUE }, "l"),
+                    (Shape::Polygon { points: ends(), paint: Paint::plain(red) }, "l"),
+                    (Shape::Line { points: ends(), color: ink, smooth: true }, "p"),
+                    (Shape::Line { points: ends(), color: red, smooth: true }, "p"),
+                    (Shape::Line { points: ends(), color: ink, smooth: false }, "l"),
+                    (Shape::Arrow { from: (400.0, 300.0), to: (600.0, 400.0), color: ink }, "a"),
+                    (Shape::Arrow { from: (400.0, 300.0), to: (600.0, 400.0), color: red }, "a"),
+                    (Shape::Arrow { from: (400.0, 300.0), to: (600.0, 400.0), color: red }, "a"),
+                    (Shape::Text { at: (600.0, 400.0), text: "nome".into(), color: ink, size: Size::Title }, "t"),
+                    (Shape::Text { at: (600.0, 400.0), text: "nome".into(), color: red, size: Size::Name }, "t"),
+                    (Shape::Rectangle { at, paint: BLUE }, "r"),
+                ] {
+                    let had = app.now(&seen).drew.len();
+                    assert_eq!(lapis.draw(&shared, &shape, &AREA).await, Ok(()), "{shape:?} {case}");
+                    assert_eq!(app.now(&seen).drew[had..], [tool], "{shape:?} {case}");
+                }
+                lapis.ends(&shared).await;
+            })
+            .await;
+            let left = app.now(&seen);
+            assert_eq!((left.tool.as_str(), left.locked, left.has_a_panel()), ("v", locked, false), "as the user had it, {case}");
+            assert!(!left.repainted, "a shape got the colour of the next one, {case}");
+            assert!(!left.is_other_arrow, "{case}");
+            for button in ["Architect", "Sharp", "Solid", "Center", "Medium", "Large"] {
+                assert!(left.pressed.iter().any(|pressed| pressed == button), "{button}: {:?}, {case}", left.pressed);
+            }
+        }
+    }
+
+    /// The panels of the rectangle and of the line are the same, and the one of the ellipse has only less than both.
+    #[tokio::test]
+    async fn with_a_key_lost_on_the_way_no_shape_comes_out_as_another() {
+        let at = Rect { x: 400.0, y: 300.0, w: 200.0, h: 150.0 };
+        let red = Paint::plain(Color::new(Hue::Red, 3));
+        let of = |key: &str, paint: Paint| match key {
+            "r" => Shape::Rectangle { at, paint },
+            "o" => Shape::Ellipse { at, paint },
+            _ => Shape::Polygon { points: vec![(400.0, 300.0), (600.0, 300.0), (500.0, 420.0)], paint },
+        };
+        for (n, (first, then)) in [("r", "o"), ("o", "r"), ("r", "l"), ("l", "r"), ("o", "l"), ("l", "o")].into_iter().enumerate() {
+            for (m, (lost, after, paint, lags)) in [
+                (then, 0, BLUE, false),
+                (then, 0, BLUE, true),
+                // the one after the colours
+                (then, 1, red, false),
+                ("escape", 0, BLUE, false),
+                ("escape", 0, BLUE, true),
+                // those that close the colours
+                ("escape", 1, red, false),
+                ("escape", 2, red, false),
+                ("g", 0, red, false),
+                ("s", 0, red, false),
+            ]
+            .into_iter().enumerate() {
+                let (sock, seen) = daemon::tests::fake_comp(&format!("lapis-lost-{n}-{m}"), "ok");
+                let shared = daemon::tests::acting(&sock);
+                let app = Browser { lags, ..Browser::default() };
+                let case = format!("{first} and then {then}, without {lost} number {after}, lags: {lags}");
+                let mut lapis = app.opens(&shared, &seen).await;
+                daemon::as_task(&shared, async {
+                    lapis.ready(&shared).await.unwrap();
+                    lapis.draw(&shared, &of(first, BLUE), &AREA).await.unwrap();
+                    app.will_lose(lost, after, &seen);
+                    let mut tries = 0;
+                    while let Err(missed) = lapis.draw(&shared, &of(then, paint), &AREA).await {
+                        assert!(missed.nothing, "{missed:?}, {case}");
+                        assert_eq!(app.now(&seen).drew, [first], "{case}");
+                        tries += 1;
+                        assert!(tries < 3, "{missed:?}, {case}");
+                    }
+                })
+                .await;
+                let now = app.now(&seen);
+                assert_eq!(now.drew, [first, then], "{case}");
+                assert!(!now.repainted, "{case}");
+            }
+        }
+    }
+
+    /// The panel of the tool before stays, and nothing says that it is an old one.
+    #[tokio::test]
+    async fn a_page_that_takes_no_more_keys_gets_no_shape() {
+        for (first, then) in [("r", "o"), ("o", "r")] {
+            let (shared, seen, mut lapis) = taken(&format!("deaf-{first}")).await;
+            let at = Rect { x: 400.0, y: 300.0, w: 200.0, h: 150.0 };
+            let of = |key: &str| if key == "r" { Shape::Rectangle { at, paint: BLUE } } else { Shape::Ellipse { at, paint: BLUE } };
+            daemon::as_task(&shared, lapis.draw(&shared, &of(first), &AREA)).await.unwrap();
+            describe_screen(Some(Browser::default().now(&seen).scene()));
+            let from = ops(&seen).len();
+            let missed = daemon::as_task(&shared, lapis.draw(&shared, &of(then), &AREA)).await.unwrap_err();
+            assert!(missed.nothing, "{missed:?}");
+            assert!(told(&seen, from).iter().all(|what| what == "escape"), "{:?}", told(&seen, from));
+        }
     }
 
     const AREA: Area = Area { x: 0.0, y: 0.0, w: 1000.0, h: 600.0 };
@@ -617,7 +1028,7 @@ pub(crate) mod tests {
         assert!(first.windows(2).any(|two| two[0] == "g" && two[1] == "s") && first.iter().filter(|key| key.starts_with("shift")).count() == 2, "{first:?}");
         let from = ops(&seen).len();
         daemon::as_task(&shared, lapis.draw(&shared, &box_at(300.0, BLUE), &AREA)).await.unwrap();
-        assert_eq!(told(&seen, from), stroke, "all of it is chosen already");
+        assert_eq!(told(&seen, from), [&["r"][..], &stroke].concat(), "all of it is chosen already, and the key lets go of the shape before");
         // one undo for each shape of this drawing, and there is none for what was there before
         for _ in 0..2 {
             daemon::as_task(&shared, lapis.undo(&shared)).await.unwrap();
@@ -766,21 +1177,24 @@ pub(crate) mod tests {
         assert_eq!(locks(&seen), 1);
         // the user took it off meanwhile
         let (shared, seen, mut lapis) = taken("lock-gone").await;
-        let sees = Arc::clone(&seen);
-        lapis.eyes = Eyes::Told(Box::new(move |sign| !matches!(sign, Sign::Is(["Keep selected tool active after drawing", ..])) && board(&sees, sign)));
+        assert!(Browser::default().now(&seen).locked);
+        seen.lock().unwrap().push(json!({ "op": "dive_input", "ops": [{ "type": "key_combo", "keys": ["q"] }] }));
+        assert!(!Browser::default().now(&seen).locked);
         daemon::as_task(&shared, lapis.ends(&shared)).await;
-        assert_eq!(locks(&seen), 1);
+        assert!(!Browser::default().now(&seen).locked, "{:?}", told(&seen, 0));
     }
 
     /// With another tool the stroke would drag away what the user drew.
     #[tokio::test]
     async fn without_a_sign_of_the_tool_nothing_is_drawn() {
         let (shared, seen, mut lapis) = taken("no-sign").await;
-        lapis.eyes = Eyes::Told(Box::new(|_| false));
+        let mut rests = Light { tool: "v".into(), ..Light::default() }.scene();
+        describe_screen(Some(rests.clone()));
         let missed = daemon::as_task(&shared, lapis.draw(&shared, &box_at(300.0, BLUE), &AREA)).await.unwrap_err();
         assert!(missed.nothing && missed.why.contains("Rectangle"), "{missed:?}");
         assert!(!ops(&seen).iter().any(|op| op["type"] == "pointer_button"));
-        shows("Planilha de custos");
+        rests.title = "Planilha de custos".into();
+        describe_screen(Some(rests));
         let other = daemon::as_task(&shared, async { Lapis::sees(&shared, crate::actions::refresh_scene(&shared, "test").await).await }).await;
         assert!(other.is_none(), "another app");
     }
@@ -797,7 +1211,7 @@ pub(crate) mod tests {
         let curve = (0..40).map(|i| f64::from(i) * std::f64::consts::TAU / 40.0).map(|a| (500.0 + 6.0 * a.cos(), 400.0 + 6.0 * a.sin())).collect();
         daemon::as_task(&shared, lapis.draw(&shared, &Shape::Polygon { points: curve, paint: BLUE }, &AREA)).await.unwrap();
         let sent = told(&seen, from);
-        assert!(sent[0] == "p" && sent.iter().filter(|what| *what == "down").count() == 1 && !sent.iter().any(|what| what.starts_with("click")), "{sent:?}");
+        assert!(sent[..2] == ["escape", "p"] && sent.iter().filter(|what| *what == "down").count() == 1 && !sent.iter().any(|what| what.starts_with("click")), "{sent:?}");
     }
 
     #[tokio::test]
@@ -809,7 +1223,7 @@ pub(crate) mod tests {
         assert!(sent.last().unwrap() == "escape" && sent.concat().contains("type_text"), "{sent:?}");
         // no field came: its letters would each be a key
         let sees = Arc::clone(&seen);
-        lapis.eyes = Eyes::Told(Box::new(move |sign| sign != Sign::Writes && board(&sees, sign)));
+        lapis.eyes = Eyes::Told(Box::new(move |sign| sign != Sign::Writes && Browser::default().now(&sees).tells(sign)));
         let from = ops(&seen).len();
         let missed = daemon::as_task(&shared, lapis.draw(&shared, &text, &AREA)).await.unwrap_err();
         assert!(!missed.nothing && !told(&seen, from).iter().any(|what| what.starts_with("type_text")), "{missed:?}");
@@ -856,17 +1270,15 @@ pub(crate) mod tests {
         assert!((1..24).contains(&clicks(before)), "the line is open: {}", clicks(before));
         assert!(shared.lock().await.open_line.is_some(), "the next request has to know");
 
-        let sees = Arc::clone(&seen);
+        let mut lapis = Browser::default().opens(&shared, &seen).await;
         daemon::as_task(&shared, async {
-            let scene = crate::actions::refresh_scene(&shared, "test").await;
-            let mut lapis = Lapis::seen_by(&shared, scene, Eyes::Told(Box::new(move |sign| board(&sees, sign)))).await.expect("it is known");
             lapis.ready(&shared).await.unwrap();
             lapis.draw(&shared, &box_at(300.0, BLUE), &AREA).await.unwrap();
         })
         .await;
         let sent = told(&seen, next);
-        assert_eq!(sent[..2], ["escape", "r"], "the line is closed before anything else: {sent:?}");
-        assert_eq!(sent.iter().filter(|what| *what == "q").count(), 0, "the tools stay already: {sent:?}");
+        assert_eq!(sent[..3], ["escape", "escape", "r"], "the line is closed before anything else: {sent:?}");
+        assert!(Browser::default().now(&seen).locked, "the tools stay already: {sent:?}");
         assert_eq!(sent[sent.len() - 4..], ["to 300.0 300.0", "down", "to 380.0 360.0", "up"]);
     }
 

@@ -5501,6 +5501,7 @@ pub(crate) mod tests {
 
     thread_local! {
         static SCREEN: std::cell::RefCell<Option<Arc<Scene>>> = const { std::cell::RefCell::new(None) };
+        static LIVE: std::cell::RefCell<Option<Box<dyn Fn() -> Scene>>> = const { std::cell::RefCell::new(None) };
         /// What happens while the next one is read.
         pub(crate) static WHILE_READING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
         /// No app answers whether it holds a terminal.
@@ -5538,7 +5539,13 @@ pub(crate) mod tests {
 
     /// An app that describes its screen, for a test. It stands for the accessibility bus, which no test has.
     pub(crate) fn describe_screen(screen: Option<Scene>) {
+        LIVE.set(None);
         SCREEN.with(|s| *s.borrow_mut() = screen.map(Arc::new));
+    }
+
+    /// The same for an app that changes: it is asked anew each time that somebody reads its screen.
+    pub(crate) fn describe_app(app: impl Fn() -> Scene + 'static) {
+        LIVE.set(Some(Box::new(app)));
     }
 
     /// The same, for who only looks something up in it.
@@ -5549,6 +5556,9 @@ pub(crate) mod tests {
     pub(super) fn screen() -> Option<Arc<Scene>> {
         if let Some(then) = WHILE_READING.take() {
             then();
+        }
+        if let Some(live) = LIVE.with_borrow(|live| live.as_ref().map(|app| app())) {
+            return Some(Arc::new(live));
         }
         SCREEN.with(|s| s.borrow().clone())
     }
