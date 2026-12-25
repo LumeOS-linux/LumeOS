@@ -101,6 +101,9 @@ impl Store for Disk {
         Ok(())
     }
     fn save_routines(&mut self, r: &Routines) -> std::io::Result<()> {
+        if self.full {
+            return Err(std::io::Error::other("full"));
+        }
         self.routines = Some(r.clone());
         Ok(())
     }
@@ -776,4 +779,31 @@ fn leaving_the_app_in_a_try_minimizes_nothing() {
     let k = t.asks()[0];
     t.e.answered(t.now, k, 2);
     assert!(!t.outs().iter().any(|o| matches!(o, Out::Minimize { .. })));
+}
+
+#[test]
+fn what_could_not_be_saved_is_not_kept_nor_told() {
+    let mut t = T::new(Fake::with_filter("none"), vec![youtube()]);
+    t.go(S);
+    let had = t.e.routines().clone();
+    t.outs();
+    t.e.store().full = true;
+    let new = Routine { id: String::new(), ..youtube() };
+    assert_eq!(t.e.save(t.now, new.clone(), 0).unwrap_err().code, "failed");
+    assert_eq!(t.e.set(t.now, "r-7f3a90c2", false).unwrap_err().code, "failed");
+    assert_eq!(t.e.delete(t.now, "r-7f3a90c2", had.routines[0].rev).unwrap_err().code, "failed");
+    assert_eq!(t.e.routines(), &had, "as the file has it");
+    assert!(!t.outs().contains(&Out::Routines), "nobody is told of a change");
+    t.e.store().full = false;
+    t.e.save(t.now, new, 0).unwrap();
+    assert_eq!(t.e.routines().routines.len(), 2, "tried again: one, not two");
+    assert!(t.outs().contains(&Out::Routines));
+
+    // Stop All stops, saved or not.
+    t.front(yt());
+    assert_eq!(t.filter(), "greyscale");
+    t.e.store().full = true;
+    assert_eq!(t.e.stop_all(t.now).unwrap_err().code, "failed");
+    t.front(yt());
+    assert_eq!(t.filter(), "none");
 }

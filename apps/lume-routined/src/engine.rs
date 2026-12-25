@@ -241,6 +241,8 @@ pub struct Engine<H: Hands, S: Store> {
     store: S,
     catalog: &'static Catalog,
     routines: Routines,
+    /// As `routines.json` has them.
+    saved: Routines,
     /// None: `routines.json` could not be read; nothing runs and nothing is written over it.
     readable: bool,
     runs: HashMap<String, Run>,
@@ -266,6 +268,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
             hands,
             store,
             catalog: Catalog::get(),
+            saved: routines.clone().unwrap_or_default(),
             routines: routines.unwrap_or_default(),
             readable,
             runs: HashMap::new(),
@@ -443,7 +446,10 @@ impl<H: Hands, S: Store> Engine<H, S> {
         self.routines.paused = true;
         self.quit(now);
         self.store.record(&Record::bare(now, "", "stop_all"));
-        self.save_routines()?;
+        if let Err(e) = self.save_routines() {
+            self.routines.paused = true; // Said as not saved, but stopped all the same.
+            return Err(e);
+        }
         self.out.push(Out::State);
         Ok(())
     }
@@ -510,9 +516,9 @@ impl<H: Hands, S: Store> Engine<H, S> {
         let r = self.routines.routines.remove(at);
         let to = to.min(self.routines.routines.len());
         self.routines.routines.insert(to, r);
+        let saved = self.save_routines();
         self.rank_again(now);
-        self.save_routines()?;
-        Ok(())
+        saved
     }
 
     pub fn delete(&mut self, now: Now, id: &str, base_rev: u64) -> Result<(), Refusal> {
@@ -571,6 +577,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
             return;
         };
         self.readable = true;
+        self.saved = new.clone();
         let old = std::mem::replace(&mut self.routines, new);
         let ids: Vec<String> = self.runs.keys().filter(|id| !self.trials.contains_key(*id)).cloned().collect();
         for id in ids {
@@ -624,10 +631,17 @@ impl<H: Hands, S: Store> Engine<H, S> {
         if self.readable { Ok(()) } else { Err(Refusal::new("not_ready", "routines.json could not be read")) }
     }
 
+    /// Not written: it goes back to what the file has, and nobody is told of a change.
     fn save_routines(&mut self) -> Result<(), Refusal> {
-        self.out.push(Out::Routines);
         self.out.push(Out::State);
-        self.store.save_routines(&self.routines).map_err(|e| Refusal::new("failed", e.to_string()))
+        if let Err(e) = self.store.save_routines(&self.routines) {
+            log::error!("routines.json: {e}");
+            self.routines = self.saved.clone();
+            return Err(Refusal::new("failed", e.to_string()));
+        }
+        self.saved = self.routines.clone();
+        self.out.push(Out::Routines);
+        Ok(())
     }
 
     fn new_id(&self, now: Now) -> String {
