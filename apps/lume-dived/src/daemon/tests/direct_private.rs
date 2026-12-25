@@ -100,6 +100,33 @@ async fn with_a_vault_in_a_tab_nothing_goes_out() {
     assert!(!runs("private-tab-common", |_| {}).await.2.is_empty(), "another tab does not hold it back");
 }
 
+/// Only a browser is waited for, and only one that says nothing in time holds the picture back.
+#[tokio::test]
+async fn a_browser_that_does_not_list_its_tabs_in_time_keeps_the_picture_from_the_model() {
+    use crate::direct::tests::LISTS_AFTER;
+    let tab = |name: &str| {
+        let mut tab = crate::scene::tests::element(name, 10.0, 10.0, false);
+        (tab.role, tab.states) = ("tab", 1 << 23);
+        shows(tab)
+    };
+    for (name, app, after, lists, refused) in [
+        ("private-quick", "firefox", 200, "Notícias", None),
+        ("private-late", "firefox", 1000, "Notícias", None),
+        ("private-late-vault", "firefox", 1000, "Cofre do Bitwarden", Some("uma aba ou um painel")),
+        ("private-silent", "firefox", 60_000, "Notícias", Some("o navegador não respondeu")),
+        ("private-silent-editor", "lume-edit", 60_000, "Notícias", None),
+    ] {
+        crate::actions::tests::describe_screen(Some(tab(lists)));
+        LISTS_AFTER.set(Duration::from_millis(after));
+        let (ok, summary, told, inputs) = runs(name, |st| st.wm_state.windows[0].app_id = app.into()).await;
+        LISTS_AFTER.set(Duration::ZERO);
+        match refused {
+            Some(says) => assert!(!ok && summary.contains(says) && told.is_empty() && inputs == 0, "{name}: {summary}"),
+            None => assert!(ok && !told.is_empty(), "{name}: {summary}"),
+        }
+    }
+}
+
 /// The tab was a common one when the request began, and the vault by the time of the picture. Its window says nothing of it.
 #[tokio::test]
 async fn a_tab_that_becomes_a_vault_before_the_picture_keeps_it_from_the_model() {

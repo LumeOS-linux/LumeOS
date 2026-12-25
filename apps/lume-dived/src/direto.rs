@@ -669,11 +669,8 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
         if !is_seen_as_it_is(frame.width, frame.height) {
             log::warn!("lume-dived: the picture of {}x{} is made smaller on the way", frame.width, frame.height);
         }
-        let scene = tokio::time::timeout(LISTS_IN, crate::actions::refresh_scene(shared, "claude_fast")).await.ok();
+        let scene = direct::lists(shared, &wm, LISTS_IN, "claude_fast").await?;
         let config = config_now(shared).await;
-        if scene.as_deref().is_some_and(|scene| shows_a_kept_tab(scene, &config)) {
-            return Err(direct::TAB.into());
-        }
         return Ok(Look { frame, scene, windows: windows_of(&wm, &config), shown: ids(&wm), antes });
     }
 }

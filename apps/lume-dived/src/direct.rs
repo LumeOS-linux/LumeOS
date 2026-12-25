@@ -441,8 +441,10 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
             let (taken, says) = tokio::join!(picture(shared, longest_edge(&wm)), says);
             page = says.ok().flatten().unwrap_or_default();
             // After the picture and the words: a tab that came up before them is in them.
-            let scene = tokio::time::timeout(READS, crate::actions::refresh_scene(shared, "direct")).await;
-            if scene.is_ok_and(|scene| shows_a_kept_tab(&scene, &config_now(shared).await)) { Err(TAB.into()) } else { taken.map(|(frame, _)| frame) }
+            match taken {
+                Ok((frame, wm)) => lists(shared, &wm, READS, "direct").await.map(|_| frame),
+                Err(why) => Err(why),
+            }
         };
         let frame = match frame {
             Ok(frame) => frame,
@@ -563,6 +565,27 @@ pub(crate) const TAB: &str = "Parei: a janela da frente mostra uma aba ou um pai
 /// Whether a vault is open in a tab or a side bar of the window that `scene` was read of. Its title may not tell.
 pub(crate) fn shows_a_kept_tab(scene: &crate::scene::Scene, config: &DiveConfig) -> bool {
     scene.shows_tab(|name| crate::onde::is_kept(name, name, config))
+}
+
+/// The same where it cannot be told whether there is one.
+pub(crate) const NOT_LISTED: &str = "Parei: o navegador não respondeu a tempo, então não deu para conferir as abas dele, e não enviei esta tela. Tente de novo.";
+
+/// What the window in front of `wm` lists, read after the picture. `None`: not within `within`. A browser is waited for longer, for it may
+/// have a vault in a tab, and without an answer the picture does not go out. One that answers and lists nothing is taken as it is.
+pub(crate) async fn lists(shared: &Arc<Mutex<SharedState>>, wm: &WmState, within: Duration, trigger: &str) -> Result<Option<Arc<crate::scene::Scene>>, String> {
+    const LATEST: Duration = Duration::from_millis(1500);
+    let read = async {
+        #[cfg(test)]
+        tokio::time::sleep(tests::LISTS_AFTER.get()).await;
+        crate::actions::refresh_scene(shared, trigger).await
+    };
+    tokio::pin!(read);
+    let mut scene = tokio::time::timeout(within, &mut read).await.ok();
+    if scene.is_none() && in_front(wm).is_some_and(|w| crate::actions::is_browser(&w.app_id)) {
+        scene = Some(tokio::time::timeout(LATEST.saturating_sub(within), read).await.map_err(|_| NOT_LISTED)?);
+    }
+    let config = config_now(shared).await;
+    if scene.as_deref().is_some_and(|scene| shows_a_kept_tab(scene, &config)) { Err(TAB.into()) } else { Ok(scene) }
 }
 
 /// What the user reads when there is no picture for `why`.
@@ -1119,6 +1142,8 @@ pub(crate) mod tests {
     use super::*;
 
     thread_local! {
+        /// How long an app takes to tell what it lists.
+        pub(crate) static LISTS_AFTER: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
         /// A test stands in for the marked machine.
         pub(crate) static STANDS_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
