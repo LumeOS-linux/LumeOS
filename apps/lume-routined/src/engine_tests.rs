@@ -807,3 +807,23 @@ fn what_could_not_be_saved_is_not_kept_nor_told() {
     t.front(yt());
     assert_eq!(t.filter(), "none");
 }
+
+#[test]
+fn a_new_one_saved_twice_with_its_id_is_one() {
+    let mut t = T::new(Fake::with_filter("none"), vec![]);
+    t.go(S);
+    let new = Routine { id: "r-0a1b2c3d".into(), ..youtube() };
+    let saved = t.e.save(t.now, new.clone(), 0).unwrap();
+    assert_eq!((saved.id.as_str(), saved.rev), ("r-0a1b2c3d", 1));
+    assert_eq!(t.e.save(t.now, new.clone(), 0).unwrap_err().code, "stale", "the answer got lost, sent again");
+    assert_eq!(t.e.routines().routines, vec![saved.clone()], "one, as saved");
+    assert_eq!(t.e.save(t.now, new, 1).unwrap().rev, 2, "and it goes on from there");
+    // Known by nobody, but not new; and new, but not an id of ours.
+    let gone = Routine { id: "r-ffffffff".into(), ..youtube() };
+    assert_eq!(t.e.save(t.now, gone, 3).unwrap_err().code, "unknown_routine");
+    for bad in ["mine", "r-0A1B2C3D", "r-0a1b2c3"] {
+        let r = Routine { id: bad.into(), ..youtube() };
+        assert_eq!(t.e.save(t.now, r, 0).unwrap_err().code, "unknown_routine", "{bad}");
+    }
+    assert_eq!(t.e.routines().routines.len(), 1);
+}

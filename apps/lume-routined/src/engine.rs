@@ -470,7 +470,8 @@ impl<H: Hands, S: Store> Engine<H, S> {
         Ok(())
     }
 
-    /// Saves a routine (new: no `id`, `base_rev` 0). Gives back the saved one.
+    /// Saves a routine. New: `base_rev` 0, with no `id`, or with one the window drew
+    /// ([`made_id`]), so the same `save` sent twice is one routine. Gives back the saved one.
     pub fn save(&mut self, now: Now, mut r: Routine, base_rev: u64) -> Result<Routine, Refusal> {
         self.writable()?;
         if let Err(f) = self.catalog.check(&Routine { id: if r.id.is_empty() { "new".into() } else { r.id.clone() }, ..r.clone() })
@@ -478,11 +479,14 @@ impl<H: Hands, S: Store> Engine<H, S> {
         {
             return Err(Refusal { code: "invalid", why: f.why, at: Some(f.at) });
         }
-        if r.id.is_empty() {
+        let there = self.routines.routines.iter().any(|x| x.id == r.id);
+        if r.id.is_empty() || (!there && base_rev == 0 && made_id(&r.id)) {
             if base_rev != 0 {
                 return Err(Refusal::new("invalid", "a new routine has base_rev 0"));
             }
-            r.id = self.new_id(now);
+            if r.id.is_empty() {
+                r.id = self.new_id(now);
+            }
             r.rev = 1;
             self.routines.routines.push(r.clone());
         } else {
@@ -1162,6 +1166,11 @@ impl Record {
     fn bare(now: Now, routine: &str, what: &str) -> Self {
         Self { at_ms: now.ms, routine: routine.into(), what: what.into(), action: None, by: None, from: None, to: None, code: None, why: None }
     }
+}
+
+/// The id of a routine he made: `r-` and 8 hex digits.
+fn made_id(id: &str) -> bool {
+    id.strip_prefix("r-").is_some_and(|x| x.len() == 8 && x.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 /// Values the same: numbers by value (a volume read as 40.0 is 40).
