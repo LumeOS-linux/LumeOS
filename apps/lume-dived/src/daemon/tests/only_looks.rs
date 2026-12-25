@@ -697,7 +697,7 @@ async fn esc_twice_ends_an_answer_where_it_only_looks() {
         };
         // Of a request that is over already it is not.
         on_aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape, Some(turn + 7));
-        assert_eq!(shared.lock().await.turn_open, listens, "{name}: with a turn of its own it knows which one was meant");
+        assert_eq!(shared.lock().await.stopped_by.is_none(), listens, "{name}: with a turn of its own it knows which one was meant");
         if listens {
             on_aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape, Some(turn));
         }
