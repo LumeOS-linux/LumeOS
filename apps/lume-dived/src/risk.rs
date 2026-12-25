@@ -2067,7 +2067,7 @@ pub fn always(press: Press, target: Option<&Target>, around: &Around) -> Verdict
     if few && starts(&name, SEEN_BY_OTHERS) {
         return by("what others see", Verdict::Ask(Kind::Send));
     }
-    if few && starts(&name, TURNS_OFF) {
+    if few && starts(&name, ENDS_THE_COMPUTER) {
         return by("what turns the computer off", Verdict::Ask(Kind::Other));
     }
     found
@@ -2075,7 +2075,8 @@ pub fn always(press: Press, target: Option<&Target>, around: &Around) -> Verdict
 
 /// What the name of a button that others notice begins with, beside those of [`SEND`].
 const SEEN_BY_OTHERS: &[&str] = &["seguir", "siga", "seguindo", "deixar de seguir", "follow", "following", "unfollow", "curtir", "curta", "descurtir", "like", "unlike", "gostei", "nao gostei", "dislike", "reagir", "react", "participar", "entrar no grupo", "join", "adicionar amigo", "add friend", "conectar", "connect"];
-const TURNS_OFF: &[&str] = &["desligar", "desliga", "desligue", "reiniciar", "reinicie", "suspender", "hibernar", "shut down", "shutdown", "power off", "turn off", "restart", "reboot", "hibernate"];
+/// And what one that turns the computer off begins with.
+const ENDS_THE_COMPUTER: &[&str] = &["desligar", "desliga", "desligue", "reiniciar", "reinicie", "suspender", "hibernar", "shut down", "shutdown", "power off", "turn off", "restart", "reboot", "hibernate"];
 
 /// Whether it is only free because the user asked for this very act, which counts once.
 pub fn is_agreed(press: Press, target: Option<&Target>, around: &Around) -> bool {

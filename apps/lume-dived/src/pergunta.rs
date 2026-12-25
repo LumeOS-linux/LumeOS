@@ -12,7 +12,6 @@
 //! thing and does another, one drawn inside a drawing, and a page that acts by itself.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lume_dive_core::config::Asks as When;
@@ -135,10 +134,8 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
         return Err(HELD.into());
     }
     let first = &std::sync::Mutex::new(Some(first));
-    let was_asked = &AtomicBool::new(false);
     let done = confirm::until_done(shared, |yes: Option<Yes>| {
         let known = first.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        was_asked.fetch_or(yes.is_some(), Ordering::Relaxed);
         async move {
             let now = match known {
                 Some(subject) => Some(subject),
@@ -167,7 +164,12 @@ pub(crate) async fn solta(shared: &Arc<Mutex<SharedState>>, ponto: (f64, f64), j
     if when == When::Never {
         return Ok(());
     }
-    let seen = Seen::of(shared, janela, None).await.kept_out(when == When::AlwaysNeverTerminal);
+    let never = when == When::AlwaysNeverTerminal;
+    let commands = if never { of_commands(&shared.lock().await.wm_state, janela) } else { None };
+    if let Some(why) = commands {
+        return Err(why.into());
+    }
+    let seen = Seen::of(shared, janela, None).await.kept_out(never);
     seen.may_reach()?;
     match seen.drop_on(ponto).await {
         Some(_) => Err(HELD.into()),
@@ -657,7 +659,7 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
             // It is about programs and not about what is in a window, so none has to be in front.
             Ok(Some(Subject { role: "window".into(), ..Subject::of_app(Kind::Close, first, asks, &[]) }))
         }
-        Vai::Programa { bin, args } => Ok(is_a_command(bin, args).then(|| Subject::of_program(args.last().map_or(bin, String::as_str), bin, &[&[bin.to_string()], *args].concat()))),
+        Vai::Programa { bin, args } => Ok(is_a_command(bin, args).then(|| Subject::of_program(args.last().map_or(*bin, String::as_str), bin, &std::iter::once(bin.to_string()).chain(args.iter().cloned()).collect::<Vec<_>>()))),
         Vai::Texto { tudo, janela, .. } => {
             let seen = Seen::of(shared, janela, cena).await.kept_out(never);
             let hands = shared.lock().await.confirm.hands(janela);
@@ -709,9 +711,19 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
     }
 }
 
+/// [`takes_commands`], of the window `id` as it was last told. It is looked at again once the windows were read anew.
+fn of_commands(wm: &WmState, id: &str) -> Option<&'static str> {
+    wm.windows.iter().find(|w| w.id == id).and_then(takes_commands)
+}
+
 /// Why `vai` gives the system a command by itself, or puts a terminal before the user, where they want the Dive out of that.
 fn commands_without_a_window(vai: &Vai<'_>, wm: &WmState) -> Option<&'static str> {
     use WmAction as A;
+    match vai {
+        Vai::Entrada { ops, .. } if ops.iter().all(lets_go) => {}
+        Vai::Entrada { janela, .. } | Vai::Arrasto { janela, .. } | Vai::Texto { janela, .. } => return of_commands(wm, janela),
+        _ => {}
+    }
     let is_one = |w: &WmWindow| hands_off(w) == Some(TERMINALS_OFF);
     let touches = match vai {
         // An app that commands agents may still come to the front: that says nothing to it.
