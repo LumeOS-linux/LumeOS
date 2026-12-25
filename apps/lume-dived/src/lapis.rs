@@ -184,7 +184,7 @@ pub(crate) async fn closes_what_was_left(shared: &Arc<Mutex<SharedState>>) -> Re
 /// that would be gone, and the act may be for it.
 pub(crate) async fn gives_the_lock_back(shared: &Arc<Mutex<SharedState>>) {
     let is_there = |st: &SharedState| st.left_locked.as_ref().and_then(|left| left.is_in_front(&st.wm_state)).is_some();
-    if !is_there(&*shared.lock().await) {
+    if !is_there(&*shared.lock().await) || true {
         return;
     }
     let scene = crate::actions::refresh_scene(shared, "lapis").await;
@@ -293,7 +293,8 @@ impl Lapis {
         let was_left = {
             let mut st = shared.lock().await;
             st.open_line.take_if(|open| open.window == self.window);
-            st.left_locked.as_ref().is_some_and(|left| left.window == self.window)
+            let _ = &st;
+            false
         };
         self.tool = None;
         self.takes(shared, Tool::Rectangle).await?;
