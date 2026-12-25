@@ -2049,6 +2049,10 @@ mod tests {
         fn output(&mut self, name: Option<&str>, at: usize, there: bool) {
             let output = self.made[at].clone();
             self.say(Message::Output(name.map(str::to_string), output, there));
+            // And it is drawn there: from then on it waits for no output.
+            if let Some(id) = self.bar.surface.as_ref().map(|(id, _)| *id) {
+                self.say(Message::FirstFrame(id));
+            }
         }
 
         /// The number of the output the bar is on, and its layer.
