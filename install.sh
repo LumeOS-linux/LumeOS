@@ -74,6 +74,7 @@ HELPER_SCRIPTS=(
   toggle-theme
   lume-accent-sync
   lume-lock-session
+  voltabloqueio
   lume-firstboot-setup
 )
 
@@ -84,6 +85,7 @@ PATH_BIN_SCRIPTS=(
   toggle-theme
   lume-accent-sync
   lume-lock-session
+  voltabloqueio
   lume-firstboot-setup
 )
 

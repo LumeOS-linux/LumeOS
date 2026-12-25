@@ -4,6 +4,7 @@
 # (Ctrl+Alt+F3), where the keyboard may be another one: only letters, and nothing to choose. It never unlocks the session:
 # who keeps it locked is the compositor, with a locker or without. What it says is in Portuguese, for its user.
 u=$(id -u); d=${XDG_RUNTIME_DIR:-/run/user/$u}; self=$HOME/.local/bin/lume-lock-session
+[ -x "$self" ] || self=/usr/bin/lume-lock-session
 [ "$u" != 0 ] || { echo "Entre com o seu usuário, não com o root."; exit 1; }
 s=$(loginctl show-user "$u" -p Display --value 2>/dev/null)
 [ -n "$s" ] && pgrep -u "$u" -x lume-comp >/dev/null || { echo "Não há sessão gráfica sua no ar: volte ao login (Ctrl+Alt+F1 ou F2) e entre."; exit 1; }
