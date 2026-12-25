@@ -127,6 +127,35 @@ async fn a_browser_that_does_not_list_its_tabs_in_time_keeps_the_picture_from_th
     }
 }
 
+/// `scene.rs` gives up before the direct Dive does, with a list that is empty and says nothing of the tabs.
+#[tokio::test]
+async fn a_list_that_was_given_up_on_is_no_answer_of_a_browser() {
+    for (name, app, goes) in [("private-gave-up", "firefox", false), ("private-gave-up-editor", "lume-edit", true)] {
+        crate::actions::tests::describe_screen(Some(Scene::of_a_late_app(1, &window("1", app, (0, 0, 800, 600), true))));
+        let (ok, summary, told, inputs) = runs(name, |st| st.wm_state.windows[0].app_id = app.into()).await;
+        assert_eq!((ok, told.is_empty(), inputs > 0), (goes, !goes, goes), "{name}: {summary}");
+        assert!(goes || summary.contains("o navegador não respondeu"), "{summary}");
+    }
+}
+
+/// The keyboard went to another window after the picture, so the list is of that one, and nobody knows what the tabs of the picture are.
+#[tokio::test]
+async fn a_list_of_another_window_says_nothing_of_the_picture() {
+    let of = |id: &str| Scene::empty(1, Some(&window(id, "lume-edit", (0, 0, 800, 600), true)), "");
+    crate::actions::tests::describe_screen(Some(of("2")));
+    let (ok, summary, told, inputs) = runs("private-other", |_| {}).await;
+    assert!(!ok && summary.contains("a janela da frente mudou"), "{summary}");
+    assert_eq!((told.as_str(), inputs), ("", 0));
+    // Once only: with a new picture and its own list it goes on.
+    let read = std::cell::Cell::new(0);
+    crate::actions::tests::describe_app(move || {
+        read.set(read.get() + 1);
+        of(if read.get() == 1 { "2" } else { "1" })
+    });
+    let (ok, summary, told, _) = runs("private-other-once", |_| {}).await;
+    assert!(ok && !told.is_empty(), "{summary}");
+}
+
 /// The tab was a common one when the request began, and the vault by the time of the picture. Its window says nothing of it.
 #[tokio::test]
 async fn a_tab_that_becomes_a_vault_before_the_picture_keeps_it_from_the_model() {

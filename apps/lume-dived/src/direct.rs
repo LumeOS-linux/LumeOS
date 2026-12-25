@@ -423,13 +423,13 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
             doing::now(shared, doing::LOOKS.into()).await;
         }
         let looked = Instant::now();
-        let wm = {
+        let mut wm = {
             let _time = times::part(shared, Part::Picture).await;
             refresh_windows(shared).await;
             shared.lock().await.wm_state.clone()
         };
         let blind = round == 1 && without;
-        let antes = trava::Antes::le(shared).await;
+        let mut antes = trava::Antes::le(shared).await;
         let mut page = String::new();
         let frame = if blind {
             Ok(CapturedFrame::default())
@@ -437,13 +437,30 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
             let _time = times::part(shared, Part::Picture).await;
             // Beside each other, and the words only as long as they come in time.
             let client = shared.lock().await.scene_client.clone();
-            let says = tokio::time::timeout(READS, client.page_says(&wm));
-            let (taken, says) = tokio::join!(picture(shared, longest_edge(&wm)), says);
-            page = says.ok().flatten().unwrap_or_default();
-            // After the picture and the words: a tab that came up before them is in them.
-            match taken {
-                Ok((frame, wm)) => lists(shared, &wm, READS, "direct").await.map(|_| frame),
-                Err(why) => Err(why),
+            let mut again = false;
+            loop {
+                let says = tokio::time::timeout(READS, client.page_says(&wm));
+                let (taken, says) = tokio::join!(picture(shared, longest_edge(&wm)), says);
+                page = says.ok().flatten().unwrap_or_default();
+                let frame = match taken {
+                    Ok((frame, now)) => {
+                        wm = now;
+                        frame
+                    }
+                    Err(why) => break Err(why),
+                };
+                // After the picture and the words: a tab that came up before them is in them.
+                match lists(shared, &wm, READS, "direct").await {
+                    Ok(Listed::Its(_)) => break Ok(frame),
+                    Ok(Listed::OfAnother) if again => break Err(WENT_ON.into()),
+                    Ok(Listed::OfAnother) => {
+                        again = true;
+                        refresh_windows(shared).await;
+                        wm = shared.lock().await.wm_state.clone();
+                        antes = trava::Antes::le(shared).await;
+                    }
+                    Err(why) => break Err(why),
+                }
             }
         };
         let frame = match frame {
@@ -570,9 +587,20 @@ pub(crate) fn shows_a_kept_tab(scene: &crate::scene::Scene, config: &DiveConfig)
 /// The same where it cannot be told whether there is one.
 pub(crate) const NOT_LISTED: &str = "Parei: o navegador não respondeu a tempo, então não deu para conferir as abas dele, e não enviei esta tela. Tente de novo.";
 
-/// What the window in front of `wm` lists, read after the picture. `None`: not within `within`. A browser is waited for longer, for it may
-/// have a vault in a tab, and without an answer the picture does not go out. One that answers and lists nothing is taken as it is.
-pub(crate) async fn lists(shared: &Arc<Mutex<SharedState>>, wm: &WmState, within: Duration, trigger: &str) -> Result<Option<Arc<crate::scene::Scene>>, String> {
+/// The same where the window in front was another one by then, twice.
+pub(crate) const WENT_ON: &str = "Parei: a janela da frente mudou enquanto eu olhava, e não enviei esta tela. Tente de novo.";
+
+/// What was read right after a picture.
+pub(crate) enum Listed {
+    /// Of the window that the picture has in front. `None`: it did not come in time.
+    Its(Option<Arc<crate::scene::Scene>>),
+    /// Of a window that came to the front since. It says nothing of the picture, and both have to be taken anew.
+    OfAnother,
+}
+
+/// What the window in front of `wm` lists, read after the picture, and waited for no longer than `within`. A browser is waited for longer, for
+/// it may have a vault in a tab, and without an answer the picture does not go out. One that answers and lists nothing is taken as it is.
+pub(crate) async fn lists(shared: &Arc<Mutex<SharedState>>, wm: &WmState, within: Duration, trigger: &str) -> Result<Listed, String> {
     const LATEST: Duration = Duration::from_millis(1500);
     let read = async {
         #[cfg(test)]
@@ -581,11 +609,20 @@ pub(crate) async fn lists(shared: &Arc<Mutex<SharedState>>, wm: &WmState, within
     };
     tokio::pin!(read);
     let mut scene = tokio::time::timeout(within, &mut read).await.ok();
-    if scene.is_none() && in_front(wm).is_some_and(|w| crate::actions::is_browser(&w.app_id)) {
+    let front = in_front(wm);
+    let is_browser = front.is_some_and(|w| crate::actions::is_browser(&w.app_id));
+    if scene.is_none() && is_browser {
         scene = Some(tokio::time::timeout(LATEST.saturating_sub(within), read).await.map_err(|_| NOT_LISTED)?);
     }
-    let config = config_now(shared).await;
-    if scene.as_deref().is_some_and(|scene| shows_a_kept_tab(scene, &config)) { Err(TAB.into()) } else { Ok(scene) }
+    let Some(scene) = scene else { return Ok(Listed::Its(None)) };
+    if front.is_some_and(|w| w.id != scene.window_id) {
+        return Ok(Listed::OfAnother);
+    }
+    // `scene.rs` gives up by itself before that, and what it gives then is empty.
+    if is_browser && scene.late {
+        return Err(NOT_LISTED.into());
+    }
+    if shows_a_kept_tab(&scene, &config_now(shared).await) { Err(TAB.into()) } else { Ok(Listed::Its(Some(scene))) }
 }
 
 /// What the user reads when there is no picture for `why`.

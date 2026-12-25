@@ -354,6 +354,9 @@ pub struct Scene {
     /// The page has controls, and the app told of none of them where it is.
     #[serde(skip)]
     pub silent: bool,
+    /// The app did not answer in time, so an empty list says nothing of it.
+    #[serde(skip)]
+    pub late: bool,
     /// The page is still arriving, so what is listed may be the old page or half of the new one.
     pub loading: bool,
     pub build_ms: u64,
@@ -460,12 +463,18 @@ impl Scene {
             note: Some(note.into()),
             no_tree: false,
             silent: false,
+            late: false,
             loading: false,
             build_ms: 0,
             frame: None,
             toolkit: None,
             has_page: false,
         }
+    }
+
+    /// The one of an app that did not answer in time.
+    pub(crate) fn of_a_late_app(rev: u32, win: &WmWindow) -> Self {
+        Self { late: true, ..Self::empty(rev, Some(win), "accessibility query timed out") }
     }
 
     /// Elements to follow while the page under `point` scrolls: the closest ones, because far
@@ -973,7 +982,7 @@ impl SceneClient {
                     let no_tree = note.ends_with(NO_TREE);
                     Scene { no_tree, ..Scene::empty(rev, Some(win), note) }
                 }
-                Err(_) => Scene::empty(rev, Some(win), "accessibility query timed out"),
+                Err(_) => Scene::of_a_late_app(rev, win),
             },
         };
         scene.build_ms = started.elapsed().as_millis() as u64;
@@ -1094,6 +1103,7 @@ impl SceneClient {
             note,
             no_tree: false,
             silent,
+            late: false,
             loading,
             build_ms: 0,
             has_page: filled.into_iter().any(|kids| !kids.is_empty()),

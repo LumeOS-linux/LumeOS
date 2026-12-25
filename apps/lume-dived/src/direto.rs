@@ -26,7 +26,7 @@ use crate::arrival::{self, Not};
 use crate::capture::CapturedFrame;
 use crate::cena::{Cena, NoScene};
 use crate::daemon::{self, SharedState, refresh_windows};
-use crate::direct::{self, Allowed, Ended, Scale, takers, drag, send, send_to, shows_a_kept_tab, unseen, windows_of, config_now};
+use crate::direct::{self, Allowed, Ended, Listed, Scale, takers, drag, send, send_to, shows_a_kept_tab, unseen, windows_of, config_now};
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::porta::De;
@@ -656,7 +656,7 @@ pub(crate) async fn photo_now(shared: &Arc<Mutex<SharedState>>) -> Option<Captur
 /// The picture, once it shows something else than `before` or after a few tries.
 async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) -> Result<Look, String> {
     let _time = times::part(shared, Part::Picture).await;
-    let mut tries = 0;
+    let (mut tries, mut moved) = (0, false);
     loop {
         refresh_windows(shared).await;
         let antes = trava::Antes::le(shared).await;
@@ -669,7 +669,14 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
         if !is_seen_as_it_is(frame.width, frame.height) {
             log::warn!("lume-dived: the picture of {}x{} is made smaller on the way", frame.width, frame.height);
         }
-        let scene = direct::lists(shared, &wm, LISTS_IN, "claude_fast").await?;
+        let scene = match direct::lists(shared, &wm, LISTS_IN, "claude_fast").await? {
+            Listed::Its(scene) => scene,
+            Listed::OfAnother if moved => return Err(direct::WENT_ON.into()),
+            Listed::OfAnother => {
+                moved = true;
+                continue;
+            }
+        };
         let config = config_now(shared).await;
         return Ok(Look { frame, scene, windows: windows_of(&wm, &config), shown: ids(&wm), antes });
     }
