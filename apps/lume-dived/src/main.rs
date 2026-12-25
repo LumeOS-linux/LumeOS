@@ -79,7 +79,8 @@ const USAGE: &str = "lume-dived                     run the daemon
 
 #[tokio::main]
 async fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,zbus=warn,tracing=warn")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,zbus=warn,tracing=warn")).format(|out, record| onde::logged(out, record)).init();
+    onde::hush_panics();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
 

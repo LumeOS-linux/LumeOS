@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::direct::tests::{STANDS_IN, writes};
-use crate::onde::{NOT_HERE, ONLY_LOOKS, SENT_NOTHING, SHUT, TELL_FIRST};
+use crate::onde::{AWAY, NOT_HERE, ONLY_LOOKS, SENT_NOTHING, SHUT, TELL_FIRST};
 use lume_dive_core::protocol::Accessibility;
 
 const ALL: [Lock; 3] = [Lock::Brake, Lock::Mode, Lock::Kept];
@@ -299,7 +299,8 @@ async fn with_a_private_window_in_sight_nothing_goes_to_the_model() {
             let (_, summary) = finished(&mut events).await;
             let got = fs::read_to_string(&heard).unwrap_or_default();
             assert_eq!(!got.is_empty(), goes, "{name}: {got}");
-            assert_eq!(summary == SENT_NOTHING, !goes, "{name}: {summary}");
+            assert_eq!(summary.contains("gerenciador de senhas"), !goes, "{name}: {summary}");
+            assert!(goes || summary == SENT_NOTHING || summary.starts_with("Parei"), "{name}: {summary}");
             // Where the Dive may act it is told of it, to leave it alone.
             assert_eq!(got.contains(TITLE), place == "open", "{name}");
             // What the tools say to a model goes by the same rule.
@@ -407,5 +408,155 @@ async fn accessibility_goes_off_at_the_next_start_after_a_crash() {
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!((NOW.get(), note.exists()), (Some(off), false));
+    shut(&[]);
+}
+
+/// Locked, on another terminal, or with a vault brought up while the AI was waited for: the question stays in, short or long.
+#[tokio::test]
+async fn what_changes_while_the_ai_is_waited_for_holds_the_question_back() {
+    shut(&ALL);
+    for (way, prompt) in [("short", "o que tem nessa tela?"), ("long", "compara os dois projetos")] {
+        for what in ["nothing", "away", "vault"] {
+            let name = format!("only-looks-waits-{way}-{what}");
+            let (sock, _) = fake_comp(&name, "ok");
+            let shared = acting(&sock);
+            let (cli, heard) = listening(&name, r#"printf '%s\n' '{"type":"result","result":"{\"say\":\"Pronto.\",\"done\":true}"}'"#);
+            {
+                let mut st = shared.lock().await;
+                (st.config.told, st.config.claude_bin, st.status.mode) = (Some(TOLD), Some(cli.bin.clone()), DiveMode::Guide);
+            }
+            crate::capture::PICTURE.set(Some(blank()));
+            // The tunnel is down for a second.
+            crate::session::KEYPER_MISSES.set(4);
+            let mut events = shared.lock().await.events_tx.subscribe();
+            assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok, "{name}");
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert!(!heard.exists(), "{name}: it waits still");
+            match what {
+                "away" => AWAY.set(true),
+                "vault" => shared.lock().await.wm_state.windows.push(window("2", "org.keepassxc.KeePassXC", (0, 0, 300, 200), false)),
+                _ => {}
+            }
+            let (_, summary) = finished(&mut events).await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert_eq!(heard.exists(), what == "nothing", "{name}: {summary}");
+            assert_eq!(summary.contains("não enviei"), what != "nothing", "{name}: {summary}");
+            AWAY.set(false);
+            crate::session::KEYPER_MISSES.set(0);
+        }
+    }
+    shut(&[]);
+}
+
+/// A model at work sends the whole conversation again with each answer of a tool. Locked in between, it gets none, and it ends.
+#[tokio::test]
+async fn a_long_request_ends_when_the_screen_is_locked_between_two_tools() {
+    shut(&ALL);
+    let (sock, _) = fake_comp("only-looks-tools", "ok");
+    let shared = acting(&sock);
+    shared.lock().await.config.told = Some(TOLD);
+    shared.lock().await.config.claude_bin = Some(FakeCli::mute("only-looks-tools").bin);
+    crate::capture::PICTURE.set(Some(blank()));
+    let mut events = shared.lock().await.events_tx.subscribe();
+    assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+    let turn = shared.lock().await.turn_gen;
+    let look = async |shared: &Arc<Mutex<SharedState>>| {
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(serve(server, Arc::clone(shared), Peer::Model, Some(turn)));
+        let (read, mut write) = client.into_split();
+        send_line(&mut write, &ClientRequest::McpContext { include_a11y: false }).await;
+        BufReader::new(read).lines().next_line().await.ok().flatten()
+    };
+    let first = look(&shared).await.expect("it is told");
+    assert!(serde_json::from_str::<DaemonReply>(&first).unwrap().ok, "{first}");
+    AWAY.set(true);
+    assert_eq!(look(&shared).await, None, "no answer, so nothing for it to send");
+    let (ok, summary) = finished(&mut events).await;
+    assert!(!ok && summary.contains("a tela foi bloqueada"), "{summary}");
+    assert!(!shared.lock().await.turn_open);
+    AWAY.set(false);
+    // And with no tool at all, by the look that each request has beside it.
+    assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    AWAY.set(true);
+    let (ok, summary) = tokio::time::timeout(Duration::from_secs(5), finished(&mut events)).await.expect("it does not wait for the model");
+    assert!(!ok && summary.contains("não enviei mais nada"), "{summary}");
+    AWAY.set(false);
+    shut(&[]);
+}
+
+/// What was asked, what was answered, a title and a text, looked for in all that would be written down.
+#[tokio::test]
+async fn nothing_that_was_said_or_seen_is_written_down_where_it_only_looks() {
+    use crate::trace::tests::noted;
+    const WORDS: [&str; 4] = ["abacaxi-do-pedido", "abacaxi-da-resposta", "abacaxi-do-titulo", "abacaxi-do-erro"];
+    for (locks, clean) in [(&ALL[..], true), (&[][..], false)] {
+        shut(locks);
+        let mut all = Vec::new();
+        for (name, answer) in [
+            ("goes", r#"printf '%s\n' '{"type":"result","result":"{\"say\":\"abacaxi-da-resposta\",\"done\":true}"}'"#),
+            ("fails", r#"printf '%s\n' '{"type":"result","is_error":true,"subtype":"abacaxi-do-erro","result":"abacaxi-do-erro"}'"#),
+        ] {
+            for prompt in ["o que é abacaxi-do-pedido?", "compara abacaxi-do-pedido nos dois projetos"] {
+                let name = format!("only-looks-record-{name}-{clean}-{}", prompt.len());
+                let (sock, _) = fake_comp(&name, "ok");
+                let shared = acting(&sock);
+                let (cli, _) = listening(&name, answer);
+                {
+                    let mut st = shared.lock().await;
+                    (st.config.told, st.config.claude_bin, st.status.mode) = (Some(TOLD), Some(cli.bin.clone()), DiveMode::Guide);
+                    st.wm_state.windows[0].title = "abacaxi-do-titulo".into();
+                }
+                crate::capture::PICTURE.set(Some(blank()));
+                let mut events = shared.lock().await.events_tx.subscribe();
+                assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok, "{name}");
+                let _ = finished(&mut events).await;
+                all.extend(noted());
+            }
+        }
+        // whatever else a field may hold
+        crate::trace::emit("x", json!({ "text": WORDS[0], "why": format!("failed in '{}'", WORDS[2]), "error": WORDS[3], "op": WORDS[1].repeat(3), "n": 7, "list": [WORDS[0], 3], "in": { "title": WORDS[2] } }));
+        all.extend(noted());
+        let found = |word: &str| all.iter().any(|line| line.contains(word));
+        assert!(all.iter().any(|line| line.contains("prompt.received")) && all.iter().any(|line| line.contains("\"n\":7")), "that it was asked is there");
+        assert_eq!(WORDS.iter().any(|word| found(word)), !clean, "{all:#?}");
+        // The journal says where it is from, and not what it says.
+        let mut out = Vec::new();
+        crate::onde::logged(&mut out, &log::Record::builder().args(format_args!("failed: {}", WORDS[1])).level(log::Level::Warn).target("x").file(Some("a.rs")).line(Some(3)).build()).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!((out.contains(WORDS[1]), out.contains("a.rs:3")), (!clean, clean), "{out}");
+    }
+    shut(&[]);
+}
+
+#[tokio::test]
+async fn only_its_window_asks_or_reads_where_it_only_looks() {
+    let (sock, seen) = fake_comp("only-looks-outside", "ok");
+    let shared = acting(&sock);
+    shut(&ALL);
+    {
+        let mut st = shared.lock().await;
+        (st.config.told, st.status.last_message, st.status.active_window_title) = (Some(TOLD), Some("abacaxi".into()), Some("abacaxi".into()));
+    }
+    let config = shared.lock().await.config.clone();
+    for peer in [Peer::Other, Peer::NewHud] {
+        for ask in [
+            ClientRequest::McpContext { include_a11y: true }, ClientRequest::McpCapture { window_id: None, max_dim: None }, a_prompt("o que tem aqui?"),
+            ClientRequest::Prompt { text: "o que tem aqui?".into(), mode: Some(DiveMode::Guide), engine: None }, ClientRequest::Subscribe, ClientRequest::GetConfig,
+            ClientRequest::SetControl { on: true }, ClientRequest::Understood { told: TOLD }, ClientRequest::UpdateConfig { config: config.clone() }, ClientRequest::VoiceToggle,
+        ] {
+            let reply = asks_as(&shared, peer, &ask).await;
+            assert!(!reply.ok && !serde_json::to_string(&reply).unwrap().contains("abacaxi"), "{peer:?} {ask:?}");
+        }
+        // It stops it all the same, and learns how it stands.
+        assert!(asks_as(&shared, peer, &ClientRequest::Stop).await.ok);
+        let how = asks_as(&shared, peer, &ClientRequest::GetStatus).await;
+        assert!(how.ok && how.status.as_ref().unwrap().only_looks_here && !serde_json::to_string(&how).unwrap().contains("abacaxi"), "{peer:?}");
+    }
+    // One that calls itself a model of the Dive has no request that goes on.
+    assert!(!asks_as(&shared, Peer::Model, &ClientRequest::McpContext { include_a11y: true }).await.ok);
+    assert!(shared.lock().await.turns == 0 && asked_to_act(&seen).is_empty());
+    let own = asks_as(&shared, Peer::Hud, &ClientRequest::GetStatus).await;
+    assert_eq!(own.status.unwrap().last_message.as_deref(), Some("abacaxi"), "its window shows it");
     shut(&[]);
 }

@@ -6,11 +6,14 @@
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use lume_dive_core::config::DiveConfig;
 use lume_dive_core::safety::is_window_blocked;
 use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend, Serves};
 use lume_wm::{DiveMode, WmState};
+use serde_json::Value;
+use zbus::zvariant::OwnedObjectPath;
 
 /// Why an act does not go out.
 pub(crate) const ONLY_LOOKS: &str = "refused: on this computer Lume Dive only looks and talks, and nothing asked of it here changes that. \
@@ -45,6 +48,8 @@ pub(crate) enum Lock {
 thread_local! {
     /// The locks that a test finds shut. Without any it is of a machine where the Dive may act.
     pub(crate) static SHUT: std::cell::RefCell<Vec<Lock>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Another terminal is in sight, or the session is locked.
+    pub(crate) static AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether `lock` lets it act. Only a test opens one and not the others, to see that one is enough.
@@ -133,6 +138,28 @@ pub(crate) fn told_of(mut wm: WmState, config: &DiveConfig) -> WmState {
     wm
 }
 
+/// Asked with everything ready, right before it is written to a model: the user may have locked the screen or brought up a vault while the
+/// AI was waited for. Whoever was given no `lume-comp` to ask sends nothing.
+pub(crate) async fn may_send(comp: Option<&LumeCompBackend>, config: &DiveConfig) -> Result<(), String> {
+    match comp {
+        _ if acts_here() => Ok(()),
+        Some(comp) => may_tell(comp, config).await,
+        None => Err(ONLY_LOOKS.into()),
+    }
+}
+
+/// Asked by the models that only serve what acts or speaks: their questions have parts of the screen in them, and nobody holds those back.
+pub(crate) fn may_help() -> Result<(), String> {
+    if acts_here() { Ok(()) } else { Err(ONLY_LOOKS.into()) }
+}
+
+/// What the user reads when a request ends in the middle for `why`. `None`: it is another reason.
+pub(crate) fn held_back(why: &str) -> Option<&'static str> {
+    [(PRIVATE_IN_SIGHT, "Parei: apareceu um gerenciador de senhas, e daí em diante não enviei mais nada. Minimize-o e pergunte de novo."), (MAY_BE_LOCKED, "Parei: a tela foi bloqueada ou deixou de estar à vista, e daí em diante não enviei mais nada."), (NOBODY_TOLD, "Parei: o sistema deixou de dizer quais janelas estão abertas, e daí em diante não enviei mais nada.")]
+        .into_iter()
+        .find_map(|(what, says)| why.starts_with(what).then_some(says))
+}
+
 /// Whether anything of the screen may go to a model right now: lume-comp says which windows there are, none in sight is private, and the
 /// screen is open.
 pub(crate) async fn may_tell(comp: &LumeCompBackend, config: &DiveConfig) -> Result<(), String> {
@@ -149,7 +176,59 @@ pub(crate) async fn is_open(socket: &Path) -> Result<(), String> {
     if acts_here() {
         return Ok(());
     }
-    DiveLeaseClient::looks_at(socket).await.map_err(|err| format!("{MAY_BE_LOCKED}: {err}"))
+    // The session last: lume-comp may take its time.
+    DiveLeaseClient::looks_at(socket).await.map_err(|err| format!("{MAY_BE_LOCKED}: {err}"))?;
+    let seen = tokio::time::timeout(SEEN_IN, is_seen(socket)).await.unwrap_or_else(|_| Err("logind does not answer".into()));
+    seen.map_err(|err| format!("{MAY_BE_LOCKED}: {err}"))
+}
+
+/// No answer about the session is waited for longer.
+const SEEN_IN: Duration = Duration::from_secs(1);
+
+/// Whether the session of `lume-comp` is the one that the screen shows, and nobody locked it: on another terminal (Ctrl+Alt+F3) lume-comp
+/// goes on and says nothing of that. logind knows, by the process that answers on the socket, or by the user when lume-comp belongs to no
+/// session.
+async fn is_seen(socket: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    if true {
+        let _ = socket;
+        return if AWAY.get() { Err("not the session in sight".into()) } else { Ok(()) };
+    }
+    const LOGIND: &str = "org.freedesktop.login1";
+    crate::session::reach("logind")?;
+    static BUS: tokio::sync::OnceCell<zbus::Connection> = tokio::sync::OnceCell::const_new();
+    let fails = |err: zbus::Error| err.to_string();
+    let bus = BUS.get_or_try_init(zbus::Connection::system).await.map_err(fails)?;
+    let manager = zbus::Proxy::new(bus, LOGIND, "/org/freedesktop/login1", "org.freedesktop.login1.Manager").await.map_err(fails)?;
+    let peer = tokio::net::UnixStream::connect(socket).await.and_then(|comp| comp.peer_cred()).map_err(|err| err.to_string())?;
+    let pid = peer.pid().and_then(|pid| u32::try_from(pid).ok()).ok_or("nobody knows the process of lume-comp")?;
+    let of_process: Result<OwnedObjectPath, _> = manager.call("GetSessionByPID", &(pid,)).await;
+    let session = match of_process {
+        Ok(session) => session,
+        Err(_) => {
+            let user: OwnedObjectPath = manager.call("GetUser", &(peer.uid(),)).await.map_err(fails)?;
+            let user = zbus::Proxy::new(bus, LOGIND, user, "org.freedesktop.login1.User").await.map_err(fails)?;
+            let (_, session): (String, OwnedObjectPath) = user.get_property("Display").await.map_err(fails)?;
+            session
+        }
+    };
+    let session = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(bus)
+        .destination(LOGIND)
+        .and_then(|proxy| proxy.path(session))
+        .and_then(|proxy| proxy.interface("org.freedesktop.login1.Session"))
+        .map_err(fails)?
+        // Asked anew each time, and not as it was told last.
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .map_err(fails)?;
+    if !session.get_property::<bool>("Active").await.map_err(fails)? {
+        return Err("another terminal is in sight".into());
+    }
+    if session.get_property::<bool>("LockedHint").await.map_err(fails)? {
+        return Err("the session is locked".into());
+    }
+    Ok(())
 }
 
 /// Whether the pictures that went out stay on this computer for a while.
@@ -161,6 +240,52 @@ pub(crate) fn keeps_pictures(config: &DiveConfig) -> bool {
 /// no other may answer in its place.
 pub(crate) fn other_ai(config: &DiveConfig) -> Option<&'static str> {
     (!acts_here() && config.engine.answering().1.is_some()).then_some("O Dive continua desligado: neste computador ele só usa o Claude, e as configurações pedem outra IA. Escolha Claude nelas.")
+}
+
+/// What of an event goes to the record on the disk where the Dive only looks: numbers, yes and no, and why something failed, in the fixed
+/// words of the Dive. No text of the user, of the AI or of the screen is any of these. A field that comes later is left out too.
+pub(crate) fn recorded(fields: &Value) -> Value {
+    fn of(key: &str, value: &Value) -> Option<Value> {
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => Some(value.clone()),
+            Value::String(text) => said(key, text).map(Value::from),
+            Value::Array(all) => Some(all.iter().filter_map(|one| of(key, one)).collect::<Vec<_>>().into()),
+            Value::Object(all) => Some(all.iter().filter_map(|(key, one)| Some((key.clone(), of(key, one)?))).collect::<serde_json::Map<_, _>>().into()),
+        }
+    }
+    fn said(key: &str, text: &str) -> Option<String> {
+        const CODES: [&str; 9] = ["op", "peer", "end", "outcome", "origin", "worker", "backend", "thinks", "version"];
+        let is_code = text.len() <= 24 && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.- ".contains(&b));
+        match key {
+            "error" | "errors" | "why" => Some(crate::daemon::in_plain_words(text).into()),
+            _ if CODES.contains(&key) && is_code => Some(text.into()),
+            _ => None,
+        }
+    }
+    of("", fields).unwrap_or_default()
+}
+
+/// A line for the journal of the system: where the Dive only looks it says where in the program it is from, and not what it says, for that
+/// may have words of the user, of the AI or of the screen in it.
+pub(crate) fn logged(out: &mut impl io::Write, record: &log::Record<'_>) -> io::Result<()> {
+    let (level, target) = (record.level(), record.target());
+    if acts_here() {
+        writeln!(out, "[{level} {target}] {}", record.args())
+    } else {
+        writeln!(out, "[{level} {target}] {}:{}", record.file().unwrap_or_default(), record.line().unwrap_or_default())
+    }
+}
+
+/// The same for a panic, whose message may quote the text that it was about.
+pub(crate) fn hush_panics() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        if acts_here() {
+            before(panic);
+        } else if let Some(at) = panic.location() {
+            eprintln!("lume-dived: a part of it broke off at {}:{}", at.file(), at.line());
+        }
+    }));
 }
 
 /// Asked right before the microphone opens.

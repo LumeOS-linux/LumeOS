@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use lume_dive_core::config::DiveConfig;
 use lume_dive_core::overlay::OverlayItem;
+use lume_wm::lume_comp::LumeCompBackend;
 use lume_wm::{DiveMode, WmState};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -323,11 +324,18 @@ pub struct WarmWorkerPool {
     busy: Arc<AtomicBool>,
     switch: Switch,
     comes_up_in: Duration,
+    /// Who says whether the screen may still go out, for a request.
+    comp: Option<LumeCompBackend>,
     #[cfg(test)]
     told: Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
 impl WarmWorkerPool {
+    /// The same processes, for a request that asks `comp` right before each question.
+    pub(crate) fn asking(&self, comp: LumeCompBackend) -> Self {
+        Self { comp: Some(comp), ..self.clone() }
+    }
+
     pub(crate) fn new(switch: Switch) -> Self {
         Self {
             inner: Arc::default(),
@@ -335,6 +343,7 @@ impl WarmWorkerPool {
             busy: Arc::default(),
             switch,
             comes_up_in: COMES_UP_IN,
+            comp: None,
             #[cfg(test)]
             told: Arc::default(),
         }
@@ -596,6 +605,7 @@ impl WarmWorkerPool {
         let image = picture.map(|(mime, data)| json!({ "type": "image", "source": { "type": "base64", "media_type": mime, "data": data } }));
         let content: Vec<Value> = [json!({ "type": "text", "text": rules })].into_iter().chain(image).chain([json!({ "type": "text", "text": now })]).collect();
         let line = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": content } }));
+        crate::onde::may_help()?;
         let talk = async {
             worker.stdin.write_all(line.as_bytes()).await.map_err(|err| format!("warm Claude stdin write failed: {err}"))?;
             let _ = worker.stdin.flush().await;
@@ -728,6 +738,11 @@ impl WarmWorkerPool {
 
         let mut line_out = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
         line_out.push('\n');
+        if let Err(why) = crate::onde::may_send(self.comp.as_ref(), config).await {
+            trip.end = "held back";
+            tokio::spawn(worker.kill());
+            return Err(why);
+        }
         if let Err(err) = worker.stdin.write_all(line_out.as_bytes()).await {
             trip.end = "no process";
             tokio::spawn(worker.kill());

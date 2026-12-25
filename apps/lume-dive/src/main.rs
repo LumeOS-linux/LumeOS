@@ -258,6 +258,12 @@ fn ensure_systemd_services_started() -> bool {
 fn main() -> cosmic::iced::Result {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
+    // The message of a panic may quote what the user wrote or what the AI said, and it goes to the journal.
+    std::panic::set_hook(Box::new(|panic| {
+        if let Some(at) = panic.location() {
+            eprintln!("lume-dive: it broke off at {}:{}", at.file(), at.line());
+        }
+    }));
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(cmd) = args.first().map(String::as_str) {
@@ -1224,7 +1230,7 @@ const TELLS: &str = "O Dive está desligado. Antes de ligar, leia.\n\
      • uma imagem da tela, com tudo o que estiver visível nela, como mensagens, e-mails e documentos;\n\
      • os títulos das janelas abertas, também das que estão atrás;\n\
      • textos que ele lê dos programas.\n\
-     Gerenciadores de senhas que ele conhece (Bitwarden, KeePassXC, 1Password, Enpass, Senhas e Chaves): a janela deles nunca é enviada, e com um deles à vista ele não envia nada e avisa. Outros ele não reconhece.\n\
+     Gerenciadores de senhas que ele conhece (Bitwarden, KeePassXC, 1Password, Enpass, Senhas e Chaves): a janela deles nunca é enviada, e com um deles à vista ele não envia nada e avisa. Outros ele não reconhece, e talvez nem a extensão deles no navegador.\n\
      Ligar o Dive também liga a acessibilidade do sistema: os outros programas da sua conta passam a poder ler o texto das janelas. Ao desligar o Dive, ela volta ao que era.";
 const UNDERSTOOD: &str = "Entendi, ligar";
 /// In the place of the button that lets it act, where nobody let it.

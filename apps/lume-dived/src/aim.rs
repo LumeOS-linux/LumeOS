@@ -114,6 +114,7 @@ impl Worker {
         })
         .to_string();
         line.push('\n');
+        crate::onde::may_help()?;
         self.stdin.write_all(line.as_bytes()).await.map_err(|e| e.to_string())?;
         self.stdin.flush().await.map_err(|e| e.to_string())?;
         self.shots += 1;

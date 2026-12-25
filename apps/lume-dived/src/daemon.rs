@@ -597,6 +597,10 @@ impl SharedState {
         }
     }
 
+    fn turn_open_now(&self) -> Option<u64> {
+        self.turn_open.then_some(self.turns)
+    }
+
     /// What the window has to know of this machine.
     fn knows_where(&mut self) {
         (self.status.only_looks_here, self.status.has_to_tell) = (!onde::acts_here(), onde::has_to_tell(&self.config));
@@ -2744,6 +2748,17 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
             reading_ahead(&shared, &mut lines, &mut waiting, false, work).await
         };
         let Some(mut reply) = done else { return Ok(()) };
+        if !onde::acts_here() {
+            if peer == Peer::Model && let Some(of) = shared.lock().await.turn_open_now() && !still_shows(&shared, of).await {
+                // With an answer its model would send the whole conversation once more before it ends.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                return Ok(());
+            }
+            if peer != Peer::Hud && let Some(status) = &mut reply.status {
+                // What the Dive answered, and the title of a window.
+                (status.last_message, status.active_window_title) = (None, None);
+            }
+        }
         reply.turn = asked.turn();
         send_reply(&mut write_half, &reply).await?;
     }
@@ -3253,6 +3268,9 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
 
             let a11y = if include_a11y {
                 let scene = refresh_scene(shared, "mcp_context").await;
+                if !onde::acts_here() && private_tab(&scene, &config) {
+                    return DaemonReply::err(format!("{}: a tab", onde::PRIVATE_IN_SIGHT));
+                }
                 Some(json!({ "text": scene.to_prompt(), "elements": scene.elements, "note": scene.note }))
             } else {
                 None
@@ -4772,6 +4790,8 @@ pub(crate) async fn start_prompt_turn(
             // `spawn_turn` ends it, with why.
             return;
         }
+        let worker_pool = worker_pool.asking(shared_clone.lock().await.comp.clone());
+        let _watch = (!onde::acts_here()).then(|| Ends(tokio::spawn(holds_back_the_screen(Arc::clone(&shared_clone), turn))));
         // Fast: one plan per look at the screen, from the warm worker.
         if tier == ExecutionTier::Fast {
             let climb = run_claude_skydive_loop(
@@ -4845,6 +4865,8 @@ pub(crate) async fn start_prompt_turn(
                     }
                     let summary = if ok {
                         summary
+                    } else if let Some(why) = onde::held_back(&summary) {
+                        why.into()
                     } else if on {
                         log::warn!("lume-dived: the Deep turn failed: {summary}");
                         long_failure(&summary, st.proof.what_went(st.sent()).is_some())
@@ -4864,6 +4886,50 @@ pub(crate) async fn start_prompt_turn(
 
     let st = shared.lock().await;
     DaemonReply::ok_status(st.status.clone())
+}
+
+/// A task that ends with who began it.
+struct Ends(tokio::task::JoinHandle<()>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How often a request looks whether the screen may still go out.
+const LOOKS_EACH: Duration = Duration::from_millis(250);
+
+/// Ends the request `turn` once the screen may not go out any more: a model that goes on sends all of the conversation again with each
+/// answer of a tool, and the pictures in it.
+async fn holds_back_the_screen(shared: Arc<Mutex<SharedState>>, turn: u64) {
+    loop {
+        tokio::time::sleep(LOOKS_EACH).await;
+        if !still_shows(&shared, turn).await {
+            return;
+        }
+    }
+}
+
+/// Whether the request `turn` goes on and the screen may still go out. If only the first, it ends here, and its model with it.
+async fn still_shows(shared: &Arc<Mutex<SharedState>>, turn: u64) -> bool {
+    let (comp, config) = {
+        let st = shared.lock().await;
+        if st.turns != turn || !st.turn_open {
+            return false;
+        }
+        (st.comp.clone(), st.config.clone())
+    };
+    let Err(why) = onde::may_tell(&comp, &config).await else { return true };
+    let mut st = shared.lock().await;
+    if st.turns != turn || !st.turn_open {
+        return false;
+    }
+    let why = onde::held_back(&why).unwrap_or(LOOKS_ONLY);
+    st.stopped_by.get_or_insert(why);
+    st.cancel_turn_and_drop_lease(DivePhase::Idle, Some(why.into()));
+    end_turn(&mut st, turn, false, why);
+    false
 }
 
 /// One request of the direct Dive. A stop drops all of it at once: the question to the model, and the lease, which lets go of what
@@ -5064,7 +5130,8 @@ fn screen_for_a_long_request(shared: Arc<Mutex<SharedState>>) -> std::pin::Pin<B
         let list = told.payload.as_ref().and_then(|told| told["a11y"]["text"].as_str()).unwrap_or_default().to_string();
         let refused = seen.error.clone();
         let picture = seen.payload.filter(|_| seen.ok).and_then(|seen| Some((seen["mime_type"].as_str()?.to_string(), seen["base64"].as_str().filter(|data| !data.is_empty())?.to_string())));
-        Screen { list, picture, refused }
+        let comp = Some(shared.lock().await.comp.clone());
+        Screen { list, picture, refused, comp }
     })
 }
 
