@@ -1248,7 +1248,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn by_lines_each_act_goes_out_as_its_line_ends_and_done_ends_it() {
         let first: &[&str] = &["say \"Abrindo", " o menu\"\nclick 100", " 50\ntype \"oi\"\npress ctrl+d"];
-        let (cli, mind) = writes("lines-loop", &[first, &["done \"Está desenhado.\""]], false);
+        // What comes after the click waits for the next picture.
+        let (cli, mind) = writes("lines-loop", &[first, &["type \"oi\"\npress ctrl+d"], &["done \"Está desenhado.\""]], false);
         let (shared, seen, task) = turn_of("lines-loop", "desenha", mind).await;
         let mut events = shared.lock().await.events_tx.subscribe();
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
@@ -1466,12 +1467,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_request_goes_from_picture_to_picture_until_the_model_says_done() {
+        // The text waits for the picture after the click.
         let first = acts(vec![
             Act::Click { x: 100.0, y: 50.0, button: DiveMouseButton::Left, count: 1 },
             Act::Type { text: "oi".into(), wpm: None },
         ]);
         let end = Answer { done: true, say: Some("Está desenhado.".into()), ..Answer::default() };
-        let (shared, seen, task) = turn("direct-loop", vec![first, end]).await;
+        let (shared, seen, task) = turn("direct-loop", vec![first, acts(vec![Act::Type { text: "oi".into(), wpm: None }]), end]).await;
         let mut events = shared.lock().await.events_tx.subscribe();
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
         let sent = sent(&seen);

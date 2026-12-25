@@ -2293,28 +2293,29 @@ pub(crate) mod tests {
         let both = || shows(vec![window("1", own, true), window("2", other, false)]);
         let second = || shows(vec![window("1", own, false), window("2", other, true)]);
         const SAVES: &str = "press ctrl+s\ntype \"oi\"\npress enter\n";
-        // How many acts the reply has, and how many of them go out at the first picture. At the second one all do, for the box is on it.
-        for (name, thinks, before, then, reply, all, goes) in [
+        // How many acts go out at the first picture, and how many at the second one, which has the box on it. After one that may change the screen
+        // the rest waits for a picture anyway, so the last says whether it is the window that holds it back.
+        for (name, thinks, before, then, reply, goes, again, opened) in [
             // it comes up while the model thinks
-            ("thinks-saves", true, None, opens(own), SAVES, 3, 0),
-            ("thinks-click", true, None, opens(own), "click 100 50\n", 1, 0),
+            ("thinks-saves", true, None, opens(own), SAVES, 0, 1, true),
+            ("thinks-click", true, None, opens(own), "click 100 50\n", 0, 1, true),
             // or once the first act went out
-            ("saves", false, None, opens(own), SAVES, 3, 3),
-            ("saves-stranger", false, None, opens(other), SAVES, 3, 1),
-            ("saves-unknown", false, None, opens(0), SAVES, 3, 1),
-            ("erases-enter", false, None, opens(own), "click 100 50\npress enter\n", 2, 1),
-            ("erases-ctrl-enter", false, None, opens(own), "click 100 50\npress ctrl+enter\n", 2, 1),
-            ("erases-alt", false, None, opens(own), "click 100 50\npress alt+s\n", 2, 1),
-            ("erases-space", false, None, opens(own), "click 100 50\ntype \" s\"\n", 2, 1),
-            ("erases-hold", false, None, opens(own), "click 100 50\nhold shift\nrelease shift\n", 2, 1),
-            ("ctrl-first", false, None, opens(own), "click 100 50\npress ctrl+a\npress enter\n", 3, 3),
-            ("click", false, None, opens(own), "press f5\nclick 100 50\n", 2, 1),
-            ("drag", false, None, opens(own), "press f5\ndrag 100 50 200 100\n", 2, 1),
+            ("saves", false, None, opens(own), SAVES, 1, 1, false),
+            ("saves-stranger", false, None, opens(other), SAVES, 1, 1, true),
+            ("saves-unknown", false, None, opens(0), SAVES, 1, 1, true),
+            ("erases-enter", false, None, opens(own), "click 100 50\npress enter\n", 1, 1, true),
+            ("erases-ctrl-enter", false, None, opens(own), "click 100 50\npress ctrl+enter\n", 1, 1, true),
+            ("erases-alt", false, None, opens(own), "click 100 50\npress alt+s\n", 1, 1, true),
+            ("erases-space", false, None, opens(own), "click 100 50\ntype \" s\"\n", 1, 1, true),
+            ("erases-hold", false, None, opens(own), "click 100 50\nhold shift\nrelease shift\n", 1, 2, true),
+            ("ctrl-first", false, None, opens(own), "click 100 50\npress ctrl+a\npress enter\n", 1, 1, false),
+            ("click", false, None, opens(own), "press f5\nclick 100 50\n", 1, 1, true),
+            ("drag", false, None, opens(own), "press f5\ndrag 100 50 200 100\n", 1, 1, true),
             // it is there, and the window that the picture shows has the front still
-            ("behind", false, None, shows(vec![window("1", own, true), window("box", own, false)]), "press f5\nclick 100 50\n", 2, 2),
-            ("brought", false, Some(both()), second(), "press f5\nclick 100 50\n", 2, 2),
+            ("behind", false, None, shows(vec![window("1", own, true), window("box", own, false)]), "press f5\nclick 100 50\n", 1, 1, false),
+            ("brought", false, Some(both()), second(), "press f5\nclick 100 50\n", 1, 1, false),
             // a menu is no window
-            ("menu", false, None, shows(vec![window("1", own, true)]), "press f5\nclick 100 50\n", 2, 2),
+            ("menu", false, None, shows(vec![window("1", own, true)]), "press f5\nclick 100 50\n", 1, 1, false),
         ] {
             let name = format!("came-up-{name}");
             let done: &[&str] = &["done \"Feito.\"\n"];
@@ -2340,11 +2341,12 @@ pub(crate) mod tests {
             assert!(ok, "{name}: {summary}");
             let asked = std::fs::read_to_string(asked).unwrap();
             let told = asked.lines().nth(1).unwrap();
-            assert_eq!(told.contains("a window opened after the last picture"), goes < all, "{name}: {told}");
+            assert_eq!(told.contains("a window opened after the last picture"), opened, "{name}: {told}");
+            assert_eq!(told.contains("the act before it may have changed the screen"), !opened, "{name}: {told}");
             let acts = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).filter(|op| {
                 op["type"] == "pointer_click" || op["type"] == "type_text" || op["type"] == "key_combo" || ["pointer_button", "key_sym"].iter().any(|kind| op["type"] == *kind) && op["pressed"] == true
             }).count();
-            assert_eq!(acts, goes + all, "{name}");
+            assert_eq!(acts, goes + again, "{name}");
         }
     }
 
@@ -2365,7 +2367,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// It said that the window was there, and what came next went to the one in front.
+    /// It said that the window was there, and what came next went to the one in front. It waits for a picture, and that window is on it.
     #[tokio::test]
     async fn what_comes_after_a_restore_goes_to_that_window_or_nowhere() {
         // The window in front, and those of the app: whether each is minimized.
@@ -2381,7 +2383,7 @@ pub(crate) mod tests {
             ("both", vec![("1", "firefox", false), ("2", "prova", false), ("3", "prova", true)], true, Some("3")),
         ] {
             let name = format!("restores-{name}");
-            let (_cli, mind) = direct::tests::writes(&name, &[&["sys restaurar \"prova\"\ntype \"oi\"\n"], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (cli, mind) = direct::tests::writes(&name, &[&["sys restaurar \"prova\"\ntype \"oi\"\n"], &[if goes.is_some() { "type \"oi\"\n" } else { "done \"Feito.\"\n" }], &["done \"Feito.\"\n"]], false);
             let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
             let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
             daemon::tests::after_inputs(&sock, 0, shows("1", &all));
@@ -2403,6 +2405,8 @@ pub(crate) mod tests {
             let (_, ok, summary) = ends(&shared, task).await;
             let to: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap_or_default().into()).collect();
             assert_eq!((to, ok), (goes.map_or(Vec::new(), |id| vec![id.to_string()]), goes.is_some()), "{name}: {summary}");
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!(asked.lines().nth(1).unwrap().contains("the act before it may have changed the screen"), goes.is_some(), "{name}: {asked}");
         }
     }
 
@@ -2415,10 +2419,10 @@ pub(crate) mod tests {
         };
         let (old, app, other, second) = (("1", "firefox"), ("2", "prova"), ("3", "estranho"), ("4", "prova"));
         const WRITES: &str = "type \"oi\"\npress enter\n";
-        // The first one is in front. What the text and the Enter go to, when they go at all.
+        // The first one is in front. What the text goes to, when it goes at all. A key waits for a picture of what came.
         let cases = [
             ("late", WRITES, vec![old], Some(vec![app, old]), Some("2")),
-            ("address", "press ctrl+l\ntype \"oi\"\n", vec![old], Some(vec![app, old]), Some("2")),
+            ("address", "press ctrl+l\ntype \"oi\"\n", vec![old], Some(vec![app, old]), None),
             // nobody saw what the Enter would press
             ("enter", "press enter\n", vec![old], Some(vec![app, old]), None),
             ("two", WRITES, vec![old], Some(vec![app, second, old]), None),
@@ -2465,8 +2469,10 @@ pub(crate) mod tests {
             let (_, _, summary) = ends(&shared, task).await;
             let to: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap_or_default().into()).collect();
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
-            assert_eq!(to, goes.map_or(Vec::new(), |id| vec![id.to_string(); 2]), "{name}: {summary}: {asked}");
-            assert_eq!(asked.lines().nth(1).unwrap().contains("não foi feito"), goes.is_none(), "{name}: {asked}");
+            assert_eq!(to, goes.map_or(Vec::new(), |id| vec![id.to_string()]), "{name}: {summary}: {asked}");
+            let told = asked.lines().nth(1).unwrap();
+            assert!(told.contains("não foi feito"), "{name}: {asked}");
+            assert_eq!(told.contains("The text before it was sent"), goes.is_some(), "{name}: {asked}");
         }
     }
 
