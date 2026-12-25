@@ -26,7 +26,7 @@
 //!   `monitorsChanged` shell IPC — coordinates lid-close automation and cross-process
 //!   refresh between the Settings app and the shell.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
@@ -308,13 +308,17 @@ pub struct ParsedMode {
 
 struct HomeStore {
     homes: HashMap<String, (i32, i32)>,
+    /// Those whose home was saved (monitors.json). It is where they were put:
+    /// where they are now may be only for want of another (`lume-comp` moves
+    /// the others while one is off).
+    saved: HashSet<String>,
     loaded: bool,
     file_stamp: Option<(SystemTime, u64)>,
 }
 
 impl HomeStore {
     fn new() -> Self {
-        Self { homes: HashMap::new(), loaded: false, file_stamp: None }
+        Self { homes: HashMap::new(), saved: HashSet::new(), loaded: false, file_stamp: None }
     }
 
     fn sync_from_disk(&mut self, path: &Path) {
@@ -340,7 +344,9 @@ impl HomeStore {
             if stamp.is_some()
                 && let Ok(txt) = std::fs::read_to_string(path)
             {
+                self.saved.clear();
                 for (name, pos) in parse_lume_homes(&txt) {
+                    self.saved.insert(name.clone());
                     self.homes.insert(name, pos);
                 }
             }
@@ -1224,24 +1230,30 @@ fn monitor_from_wm(o: &lume_wm::WmOutput) -> Monitor {
 
 /// The same with each at its home, as [`read`] has them.
 pub fn monitors_at_home(state: &lume_wm::WmState) -> Vec<Monitor> {
+    at_home_in(state, &lume_config_path())
+}
+
+fn at_home_in(state: &lume_wm::WmState, path: &Path) -> Vec<Monitor> {
     let mut mons = monitors_from_wm(state);
-    place_off(&mut mons, &lume_config_path());
+    place_off(&mut mons, path);
     mons
 }
 
-/// Those that are off, or mirror another, go where they were last lit on
-/// their own; one that is off, in the mode saved for it in `path` if it still
-/// has it: with no mode of its own, it is taken to be in its largest.
+/// Those that are off, or mirror another, go to their homes; one that is off,
+/// in the mode saved for it in `path` if it still has it: with no mode of its
+/// own, it is taken to be in its largest.
 fn place_off(mons: &mut [Monitor], path: &Path) {
     let mut store = home_store().lock().unwrap_or_else(|e| e.into_inner());
     store.sync_from_lume_disk(path);
-    for m in mons.iter() {
-        if !m.disabled && m.mirror.is_none() && m.name != "FALLBACK" {
-            store.homes.insert(m.name.clone(), (m.x, m.y));
-        }
-    }
     let away = |m: &Monitor| m.disabled || m.mirror.is_some();
     if !mons.iter().any(away) {
+        // With one of the saved gone, the others may have moved.
+        let whole = store.saved.iter().all(|name| mons.iter().any(|m| m.name == *name));
+        for m in mons.iter().filter(|m| m.name != "FALLBACK") {
+            if !store.saved.contains(&m.name) && (whole || !store.homes.contains_key(&m.name)) {
+                store.homes.insert(m.name.clone(), (m.x, m.y));
+            }
+        }
         return;
     }
     let saved: Vec<Spec> = std::fs::read_to_string(path).ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
@@ -1382,17 +1394,67 @@ fn use_exact_refresh(outputs: &mut [lume_wm::protocol::WmOutputSpec], live: &[lu
     }
 }
 
-/// Saves `specs` in `path` (monitors.json), and where they are.
+/// Saves `specs` in `path` (monitors.json), and where they are. Those saved
+/// there that are not plugged in now stay as they were.
 fn keep(path: &Path, specs: &[Spec]) -> Result<(), String> {
-    persist_lume_monitors_to_path(path, specs)?;
+    let mut specs = specs.to_vec();
+    let before: Vec<Spec> = std::fs::read_to_string(path).ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+    for s in before {
+        if !specs.iter().any(|kept| kept.name == s.name) {
+            specs.push(s);
+        }
+    }
+    persist_lume_monitors_to_path(path, &specs)?;
     let stamp = file_stamp(path);
     let mut store = home_store().lock().unwrap_or_else(|e| e.into_inner());
     store.loaded = true;
     store.file_stamp = stamp;
-    for s in specs {
+    store.saved = specs.iter().map(|s| s.name.clone()).collect();
+    for s in &specs {
         store.homes.insert(s.name.clone(), (s.x, s.y));
     }
     Ok(())
+}
+
+/// `specs`, packed already, as they are to be saved. With one off or gone, the
+/// others may have moved to be together from (0, 0) on: that is not their home,
+/// and what was moved beyond that is told from the home of the first.
+fn settled(current: &[Monitor], specs: &[Spec]) -> Vec<Spec> {
+    let (homes, saved) = {
+        let store = home_store().lock().unwrap_or_else(|e| e.into_inner());
+        (store.homes.clone(), store.saved.clone())
+    };
+    let lit = |s: &Spec| !s.disabled && s.mirror_name().is_none();
+    if specs.iter().all(lit) && saved.iter().all(|name| specs.iter().any(|s| s.name == *name)) {
+        return specs.to_vec();
+    }
+    let mut at_home = specs.to_vec();
+    for s in &mut at_home {
+        if let Some(&(x, y)) = homes.get(&s.name) {
+            (s.x, s.y) = (x, y);
+        }
+    }
+    let Some(first) = specs.iter().position(|s| lit(s) && homes.contains_key(&s.name)) else {
+        return at_home;
+    };
+    // The Displays page packs them around the one that is chosen in it.
+    let page: Vec<Monitor> = at_home
+        .iter()
+        .filter_map(|s| {
+            let m = with_mode(current.iter().find(|m| m.name == s.name)?, &s.mode);
+            Some(Monitor { x: s.x, y: s.y, scale: s.scale, transform: s.transform, disabled: s.disabled, mirror: s.mirror.clone(), ..m })
+        })
+        .collect();
+    let is_asked = |packed: &[Monitor]| {
+        packed.len() == specs.len() && packed.iter().zip(specs).all(|(m, s)| !lit(s) || (m.x, m.y) == (s.x, s.y))
+    };
+    if pack_specs(current, at_home.clone()) != specs && !(0..page.len()).any(|i| is_asked(&pack_layout(&page, Some(i)))) {
+        let (dx, dy) = (at_home[first].x - specs[first].x, at_home[first].y - specs[first].y);
+        for (home, s) in at_home.iter_mut().zip(specs).filter(|(_, s)| lit(s)) {
+            (home.x, home.y) = (s.x + dx, s.y + dy);
+        }
+    }
+    at_home
 }
 
 async fn apply_with_current(current: &[Monitor], specs: Vec<Spec>, persist: bool) -> Result<(), String> {
@@ -1407,7 +1469,7 @@ async fn apply_with_current(current: &[Monitor], specs: Vec<Spec>, persist: bool
             .await
             .map_err(|e| format!("lume-comp set_outputs failed: {e}"))?;
         if persist {
-            keep(&lume_config_path(), &specs)?;
+            keep(&lume_config_path(), &settled(current, &specs))?;
         }
         return Ok(());
     }
@@ -1506,6 +1568,29 @@ pub async fn project(p: Projection, stop: impl Future<Output = ()>) -> Result<Pr
     set_projection(p).await.map(|()| Projected::Done)
 }
 
+/// What to ask for `p`, and what to save: their homes. With one of them off,
+/// the others may have to move.
+fn plan(monitors: &[Monitor], homes: &HashMap<String, (i32, i32)>, p: Projection) -> Option<(Vec<Spec>, Vec<Spec>)> {
+    let saved = projection_specs(monitors, homes, p)?;
+    Some((pack_specs(monitors, saved.clone()), saved))
+}
+
+/// The panel is lit again by `specs`: all go back to their homes, for those of
+/// `monitors` that stayed lit moved when it went.
+pub(crate) fn bring_home(specs: &mut Vec<Spec>, monitors: &[Monitor]) {
+    let homes = home_store().lock().unwrap_or_else(|e| e.into_inner()).homes.clone();
+    for m in monitors.iter().filter(|m| !m.disabled && m.name != "FALLBACK") {
+        if homes.get(&m.name).is_some_and(|home| *home != (m.x, m.y)) && !specs.iter().any(|s| s.name == m.name) {
+            specs.push(m.to_spec());
+        }
+    }
+    for s in specs.iter_mut() {
+        if let Some(&(x, y)) = homes.get(&s.name) {
+            (s.x, s.y) = (x, y);
+        }
+    }
+}
+
 /// `None`: this `lume-comp` does not wait for a monitor.
 async fn project_at(
     sock: &Path,
@@ -1523,9 +1608,8 @@ async fn project_at(
     let mut all = Projectable::of(&state);
     place_off(&mut all.monitors, config);
     let homes = home_store().lock().unwrap_or_else(|e| e.into_inner()).homes.clone();
-    let specs = projection_specs(&all.monitors, &homes, p)
+    let (specs, saved) = plan(&all.monitors, &homes, p)
         .ok_or_else(|| "projection requires both an internal (eDP-*) and an external display".to_string())?;
-    let specs = pack_specs(&all.monitors, specs);
     let mut outputs = specs_to_wm_outputs(&all.monitors, &specs);
     let live: Vec<lume_wm::WmOutput> =
         [Some(&state.outputs), state.outputs_mirrored.as_ref(), state.outputs_off.as_ref(), state.outputs_asleep.as_ref()].into_iter().flatten().flatten().cloned().collect();
@@ -1535,7 +1619,7 @@ async fn project_at(
         // The panel alone: those that sleep are off already.
         outputs.retain(|o| !all.asleep.contains(&o.name));
         send_action_at(sock, WmAction::SetOutputs { outputs }).await.map_err(|e| format!("lume-comp set_outputs failed: {e}"))?;
-        keep(config, &specs)?;
+        keep(config, &saved)?;
         return Ok(Some(Projected::Done));
     }
 
@@ -1573,7 +1657,7 @@ async fn project_at(
         () = tokio::time::sleep(wake + Duration::from_secs(5)) => Projected::NoAnswer,
     };
     match done {
-        Projected::Done => keep(config, &specs)?,
+        Projected::Done => keep(config, &saved)?,
         Projected::NoAnswer | Projected::Dropped => {
             if let Err(e) = send_action_at(sock, WmAction::ProjectCancel { id }).await {
                 log::warn!("monitors: lume-comp project_cancel: {e}");
@@ -1772,6 +1856,15 @@ pub fn set_mirror_source(pending: &mut [Monitor], name: &str, source: Option<&st
     }
     if let Some(m) = pending.iter_mut().find(|m| m.name == name) {
         m.mirror = Some(src.to_string());
+    }
+}
+
+/// Those of the page go to their homes before one of them is turned on, or has
+/// its own picture again: until then they may have moved. What was dragged meanwhile stays dragged.
+pub fn unshift(pending: &mut [Monitor]) {
+    let specs: Vec<Spec> = pending.iter().map(Monitor::to_spec).collect();
+    for (m, s) in pending.iter_mut().zip(settled(pending, &specs)) {
+        (m.x, m.y) = (s.x, s.y);
     }
 }
 
@@ -2646,6 +2739,257 @@ mod tests {
         let mut asked = comp(&sock, lume_wm::WmState { outputs_asleep: None, ..asleep() }, waiting);
         assert_eq!(go(Projection::Extend, WAKE, never()).await, Ok(None));
         assert!(asked.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The three of the tests below, by names of their own: the homes are the process's.
+    const THREE: [(&str, (i32, i32), i32, i32); 3] =
+        [("eDP-7", (0, 0), 1920, 1200), ("HDMI-A-7", (1920, 0), 1920, 1080), ("DP-77", (2300, 1080), 1920, 1080)];
+
+    fn three_put() -> Vec<Spec> {
+        THREE
+            .map(|(name, (x, y), w, h)| Spec { name: name.into(), mode: format!("{w}x{h}@60.00Hz"), x, y, scale: 1.0, transform: 0, disabled: false, mirror: None })
+            .into()
+    }
+
+    fn at(specs: &[Spec]) -> [(i32, i32); 3] {
+        THREE.map(|(name, ..)| specs.iter().find(|s| s.name == name).map(|s| (s.x, s.y)).unwrap())
+    }
+
+    /// What `lume-comp` tells once it did `specs`.
+    fn three_told(specs: &[Spec]) -> lume_wm::WmState {
+        let mut state = told(&[], &[], &[]);
+        for (name, _, width, height) in THREE {
+            let Some(s) = specs.iter().find(|s| s.name == name) else { continue };
+            let modes = vec![lume_wm::WmOutputMode { width, height, refresh_mhz: 60_000 }];
+            let o = lume_wm::WmOutput { name: name.into(), x: s.x, y: s.y, width, height, refresh_hz: 60.0, scale: 1.0, modes, ..Default::default() };
+            if s.disabled { state.outputs_off.as_mut().unwrap() } else { &mut state.outputs }.push(o);
+        }
+        state
+    }
+
+    fn three_read(state: &lume_wm::WmState, path: &Path) -> Vec<Monitor> {
+        let mut mons = Projectable::of(state).monitors;
+        place_off(&mut mons, path);
+        mons
+    }
+
+    /// The bar starts again: only what is in the file is known of the three.
+    fn start_again() {
+        let mut store = home_store().lock().unwrap();
+        for (name, ..) in THREE {
+            store.homes.remove(name);
+        }
+        store.saved.clear();
+        store.loaded = false;
+    }
+
+    /// The whole of `project_at` but the asking: what is lit after it.
+    fn three_project(now: &[Spec], path: &Path, mode: Projection) -> Vec<Spec> {
+        let mons = three_read(&three_told(now), path);
+        let homes = home_store().lock().unwrap().homes.clone();
+        let (asked, saved) = plan(&mons, &homes, mode).unwrap();
+        keep(path, &saved).unwrap();
+        asked
+    }
+
+    /// The homes are one for the process: these tests go one at a time.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    fn layout_dir(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lume-layout-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("monitors.json");
+        start_again();
+        (dir, path)
+    }
+
+    /// Each mode and the lid, and back, over and over, the bar starting again
+    /// in the middle of any of them: the three are where they were put.
+    #[test]
+    fn a_layout_outlives_every_mode() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        use Projection::*;
+        let put = at(&three_put());
+        for again in [false, true] {
+            let (dir, path) = layout_dir("modes");
+            keep(&path, &three_put()).unwrap();
+            let mut now = three_put();
+            let modes = [External, Extend, Internal, Extend, Duplicate, Extend, External, Internal, External, Duplicate, Internal, Duplicate, External, Extend];
+            for round in 0..3 {
+                for mode in modes {
+                    now = three_project(&now, &path, mode);
+                    if again {
+                        start_again();
+                    }
+                    let written: Vec<Spec> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                    assert_eq!(at(&written), put, "saved by {mode:?}, round {round}, again {again}");
+                    if mode == Extend {
+                        assert_eq!(at(&now), put, "back in {mode:?}, round {round}, again {again}");
+                    }
+                }
+                // The lid: the panel goes, told as off or not at all, and the others move.
+                for told_off in [true, false] {
+                    let mut shut = three_put();
+                    shut[0].disabled = true;
+                    let shut = pack_specs(&three_read(&three_told(&now), &path), shut);
+                    assert_ne!(at(&shut)[1], put[1], "they do move");
+                    let mut dark = three_told(&shut);
+                    if !told_off {
+                        dark.outputs_off = Some(Vec::new());
+                    }
+                    let _ = three_read(&dark, &path);
+                    if again {
+                        start_again();
+                        let _ = three_read(&dark, &path);
+                    }
+                    // It is back, as one that is off.
+                    let mons = three_read(&three_told(&shut), &path);
+                    let panel = mons.iter().find(|m| m.is_internal()).unwrap();
+                    let mut specs = vec![Spec { disabled: false, ..panel.to_spec() }];
+                    bring_home(&mut specs, &mons);
+                    now = pack_specs(&mons, specs);
+                    assert_eq!(at(&now), put, "lid, told off {told_off}, round {round}, again {again}");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Only the panel was ever saved: the others are learned while the three
+    /// are lit, and not from where they go without it.
+    #[test]
+    fn those_never_saved_are_learned_when_all_are_lit() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = layout_dir("learned");
+        persist_lume_monitors_to_path(&path, &three_put()[..1]).unwrap();
+        let _ = three_read(&three_told(&three_put()), &path);
+        let mut shut = three_put();
+        shut[0].disabled = true;
+        let shut = pack_specs(&[], shut);
+        let mut dark = three_told(&shut);
+        dark.outputs_off = Some(Vec::new());
+        let _ = three_read(&dark, &path);
+        let now = three_project(&shut, &path, Projection::External);
+        let now = three_project(&now, &path, Projection::Extend);
+        assert_eq!(at(&now), at(&three_put()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A mode chosen with one of them unplugged does not lose its place, nor
+    /// the places of those that had to move without it.
+    #[test]
+    fn one_unplugged_keeps_its_place() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = layout_dir("unplugged");
+        keep(&path, &three_put()).unwrap();
+        let mut two = three_put();
+        two.remove(1);
+        let mut now = pack_specs(&[], two);
+        assert_ne!((now[1].x, now[1].y), THREE[2].1, "it does move");
+        for mode in [Projection::External, Projection::Extend, Projection::Internal, Projection::Extend] {
+            now = three_project(&now, &path, mode);
+        }
+        let written: Vec<Spec> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(at(&written), at(&three_put()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The panel is turned on in the Displays page, whichever of them is chosen
+    /// there, and with the panel between the others too.
+    #[test]
+    fn one_turned_on_in_the_page_brings_the_others_home() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for put in [three_put().iter().map(|s| (s.x, s.y)).collect::<Vec<_>>(), vec![(1920, 0), (0, 0), (3840, 0)]] {
+            let (dir, path) = layout_dir("on");
+            let mut all = three_put();
+            for (s, &(x, y)) in all.iter_mut().zip(&put) {
+                (s.x, s.y) = (x, y);
+            }
+            keep(&path, &all).unwrap();
+            let lit = three_read(&three_told(&all), &path);
+            for off_at in 0..3 {
+                // Turned off in the page, or before it was opened.
+                let mut page = lit.clone();
+                set_enabled(&mut page, "eDP-7", false);
+                let page = pack_layout(&page, Some(off_at));
+                let specs: Vec<Spec> = page.iter().map(Monitor::to_spec).collect();
+                assert_eq!(at(&settled(&lit, &specs)).to_vec(), put, "saved, chosen {off_at}");
+                for mut pending in [page, three_read(&three_told(&specs), &path)] {
+                    unshift(&mut pending);
+                    set_enabled(&mut pending, "eDP-7", true);
+                    for on_at in 0..3 {
+                        let back: Vec<Spec> = pack_layout(&pending, Some(on_at)).iter().map(Monitor::to_spec).collect();
+                        assert_eq!(at(&back).to_vec(), put, "chosen {off_at}, {on_at}");
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The page was just opened, by a Settings that knows nothing yet: the panel
+    /// is turned on, or one that mirrors it stops.
+    #[test]
+    fn a_page_just_opened_brings_them_home_too() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let put = [(1920, 0), (0, 0), (3840, 0)];
+        let (dir, path) = layout_dir("opened");
+        let mut all = three_put();
+        for (s, (x, y)) in all.iter_mut().zip(put) {
+            (s.x, s.y) = (x, y);
+        }
+        keep(&path, &all).unwrap();
+        for mirrors in [false, true] {
+            let mut specs = all.clone();
+            if mirrors {
+                specs[1].mirror = Some("eDP-7".into());
+            } else {
+                specs[0].disabled = true;
+            }
+            let specs = pack_specs(&[], specs);
+            assert_ne!(at(&specs), put, "they do move");
+            let mut state = three_told(&specs);
+            if mirrors {
+                let i = state.outputs.iter().position(|o| o.name == "HDMI-A-7").unwrap();
+                let o = state.outputs.remove(i);
+                state.outputs_mirrored = Some(vec![lume_wm::WmOutput { mirror: Some("eDP-7".into()), x: 0, y: 0, ..o }]);
+            }
+            start_again();
+            let mut page = at_home_in(&state, &path);
+            unshift(&mut page);
+            if mirrors {
+                set_mirror_source(&mut page, "HDMI-A-7", None);
+            } else {
+                set_enabled(&mut page, "eDP-7", true);
+            }
+            for chosen in 0..3 {
+                let back: Vec<Spec> = pack_layout(&page, Some(chosen)).iter().map(Monitor::to_spec).collect();
+                assert_eq!(at(&back), put, "mirrors {mirrors}, chosen {chosen}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Displays page, with the panel off: a new rate moves nobody's home, and
+    /// one that is dragged goes to its new place beside the others'.
+    #[test]
+    fn the_displays_page_saves_homes_too() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = layout_dir("page");
+        keep(&path, &three_put()).unwrap();
+        let mut shut = three_put();
+        shut[0].disabled = true;
+        let shut = pack_specs(&[], shut);
+        assert_ne!(at(&shut), at(&three_put()));
+        assert_eq!(at(&settled(&[], &shut)), at(&three_put()));
+        let mut dragged = shut;
+        dragged[2].x += 100;
+        assert_eq!(at(&settled(&[], &dragged)), [(0, 0), (1920, 0), (2400, 1080)]);
+        // With all of them lit, as asked.
+        let mut all = three_put();
+        all[2].x -= 100;
+        assert_eq!(at(&settled(&[], &all)), at(&all));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

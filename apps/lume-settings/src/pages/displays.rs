@@ -836,6 +836,9 @@ impl Page {
                     return Task::none();
                 }
                 if let Some(name) = self.sel().map(|m| m.name.clone()) {
+                    if on {
+                        monitors::unshift(&mut self.pending);
+                    }
                     monitors::set_enabled(&mut self.pending, &name, on);
                     self.pending = monitors::pack_layout(&self.pending, Some(self.selected));
                     self.sync_options();
@@ -849,6 +852,9 @@ impl Page {
             Msg::Mirror(i) => {
                 if let Some(name) = self.sel().map(|m| m.name.clone()) {
                     let src = i.checked_sub(1).and_then(|j| self.mirror_names.get(j).cloned());
+                    if src.is_none() {
+                        monitors::unshift(&mut self.pending);
+                    }
                     monitors::set_mirror_source(&mut self.pending, &name, src.as_deref());
                     self.pending = monitors::pack_layout(&self.pending, Some(self.selected));
                     self.sync_options();
