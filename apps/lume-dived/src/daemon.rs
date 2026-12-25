@@ -8956,17 +8956,6 @@ pub(crate) mod tests {
         crate::actions::tests::agreed_to(&["1", "2", "3", "7", "8", "10", "11", "12", "20", "30", "covered", "grabbed", "behind", "held", "dropped", "hangs-up", "half", "uncounted", "lets-go", "no-menu", "astray", "slips-next", "unsure", "unsure-zero", "unsure-hand", "unsure-new"])
     }
 
-<<<<<<< HEAD
-=======
-    /// The user says yes to the next click by the picture in the window `id`, and to that one alone: the yeses of [`agreed`]
-    /// are gone. A click after it that stays in may lack a yes, so the test has to say which rule held it.
-    async fn agrees_once(shared: &Arc<Mutex<SharedState>>, id: &str) {
-        let told = &mut shared.lock().await.turn_guard.told;
-        let all = agreed();
-        told.retain(|told| !all.contains(told));
-        told.push(crate::actions::tests::agreed_once(id));
-    }
-
     /// The page of the questions that [`says_yes`] answers.
     const SHOP: &str = "https://loja.test/pedido";
 
@@ -8985,7 +8974,6 @@ pub(crate) mod tests {
         read
     }
 
->>>>>>> 25f4a5737 (test(lume-dived): where the button is asked about the scene answers yes, and the question is read)
     /// The socket of the daemon at `path`, for the tools of a model of the turn under way. Who really asks is told by
     /// its process, and here that is the test.
     pub(crate) async fn answers_the_model_at(path: &Path, shared: &Arc<Mutex<SharedState>>) {
