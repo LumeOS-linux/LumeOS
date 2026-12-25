@@ -417,7 +417,8 @@ impl App {
         let says = match (up, maker.page) {
             (false, _) if self.unreadable() => "Your routines couldn’t be read.",
             (false, _) => "The routines service isn’t running.",
-            (true, Page::When) if !whole => "Choose what starts it.",
+            (true, Page::When) if maker.open(Page::Do, &self.catalog) => "Next, choose what it does.",
+            (true, Page::When) => "Choose what starts it.",
             (true, _) if !whole => "Choose at least one thing to do.",
             _ => "Does it for 5 seconds, then puts it back. Nothing is saved.",
         };

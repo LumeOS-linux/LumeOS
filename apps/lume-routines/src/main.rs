@@ -1114,10 +1114,11 @@ mod tests {
             assert!(list.contains(word), "{word} in {list}");
         }
         tell(&mut app, Message::New);
-        assert!(words(&app).contains("choose an app"));
+        assert!(words(&app).contains("choose an app") && words(&app).contains("Choose what starts it."));
         tell(&mut app, Message::Choices("app".into(), Err(Refusal::of("failed"))));
         assert!(words(&app).contains("Try Again"));
         tell(&mut app, Message::Edit(Edit::Set(Spot::When, "app".into(), json!({ "kind": "site", "name": "YouTube", "title": "YouTube" }))));
+        assert!(!words(&app).contains("Choose what starts it."));
         for page in [Page::Do, Page::Check] {
             tell(&mut app, Message::Edit(Edit::Act("ask".into())));
             tell(&mut app, Message::Edit(Edit::Page(page)));
