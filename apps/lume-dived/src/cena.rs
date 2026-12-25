@@ -1482,6 +1482,15 @@ pub(crate) mod tests {
         assert_eq!(DREW.take().len(), 8, "once");
     }
 
+    /// Only a drawing that is there as a whole goes on to the rest of the task: of one with something missing the user reads that.
+    #[tokio::test]
+    async fn a_scene_that_came_out_in_part_is_not_called_done_by_the_same_scene_again() {
+        use Fate::{Fine, Lost};
+        let fate = [Lost, Fine, Lost, Fine, Lost, Fine];
+        let (ok, says, _, asked) = drawn("scene-part-again", &[&[PLACE, "press ctrl+s\n", THINGS, END], &[PLACE, THINGS, END]], &fate).await;
+        assert!(!ok && says.contains("faltou uma figura") && asked.len() == 1, "{says}");
+    }
+
     #[tokio::test]
     async fn a_stop_ends_a_drawing_at_once() {
         let (_cli, mind) = crate::direct::tests::writes("scene-stop", &[&[PLACE]], true);
