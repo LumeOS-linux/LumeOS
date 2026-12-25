@@ -17,6 +17,7 @@ use cosmic::iced::widget::image::Handle;
 use cosmic::iced::{Background, Border, Color, ContentFit, Length, Point, Rectangle, Shadow, Size, Vector, mouse};
 use cosmic::widget;
 use lume_settings_core::wallpapers;
+use lume_ui::palette::atop;
 use lume_ui::tokens;
 
 use crate::look::{Look, mix};
@@ -286,6 +287,7 @@ impl Scene {
             pen.words(x + 52.0, top + 17.0, [54.0, 74.0, 66.0, 132.0, 48.0, 62.0, 116.0, 90.0][i], l.fg);
             top += 34.0;
         }
+        let card = card_on(l);
         let (cx, cw) = (page[0] + 28.0, page[2] - 56.0);
         let mut top = page[1] + 24.0;
         let set = tokens::now();
@@ -293,7 +295,7 @@ impl Scene {
         for on in [false, true] {
             pen.words(cx + 6.0, top, 60.0, l.fg_subtle);
             top += 16.0;
-            pen.lined([cx, top, cw, 2.0 * row_h], set.group.radius, sheet.card_solid, sheet.line, Shadow::default());
+            pen.lined([cx, top, cw, 2.0 * row_h], set.group.radius, card, sheet.line, Shadow::default());
             pen.flat([cx + 15.0, top + row_h - 0.5, cw - 30.0, 1.0], 0.0, control.line);
             for (row, words) in [(0.0, 86.0), (row_h, 108.0)] {
                 let mid = top + row + row_h / 2.0;
@@ -311,6 +313,12 @@ impl Scene {
             top += 2.0 * row_h + 30.0;
         }
     }
+}
+
+/// A card on the page, whole: the palette's may be a veil, whose colour alone is
+/// another.
+fn card_on(l: &Look) -> Color {
+    atop(l.palette.sheet.card_solid, Color { a: 1.0, ..l.content_bg })
 }
 
 /// A shadow straight under what casts it.
@@ -391,5 +399,21 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Over {
                 scene.draw(renderer, at);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Of the dark theme it is dark, and still told from the page.
+    #[test]
+    fn a_small_card_is_of_its_theme() {
+        for dark in [true, false] {
+            let l = Look::new(dark, Color::from_rgb8(0x00, 0x6E, 0xCE));
+            let (card, page) = (card_on(&l), l.content_bg);
+            assert!(card.a >= 1.0 && (card.r < 0.3) == dark, "dark {dark}: {card:?} on {page:?}");
+            assert!(!dark || card.r > page.r, "{card:?} on {page:?}");
+        }
     }
 }

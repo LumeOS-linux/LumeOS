@@ -2209,7 +2209,8 @@ pub async fn scan(tab: u64, scan_gen: u64, location: Location, sizes: IconSizes)
     tokio::task::spawn_blocking(move || {
         let (_parent, items) = location.scan(sizes);
         let (modified, modified_full) = format_modified(&items);
-        let free = if matches!(location, Location::Network(..)) {
+        // Only the other look says it.
+        let free = if crate::look::nevoa() || matches!(location, Location::Network(..)) {
             None
         } else {
             location.path_opt().and_then(|p| crate::view::free_space(p))

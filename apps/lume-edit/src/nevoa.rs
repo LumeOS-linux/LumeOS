@@ -118,7 +118,7 @@ fn footer_fits(room: f32, position: f32, labels: [f32; 3]) -> usize {
 /// Whether the name and its folder are whole on the bar, one over the other: in
 /// large letters they are not.
 fn two_lines() -> bool {
-    Style::Body.line_height() + Style::Subheadline.line_height() + 2.0 * HEADING_AIR <= window::line_h()
+    Style::Body.line_height() + Style::Subheadline.line_height() + 2.0 * HEADING_AIR <= window::height()
 }
 
 /// How tall the find bar is with `rows` rows.
@@ -192,7 +192,7 @@ pub fn sign<'a, M: 'a>(symbol: text::Text<'a>, on: bool, p: &Palette) -> Element
 /// One of the bar's, its sign as heavy as Files' are there.
 fn tool<'a>(icon: Symbol, name: &'static str, size: f32, on: bool, press: Message, p: &Palette) -> Element<'a, Message> {
     let side = tokens::now().control.height;
-    flat(sign(symbol(icon, size, Style::Body.weight()), on, p), name, (side, side), on, press, p).in_bar().into()
+    flat(sign(symbol(icon, size, Style::Body.weight()), on, p), name, (side, window::tool_h()), on, press, p).in_bar().into()
 }
 
 /// A chevron for a button, which takes no character for its icon.
@@ -599,6 +599,18 @@ pub fn recent_list<'a>(search: widget::TextInput<'a, Message>, entries: Vec<&'a 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_control_of_the_bar_has_8_over_it() {
+        if !tokens::now().nevoa() {
+            return;
+        }
+        let p = Palette::new(true, Color::WHITE, 1.0);
+        for tool in [tool(sym::PLUS, "New Tab", 14.0, false, Message::NewTab, &p), tool(sym::ELLIPSIS, "More", 16.0, true, Message::MenuToggle, &p)] {
+            let tall = window::size_of(tool).height;
+            assert!(tall > 0.0 && (window::height() - tall) / 2.0 >= 8.0, "{tall}");
+        }
+    }
 
     /// Told to close, what it may be as wide as is what it was.
     #[test]

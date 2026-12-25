@@ -479,7 +479,7 @@ pub fn view<'a>(
             let title = section_title(section.title);
             column = column.push(if new && first {
                 // As tall as the bar is, and on the line of the title.
-                widget::container(title).height(look::bar_h()).align_y(Alignment::Center).padding([0.0, 8.0, 2.0 * OVER + look::bar_h() - look::bar_line_h(), 8.0])
+                widget::container(title).height(look::bar_h()).align_y(Alignment::Center).padding([0.0, 8.0, 2.0 * OVER, 8.0])
             } else {
                 widget::container(title).padding(pad)
             });

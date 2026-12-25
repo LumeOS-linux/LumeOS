@@ -5,6 +5,10 @@
 //! preselects the current projection mode (or Extend if indeterminate), and
 //! applies the chosen mode AFTER the card's exit fade so the modeset never
 //! turns off an output underneath a visible layer.
+//!
+//! A monitor that was turned off may sleep: then only its own button brings it
+//! back, and the card stays, asks for that and closes when it is lit. Closed
+//! before, nothing changes.
 
 use std::time::Instant;
 
@@ -14,11 +18,13 @@ use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::renderer::{self, Renderer as _};
 use cosmic::iced::advanced::widget::{Tree, Widget};
 use cosmic::iced::advanced::mouse;
-use cosmic::iced::{Background, Border, Color, Length, Rectangle, Size, Subscription};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Rectangle, Size, Subscription};
 use cosmic::widget::{self, container, svg, text};
-use lume_shell_core::monitors::{self, Monitor, Projection};
+use lume_shell_core::monitors::{self, Projectable, Projected, Projection};
 use lume_shell_core::lidswitch;
 use lume_ui::palette;
+use lume_ui::shell::button::{self, button};
+use tokio::sync::oneshot;
 
 use super::power_osd::{
     CARD_H, KeyCmd, Picker, PickerColors, Tile, after_exit, card_w, picker_card,
@@ -55,7 +61,9 @@ pub enum Msg {
     Frame(Instant),
     Hover(usize, bool),
     Press(usize),
-    Loaded(u64, Vec<Monitor>),
+    Loaded(u64, Projectable),
+    /// What came of waiting for a monitor, since that opening of the card.
+    Answered(u64, Projected),
 }
 
 fn map_key(cmd: KeyCmd) -> Msg {
@@ -67,11 +75,22 @@ fn map_key(cmd: KeyCmd) -> Msg {
     }
 }
 
+/// A choice that has no monitor to show it yet.
+enum Asleep {
+    /// Waiting for `names`. It ends when `_stop` goes.
+    Waiting { names: Vec<String>, _stop: oneshot::Sender<()> },
+    /// `names` did not wake up.
+    NoAnswer { names: Vec<String> },
+}
+
 /// Centered modal display-mode picker (`lume_projection_osd`).
 #[derive(Default)]
 pub struct ProjectionOsd {
     picker: Picker,
-    /// `None` only until the first `monitors::read()` completes.
+    /// What there was as it opened.
+    all: Projectable,
+    asleep: Option<Asleep>,
+    /// `None` only until the first read completes.
     can_project: Option<bool>,
     /// The mode the outputs were in when the card opened.
     current: Option<Projection>,
@@ -87,34 +106,66 @@ impl ProjectionOsd {
         self.can_project == Some(true)
     }
 
+    /// Whether choosing `mode` changes something: the one it is in does too
+    /// while a monitor that would be in it sleeps.
+    fn changes(&self, mode: Projection) -> bool {
+        self.current != Some(mode) || (mode != Projection::Internal && !self.all.asleep.is_empty())
+    }
+
     fn apply(&mut self, index: usize, cx: &mut Cx<'_, '_>) -> Task<Msg> {
-        if self.closing {
-            return Task::none();
+        match &self.asleep {
+            _ if self.closing => return Task::none(),
+            Some(Asleep::Waiting { .. }) => return Task::none(),
+            // The modes again, to choose once more.
+            Some(Asleep::NoAnswer { .. }) => {
+                self.asleep = None;
+                return Task::none();
+            }
+            None => {}
+        }
+        let mode = MODES.get(index).map(|opt| opt.mode).filter(|_| self.can_project());
+        if let Some(mode) = mode {
+            self.picker.snap(index);
+            let names = self.all.waits_for(mode);
+            if !names.is_empty() {
+                return self.wait(mode, names);
+            }
         }
         self.closing = true;
-        if !self.can_project() {
-            cx.close();
-            return Task::none();
-        }
-        let Some(opt) = MODES.get(index) else {
-            cx.close();
+        cx.close();
+        let Some(mode) = mode.filter(|mode| self.changes(*mode)) else {
             return Task::none();
         };
-        self.picker.snap(index);
-        cx.close();
-        let mode = opt.mode;
-        if self.current == Some(mode) {
-            return Task::none();
-        }
         after_exit(cx.shared.animations, async move {
             // The panel's on/off is now the user's decision: the lid policy
             // (lume_shell_core::lidswitch) stands by until the next lid
             // event, as after a Displays Apply. The flag is written before
             // the change, so the policy reads it before the outputs move.
             lidswitch::request_override();
-            if let Err(err) = monitors::set_projection(mode).await {
-                log::warn!("projection_osd: {err}");
+            match monitors::project(mode, std::future::pending()).await {
+                Ok(Projected::Done) => {}
+                Ok(other) => log::warn!("projection_osd: {mode:?}: {other:?}"),
+                Err(err) => log::warn!("projection_osd: {err}"),
             }
+        })
+    }
+
+    /// Asks for `mode`, with the card open until one of `names` is lit.
+    fn wait(&mut self, mode: Projection, names: Vec<String>) -> Task<Msg> {
+        let (stop, stopped) = oneshot::channel::<()>();
+        self.asleep = Some(Asleep::Waiting { names, _stop: stop });
+        self.picker.stop();
+        let epoch = self.epoch;
+        cosmic::task::future(async move {
+            lidswitch::request_override();
+            let done = monitors::project(mode, async {
+                let _ = stopped.await;
+            })
+            .await;
+            Msg::Answered(epoch, done.unwrap_or_else(|err| {
+                log::warn!("projection_osd: {err}");
+                Projected::NoAnswer
+            }))
         })
     }
 }
@@ -133,27 +184,43 @@ impl Surface for ProjectionOsd {
     fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {
         self.closing = false;
         self.user_moved = false;
+        self.asleep = None;
         self.picker.stop();
         self.epoch = self.epoch.wrapping_add(1);
         let epoch = self.epoch;
-        cosmic::task::future(async move { Msg::Loaded(epoch, monitors::read().await) })
+        cosmic::task::future(async move { Msg::Loaded(epoch, monitors::read_projectable().await) })
     }
 
     fn on_close(&mut self) {
         self.closing = true;
+        // What waited is let go of.
+        self.asleep = None;
         self.picker.stop();
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
         match msg {
-            Msg::Loaded(epoch, mons) => {
+            Msg::Answered(epoch, done) => {
+                if epoch != self.epoch || self.closing {
+                    return Task::none();
+                }
+                let Some(Asleep::Waiting { names, .. }) = self.asleep.take() else { return Task::none() };
+                if done == Projected::NoAnswer {
+                    self.asleep = Some(Asleep::NoAnswer { names });
+                } else {
+                    self.closing = true;
+                    cx.close();
+                }
+            }
+            Msg::Loaded(epoch, all) => {
                 if epoch != self.epoch {
                     return Task::none();
                 }
-                let can = monitors::can_project(&mons);
-                let current = monitors::current_projection(&mons);
+                let can = monitors::can_project(&all.monitors);
+                let current = monitors::current_projection(&all.monitors);
                 let shape_changed = self.can_project != Some(can);
                 self.can_project = Some(can);
+                self.all = all;
                 self.current = current;
                 if can && !self.user_moved {
                     let idx = current
@@ -171,6 +238,10 @@ impl Surface for ProjectionOsd {
             Msg::Close => {
                 self.closing = true;
                 cx.close();
+            }
+            // Where there is no mode to go to: back to them, or nothing.
+            Msg::Prev | Msg::Next if self.asleep.is_some() => {
+                self.asleep.take_if(|asleep| matches!(asleep, Asleep::NoAnswer { .. }));
             }
             Msg::Prev => {
                 if self.can_project()
@@ -204,6 +275,27 @@ impl Surface for ProjectionOsd {
             .center_x(CARD_W)
             .center_y(EMPTY_H)
             .into(),
+            Some(true) if self.asleep.is_some() => {
+                let (title, under, name, msg) = match &self.asleep {
+                    Some(Asleep::NoAnswer { names }) => {
+                        (format!("{} did not turn on", listed(names)), "Check its power and its cable.", "Choose Again", Msg::Activate)
+                    }
+                    Some(Asleep::Waiting { names, .. }) => {
+                        (format!("Press the power button on {}", listed(names)), "It is asleep. Waiting for it to wake up\u{2026}", "Cancel", Msg::Close)
+                    }
+                    None => unreachable!("asked above"),
+                };
+                let line = |words: String, style: lume_ui::text::Style, ink: Color| text(words).size(style.size()).align_x(Alignment::Center).class(cosmic::style::Text::Color(ink));
+                let said = widget::column::with_children(vec![
+                    line(title, lume_ui::text::Style::Body, shared.look.fg).font(cosmic::font::semibold()).into(),
+                    line(under.to_string(), lume_ui::text::Style::Subheadline, shared.look.fg_subtle).into(),
+                    widget::Space::new().height(6.0).into(),
+                    button(name, shared.look).size(button::Size::Normal).no_tip().on_press(msg).view(),
+                ])
+                .spacing(4)
+                .align_x(Alignment::Center);
+                container(said).padding([0.0, 16.0]).width(CARD_W).height(CARD_H).center_x(CARD_W).center_y(CARD_H).into()
+            }
             Some(true) => {
                 let colors = PickerColors::from_look(&shared.look);
                 let tiles = MODES
@@ -237,6 +329,15 @@ impl Surface for ProjectionOsd {
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
         subscription(open, map_key)
+    }
+}
+
+/// `names` as they are said: "A", "A or B", "A, B or C".
+fn listed(names: &[String]) -> String {
+    match names {
+        [] => "the monitor".into(),
+        [one] => one.clone(),
+        [most @ .., last] => format!("{} or {last}", most.join(", ")),
     }
 }
 
@@ -395,6 +496,49 @@ impl<'a, M: 'a> From<ProjectionGlyph> for Element<'a, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn projectable(outputs: &[(&str, bool)], asleep: &[&str]) -> Projectable {
+        let of = |name: &str, on: bool| monitors::Monitor { name: name.into(), label: format!("The {name}"), disabled: !on, ..Default::default() };
+        let mut monitors: Vec<_> = outputs.iter().map(|(name, on)| of(name, *on)).collect();
+        monitors.extend(asleep.iter().map(|name| of(name, false)));
+        Projectable { monitors, asleep: asleep.iter().map(|s| s.to_string()).collect() }
+    }
+
+    #[test]
+    fn it_waits_only_for_monitors_that_all_sleep() {
+        let all = projectable(&[("eDP-1", true)], &["HDMI-A-1", "DP-2"]);
+        assert!(monitors::can_project(&all.monitors));
+        assert_eq!(all.waits_for(Projection::External), ["The HDMI-A-1", "The DP-2"]);
+        assert!(all.waits_for(Projection::Internal).is_empty());
+        // One that is on its cable is there at once, lit or not.
+        for on in [true, false] {
+            let all = projectable(&[("eDP-1", true), ("DP-1", on)], &["DP-2"]);
+            assert!(all.waits_for(Projection::Extend).is_empty());
+        }
+        assert_eq!(listed(&["A".into()]), "A");
+        assert_eq!(listed(&["A".into(), "B".into()]), "A or B");
+    }
+
+    #[test]
+    fn the_mode_it_is_in_is_asked_for_again_while_a_monitor_sleeps() {
+        let mut osd = ProjectionOsd { all: projectable(&[("eDP-1", true), ("DP-1", true)], &[]), current: Some(Projection::Extend), ..Default::default() };
+        assert!(!osd.changes(Projection::Extend) && osd.changes(Projection::External));
+        osd.all.asleep.push("DP-2".into());
+        assert!(osd.changes(Projection::Extend));
+        osd.current = Some(Projection::Internal);
+        assert!(!osd.changes(Projection::Internal));
+    }
+
+    /// Closing the card, whichever way, lets go of the wait.
+    #[test]
+    fn a_closed_card_waits_for_nothing() {
+        let mut osd = ProjectionOsd::default();
+        let (stop, mut stopped) = oneshot::channel();
+        osd.asleep = Some(Asleep::Waiting { names: vec!["A".into()], _stop: stop });
+        assert_eq!(stopped.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        osd.on_close();
+        assert_eq!(stopped.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
 
     #[test]
     fn a_dark_screen_is_an_outline_and_the_marks_are_holes() {

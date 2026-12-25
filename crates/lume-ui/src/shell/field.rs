@@ -60,6 +60,16 @@ enum State {
 /// `input` as every field is. `error` when what is in it is wrong. One in the
 /// window's bar or side takes [`crate::sidebar::on_glass`]'s palette.
 pub fn field<'a, M: Clone + 'static>(input: TextInput<'a, M>, error: bool, p: Palette) -> TextInput<'a, M> {
+    field_high(input, error, p, tokens::now().field.height)
+}
+
+/// The same in the window's bar, as tall as the controls there, or as the line
+/// in it with letters larger than that.
+pub fn on_bar<'a, M: Clone + 'static>(input: TextInput<'a, M>, error: bool, p: Palette) -> TextInput<'a, M> {
+    field_high(input, error, p, tokens::now().window.tool_h)
+}
+
+fn field_high<'a, M: Clone + 'static>(input: TextInput<'a, M>, error: bool, p: Palette, height: f32) -> TextInput<'a, M> {
     let t = &tokens::now().field;
     let line = Style::Body.line_height();
     let state = move |s: State| if error && s != State::Off { State::Error } else { s };
@@ -67,7 +77,7 @@ pub fn field<'a, M: Clone + 'static>(input: TextInput<'a, M>, error: bool, p: Pa
     input
         .size(text::px(t.text))
         .line_height(LineHeight::Absolute(Pixels(line)))
-        .padding([((t.height - line) / 2.0).max(0.0), t.pad_x])
+        .padding([((height - line) / 2.0).max(0.0), t.pad_x])
         .style(cosmic::theme::TextInput::Custom {
             active: look(State::Rest),
             error: look(State::Error),

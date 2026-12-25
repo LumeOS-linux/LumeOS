@@ -7,8 +7,9 @@
 //! bar knows how wide it is from [`sidebar::declare`].
 //!
 //! The window's buttons are in one place in every window, ours and those the
-//! compositor makes the bar of: their centres `bar_h / 2` from the top. One
-//! with controls of the app's (`bar_h_tools`) is taller only under them.
+//! compositor makes the bar of: their centres [`buttons_y`] from the top. A bar
+//! with controls of the app's is taller (`bar_h_tools`), for there to be as much
+//! over them as under: they and the title are in its middle.
 //!
 //! ```ignore
 //! window::bar(self.lights, palette, Message::Frame).title("Calculator").end(history).view()
@@ -90,16 +91,25 @@ pub fn own_frame(window: &mut cosmic::core::Window) {
     window.frame = !tokens::now().nevoa();
 }
 
-/// How tall a bar with controls of the app's is, for what an app puts by it.
+/// How tall a bar with controls of the app's is, for what an app puts by it:
+/// they and the title are in its middle.
 pub fn height() -> f32 {
     tokens::now().window.bar_h_tools
 }
 
-/// How tall the line is that the title, the controls and the window's buttons
-/// are in the middle of, from the top of the window: all of a bar without
-/// controls ([`Bar::plain`]).
-pub fn line_h() -> f32 {
-    tokens::now().window.bar_h
+/// How tall a control of the app's is there.
+pub fn tool_h() -> f32 {
+    tokens::now().window.tool_h
+}
+
+/// From the top of the window to the middle of its three buttons, the same in
+/// every window, however tall its bar is. Whatever places them asks here.
+pub fn buttons_y() -> f32 {
+    buttons_y_of(&tokens::now().window)
+}
+
+fn buttons_y_of(t: &lume_tokens::set::Window) -> f32 {
+    t.bar_h / 2.0
 }
 
 /// What the window's three buttons have of the bar, from its right end.
@@ -258,6 +268,7 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
         let active = self.state.active;
         let ink = if active { p.fg } else { p.fg_subtle };
         let (side, glass) = (sidebar::beside(), sidebar::sheet(&p, active));
+        let high = if self.plain { t.bar_h } else { t.bar_h_tools };
         let mut items = self.start;
         let middle: Element<'a, M> = match (self.tabs, self.title) {
             (Some(tabs), _) => tabs,
@@ -288,7 +299,7 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
             };
             // The corner of the screen closes a maximized window.
             let edge = if self.maximized && light == Light::Close { t.pad_x } else { 0.0 };
-            let button = frame_button(glyph, name, ink, active, light, edge, &p, on(Event::Lights(lights::Event::Press(light))));
+            let button = frame_button(glyph, name, ink, active, light, Shape::of_window(t, high, edge), &p, on(Event::Lights(lights::Event::Press(light))));
             if light != Light::Zoom {
                 return button;
             }
@@ -304,8 +315,7 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
         let right = if self.maximized && self.buttons.contains(&Light::Close) { 0.0 } else { t.pad_x };
         let row = widget::container(row).padding(Padding { left: t.pad_x, right, ..Padding::ZERO }).width(Length::Fill);
         let first = widget::container(self.side.unwrap_or_else(|| widget::Space::new().into())).width(side).center_y(Length::Fill).clip(true);
-        let row = widget::row::with_children(vec![first.into(), row.into()]).height(t.bar_h);
-        let high = if self.plain { t.bar_h } else { t.bar_h_tools };
+        let row = widget::row::with_children(vec![first.into(), row.into()]).height(high);
         let bar = widget::container(row).width(Length::Fill).height(high).class(
             cosmic::style::Container::Custom(Box::new(move |_| widget::container::Style {
                 text_color: Some(ink),
@@ -363,13 +373,13 @@ impl Veils {
     }
 }
 
-/// A control of the app's own in the bar, as tall as the others there: `glyph`
+/// A control of the app's own in the bar, as tall as they are there: `glyph`
 /// is a symbolic icon, and `name` what it does, for who hears the screen and in
 /// the tip under the pointer. It is on the page.
 pub fn control<'a, M: Clone + 'static>(glyph: widget::icon::Handle, name: impl Into<Cow<'a, str>>, open: bool, palette: Palette, on_press: M) -> Element<'a, M> {
     let set = tokens::now();
-    let side = set.control.height;
-    let shape = Shape { reach: Size::new(side, side), at: None, plate: side, radius: set.control.radius_small };
+    let size = Size::new(set.control.height, set.window.tool_h);
+    let shape = Shape { reach: size, at: None, plate: size, radius: set.control.radius_small };
     glyph_button(glyph, set.window.tool_glyph, name.into(), open, palette, shape, on_press)
 }
 
@@ -377,7 +387,7 @@ pub fn control<'a, M: Clone + 'static>(glyph: widget::icon::Handle, name: impl I
 /// farther.
 pub fn apart<'a, M: Clone + 'static>(glyph: widget::icon::Handle, name: impl Into<Cow<'a, str>>, palette: Palette, on_press: M) -> Element<'a, M> {
     let t = &tokens::now().window;
-    let shape = Shape { reach: Size::new(t.apart, t.apart), at: None, plate: t.apart_disc, radius: t.apart_disc / 2.0 };
+    let shape = Shape { reach: Size::new(t.apart, t.apart), at: None, plate: Size::new(t.apart_disc, t.apart_disc), radius: t.apart_disc / 2.0 };
     glyph_button(glyph, t.apart_glyph, name.into(), false, palette, shape, on_press)
 }
 
@@ -399,7 +409,7 @@ fn glyph_button<'a, M: Clone + 'static>(
     if open { button } else { focus::tip(button, name, palette) }
 }
 
-/// One of the window's own. `edge`: what it takes of the bar past its end.
+/// One of the window's own.
 #[allow(clippy::too_many_arguments)]
 fn frame_button<'a, M: Clone + 'static>(
     glyph: &'static [u8],
@@ -407,7 +417,7 @@ fn frame_button<'a, M: Clone + 'static>(
     ink: Color,
     active: bool,
     light: Light,
-    edge: f32,
+    shape: Shape,
     p: &Palette,
     on_press: M,
 ) -> Element<'a, M> {
@@ -418,7 +428,7 @@ fn frame_button<'a, M: Clone + 'static>(
     let icon = widget::icon::icon(icon).size(t.glyph.round() as u16);
     let rest = if active { p.window.disc } else { p.window.disc_off };
     // The keyboard has the compositor's own for what they do.
-    stop::out(disc(icon.into(), name.into(), ink, Some(rest), Veils::of(p, light), p, Shape::of_window(t, edge), on_press), p)
+    stop::out(disc(icon.into(), name.into(), ink, Some(rest), Veils::of(p, light), p, shape, on_press), p)
 }
 
 /// Where a button is pressed, and what is seen of it: its middle is `at`, or
@@ -427,17 +437,19 @@ fn frame_button<'a, M: Clone + 'static>(
 struct Shape {
     reach: Size,
     at: Option<Point>,
-    plate: f32,
+    plate: Size,
     radius: f32,
 }
 
 impl Shape {
-    /// Of one of the window's own, as tall as the line they are in.
-    fn of_window(t: &lume_tokens::set::Window, edge: f32) -> Shape {
+    /// Of one of the window's own, pressed from the whole of the `line` they are
+    /// in and seen [`buttons_y`] from its top. `edge`: what it takes of the bar
+    /// past its end.
+    fn of_window(t: &lume_tokens::set::Window, line: f32, edge: f32) -> Shape {
         Shape {
-            reach: Size::new(t.button + edge, t.bar_h),
-            at: Some(Point::new(t.button / 2.0, t.bar_h / 2.0)),
-            plate: t.disc,
+            reach: Size::new(t.button + edge, line),
+            at: Some(Point::new(t.button / 2.0, buttons_y_of(t))),
+            plate: Size::new(t.disc, t.disc),
             radius: t.disc / 2.0,
         }
     }
@@ -464,7 +476,7 @@ fn disc<'a, M: Clone + 'static>(
         s
     };
     let over = veils.ink.unwrap_or(ink);
-    let button = widget::button::custom(widget::container(glyph).center(shape.plate))
+    let button = widget::button::custom(widget::container(glyph).center_x(shape.plate.width).center_y(shape.plate.height))
         .padding(0)
         .class(cosmic::style::Button::Custom {
             active: Box::new(move |_, _| style(rest, ink)),
@@ -524,6 +536,18 @@ pub fn words<M>(mut what: Element<'_, M>, room: Size) -> Vec<(String, Rectangle)
     let mut words = Words(Vec::new());
     what.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut words);
     words.0
+}
+
+/// How large `what` is, with all the room it may ask for: for an app to test
+/// that a control of its bar is as tall as the others there.
+#[doc(hidden)]
+pub fn size_of<M>(mut what: Element<'_, M>) -> Size {
+    use cosmic::iced::advanced::renderer::Headless;
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer without a screen");
+    let mut tree = Tree::new(&what);
+    tree.diff(&mut what);
+    what.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, Size::new(2000.0, 1000.0))).size()
 }
 
 /// How thick the lines between the plates are.
@@ -800,15 +824,54 @@ mod tests {
         let t = &set.window;
         let from_the_end = [0.0, 1.0, 2.0].map(|n| t.pad_x + (n + 0.5) * t.button);
         assert_eq!((from_the_end, t.bar_h / 2.0), ([17.0, 49.0, 81.0], 17.0));
-        assert_eq!((t.bar_h, t.bar_h_tools, t.disc, t.glyph), (34.0, 36.0, 24.0, 12.0));
+        assert_eq!((t.bar_h, t.bar_h_tools, t.disc, t.glyph), (34.0, 44.0, 24.0, 12.0));
         // The end of the bar is the button's or nobody's, and the disc stays.
-        for (edge, wide) in [(0.0, 32.0), (t.pad_x, 33.0)] {
-            let shape = Shape::of_window(t, edge);
-            assert_eq!((shape.reach, shape.at), (Size::new(wide, 34.0), Some(Point::new(16.0, 17.0))));
+        for high in [t.bar_h, t.bar_h_tools] {
+            for (edge, wide) in [(0.0, 32.0), (t.pad_x, 33.0)] {
+                let shape = Shape::of_window(t, high, edge);
+                assert_eq!((shape.reach, shape.at), (Size::new(wide, high), Some(Point::new(16.0, 17.0))));
+            }
         }
-        // A control as tall as the others is whole in the bar.
-        let half = set.control.height / 2.0;
-        assert!(t.bar_h / 2.0 - half >= 2.0 && t.bar_h / 2.0 + half + 4.0 <= t.bar_h_tools);
+        // As much over a control as under it.
+        for tool in [t.tool_h, set.tab.track_h, set.segmented.small_height] {
+            assert!((t.bar_h_tools - tool) / 2.0 >= 8.0, "{tool}");
+        }
+    }
+
+    /// Drawn 17 from the top and as far from the end, with controls in the bar
+    /// or without: found by what is told apart under the pointer.
+    #[test]
+    fn the_buttons_are_drawn_where_the_compositor_has_them() {
+        use cosmic::iced::advanced::renderer::Headless;
+        let set = tokens::now();
+        if !set.nevoa() {
+            return;
+        }
+        let _alone = sidebar::DECLARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
+        let p = Palette::of(set, true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
+        let state = lights::State { active: true, ..lights::State::default() };
+        for (plain, maximized) in [(true, false), (true, true), (false, false), (false, true)] {
+            let bar = super::bar(state, p, |e: Event| e).maximized(maximized);
+            let (mut bar, all) = (if plain { bar.plain() } else { bar }.view(), Size::new(300.0, 60.0));
+            let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+            let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+            let mut tree = Tree::new(&bar);
+            tree.diff(&mut bar);
+            let node = bar.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, all));
+            let style = renderer::Style { icon_color: p.fg, text_color: p.fg, scale_factor: 1.0 };
+            let seen = Rectangle::with_size(all);
+            bar.as_widget().draw(&tree, &mut renderer, &cosmic::theme::Theme::dark(), &style, Layout::new(&node), mouse::Cursor::Unavailable, &seen);
+            let shot = renderer.screenshot(Size::new(300, 60), 1.0, Color::BLACK);
+            let page = p.window.page.into_rgba8();
+            let drawn = |x: usize, y: usize| (0..3).any(|c| shot[4 * (y * 300 + x) + c].abs_diff(page[c]) > 8);
+            for middle in [283_usize, 251, 219] {
+                let rows: Vec<_> = (0..34).filter(|&y| (middle - 13..middle + 13).any(|x| drawn(x, y))).collect();
+                let columns: Vec<_> = (middle - 16..middle + 16).filter(|&x| (0..34).any(|y| drawn(x, y))).collect();
+                let ends = |of: &[usize]| [of[0], of[of.len() - 1] + 1];
+                assert_eq!((ends(&rows), ends(&columns)), ([5, 29], [middle - 12, middle + 12]), "plain {plain}, maximized {maximized}");
+            }
+        }
     }
 
     /// The corner of the screen closes a maximized window; in another it is the
@@ -833,9 +896,10 @@ mod tests {
             assert_eq!(press(true, plain, Point::new(899.5, 0.5)), closes);
             assert!(press(false, plain, Point::new(899.5, 0.5)).is_empty());
             // The disc is in one place in both.
+            let high = if plain { set.window.bar_h } else { set.window.bar_h_tools };
             for maximized in [true, false] {
-                assert_eq!(press(maximized, plain, Point::new(883.0, 17.0)), closes);
-                assert_eq!(press(maximized, plain, Point::new(867.5, 33.5)), closes);
+                assert_eq!(press(maximized, plain, Point::new(883.0, high / 2.0)), closes);
+                assert_eq!(press(maximized, plain, Point::new(867.5, high - 0.5)), closes);
             }
         }
     }
@@ -854,7 +918,7 @@ mod tests {
                     px.round() as i32
                 };
                 let px = |r: &Rectangle| [whole(r.x), whole(r.x + r.width), whole(r.y), whole(r.y + r.height)];
-                for high in [34.0, 36.0] {
+                for high in [34.0, 44.0] {
                     let bar = bar_plates(Rectangle { x: 0.0, y: 0.0, width: 900.0, height: high }, scale, side, glass, page, line);
                     let under = Rectangle { x: side, y: high, width: 900.0 - side, height: 560.0 };
                     let under = page_plates(under, scale, side > 0.0, page, line);
@@ -928,7 +992,7 @@ mod tests {
         let _alone = sidebar::DECLARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
         let p = Palette::of(set, true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
-        let y = set.window.bar_h / 2.0;
+        let y = set.window.bar_h_tools / 2.0;
         let button = |from_the_end: f32| Point::new(900.0 - set.window.pad_x - (from_the_end + 0.5) * set.window.button, y);
         let (close, zoom, minimize, bare) = (button(0.0), button(1.0), button(2.0), Point::new(450.0, y));
         let down = |b| cosmic::iced::Event::Mouse(mouse::Event::ButtonPressed(b));
@@ -966,8 +1030,8 @@ mod tests {
         sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
         let p = Palette::of(set, true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
         let t = &set.window;
-        let zoom = Point::new(900.0 - t.pad_x - 1.5 * t.button, t.bar_h / 2.0);
-        let away = Point::new(450.0, t.bar_h / 2.0);
+        let zoom = Point::new(900.0 - t.pad_x - 1.5 * t.button, t.bar_h_tools / 2.0);
+        let away = Point::new(450.0, t.bar_h_tools / 2.0);
         let touch = |event| cosmic::iced::Event::Touch(event);
         let (one, two) = (Finger(1), Finger(2));
         let down = |id, position| (position, touch(Touch::FingerPressed { id, position }));
@@ -1008,7 +1072,7 @@ mod tests {
             for width in [320.0, 360.0, 520.0, 900.0] {
                 let press = |from_the_end: f32| {
                     let bar = super::bar(lights::State::default(), p, |e| e).start(word("start")).nav(word("nav")).title("A window").end(word("end"));
-                    let at = Point::new(width - t.pad_x - (from_the_end + 0.5) * t.button, t.bar_h / 2.0);
+                    let at = Point::new(width - t.pad_x - (from_the_end + 0.5) * t.button, t.bar_h_tools / 2.0);
                     let of = |event| (at, cosmic::iced::Event::Mouse(event));
                     let (down, up) = (mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left));
                     says_in(bar, width, &[of(down), of(up)]).concat()
@@ -1058,12 +1122,12 @@ mod tests {
             let arrows = widget::mouse_area(widget::Space::new().width(62).height(30)).on_press(Event::Zoom);
             super::bar(lights::State::default(), p, |e| e).nav(arrows).title("A window")
         };
-        let at = |x: f32| says(bar(), &[(Point::new(x, t.bar_h / 2.0), down.clone())]).concat();
+        let at = |x: f32| says(bar(), &[(Point::new(x, t.bar_h_tools / 2.0), down.clone())]).concat();
         assert_eq!((lead_at(), title_at(62.0)), (t.lead_x, t.lead_x + 62.0 + t.lead_gap));
         assert_eq!(at(t.lead_x + 1.0), [Event::Zoom]);
         assert_eq!(at(t.lead_x + 61.0), [Event::Zoom]);
         for bare in [2.0, t.lead_x - 1.0, 300.0] {
-            let (from, to) = (Point::new(bare, t.bar_h / 2.0), Point::new(bare + 20.0, t.bar_h / 2.0));
+            let (from, to) = (Point::new(bare, t.bar_h_tools / 2.0), Point::new(bare + 20.0, t.bar_h_tools / 2.0));
             let moved = cosmic::iced::Event::Mouse(mouse::Event::CursorMoved { position: to });
             assert_eq!(says(bar(), &[(from, down.clone()), (to, moved)]).concat(), [Event::Drag], "{bare}");
         }

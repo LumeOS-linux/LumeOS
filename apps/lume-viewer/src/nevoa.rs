@@ -32,7 +32,7 @@ pub fn bar_h() -> f32 {
 }
 
 const RULE: f32 = 1.0;
-/// A button of the bar, and its icon.
+/// How wide a button of the bar is, and its icon.
 const ITEM: f32 = 30.0;
 const ICON: f32 = 13.0;
 const ZOOM_W: f32 = 50.0;
@@ -166,7 +166,7 @@ fn icon<'a>(of: Symbol, size: f32) -> Element<'a, Message> {
 fn bar(app: &App) -> Element<'_, Message> {
     // What is written on the bar, as clear as it is.
     let p = sidebar::on_glass(&app.look);
-    let button = |of: Symbol, open: bool, message: Option<Message>| plain(icon(of, ICON), (ITEM, ITEM), open, message, p);
+    let button = |of: Symbol, open: bool, message: Option<Message>| plain(icon(of, ICON), (ITEM, window::tool_h()), open, message, p);
     let (at, total) = (app.nav.index(), app.nav.images().len());
     let has_image = app.viewport.image().is_some();
 
@@ -187,7 +187,7 @@ fn bar(app: &App) -> Element<'_, Message> {
         let percent = text::text(format!("{:.0}%", app.percent()), Style::Callout).font(text::tabular(Style::Callout.font()));
         bar = bar.end(widget::row::with_children(vec![
             button(sym::MINUS, false, has_image.then_some(Message::ZoomOut)),
-            plain(percent.wrapping(Wrapping::None).into(), (ZOOM_W, ITEM), false, has_image.then_some(Message::ZoomToggle), p),
+            plain(percent.wrapping(Wrapping::None).into(), (ZOOM_W, window::tool_h()), false, has_image.then_some(Message::ZoomToggle), p),
             button(sym::PLUS, false, has_image.then_some(Message::ZoomIn)),
         ]));
     }
@@ -374,6 +374,18 @@ fn group<'a>(title: &'static str, rows: Vec<(&'static str, String)>, p: Palette)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_control_of_the_bar_has_8_over_it() {
+        if !on() {
+            return;
+        }
+        let p = Palette::new(true, Color::WHITE, 1.0);
+        for tool in [plain(icon(sym::PLUS, ICON), (ITEM, window::tool_h()), false, Some(Message::ZoomIn), p), plain(icon(sym::PLUS, ICON), (ITEM, window::tool_h()), false, None, p)] {
+            let tall = window::size_of(tool).height;
+            assert!(tall > 0.0 && (window::height() - tall) / 2.0 >= 8.0, "{tall}");
+        }
+    }
 
     /// A button of what is open is not one of what is closed: at rest, under
     /// the pointer nor pressed; and it is seen on its plate.

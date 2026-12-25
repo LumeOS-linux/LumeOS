@@ -2309,25 +2309,27 @@ fn status_h() -> f32 {
 }
 
 /// Finder's bottom bar: the breadcrumb, then the item count and free space.
-/// They give way to the open folder's name: the free space first, then all.
+/// They give way to the open folder's name: the free space first, then all. In
+/// the new look there is just the breadcrumb.
 pub fn status_bar<'a>(tab: &'a Tab, content_w: f32) -> Element<'a, Message> {
     const GAP: f32 = 12.0;
     let pad = if look::nevoa() { [0.0, 16.0, 0.0, 10.0] } else { [3.0, 10.0, 3.0, 10.0] };
     let crumbs = Crumbs::of(tab);
     let beside = |count: &str| content_w - pad[1] - pad[3] - GAP - label_w(count, lume_ui::text::Style::Subheadline, false);
     // Other Locations is not a folder: its disks and servers are not counted.
-    let count = if tab.is_other_locations() && !tab.showing_search() {
+    let count = if look::nevoa() || tab.is_other_locations() && !tab.showing_search() {
         String::new()
     } else {
         let of = |free| count_text(tab.visible.len(), tab.selected.len(), free);
         [of(tab.free), of(None)].into_iter().find(|count| crumbs.reads(beside(count))).unwrap_or_default()
     };
-    let room = beside(&count);
+    let room = if look::nevoa() { content_w - pad[1] - pad[3] } else { beside(&count) };
     let crumb = crumbs.view(room);
+    let count = (!look::nevoa()).then(|| lume_ui::text::subheadline(count).class(cosmic::style::Text::Custom(crate::look::dim)));
     widget::container(
         widget::row::with_capacity(2)
             .push(widget::container(crumb).width(Length::Fill))
-            .push(lume_ui::text::subheadline(count).class(cosmic::style::Text::Custom(crate::look::dim)))
+            .push_maybe(count)
             .align_y(Alignment::Center)
             .spacing(GAP),
     )
