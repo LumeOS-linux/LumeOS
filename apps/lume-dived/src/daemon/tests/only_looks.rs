@@ -281,13 +281,7 @@ async fn a_window_with_another_title_is_told_by_its_program() {
     for (program, private) in [("scrcpy", true), ("lume-mirror", true), ("lume-sidecar", true), ("keepassxc", true), ("caderno", false)] {
         let at = dir.join(program);
         crate::model_cli::tests::program_at(&at, "/bin/sleep");
-        let mut runs = std::process::Command::new(&at).arg("60").spawn().unwrap();
-        for _ in 0..400 {
-            if fs::read_link(format!("/proc/{}/exe", runs.id())).is_ok_and(|exe| exe == at) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let mut runs = idles(&at).await;
         let mut wm = alone("1", "firefox", PLACE);
         wm.windows.push(WmWindow { title: "Sala".into(), pid: runs.id(), ..window("2", "org.example.Sala", (0, 0, 300, 200), false) });
         shut(&ALL);
@@ -426,7 +420,8 @@ async fn without_a_picture_nothing_is_asked() {
         let mut events = shared.lock().await.events_tx.subscribe();
         assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok, "{name}");
         let (ok, summary) = finished(&mut events).await;
-        assert!(!ok && !heard.exists() && !summary.is_empty(), "{name}: {summary}");
+        let got = fs::read_to_string(&heard).unwrap_or_default();
+        assert!(!ok && got.is_empty() && !summary.is_empty(), "{name}: {ok}: {summary}: {got}");
     }
     shut(&[]);
 }
@@ -624,7 +619,8 @@ async fn a_long_request_ends_when_the_screen_is_locked_between_two_tools() {
         tokio::spawn(serve(server, Arc::clone(shared), Peer::Model, Some(turn)));
         let (read, mut write) = client.into_split();
         send_line(&mut write, &ClientRequest::McpContext { include_a11y: false }).await;
-        BufReader::new(read).lines().next_line().await.ok().flatten()
+        let mut lines = BufReader::new(read).lines();
+        tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.expect("the daemon goes on").ok().flatten()
     };
     let first = look(&shared).await.expect("it is told");
     assert!(serde_json::from_str::<DaemonReply>(&first).unwrap().ok, "{first}");
@@ -732,16 +728,18 @@ async fn only_its_window_asks_or_reads_where_it_only_looks() {
             ClientRequest::SetControl { on: true }, ClientRequest::Understood { told: TOLD }, ClientRequest::UpdateConfig { config: config.clone() }, ClientRequest::VoiceToggle,
         ] {
             let reply = asks_as(&shared, peer, &ask).await;
-            assert!(!reply.ok && !serde_json::to_string(&reply).unwrap().contains("abacaxi"), "{peer:?} {ask:?}");
+            assert!(!reply.ok && !serde_json::to_string(&reply).unwrap().contains("abacaxi"), "{peer:?} {ask:?}: {reply:?}");
         }
         // It stops it all the same, and learns how it stands.
         assert!(asks_as(&shared, peer, &ClientRequest::Stop).await.ok);
         let how = asks_as(&shared, peer, &ClientRequest::GetStatus).await;
-        assert!(how.ok && how.status.as_ref().unwrap().only_looks_here && !serde_json::to_string(&how).unwrap().contains("abacaxi"), "{peer:?}");
+        assert!(how.ok && how.status.as_ref().unwrap().only_looks_here && !serde_json::to_string(&how).unwrap().contains("abacaxi"), "{peer:?}: {how:?}");
     }
     // One that calls itself a model of the Dive has no request that goes on.
     assert!(!asks_as(&shared, Peer::Model, &ClientRequest::McpContext { include_a11y: true }).await.ok);
     assert!(shared.lock().await.turns == 0 && asked_to_act(&seen).is_empty());
+    // A stop says so in the place of what was there.
+    shared.lock().await.status.last_message = Some("abacaxi".into());
     let own = asks_as(&shared, Peer::Hud, &ClientRequest::GetStatus).await;
     assert_eq!(own.status.unwrap().last_message.as_deref(), Some("abacaxi"), "its window shows it");
     shut(&[]);

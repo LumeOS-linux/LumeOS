@@ -2749,7 +2749,9 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
         };
         let Some(mut reply) = done else { return Ok(()) };
         if !onde::acts_here() {
-            if peer == Peer::Model && let Some(of) = shared.lock().await.turn_open_now() && !still_shows(&shared, of).await {
+            // By itself: in the condition it would hold the state for as long as `still_shows` waits for it, which is for ever.
+            let open = shared.lock().await.turn_open_now();
+            if peer == Peer::Model && let Some(of) = open && !still_shows(&shared, of).await {
                 // With an answer its model would send the whole conversation once more before it ends.
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 return Ok(());
@@ -10557,6 +10559,18 @@ pub(crate) mod tests {
         // without a stop it arms, as before
         arm_kill_switch_soon(&shared).await.await.unwrap();
         assert!(shared.lock().await.lease.is_some());
+    }
+
+    /// A program that does nothing for a minute, once the file at `at` is what runs.
+    async fn idles(at: &Path) -> std::process::Child {
+        let runs = std::process::Command::new(at).arg("60").spawn().unwrap();
+        for _ in 0..400 {
+            if fs::read_link(format!("/proc/{}/exe", runs.id())).is_ok_and(|exe| exe == at) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        runs
     }
 
     async fn finished(events: &mut broadcast::Receiver<DaemonEvent>) -> (bool, String) {
