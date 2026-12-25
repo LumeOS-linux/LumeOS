@@ -15166,6 +15166,7 @@ sys.stdin.read()
         assert!(!is_allowed_window_action(&exec));
         assert!(!is_allowed_window_action(&A::SetBlur { enabled: true }));
         assert!(!is_allowed_window_action(&A::SetOutputs { outputs: vec![] }));
+        assert!(!is_allowed_window_action(&A::ProjectWhenBack { id: 1, outputs: vec![], timeout_ms: 1 }) && !is_allowed_window_action(&A::ProjectCancel { id: 1 }));
         for ok in [
             A::FocusWindow { id: "1".into() },
             A::CloseWindow { id: "1".into() },
