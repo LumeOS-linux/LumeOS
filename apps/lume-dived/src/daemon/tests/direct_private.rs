@@ -232,13 +232,15 @@ async fn one_that_comes_up_while_the_model_thinks_ends_the_request() {
     let (cli, mind) = writes("private-thinks", &[&["press shift\n"]], true);
     let (shared, seen, task) = turn_of("private-thinks", "aperta a tecla a", mind).await;
     let mut events = shared.lock().await.events_tx.subscribe();
+    // Until its one act is through, for the door asks too and would end the request.
     for _ in 0..1000 {
-        if !asked(&cli).is_empty() {
+        if inputs_of(&seen) > 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(!asked(&cli).is_empty(), "it was asked");
+    assert!(!asked(&cli).is_empty() && inputs_of(&seen) > 0, "it was asked, and acted");
+    tokio::time::sleep(Duration::from_millis(100)).await;
     shared.lock().await.wm_state.windows.push(vault());
     let since = Instant::now();
     let (ok, summary) = finished(&mut events).await;
