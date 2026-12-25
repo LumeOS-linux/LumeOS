@@ -76,4 +76,14 @@ class SidecarAuthTest {
         assertFalse(SidecarAuth.isNonce("zz".repeat(32)))
         assertFalse(SidecarAuth.isNonce("11"))
     }
+
+    /** The same vector is in lume-sidecar's auth.rs. */
+    @Test
+    fun theSecretOverTheRelayIsTheSameAsTheServers() {
+        fun of(v: Int, n: Int) = ByteArray(n) { v.toByte() }
+        assertEquals(
+            "8566f9016ad0249ec60a775a9b189f7933ca0e35f8358556f1f89c0d5b2de953",
+            SidecarAuth.relaySecret(of(1, 32), of(2, 32), of(3, 65), of(4, 65))
+        )
+    }
 }

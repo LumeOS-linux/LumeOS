@@ -66,7 +66,9 @@ data class SidecarConnectParams(
  * non-blocking outbound input queue so touch/stylus events never stall the UI thread.
  */
 class SidecarClient(
-    private val params: SidecarConnectParams
+    private val params: SidecarConnectParams,
+    /** The way when neither the cable, home nor the tailnet answers; null when there is none. */
+    private val relay: SidecarRelay? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _stats = MutableStateFlow(SidecarStats())
@@ -80,6 +82,17 @@ class SidecarClient(
 
     @Volatile
     private var inputSocket: Socket? = null
+
+    /** The connection of the session, when it goes over the relay. */
+    @Volatile
+    private var relayed: SidecarRelay.Way? = null
+
+    /**
+     * Away from home something else may answer at one of the desktop's addresses. After it did not
+     * prove itself, the relay is tried without them until then ([System.nanoTime]).
+     */
+    @Volatile
+    private var strangersUntil = System.nanoTime()
 
     @Volatile
     private var decoder: SidecarDecoder? = null
@@ -142,6 +155,10 @@ class SidecarClient(
         wanted = Triple(width, height, fps ?: wanted.third)
         val obj = JSONObject().put("width", width).put("height", height)
         if (fps != null) obj.put("fps", fps)
+        if (relayed != null) {
+            val (w, h) = SidecarRelay.size(width, height)
+            obj.put("width", w).put("height", h)
+        }
         enqueue(SidecarProtocol.TYPE_RESIZE_REQUEST, obj.toString().toByteArray(Charsets.UTF_8))
     }
 
@@ -205,7 +222,7 @@ class SidecarClient(
                     attempt = 0
                 }
                 asked = asked || ended.asking
-                val limitMs = limitMs(everConnected, asked)
+                val limitMs = limitMs(everConnected, asked, mayRelay())
                 val downMs = (System.nanoTime() - downSince) / 1_000_000
                 val final = !ended.retry || closedAtPreamble >= CLOSED_AT_PREAMBLE_TIMES
                 if (final || downMs >= limitMs) {
@@ -253,24 +270,52 @@ class SidecarClient(
         else HomeAddress.resolve(host, tailnet = true) ?: throw java.io.IOException("not an address of the home network")
 
     private fun transportOf(host: String) = when {
+        host == SidecarRelay.HOST -> SidecarRelay.LABEL
         host == SidecarTargets.USB_HOST -> "USB"
         SidecarHosts.isTailscale(host) -> "Tailscale"
         else -> "LAN"
     }
 
+    /** The person did not ask for the cable alone, and there is a key to go over the relay with. */
+    private fun mayRelay(): Boolean =
+        relay != null && SidecarTransport.current().choice != SidecarTransport.Choice.USB && relay.hasKey()
+
     private fun runOnce(attempt: Int): Ended {
-        val hosts = candidates(attempt)
-        val (sock, hostUsed) = connectFirstAvailable(hosts, params.port)
-            ?: return Ended(
-                if (hosts.isEmpty()) {
-                    "Nenhum endereço para ${SidecarTransport.current().choice.label}: o desktop ainda não anunciou um"
-                } else {
-                    "Não foi possível conectar em ${hosts.joinToString()} :${params.port}"
-                },
-                retry = true,
-                wasConnected = false
-            )
+        val byRelay = mayRelay()
+        val hosts = if (byRelay && System.nanoTime() - strangersUntil < 0) emptyList() else candidates(attempt)
+        val straight = connectFirstAvailable(hosts, params.port)
+        if (straight != null) return session(straight.first, null, straight.second, byRelay)
+        if (byRelay && !closed.get()) {
+            _stats.value = _stats.value.copy(statusText = says("Chamando o computador pela internet..."))
+            val way = try {
+                relay!!.meet()
+            } catch (e: java.io.IOException) {
+                Log.w(TAG, "Not met at the relay: ${e.message}")
+                return Ended(e.message, retry = true, wasConnected = false)
+            }
+            return session(null, way, SidecarRelay.HOST, true)
+        }
+        return Ended(
+            if (hosts.isEmpty()) {
+                "Nenhum endereço para ${SidecarTransport.current().choice.label}: o desktop ainda não anunciou um"
+            } else if (relay != null && SidecarTransport.current().choice != SidecarTransport.Choice.USB) {
+                SidecarRelay.NO_KEY
+            } else {
+                "Não foi possível conectar em ${hosts.joinToString()} :${params.port}"
+            },
+            retry = true,
+            wasConnected = false
+        )
+    }
+
+    /** One connection, straight ([sock]) or over the relay ([way]), until it ends. */
+    private fun session(sock: Socket?, way: SidecarRelay.Way?, hostUsed: String, mayRelay: Boolean): Ended {
+        fun hangUp() {
+            runCatching { sock?.close() }
+            runCatching { way?.close() }
+        }
         socket = sock
+        relayed = way
         sendQueue.clear()
         val transportLabel = transportOf(hostUsed)
         _stats.value = _stats.value.copy(
@@ -286,10 +331,12 @@ class SidecarClient(
         try {
             // Boost reader priority to match audio/video realtime scheduling on Android.
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
-            val input = DataInputStream(BufferedInputStream(sock.getInputStream(), 256 * 1024))
-            val output = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 16 * 1024))
+            val input = DataInputStream(BufferedInputStream(sock?.getInputStream() ?: way!!.input, if (way == null) 256 * 1024 else 16 * 1024))
+            val output = DataOutputStream(BufferedOutputStream(sock?.getOutputStream() ?: way!!.output, 16 * 1024))
 
-            val (width, height, fps) = wanted
+            val (width, height, fps) = wanted.let { (w, h, fps) ->
+                if (way == null) Triple(w, h, fps) else SidecarRelay.size(w, h).let { Triple(it.first, it.second, fps) }
+            }
             val hello = SidecarProtocol.buildClientHelloJson(
                 deviceId = params.deviceId,
                 deviceName = params.deviceName,
@@ -297,7 +344,7 @@ class SidecarClient(
                 height = height,
                 fps = fps,
                 dpi = params.dpi,
-                bitrateKbps = params.bitrateKbps,
+                bitrateKbps = if (way == null) params.bitrateKbps else SidecarRelay.FIRST_KBPS,
                 mode = params.mode,
                 placement = params.placement,
                 preferredCodecs = params.preferredCodecs,
@@ -305,7 +352,8 @@ class SidecarClient(
             )
             // The host proves it knows the token before anything else; the token is never sent, and
             // all that follows is sealed with keys of this connection.
-            val secured = SidecarProtocol.handshakeOn(sock, input, output, params.token, hello, "video")
+            val secured = if (way != null) SidecarProtocol.handshakeOn(way, input, output, hello)
+                else SidecarProtocol.handshakeOn(sock!!, input, output, params.token, hello, "video")
             val serverHello = secured.hello
             // The host keeps the newer choice of cable or Wi-Fi for this device and sends it back.
             val switched = SidecarTransport.adopt(serverHello.transport)
@@ -349,18 +397,27 @@ class SidecarClient(
                 targetFps = serverHello.fps,
                 error = null
             )
-            Log.i(TAG, "Sidecar connected over $transportLabel ($hostUsed:${params.port}), sealed stream, attempt $attempt")
+            Log.i(TAG, "Sidecar connected over $transportLabel ($hostUsed:${params.port}), sealed stream")
 
             // Open a dedicated secondary TCP socket for Input + Control + Ping so the primary
             // Video socket stays 100% unidirectional (zero adbd Nagle turnaround while touching/drawing!).
-            inputChannelJob = if (serverHello.sessionId.isNotBlank()) {
+            val lastPongNs = java.util.concurrent.atomic.AtomicLong(System.nanoTime())
+            inputChannelJob = if (way != null) {
+                scope.launch {
+                    runOverRelay(secured, output, lastPongNs, sessionOver) { reason, back ->
+                        inputEnded.compareAndSet(null, Ended(reason, retry = true, wasConnected = true))
+                        if (back) Log.i(TAG, "The desktop answers here again: leaving the relay")
+                        hangUp()
+                    }
+                }
+            } else if (serverHello.sessionId.isNotBlank()) {
                 scope.launch {
                     runDedicatedInputChannel(hostUsed, serverHello.sessionId, sessionOver) { reason, final, attached ->
                         // No input or no Pong: end this connection too, so a new one is made (or
                         // not, when it can't help). Without the input channel ever attached it does
                         // not count as connected, so a host that keeps refusing it is given up on.
                         inputEnded.compareAndSet(null, Ended(reason, retry = !final, wasConnected = attached))
-                        runCatching { sock.close() }
+                        hangUp()
                     }
                 }
             } else {
@@ -390,6 +447,7 @@ class SidecarClient(
                 var winFrames = 0
                 var openMax = 0L
                 var openSum = 0L
+                var read = 0L
                 try {
                     while (!closed.get() && !sessionOver.get()) {
                         frameReader.readNext(input)
@@ -402,6 +460,11 @@ class SidecarClient(
                                     val ptsUs = ByteBuffer.wrap(fBuf, o, 8).order(ByteOrder.BIG_ENDIAN).long
                                     val isKey = (frameReader.flags and SidecarProtocol.FLAG_VIDEO_KEYFRAME) != 0
                                     d.submitAccessUnit(fBuf, o + 12, fLen - 12, ptsUs, isKey)
+                                }
+                                if (way != null) {
+                                    // The desktop sends no more than arrives: it goes by this.
+                                    read += SidecarCipher.recordSize(fLen)
+                                    enqueue(SidecarProtocol.TYPE_ACK, SidecarProtocol.encodePing(read))
                                 }
                                 winFrames++
                                 openSum += frameReader.openNanos
@@ -427,6 +490,7 @@ class SidecarClient(
                                     val sentUs = ByteBuffer.wrap(fBuf, o, 8).order(ByteOrder.BIG_ENDIAN).long
                                     val nowUs = System.nanoTime() / 1_000L
                                     val rtt = ((nowUs - sentUs) / 1000f).coerceIn(0f, 999f)
+                                    lastPongNs.set(System.nanoTime())
                                     Log.i(TAG, String.format(java.util.Locale.ROOT, "rtt=%.2fms", rtt))
                                     _stats.value = _stats.value.copy(rttMs = rtt)
                                 }
@@ -452,6 +516,11 @@ class SidecarClient(
             return Ended(null, retry = !closed.get(), wasConnected = true)
         } catch (e: Exception) {
             if (!closed.get()) Log.w(TAG, "Sidecar session ended: ${e.message}")
+            val answers = e is SidecarProtocol.ClosedWhileAsking
+            if (sock != null && hostUsed != SidecarTargets.USB_HOST && !connected && !answers && mayRelay) {
+                strangersUntil = System.nanoTime() + STRANGERS_FOR_MS * 1_000_000L
+                return Ended(e.message, retry = !closed.get(), wasConnected = false)
+            }
             return Ended(
                 e.message,
                 retry = !closed.get() && !SidecarProtocol.isFinal(e),
@@ -466,8 +535,58 @@ class SidecarClient(
             if (decoder === dec) decoder = null
             runCatching { inputSocket?.close() }
             inputSocket = null
-            runCatching { sock.close() }
+            hangUp()
             if (socket === sock) socket = null
+            if (relayed === way) relayed = null
+        }
+    }
+
+    /**
+     * Over the relay everything goes on the one connection: what the person does is written here,
+     * what comes back is read with the picture. It watches the link as [runDedicatedInputChannel]
+     * does, and now and then looks whether the desktop answers without the relay again (home, or
+     * the tailnet), which ends this connection for a better one.
+     */
+    private suspend fun runOverRelay(
+        secured: SidecarProtocol.Secured,
+        out: DataOutputStream,
+        lastPongNs: java.util.concurrent.atomic.AtomicLong,
+        sessionOver: AtomicBoolean,
+        onEnd: (reason: String?, back: Boolean) -> Unit
+    ) {
+        val on = { !closed.get() && !sessionOver.get() }
+        val watch = scope.launch {
+            var round = 0
+            while (isActive && on()) {
+                val quietMs = (System.nanoTime() - lastPongNs.get()) / 1_000_000
+                if (quietMs >= RELAY_PONG_DEADLINE_MS) {
+                    Log.w(TAG, "No Pong for $quietMs ms over the relay: connecting again")
+                    return@launch onEnd("Sem resposta do computador por $quietMs ms", false)
+                }
+                enqueue(SidecarProtocol.TYPE_PING, SidecarProtocol.encodePing(System.nanoTime() / 1_000L))
+                delay(PING_EVERY_MS)
+                if (++round % HOME_EVERY == 0 && System.nanoTime() - strangersUntil >= 0) {
+                    val found = connectFirstAvailable(candidates(1), params.port, quiet = true)
+                    runCatching { found?.first?.close() }
+                    if (found != null && on()) return@launch onEnd(null, true)
+                }
+            }
+        }
+        try {
+            while (on()) {
+                var item = sendQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                var together = 0
+                while (true) {
+                    secured.sealer.write(out, item.first, 0, item.second)
+                    if (++together == 16) break
+                    item = sendQueue.poll() ?: break
+                }
+                out.flush()
+            }
+        } catch (e: java.io.IOException) {
+            if (on()) onEnd(e.message, false)
+        } finally {
+            watch.cancel()
         }
     }
 
@@ -476,10 +595,10 @@ class SidecarClient(
      * when a better one is still trying, whichever answered once [DIAL_GRACE_MS] went by. A dead
      * LAN address no longer costs its whole timeout before Tailscale gets a turn.
      */
-    private fun connectFirstAvailable(hosts: List<String>, port: Int): Pair<Socket, String>? {
+    private fun connectFirstAvailable(hosts: List<String>, port: Int, quiet: Boolean = false): Pair<Socket, String>? {
         val n = hosts.size
         if (n == 0 || closed.get()) return null
-        _stats.value = _stats.value.copy(statusText = says("Tentando ${hosts.joinToString()} :$port..."))
+        if (!quiet) _stats.value = _stats.value.copy(statusText = says("Tentando ${hosts.joinToString()} :$port..."))
         val lock = ReentrantLock()
         val changed = lock.newCondition()
         val sockets = arrayOfNulls<Socket>(n)
@@ -659,6 +778,8 @@ class SidecarClient(
         inputSocket = null
         runCatching { socket?.close() }
         socket = null
+        runCatching { relayed?.close() }
+        relayed = null
         scope.cancel()
     }
 
@@ -668,14 +789,22 @@ class SidecarClient(
         const val RECONNECT_FOR_MS = 60_000L
         /** How long the first connection keeps trying. */
         const val FIRST_CONNECT_FOR_MS = 15_000L
+        /** The same when the relay is tried too: home first, then the desktop is called there. */
+        const val FIRST_RELAY_FOR_MS = 40_000L
+        /** A Pong over the relay waits behind the picture that is on its way. */
+        const val RELAY_PONG_DEADLINE_MS = 10_000L
+        /** Pings between two looks for the desktop without the relay. */
+        private const val HOME_EVERY = 20
+        private const val STRANGERS_FOR_MS = 5 * 60_000L
         /** How long it does while the desktop asks whether this device may come in: a person's time. */
         const val ASKED_FOR_MS = 60_000L
         internal const val ASKING = "Permita este aparelho no computador"
         internal const val ASKED_TOO_LONG = "O computador não permitiu a tempo. Permita este aparelho no computador e abra o Sidecar de novo."
 
-        internal fun limitMs(everConnected: Boolean, asked: Boolean) = when {
+        internal fun limitMs(everConnected: Boolean, asked: Boolean, relay: Boolean = false) = when {
             everConnected -> RECONNECT_FOR_MS
             asked -> ASKED_FOR_MS
+            relay -> FIRST_RELAY_FOR_MS
             else -> FIRST_CONNECT_FOR_MS
         }
         private val RETRY_DELAYS_MS = longArrayOf(250, 500, 1_000, 2_000)
