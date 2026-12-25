@@ -587,6 +587,73 @@ pub(crate) mod tests {
         (shared, seen, lapis)
     }
 
+    /// How often the hands change the tool and the colours. On a screen of 1920x1200, as the board is free there.
+    #[test]
+    fn counts_the_changes_of_a_scene() {
+        use lume_dive_lines::figuras;
+        const FREE: Area = Area { x: 230.0, y: 150.0, w: 1670.0, h: 980.0 };
+        let high = FREE.height();
+        let (one_place, shortest) = (9.0, 21.0);
+        let tool = |shape: &Shape| {
+            let at = |points: &[Point]| points.iter().map(|point| FREE.screen(*point)).collect::<Vec<_>>();
+            match shape {
+                Shape::Ellipse { .. } => 'o',
+                Shape::Rectangle { .. } => 'r',
+                Shape::Polygon { points, .. } => if thin(&at(points), one_place, true).is_some_and(|corners| corners.len() > 2) { 'l' } else { 'p' },
+                Shape::Line { points, smooth, .. } => {
+                    let whole = at(points);
+                    let long = whole.windows(2).map(|two| far(two[0], two[1])).sum::<f64>();
+                    if thin(&whole, one_place, false).filter(|_| !smooth && long >= shortest).is_some() { 'l' } else { 'p' }
+                }
+                Shape::Arrow { .. } => 'a',
+                Shape::Text { .. } => 't',
+            }
+        };
+        let count = |name: &str, shapes: Vec<Shape>| {
+            let all = shapes.len();
+            let shapes: Vec<Shape> = shapes.into_iter().filter(|shape| Lapis::fits(shape, &FREE)).collect();
+            let tools: String = shapes.iter().map(tool).collect();
+            let turns: Vec<(char, char)> = std::iter::once('r').chain(tools.chars()).zip(tools.chars()).filter(|(a, b)| a != b).collect();
+            let alike = turns.iter().filter(|turn| [('r', 'l'), ('l', 'r')].contains(turn)).count();
+            let (mut fill, mut line, mut fills, mut lines) = (None, None, 0, 0);
+            for shape in &shapes {
+                let (new_fill, new_line) = match shape {
+                    Shape::Ellipse { paint, .. } | Shape::Rectangle { paint, .. } | Shape::Polygon { paint, .. } => (Some(paint.fill), paint.line),
+                    Shape::Line { color, .. } | Shape::Arrow { color, .. } | Shape::Text { color, .. } => (None, *color),
+                };
+                if new_fill.is_some() && new_fill != fill {
+                    (fill, fills) = (new_fill, fills + 1);
+                }
+                if Some(new_line) != line {
+                    (line, lines) = (Some(new_line), lines + 1);
+                }
+            }
+            println!("COUNT {name}: {all} shapes, {} drawn, {} tools changed ({alike} between r and l), {fills} fills, {lines} lines: {tools}", shapes.len(), turns.len());
+            (shapes.len(), turns.len(), fills + lines)
+        };
+        let color = |name: &str| Color::read(name).unwrap();
+        let y = |part: f64| (high * part).round();
+        let (tree, house, man) = (y(0.42), y(0.4), y(0.24));
+        let mut scene = vec![Shape::Text { at: (500.0, 20.0), text: "Casa no campo".into(), color: color("black"), size: Size::Title }];
+        for (name, x, top, w, h, one, other) in [
+            ("colina", 0.0, y(0.62), 1000.0, high - y(0.62), "green3", None),
+            ("sol", 830.0, y(0.1), 110.0, 110.0, "yellow4", None),
+            ("nuvem", 80.0, y(0.12), 190.0, 112.0, "gray3", None),
+            ("nuvem", 640.0, y(0.16), 150.0, 88.0, "gray3", None),
+            ("arvore", 120.0, y(0.4), (tree * 0.8).round(), tree, "green4", None),
+            ("casa", 400.0, y(0.42), (house * 1.1).round(), house, "orange3", Some("red5")),
+            ("pessoa", 700.0, y(0.62), (man * 0.42).round(), man, "blue4", None),
+            ("flor", 820.0, y(0.8), 40.0, 66.0, "pink3", None),
+        ] {
+            scene.extend(figuras::figure(name, Rect { x, y: top, w, h }, color(one), other.map(color)).unwrap_or_else(|| panic!("{name}")));
+        }
+        count("scene of D17", scene);
+        let mut sums: Vec<_> = figuras::names().iter().map(|name| count(name, figuras::figure(name, Rect { x: 300.0, y: 100.0, w: 260.0, h: 260.0 }, color("red4"), None).unwrap())).collect();
+        sums.sort_by_key(|sum| sum.1);
+        let all = sums.iter().fold((0, 0, 0), |all, one| (all.0 + one.0, all.1 + one.1, all.2 + one.2));
+        println!("COUNT all {} figures: {all:?} (shapes, tools, colours); tools in the middle one {}, in the most {}", sums.len(), sums[sums.len() / 2].1, sums[sums.len() - 1].1);
+    }
+
     const AREA: Area = Area { x: 0.0, y: 0.0, w: 1000.0, h: 600.0 };
     const BLUE: Paint = Paint::plain(Color::new(Hue::Blue, 3));
 
