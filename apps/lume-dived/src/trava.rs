@@ -657,6 +657,44 @@ mod tests {
         }
     }
 
+    /// A form in one reply, as the model is told to write it: each field gets the keyboard by the click on it, and one Enter ends it.
+    #[tokio::test]
+    async fn one_reply_fills_in_a_form_field_after_field() {
+        let other = Element { name: "Cidade".into(), role: "entry", states: campo().states, ..element("Cidade", 100.0, 300.0, false) };
+        for (name, reply) in [
+            ("click", "click #1\ntype \"Ana\"\nclick #2\ntype \"Recife\"\npress enter\n"),
+            ("type", "type #1 \"Ana\"\ntype #2 \"Recife\"\npress enter\n"),
+            ("edits", "click #1\npress ctrl+a\ntype \"Ana\"\nclick #2\npress end\ntype \"Recife\"\npress ctrl+s\n"),
+        ] {
+            let edits = name == "edits";
+            let name = format!("trava-ficha-{name}");
+            let (cli, mind) = crate::direct::tests::writes(&name, &[&[reply], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, seen, task) = crate::direct::tests::turn_of(&name, "preenche a ficha", mind).await;
+            let mut cena = Scene::empty(1, None, "");
+            cena.window_id = "1".into();
+            cena.elements = vec![Element { id: 1, ..campo() }, Element { id: 2, ..other.clone() }];
+            crate::actions::tests::describe_screen(Some(cena));
+            let (sent, second) = (Arc::clone(&seen), other.clone());
+            crate::scene::tests::OLHAR.set(Some(Box::new(move |id| {
+                let clicks = sent.lock().unwrap().iter().filter(|r| r["op"] == "dive_input" && r["ops"].to_string().contains("pointer_click")).count();
+                let has = match clicks {
+                    0 => None,
+                    1 => Some(campo()),
+                    _ => Some(second.clone()),
+                };
+                Some(mostra(id, SITE, has.as_ref(), &[]))
+            })));
+            let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+            crate::scene::tests::OLHAR.take();
+            crate::actions::tests::describe_screen(None);
+            let went: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).map(|op| op["type"].as_str().unwrap_or_default().to_string()).collect();
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            let one = if edits { &["pointer_click", "key_combo", "type_text"][..] } else { &["pointer_click", "type_text"] };
+            assert_eq!(went, [one, one, &["key_combo"]].concat(), "{name}: {summary}: {asked}");
+            assert!(ok && asked.lines().count() == 2, "{name}: {summary}");
+        }
+    }
+
     /// A talk that opens with the keyboard in its field. The model writes the same line until it ran, as it was held back and nothing on the
     /// picture tells it to write another one: without an end the request never did what it was for.
     #[tokio::test]
