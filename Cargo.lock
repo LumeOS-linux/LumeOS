@@ -5940,6 +5940,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-routines-app"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "libcosmic",
+ "log",
+ "lume-routines",
+ "lume-shell-core",
+ "lume-ui",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "lume-settings"
 version = "0.1.0"
 dependencies = [
