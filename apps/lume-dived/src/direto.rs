@@ -1544,6 +1544,16 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
 /// One line. After the first that fails none of the reply runs: they counted on it.
 #[allow(clippy::too_many_arguments)]
 async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, hands: &mut Hands, cena: &mut Option<Cena>, scale: Scale, scene: Option<&Scene>, epoch: u64, asked: Instant) {
+    let went = this.broken.is_none();
+    does(shared, read, this, hands, cena, scale, scene, epoch, asked).await;
+    if went && this.broken.is_some() {
+        // The rest of the reply does not run. What it held would go along with the next click of the user.
+        this.let_go = hands.let_go(shared).await.or(this.let_go.take());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, hands: &mut Hands, cena: &mut Option<Cena>, scale: Scale, scene: Option<&Scene>, epoch: u64, asked: Instant) {
     let line = match read {
         // One line of a drawing holds up none of the others.
         Read::Bad(bad) if this.drew && this.broken.is_none() => {
@@ -1653,8 +1663,6 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
         Err(why) => {
             this.in_doubt = !surely_nothing(&why);
             this.broken = Some(format!("{:?} failed: {why}", line.said));
-            // The rest of the reply does not run. What it held would go along with the next click of the user.
-            this.let_go = hands.let_go(shared).await.or(this.let_go.take());
         }
     }
 }
@@ -1890,6 +1898,44 @@ pub(crate) mod tests {
             assert_eq!(keys, goes.iter().map(|key| key.to_lowercase()).collect::<Vec<_>>(), "{id} {title}: {sent:?}");
             assert_eq!((this.ran.len(), this.broken.is_some()), if id == "half" { (0, true) } else { (1, false) }, "{:?}", this.broken);
             assert!(!this.in_doubt && this.broken.is_none_or(|why| why.contains("still open")));
+        }
+    }
+
+    /// Whatever way a line fails, the keys and the button that a line before it held are up at once, and not once the model is done.
+    #[tokio::test]
+    async fn a_line_that_fails_lets_go_at_once_whatever_the_reason() {
+        let act = |act| Read::Act(lume_dive_lines::Line { act, said: "a line".into(), index: 0 });
+        for (name, id, read, why) in [
+            ("scene-after-an-act", "1", act(Act::Draw(lume_dive_lines::scene::Part::End)), "may have changed the screen"),
+            ("line-left-open", "half", act(Act::Press { keys: vec!["b".into()] }), "still open"),
+            ("unreadable", "1", Read::Bad(lume_dive_lines::Bad { said: "pres b".into(), why: "no such command".into(), index: 0 }), "could not be read"),
+            ("fails", "1", act(Act::Click { x: 9000, y: 9000, button: Button::Left, count: 1 }), "outside of the picture"),
+            ("goes", "1", act(Act::Wait { ms: 1 }), ""),
+        ] {
+            let (sock, _seen) = daemon::tests::fake_comp(&format!("lets-go-{name}"), "ok");
+            let shared = daemon::tests::acting(&sock);
+            {
+                let mut st = shared.lock().await;
+                (st.wm_state.windows[0].id, st.wm_state.windows[0].title) = (id.into(), "Excalidraw".into());
+                st.wm_state.focused_window = Some(id.into());
+            }
+            if id == "half" {
+                crate::lapis::tests::left_open(&shared, id).await;
+            }
+            if name == "scene-after-an-act" {
+                trava::Visto::de(&shared, trava::Antes::le(&shared).await, None, None).await;
+                let action = lume_wm::WmAction::FocusWindow { id: "2".into() };
+                trava::sai(&mut *shared.lock().await, &crate::porta::Vai::Janela(&action), De::Ia);
+            }
+            let mut hands = Hands { keys: vec!["Control_L".into()], ..Hands::default() };
+            shared.lock().await.presas.teclas.push("Control_L".into());
+            let (mut this, mut cena) = (Round::default(), None);
+            let scale = Scale::of(&CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
+            daemon::as_task(&shared, carry_out(&shared, read, &mut this, &mut hands, &mut cena, scale, None, 0, Instant::now())).await;
+            let fails = !why.is_empty();
+            assert_eq!(this.broken.as_ref().is_some_and(|broken| broken.contains(why)), fails, "{name}: {:?}", this.broken);
+            assert_eq!((hands.holds(), this.let_go.is_some()), (!fails, fails), "{name}");
+            assert_eq!(shared.lock().await.presas.teclas.is_empty(), fails, "{name}: and the door knows");
         }
     }
 
