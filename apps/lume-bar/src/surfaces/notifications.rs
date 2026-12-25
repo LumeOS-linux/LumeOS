@@ -1032,13 +1032,7 @@ fn live_glance_widget<'a>(shared: &Shared<'a>) -> Element<'a, Msg> {
     } else {
         format!("{bat_pct}% · Battery")
     };
-    let net_str = if shared.sv.net.wifi_connected && !shared.sv.net.ssid.is_empty() {
-        shared.sv.net.ssid.clone()
-    } else if shared.sv.net.wifi_enabled {
-        "Wi-Fi ready".to_string()
-    } else {
-        "Offline".to_string()
-    };
+    let net_str = shared.sv.net.link_name().unwrap_or_else(|| "Offline".to_string());
 
     // On the popups' material the card is glass like the others (no longer an
     // opaque deep blue), with the same hierarchy: the hour in 42 light.

@@ -42,6 +42,9 @@ const EMA_ALPHA: f64 = 0.35;
 const AP_DEBOUNCE: Duration = Duration::from_millis(150);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// NetworkManager's `NM_DEVICE_STATE_ACTIVATED`.
+const NM_UP: u32 = 100;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Path {
     #[default]
@@ -79,6 +82,21 @@ impl State {
     /// The uplink pill shows when there is a phone tether or a live cable.
     pub fn uplink_shown(&self) -> bool {
         self.tether_present || (self.lan_present && self.lan_state >= 30)
+    }
+
+    /// What the machine is on the network by, in words: the Wi-Fi's name, the
+    /// cable or the phone. `None`: nothing. A VPN and the bridges of containers
+    /// are not it: under them it is what they go through.
+    pub fn link_name(&self) -> Option<String> {
+        let wifi = || self.wifi_connected.then(|| if self.ssid.is_empty() { "Wi-Fi".into() } else { self.ssid.clone() });
+        let cable = || (self.lan_state == NM_UP).then(|| "Ethernet".to_string());
+        match self.path {
+            Path::Lan => Some("Ethernet".into()),
+            Path::Tether => Some("Phone".into()),
+            Path::Wifi => wifi().or_else(cable),
+            Path::None => cable().or_else(wifi),
+            Path::Other => cable().or_else(wifi).or_else(|| self.tether_present.then(|| "Phone".into())),
+        }
     }
 }
 
@@ -840,6 +858,31 @@ pub async fn connect(ssid: String, password: Option<String>) -> Result<(), Failu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_is_offline_only_with_nothing_connected() {
+        let name = |s: State| s.link_name();
+        let cable = State { path: Path::Lan, lan_present: true, lan_state: 100, ..Default::default() };
+        // The Wi-Fi off, on, or waiting for a network: the cable is what it is on.
+        assert_eq!(name(cable.clone()).as_deref(), Some("Ethernet"));
+        assert_eq!(name(State { wifi_enabled: true, ..cable.clone() }).as_deref(), Some("Ethernet"));
+        let wifi = State { path: Path::Wifi, wifi_enabled: true, wifi_connected: true, ssid: "Casa".into(), ..Default::default() };
+        assert_eq!(name(wifi.clone()).as_deref(), Some("Casa"));
+        assert_eq!(name(State { ssid: String::new(), ..wifi.clone() }).as_deref(), Some("Wi-Fi"));
+        // Both: the one that is used.
+        assert_eq!(name(State { lan_present: true, lan_state: 100, ..wifi.clone() }).as_deref(), Some("Casa"));
+        assert_eq!(name(State { path: Path::Lan, lan_present: true, lan_state: 100, ..wifi.clone() }).as_deref(), Some("Ethernet"));
+        // A VPN with the whole route: what is under it.
+        assert_eq!(name(State { path: Path::Other, vpns: vec!["vfr".into()], ..cable.clone() }).as_deref(), Some("Ethernet"));
+        assert_eq!(name(State { path: Path::Other, vpns: vec!["vfr".into()], ..wifi }).as_deref(), Some("Casa"));
+        assert_eq!(name(State { path: Path::Tether, tether_present: true, ..Default::default() }).as_deref(), Some("Phone"));
+        // A cable with no way out is still one; one unplugged is not.
+        assert_eq!(name(State { path: Path::None, ..cable.clone() }).as_deref(), Some("Ethernet"));
+        assert_eq!(name(State { path: Path::None, lan_state: 20, ..cable }), None);
+        // Nothing, or only a bridge or a VPN with nothing under it.
+        assert_eq!(name(State { wifi_enabled: true, ..Default::default() }), None);
+        assert_eq!(name(State { path: Path::Other, vpns: vec!["vfr".into()], ..Default::default() }), None);
+    }
 
     #[test]
     fn nm_dbm_curve_uses_truncated_division() {
