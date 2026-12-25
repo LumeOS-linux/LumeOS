@@ -657,7 +657,8 @@ mod tests {
         }
     }
 
-    /// A form in one reply, as the model is told to write it: each field gets the keyboard by the click on it, and one Enter ends it.
+    /// A form in one reply, as the model is told to write it: each field gets the keyboard by the click on it. The key that ends it is of a
+    /// task that says to send or to save.
     #[tokio::test]
     async fn one_reply_fills_in_a_form_field_after_field() {
         let other = Element { name: "Cidade".into(), role: "entry", states: campo().states, ..element("Cidade", 100.0, 300.0, false) };
@@ -687,7 +688,11 @@ mod tests {
             let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
             crate::scene::tests::OLHAR.take();
             crate::actions::tests::describe_screen(None);
-            let went: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).map(|op| op["type"].as_str().unwrap_or_default().to_string()).collect();
+            let ops: Vec<serde_json::Value> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).collect();
+            assert_eq!(ops.iter().filter_map(|op| op["text"].as_str()).collect::<String>(), "AnaRecife", "{name}");
+            // A text goes out in parts.
+            let mut went: Vec<&str> = ops.iter().map(|op| op["type"].as_str().unwrap_or_default()).collect();
+            went.dedup();
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
             let one = if edits { &["pointer_click", "key_combo", "type_text"][..] } else { &["pointer_click", "type_text"] };
             assert_eq!(went, [one, one, &["key_combo"]].concat(), "{name}: {summary}: {asked}");
