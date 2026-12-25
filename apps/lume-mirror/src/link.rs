@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use flate2::{Compression, write::GzEncoder};
 use futures_util::{SinkExt, StreamExt};
 use ring::digest;
 use tokio_tungstenite::tungstenite::Message as Frame;
@@ -360,12 +361,15 @@ fn start_command(key: &str, how: &str, quality: Quality) -> String {
 
 /// Puts it there anew, over whatever has its name, and takes away those of
 /// other versions. `set -C`: it is written to a file made for it, or not at all.
+/// Packed: adb takes no command of 64 KiB.
 fn send_command() -> String {
     let sum = server_sum();
+    let mut packed = GzEncoder::new(Vec::new(), Compression::best());
+    let packed = packed.write_all(SERVER).and_then(|()| packed.finish()).expect("written to memory");
     format!(
         "{FOLDER}; F=$D/lume-mirror-{sum}.dex; N=$F.$$; rm -rf $D/lume-mirror-*; set -C; \
-         echo '{}' | base64 -d >$N && chmod 400 $N && mv $N $F",
-        STANDARD.encode(SERVER)
+         echo '{}' | base64 -d | gunzip >$N && chmod 400 $N && mv $N $F",
+        STANDARD.encode(packed)
     )
 }
 
@@ -539,6 +543,12 @@ mod tests {
     fn ask(wakes: bool, again: bool) -> Ask {
         let quality = Quality { size: 1280, fps: 30, mbps: 4, ..QUALITY };
         Ask { wanted: crate::phone::Wanted::Any, how: crate::phone::Pick::Usual, quality, wakes, again }
+    }
+
+    /// adb's own words are of four hexadecimal digits, and some of them are its.
+    #[test]
+    fn what_puts_the_server_there_is_no_longer_than_adb_takes() {
+        assert!(send_command().len() < 60_000, "{}", send_command().len());
     }
 
     #[test]
