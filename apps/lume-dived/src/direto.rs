@@ -897,6 +897,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     // Where the app in front takes one: a drawing, from the picture right before it.
     let mut cena: Option<Cena> = None;
     let mut takes_no_scene = false;
+    // How high the board of the last scene was, in its units. Of one that never was, any will do: its first line fails already.
+    let mut height = lume_dive_lines::scene::WIDTH;
     // The lines of a scene: of the one that is under way, and of the one that is there as a whole.
     let (mut of_scene, mut drawn): (Vec<String>, HashSet<String>) = (Vec::new(), HashSet::new());
     for round in 1usize.. {
@@ -988,9 +990,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             let text = question(fresh);
             let mut reader = Reader::pixels(i64::from(look.frame.width), i64::from(look.frame.height));
             reader.items(look.scene.as_deref().into_iter().flat_map(listed).map(|e| (i64::from(e.id), true)));
-            if let Some(cena) = &cena {
-                reader.draws(cena.height());
-            }
+            // Also where none is taken: as prose its lines would be lost, and nobody would tell the model.
+            height = cena.as_ref().map_or(height, Cena::height);
+            reader.draws(height);
             let quiet: SharedQuiet = Arc::new(std::sync::Mutex::new(Quiet { since: Some(Instant::now()), most: Duration::ZERO }));
             let (out, mut pieces) = unbounded_channel();
             let mut ask = Box::pin(now.ask(&text, Some(&look.frame).filter(|_| is_new || fresh), out, Arc::clone(&quiet), again, &mut spent));
@@ -1068,7 +1070,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                     break Some(Err(NO_ANSWER.into()));
                 }
                 again = true;
-                this = Round::default();
+                this = Round { drawn: drawn.clone(), ..Round::default() };
                 doing::waits(shared, ASKS_AGAIN).await;
                 now = match Talk::take(config).await {
                     Ok(talk) => talk,
