@@ -1225,8 +1225,8 @@ const NOT_SENT: &str = "Nothing was sent.";
 
 const COMING_ON: &str = "Dive is starting. It waits for LumeOS to listen for Esc twice, which stops it, and does nothing in your windows until then.\n\
      If this stays, restart the computer.";
-/// The same where it only looks: lume-comp follows no such request, so no Esc in another window stops it.
-const COMING_ON_TO_LOOK: &str = "O Dive está ligando e ainda não responde. Para parar uma resposta: Esc com o teclado na janela do Dive, ou o botão de parar.\n\
+/// The same where it only looks: lume-comp follows no such request, and while it runs the pill takes no keyboard, so no Esc stops it.
+const COMING_ON_TO_LOOK: &str = "O Dive está ligando e ainda não responde. Para parar uma resposta, use o botão de parar, na janela do Dive: o Esc não a para.\n\
      Se isto não sair daqui, reinicie o computador.";
 
 /// What goes to the AI, before the first of it does. Whoever changes what it tells of counts `TOLD` up, and the user is asked again.
@@ -1239,7 +1239,7 @@ const TELLS: &str = "O Dive está desligado. Antes de ligar, leia.\n\
      • os títulos das janelas abertas, também das que estão atrás;\n\
      • textos que ele lê dos programas.\n\
      Gerenciadores de senhas que ele conhece (Bitwarden, KeePassXC, 1Password, Enpass, Senhas e Chaves): a janela deles nunca é enviada, e com um deles à vista ele não envia nada e avisa. Outros ele não reconhece, e talvez nem a extensão deles no navegador.\n\
-     Para parar uma resposta: Esc com o teclado na janela do Dive, ou o botão de parar. Esc em outra janela não o para.\n\
+     Para parar uma resposta, use o botão de parar, na janela do Dive: o Esc não a para.\n\
      Ligar o Dive também liga a acessibilidade do sistema: os outros programas da sua conta passam a poder ler o texto das janelas. Ao desligar o Dive, ela volta ao que era.";
 const UNDERSTOOD: &str = "Entendi, ligar";
 /// In the place of the button that lets it act, where nobody let it.
@@ -3648,12 +3648,12 @@ mod tests {
         assert!(hud.turned_on && !hud.config.enabled, "the daemon turns it on");
         let _ = hud.update(event(status(false)));
         assert!(hud.turn_on_label().contains("only looks") && hud.off_text().unwrap().starts_with(DIVE_OFF));
-        // How to stop it is said as it is here: no Esc in another window does.
+        // How to stop it is said as it is here: no Esc does.
         let coming = |coming_on| DaemonEvent::Status { status: DiveStatus { coming_on, only_looks_here: true, mode: DiveMode::Guide, ..DiveStatus::default() } };
         let _ = hud.update(event(DaemonEvent::HudVisibility { visible: true, toggled: false }));
         let _ = hud.update(event(coming(true)));
         assert_eq!((hud.current_bubble().as_deref(), hud.on_text()), (Some(COMING_ON_TO_LOOK), Some(COMING_ON_TO_LOOK)));
-        assert!([TELLS, COMING_ON_TO_LOOK].iter().all(|text| text.contains("Esc com o teclado na janela do Dive")) && !COMING_ON_TO_LOOK.contains("Esc twice"));
+        assert!([TELLS, COMING_ON_TO_LOOK].iter().all(|text| text.contains("use o botão de parar") && text.contains("o Esc não a para")) && !COMING_ON_TO_LOOK.contains("Esc twice"));
         let _ = hud.update(event(coming(false)));
         assert_ne!(hud.current_bubble().as_deref(), Some(COMING_ON_TO_LOOK), "it goes once it is on");
     }
