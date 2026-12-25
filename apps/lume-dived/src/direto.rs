@@ -23,10 +23,10 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::arrival::{self, Not};
-use crate::capture::{CapturedFrame, capture_screen};
+use crate::capture::CapturedFrame;
 use crate::cena::{Cena, NoScene};
 use crate::daemon::{self, SharedState, refresh_windows};
-use crate::direct::{self, Allowed, Ended, Scale, takers, drag, open_eyed, send, send_to, windows_of};
+use crate::direct::{self, Allowed, Ended, Scale, takers, drag, send, send_to, shows_a_kept_tab, unseen, windows_of, config_now};
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::porta::De;
@@ -295,7 +295,7 @@ impl Talk {
     /// Asks, and hands on what the model writes as it comes. `Ok` when it ended, and whether by itself: at
     /// the limit of its length the last line may be a half of one. Dropped half way it is of no use any
     /// more, for the rest of the answer is still to come.
-    async fn ask(&mut self, text: &str, picture: Option<&CapturedFrame>, out: UnboundedSender<Sign>, quiet: SharedQuiet, again: bool, spent: &mut Spent) -> Result<bool, String> {
+    async fn ask(&mut self, shared: &Arc<Mutex<SharedState>>, text: &str, picture: Option<&CapturedFrame>, out: UnboundedSender<Sign>, quiet: SharedQuiet, again: bool, spent: &mut Spent) -> Result<bool, String> {
         let bytes = picture.map_or(0, |frame| frame.base64.len());
         let fresh = self.pictures == 0;
         self.pictures += u32::from(picture.is_some());
@@ -312,13 +312,14 @@ impl Talk {
         let image = picture.map(|frame| json!({ "type": "image", "source": { "type": "base64", "media_type": frame.mime_type, "data": frame.base64 } }));
         let content: Vec<Value> = image.into_iter().chain([json!({ "type": "text", "text": text })]).collect();
         let line = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": content } }));
-        let answer = self.exchange(&line, &out, spent, &mut trip).await;
+        let answer = self.exchange(shared, &line, &out, spent, &mut trip).await;
         trip.told["end"] = json!(answer.as_ref().err().map_or("answered", |err| refusal::class(err)));
         answer
     }
 
-    async fn exchange(&mut self, line: &str, out: &UnboundedSender<Sign>, spent: &mut Spent, trip: &mut Trip) -> Result<bool, String> {
-        crate::onde::may_help()?;
+    async fn exchange(&mut self, shared: &Arc<Mutex<SharedState>>, line: &str, out: &UnboundedSender<Sign>, spent: &mut Spent, trip: &mut Trip) -> Result<bool, String> {
+        // The process may have waited for its turn, and this may be the second time that the same is asked.
+        daemon::may_go_on(shared).await?;
         self.stdin.write_all(line.as_bytes()).await.map_err(|err| format!("warm Claude stdin write failed: {err}"))?;
         let _ = self.stdin.flush().await;
         spent.sent();
@@ -640,15 +641,11 @@ fn ids(wm: &WmState) -> HashSet<String> {
 /// The screen in front, and the windows as they were then.
 async fn picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedFrame, WmState), String> {
     refresh_windows(shared).await;
-    let (wm, config) = {
-        let st = shared.lock().await;
-        (st.wm_state.clone(), open_eyed(&st.config))
-    };
-    let edge = wm.focused_output_ref().map_or(LONGEST_EDGE, |output| {
+    let edge = shared.lock().await.wm_state.focused_output_ref().map_or(LONGEST_EDGE, |output| {
         let (width, height) = output.logical_size();
         longest_edge(width, height)
     });
-    Ok((capture_screen(&wm, &config, None, Some(edge)).await?, wm))
+    direct::picture(shared, edge).await
 }
 
 /// The same picture as it is now, to compare one place of it. No model gets it.
@@ -673,7 +670,11 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
             log::warn!("lume-dived: the picture of {}x{} is made smaller on the way", frame.width, frame.height);
         }
         let scene = tokio::time::timeout(LISTS_IN, crate::actions::refresh_scene(shared, "claude_fast")).await.ok();
-        return Ok(Look { frame, scene, windows: windows_of(&wm), shown: ids(&wm), antes });
+        let config = config_now(shared).await;
+        if scene.as_deref().is_some_and(|scene| shows_a_kept_tab(scene, &config)) {
+            return Err(direct::TAB.into());
+        }
+        return Ok(Look { frame, scene, windows: windows_of(&wm, &config), shown: ids(&wm), antes });
     }
 }
 
@@ -1215,7 +1216,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         shared.lock().await.visto = None;
         let mut look = match look(shared, seen.as_ref()).await {
             Ok(look) => look,
-            Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
+            Err(err) => return ended(false, &unseen(&err)),
         };
         let is_full = { is_full_screen(&shared.lock().await.wm_state) } && cena.as_ref().is_none_or(|cena| !cena.began());
         if is_full && is_to_draw_now {
@@ -1229,14 +1230,14 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 gives_room(shared, &id, at).await;
                 look = match self::look(shared, None).await {
                     Ok(look) => look,
-                    Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
+                    Err(err) => return ended(false, &unseen(&err)),
                 };
             }
         }
         if round == 1 && !is_full && is_to_draw(request) && Allowed::here().is_some() && crate::lapis::gives_the_lock_back(shared).await {
             look = match self::look(shared, None).await {
                 Ok(look) => look,
-                Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
+                Err(err) => return ended(false, &unseen(&err)),
             };
         }
         if let Some(scene) = look.scene.take() {
@@ -1249,11 +1250,16 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             }
             look = match self::look(shared, None).await {
                 Ok(look) => look,
-                Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
+                Err(err) => return ended(false, &unseen(&err)),
             };
             if let Some(scene) = look.scene.take() {
                 look.scene = Some(list_again(shared, &mut listed_before, scene).await);
             }
+        }
+        // The list may have been read again since.
+        let settings = config_now(shared).await;
+        if look.scene.as_deref().is_some_and(|scene| shows_a_kept_tab(scene, &settings)) {
+            return ended(false, direct::TAB);
         }
         let picture_ms = looked.elapsed().as_millis() as u64;
         let scale = Scale::of(&look.frame);
@@ -1335,7 +1341,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             reader.draws(height);
             let quiet: SharedQuiet = Arc::new(std::sync::Mutex::new(Quiet { since: Some(Instant::now()), most: Duration::ZERO }));
             let (out, mut pieces) = unbounded_channel();
-            let mut ask = Box::pin(now.ask(&text, Some(&look.frame).filter(|_| is_new || fresh), out, Arc::clone(&quiet), again, &mut spent));
+            let mut ask = Box::pin(now.ask(shared, &text, Some(&look.frame).filter(|_| is_new || fresh), out, Arc::clone(&quiet), again, &mut spent));
             let mut answer: Option<Result<bool, String>> = None;
             let mut model = Some(times::part(shared, Part::Model).await);
             let (mut heard, mut thinks, mut is_slow, mut is_mute) = (Instant::now(), false, false, false);
@@ -1857,6 +1863,13 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// One question to a process of its own.
+    pub(crate) async fn asks_once(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, text: &str) -> Result<bool, String> {
+        let (out, _pieces) = unbounded_channel();
+        let quiet: SharedQuiet = Arc::new(std::sync::Mutex::new(Quiet { since: Some(Instant::now()), most: Duration::ZERO }));
+        Talk::new(config, Thinks::read(""))?.ask(shared, text, None, out, quiet, false, &mut Spent::default()).await
+    }
 
     /// A drag that finds no window never had the lease, and what a line held went on being down.
     #[tokio::test]

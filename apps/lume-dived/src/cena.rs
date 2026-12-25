@@ -13,9 +13,8 @@ use lume_dive_lines::scene::{Area, Color, Hue, Kind, Paint, Part, Point, Rect, S
 use serde_json::json;
 use tokio::sync::Mutex;
 
-use crate::capture::{CapturedFrame, capture_screen};
+use crate::capture::CapturedFrame;
 use crate::daemon::{SharedState, refresh_windows};
-use crate::direct::open_eyed;
 use crate::lapis::{Lapis, Missed, SILENT};
 use crate::scene::Scene;
 use crate::trace;
@@ -1202,15 +1201,11 @@ async fn photo(shared: &Arc<Mutex<SharedState>>) -> Option<Photo> {
     #[cfg(test)]
     tests::paints(Instant::now());
     refresh_windows(shared).await;
-    let (wm, config) = {
-        let st = shared.lock().await;
-        (st.wm_state.clone(), open_eyed(&st.config))
-    };
-    let edge = wm.focused_output_ref().map_or(1568, |output| {
+    let edge = shared.lock().await.wm_state.focused_output_ref().map_or(1568, |output| {
         let (width, height) = output.logical_size();
         crate::direto::longest_edge(width, height)
     });
-    Photo::of(capture_screen(&wm, &config, None, Some(edge)).await.ok()?).await
+    Photo::of(crate::direct::picture(shared, edge).await.ok()?.0).await
 }
 
 #[cfg(test)]

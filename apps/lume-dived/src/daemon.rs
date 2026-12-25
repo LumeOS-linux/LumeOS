@@ -4929,25 +4929,42 @@ async fn holds_back_the_screen(shared: Arc<Mutex<SharedState>>, turn: u64) {
     }
 }
 
+/// Asked by the direct Dive right before and after each picture, before each question to the AI and before each act: whether no private
+/// window is in sight and the screen is open. If not, the request ends here and lets go of all that it holds.
+pub(crate) async fn may_go_on(shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+    let (comp, config, turn) = {
+        let st = shared.lock().await;
+        (st.comp.clone(), st.config.clone(), st.turns)
+    };
+    let Err(why) = onde::is_clear(&comp, &config).await else { return Ok(()) };
+    Err(ends_for(shared, turn, &why).await.into())
+}
+
 /// Whether the request `turn` goes on and the screen may still go out. If only the first, it ends here, and its model with it.
 async fn still_shows(shared: &Arc<Mutex<SharedState>>, turn: u64) -> bool {
-    let (comp, config) = {
+    let (comp, config, is_direct) = {
         let st = shared.lock().await;
         if st.turns != turn || !st.turn_open {
             return false;
         }
-        (st.comp.clone(), st.config.clone())
+        (st.comp.clone(), st.config.clone(), st.direct == Some(turn))
     };
-    let Err(why) = onde::may_tell(&comp, &config).await else { return true };
-    let mut st = shared.lock().await;
-    if st.turns != turn || !st.turn_open {
-        return false;
-    }
-    let why = onde::held_back(&why).unwrap_or(LOOKS_ONLY);
-    st.stopped_by.get_or_insert(why);
-    st.cancel_turn_and_drop_lease(DivePhase::Idle, Some(why.into()));
-    end_turn(&mut st, turn, false, why);
+    let shows = if is_direct { onde::is_clear(&comp, &config).await } else { onde::may_tell(&comp, &config).await };
+    let Err(why) = shows else { return true };
+    ends_for(shared, turn, &why).await;
     false
+}
+
+/// Ends the request `turn`, if it is still open, for `why` of `onde.rs`. Gives back what the user reads, which names no window.
+async fn ends_for(shared: &Arc<Mutex<SharedState>>, turn: u64, why: &str) -> &'static str {
+    let why = onde::held_back(why).unwrap_or(LOOKS_ONLY);
+    let mut st = shared.lock().await;
+    if st.turns == turn && st.turn_open {
+        st.stopped_by.get_or_insert(why);
+        st.cancel_turn_and_drop_lease(DivePhase::Idle, Some(why.into()));
+        end_turn(&mut st, turn, false, why);
+    }
+    why
 }
 
 /// One request of the direct Dive. A stop drops all of it at once: the question to the model, and the lease, which lets go of what
@@ -4966,6 +4983,17 @@ pub(crate) fn direct_turn(
             mind.over().await;
             return;
         }
+        let (comp, config) = {
+            let st = shared.lock().await;
+            (st.comp.clone(), st.config.clone())
+        };
+        if let Err(why) = onde::is_clear(&comp, &config).await {
+            // Nothing went out yet, and nothing does: neither the titles nor what was asked for.
+            end_turn(&mut *shared.lock().await, turn, false, &not_done(&why, None));
+            mind.over().await;
+            return;
+        }
+        let _watch = Ends(tokio::spawn(holds_back_the_screen(Arc::clone(&shared), turn)));
         let mut stopped = false;
         let ended = tokio::select! {
             biased;
@@ -9543,6 +9571,8 @@ pub(crate) mod tests {
     mod since_accepted;
 
     mod direct_ends;
+
+    mod direct_private;
 
     mod outside;
 

@@ -112,6 +112,8 @@ pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> R
             // The question had the keyboard, and what is compared is still what was there before it.
             Resposta::Sim => trava::volta(shared, vai, de).await?,
         }
+        // Last, for all of the above takes a while. To let go is never asked.
+        crate::daemon::may_go_on(shared).await?;
     }
     // What takes the controls first says so when it goes, see `trava::ainda`.
     if matches!(vai, Vai::Janela(_) | Vai::Programa { .. } | Vai::Mata { .. }) {

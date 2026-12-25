@@ -323,6 +323,12 @@ impl Hands<'_> {
         if refresh_windows(self.shared).await { Ok(self.shared.lock().await.wm_state.clone()) } else { Err("o compositor não disse quais janelas há".into()) }
     }
 
+    /// Those that the model may hear of. A private one is not found by its name, and no answer lists it.
+    async fn told(self) -> Result<WmState, String> {
+        let wm = self.windows().await?;
+        Ok(crate::onde::without_kept(wm, &self.shared.lock().await.config))
+    }
+
     /// Waits until the windows are as `done` wants them. `false`: they never were.
     async fn until(self, limit: Duration, done: impl Fn(&WmState) -> bool) -> Result<bool, String> {
         let end = Instant::now() + limit;
@@ -358,7 +364,7 @@ impl Hands<'_> {
             return Err("não foi feito: the act before it may have brought another window to the front. Name the window, or look at the new picture first".into());
         }
         let apps = all_apps().await;
-        let wm = called(self.windows().await?, &apps);
+        let wm = called(self.told().await?, &apps);
         let front = in_front(&wm).map(|w| w.id.clone());
         let found = windows_of(&wm, front.as_deref(), said, &apps);
         if !found.is_empty() {
@@ -426,6 +432,10 @@ impl Hands<'_> {
         let pids: HashSet<u32> = found.iter().map(|w| w.pid).collect();
         if pids.iter().any(|&pid| pid < 2 || pid == std::process::id()) {
             return Err("o compositor não disse qual programa está por trás da janela".into());
+        }
+        let private = |all: &WmState| all.windows.iter().any(|w| pids.contains(&w.pid) && !wm.windows.iter().any(|told| told.id == w.id));
+        if private(&self.windows().await?) {
+            return Err("o mesmo programa tem outra janela, que fecharia junto".into());
         }
         let others: Vec<String> = wm.windows.iter().filter(|w| pids.contains(&w.pid) && !found.iter().any(|f| f.id == w.id)).map(title_of).collect();
         if !others.is_empty() {
@@ -503,7 +513,7 @@ impl Hands<'_> {
         let also = if also.is_empty() { String::new() } else { format!(". Parecidos: {}", also.join("; ")) };
         let is_new = |wm: &WmState| wm.windows.iter().any(|w| !before.contains(&w.id) && !is_the_dive(w));
         if self.until(WINDOW_WITHIN, is_new).await? {
-            let new = called(self.windows().await?, &all_apps().await).windows.iter().find(|w| !before.contains(&w.id) && !is_the_dive(w)).map(title_of).unwrap_or_default();
+            let new = called(self.told().await?, &all_apps().await).windows.iter().find(|w| !before.contains(&w.id) && !is_the_dive(w)).map(title_of).unwrap_or_default();
             return Ok(format!("abriu {name}; janela nova: «{new}»{also}"));
         }
         // It may go on in a window that it had already.
@@ -1385,6 +1395,28 @@ pub(crate) mod tests {
         // One that is not there.
         let none = now(&acting(&sock), &["focar", "gimp"]).await;
         assert_eq!(none.unwrap_err(), "não foi feito: não achei a janela «gimp». Abertas: Loja; Ana");
+    }
+
+    /// Neither by its name nor in the list of those that are open, and it does not go along with another one of its program.
+    #[tokio::test]
+    async fn a_private_window_is_not_found_and_not_told_of() {
+        system("private", &[]);
+        let (sock, seen) = fake_comp("sistema-private", "ok");
+        let shared = acting(&sock);
+        let away = |w: WmWindow| WmWindow { minimized: true, ..w };
+        shared.lock().await.wm_state = showing(vec![titled("1", "firefox", "Loja", true), away(titled("2", "org.keepassxc.KeePassXC", "Cofre", false)), away(titled("3", "org.caderno.App", "Ana", false))]).unwrap();
+        shared.lock().await.config.blocked_app_ids.push("caderno".into());
+        for name in ["cofre", "keepassxc", "caderno", "2", "Ana"] {
+            assert_eq!(now(&shared, &["fechar", name]).await.unwrap_err(), format!("não foi feito: não achei a janela «{name}». Abertas: Loja"));
+        }
+        assert!(!asked_to_act(&seen).iter().any(|op| op["op"] == "action"));
+        // Its program would end with the other one, and the user is not told which it is.
+        let mut st = shared.lock().await;
+        st.wm_state = showing(vec![WmWindow { pid: 777_777_777, ..titled("1", "firefox", "Loja", true) }, away(WmWindow { pid: 777_777_777, ..titled("2", "firefox", "Bitwarden", false) })]).unwrap();
+        st.asked = "força o fechamento da loja".into();
+        drop(st);
+        let refused = now(&shared, &["matar", "1"]).await.unwrap_err();
+        assert!(refused.contains("outra janela, que fecharia junto") && !refused.contains("Bitwarden"), "{refused}");
     }
 
     #[tokio::test]

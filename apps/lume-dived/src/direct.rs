@@ -423,11 +423,10 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
             doing::now(shared, doing::LOOKS.into()).await;
         }
         let looked = Instant::now();
-        let (wm, config) = {
+        let wm = {
             let _time = times::part(shared, Part::Picture).await;
             refresh_windows(shared).await;
-            let st = shared.lock().await;
-            (st.wm_state.clone(), open_eyed(&st.config))
+            shared.lock().await.wm_state.clone()
         };
         let blind = round == 1 && without;
         let antes = trava::Antes::le(shared).await;
@@ -439,14 +438,14 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
             // Beside each other, and the words only as long as they come in time.
             let client = shared.lock().await.scene_client.clone();
             let says = tokio::time::timeout(READS, client.page_says(&wm));
-            let edge = Some(longest_edge(&wm));
-            let (frame, says) = tokio::join!(capture_screen(&wm, &config, None, edge), says);
+            let lists = tokio::time::timeout(READS, crate::actions::refresh_scene(shared, "direct"));
+            let (taken, says, scene) = tokio::join!(picture(shared, longest_edge(&wm)), says, lists);
             page = says.ok().flatten().unwrap_or_default();
-            frame
+            if scene.is_ok_and(|scene| shows_a_kept_tab(&scene, &config_now(shared).await)) { Err(TAB.into()) } else { taken.map(|(frame, _)| frame) }
         };
         let frame = match frame {
             Ok(frame) => frame,
-            Err(err) => return Ended { ok: false, say: format!("Não consegui ver a tela: {err}") },
+            Err(err) => return Ended { ok: false, say: unseen(&err) },
         };
         let picture_ms = looked.elapsed().as_millis() as u64;
         volta.sees(&wm, None);
@@ -462,11 +461,14 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
                 request,
                 photo: (!blind).then(|| Photo { mime: &frame.mime_type, base64: &frame.base64, width: frame.width, height: frame.height }),
                 so_far: &lines,
-                windows: &windows_of(&wm),
+                windows: &windows_of(&wm, &config_now(shared).await),
                 page: &page,
                 earlier: &earlier,
             };
-            Box::pin(mind.ask(&ask, &mut spent)).await
+            match daemon::may_go_on(shared).await {
+                Ok(()) => Box::pin(mind.ask(&ask, &mut spent)).await,
+                Err(why) => return Ended { ok: false, say: why },
+            }
         };
         shared.lock().await.times.model(epoch, spent);
         let model_ms = asked.elapsed().as_millis() as u64;
@@ -535,15 +537,42 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
     unreachable!("the rounds have no last one")
 }
 
-/// The user's switch for pictures stands. The list of private windows does not count here.
-pub(crate) fn open_eyed(config: &DiveConfig) -> DiveConfig {
-    DiveConfig { blocked_app_ids: Vec::new(), jpeg_quality: 75, ..config.clone() }
+/// The settings as they are now, and not as they were when the request began: the list of private windows counts from one act to the next.
+pub(crate) async fn config_now(shared: &Arc<Mutex<SharedState>>) -> DiveConfig {
+    shared.lock().await.config.clone()
 }
 
+/// The screen in front, not wider or higher than `edge`, and the windows as they were then. Every picture of the direct Dive is from here.
+/// A private window may come up while it is taken, so it is asked for before and after.
+pub(crate) async fn picture(shared: &Arc<Mutex<SharedState>>, edge: u32) -> Result<(CapturedFrame, WmState), String> {
+    refresh_windows(shared).await;
+    let (wm, config) = {
+        let st = shared.lock().await;
+        (st.wm_state.clone(), DiveConfig { jpeg_quality: 75, ..st.config.clone() })
+    };
+    daemon::may_go_on(shared).await?;
+    let frame = capture_screen(&wm, &config, None, Some(edge)).await?;
+    daemon::may_go_on(shared).await?;
+    Ok((frame, wm))
+}
 
-pub(crate) fn windows_of(wm: &WmState) -> String {
+/// Why nothing goes out although no window is private.
+pub(crate) const TAB: &str = "Parei: a janela da frente mostra uma aba ou um painel que eu nunca envio (gerenciador de senhas), e não enviei esta tela. Feche-o e pergunte de novo.";
+
+/// Whether a vault is open in a tab or a side bar of the window that `scene` was read of. Its title may not tell.
+pub(crate) fn shows_a_kept_tab(scene: &crate::scene::Scene, config: &DiveConfig) -> bool {
+    scene.shows_tab(|name| crate::onde::is_kept(name, name, config))
+}
+
+/// What the user reads when there is no picture for `why`.
+pub(crate) fn unseen(why: &str) -> String {
+    if why.starts_with("Parei: ") { why.into() } else { format!("Não consegui ver a tela: {why}") }
+}
+
+/// A private window is not told of either, wherever it is.
+pub(crate) fn windows_of(wm: &WmState, config: &DiveConfig) -> String {
     let line = |w: &lume_wm::WmWindow| format!("- {} {:?}{}\n", w.app_id, w.title, if w.focused { " [in front]" } else { "" });
-    wm.windows.iter().filter(|w| !w.minimized).take(12).map(line).collect()
+    wm.windows.iter().filter(|w| !w.minimized && !crate::onde::is_kept_window(w, config)).take(12).map(line).collect()
 }
 
 /// One round, for the rounds after it.

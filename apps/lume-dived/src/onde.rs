@@ -76,6 +76,12 @@ pub(crate) fn acts_here() -> bool {
     }
 }
 
+/// Whether this is a virtual machine marked for tests: what holds back the screen for the Dive that only looks, and for the older one, does
+/// not count there. It is the same question as [`acts_here`] as long as no other machine may act.
+pub(crate) fn is_for_tests() -> bool {
+    acts_here()
+}
+
 /// Whether it may act `now`, and never was told that it may not.
 fn stays(was_shut: &AtomicBool, now: bool) -> bool {
     if !now {
@@ -104,20 +110,22 @@ pub(crate) fn mode(lock: Lock, mode: DiveMode) -> DiveMode {
 
 /// Whether the user still has to read what goes to the AI. In a machine marked for tests nobody is there to read it.
 pub(crate) fn has_to_tell(config: &DiveConfig) -> bool {
-    !config.is_told() && !acts_here()
+    !config.is_told() && !is_for_tests()
 }
 
 /// Whether a window, or a tab, is one that the user keeps private. Where the Dive only looks the names that the user reads of are always
 /// among them, whatever `dive.json` lists, and a title is enough: the vault of a browser is a page of it.
 pub(crate) fn is_private(app_id: &str, title: &str, config: &DiveConfig) -> bool {
+    if is_for_tests() { is_window_blocked(app_id, title, config) } else { is_kept(app_id, title, config) }
+}
+
+/// The same everywhere, also in a machine of tests. The direct Dive goes by this and by the ones below that say so.
+pub(crate) fn is_kept(app_id: &str, title: &str, config: &DiveConfig) -> bool {
     const VAULTS: [&str; 10] = ["scrcpy", "bitwarden", "keepass", ".kdbx", "1password", "enpass", "seahorse", "senhas e chaves", "passwords and keys", "gnome-keyring"];
     /// The whole title that the commands of this system give to the screen of a phone or of a tablet. A page about one is not that.
     const MIRRORED: [&str; 2] = ["galaxy s22 ultra", "tab s7 lite"];
     if is_window_blocked(app_id, title, config) {
         return true;
-    }
-    if acts_here() {
-        return false;
     }
     let made_with = default_blocked_app_ids();
     let added = config.blocked_app_ids.iter().map(|name| name.trim().to_lowercase()).filter(|name| !name.is_empty() && !made_with.contains(name));
@@ -128,8 +136,13 @@ pub(crate) fn is_private(app_id: &str, title: &str, config: &DiveConfig) -> bool
 /// The same for a window, where the program behind it counts too: one that chose its own title and `app_id` is still told by the file that
 /// runs. lume-comp may not say which process that is, and it may not be read: then only what the window says counts.
 pub(crate) fn is_private_window(w: &WmWindow, config: &DiveConfig) -> bool {
+    if is_for_tests() { is_private(&w.app_id, &w.title, config) } else { is_kept_window(w, config) }
+}
+
+/// The same everywhere.
+pub(crate) fn is_kept_window(w: &WmWindow, config: &DiveConfig) -> bool {
     let runs = || std::fs::read_link(format!("/proc/{}/exe", w.pid)).ok()?.file_name().map(|name| name.to_string_lossy().into_owned());
-    is_private(&w.app_id, &w.title, config) || !acts_here() && w.pid != 0 && runs().is_some_and(|program| is_private(&program, "", config))
+    is_kept(&w.app_id, &w.title, config) || w.pid != 0 && runs().is_some_and(|program| is_kept(&program, "", config))
 }
 
 /// Asked right before anything of the screen is put together for a model, be it the picture, a text or the title of a window: when one
@@ -139,16 +152,18 @@ pub(crate) fn may_show(wm: &WmState, config: &DiveConfig) -> Result<(), String> 
     if has_to_tell(config) {
         return Err(NOT_TOLD.into());
     }
-    if acts_here() {
-        return Ok(());
-    }
+    if is_for_tests() { Ok(()) } else { none_in_sight(wm, config) }
+}
+
+/// Everywhere: none that is in sight is private.
+fn none_in_sight(wm: &WmState, config: &DiveConfig) -> Result<(), String> {
     if wm.windows.is_empty() && wm.outputs.is_empty() {
         return Err(NOBODY_TOLD.into());
     }
     // Whether another window covers it is not asked: a window may be translucent.
     let on_top: Vec<i32> = wm.workspaces.iter().filter(|desktop| desktop.active).map(|desktop| desktop.id).collect();
     let is_shown = |w: &&WmWindow| !w.minimized && (on_top.is_empty() || on_top.contains(&w.workspace_id));
-    match wm.windows.iter().filter(is_shown).find(|w| is_private_window(w, config)) {
+    match wm.windows.iter().filter(is_shown).find(|w| is_kept_window(w, config)) {
         Some(w) => Err(format!("{PRIVATE_IN_SIGHT}: '{}'. The user has to minimize it first", w.app_id)),
         None => Ok(()),
     }
@@ -156,10 +171,13 @@ pub(crate) fn may_show(wm: &WmState, config: &DiveConfig) -> Result<(), String> 
 
 /// The windows that a model may hear of: a private one that is away is not told of either. Where the Dive may act all of them are, for
 /// it may have to leave one alone.
-pub(crate) fn told_of(mut wm: WmState, config: &DiveConfig) -> WmState {
-    if !acts_here() {
-        wm.windows.retain(|w| !is_private_window(w, config));
-    }
+pub(crate) fn told_of(wm: WmState, config: &DiveConfig) -> WmState {
+    if is_for_tests() { wm } else { without_kept(wm, config) }
+}
+
+/// Everywhere: the windows without the private ones.
+pub(crate) fn without_kept(mut wm: WmState, config: &DiveConfig) -> WmState {
+    wm.windows.retain(|w| !is_kept_window(w, config));
     wm
 }
 
@@ -167,7 +185,7 @@ pub(crate) fn told_of(mut wm: WmState, config: &DiveConfig) -> WmState {
 /// AI was waited for. Whoever was given no `lume-comp` to ask sends nothing.
 pub(crate) async fn may_send(comp: Option<&LumeCompBackend>, config: &DiveConfig) -> Result<(), String> {
     match comp {
-        _ if acts_here() => Ok(()),
+        _ if is_for_tests() => Ok(()),
         Some(comp) => may_tell(comp, config).await,
         None => Err(ONLY_LOOKS.into()),
     }
@@ -188,19 +206,29 @@ pub(crate) fn held_back(why: &str) -> Option<&'static str> {
 /// Whether anything of the screen may go to a model right now: lume-comp says which windows there are, none in sight is private, and the
 /// screen is open.
 pub(crate) async fn may_tell(comp: &LumeCompBackend, config: &DiveConfig) -> Result<(), String> {
-    if acts_here() {
+    if is_for_tests() {
         return Ok(());
     }
-    is_open(comp.socket_path()).await?;
-    may_show(&comp.snapshot().await.map_err(|_| NOBODY_TOLD)?, config)
+    is_clear(comp, config).await
+}
+
+/// Everywhere: the same.
+pub(crate) async fn is_clear(comp: &LumeCompBackend, config: &DiveConfig) -> Result<(), String> {
+    if has_to_tell(config) {
+        return Err(NOT_TOLD.into());
+    }
+    is_unlocked(comp.socket_path()).await?;
+    none_in_sight(&comp.snapshot().await.map_err(|_| NOBODY_TOLD)?, config)
 }
 
 /// Whether the screen is open, asked before and after a picture: lume-comp says whether it is locked.
 /// Without an answer there is no picture.
 pub(crate) async fn is_open(socket: &Path) -> Result<(), String> {
-    if acts_here() {
-        return Ok(());
-    }
+    if is_for_tests() { Ok(()) } else { is_unlocked(socket).await }
+}
+
+/// Everywhere: the same.
+async fn is_unlocked(socket: &Path) -> Result<(), String> {
     // The session last: lume-comp may take its time.
     DiveLeaseClient::is_open_at(socket).await.map_err(|err| format!("{MAY_BE_LOCKED}: {err}"))?;
     let seen = tokio::time::timeout(SEEN_IN, is_seen(socket)).await.unwrap_or_else(|_| Err("logind does not answer".into()));
