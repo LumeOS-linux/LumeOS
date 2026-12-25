@@ -5,7 +5,11 @@
 //! `porta.rs` calls [`antes`] before an act goes out, and compares the screen once more after a yes. The question itself, who may answer it
 //! and what a yes covers are in `confirm.rs`; which words tell of what are in `risk.rs`.
 //!
-//! What it cannot see: a button that says one thing and does another, one drawn inside a drawing, and a page that acts by itself.
+//! With `always_never_terminal` whatever gives the system a command is turned down and not asked about: a terminal, an app that has one or
+//! that commands agents, and a box that runs a line.
+//!
+//! What it cannot see: a box of that kind that is no window, a terminal in a page that does not say that it is one, a button that says one
+//! thing and does another, one drawn inside a drawing, and a page that acts by itself.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +44,19 @@ const HAS_CONTROLS: &str = "refused: the text has signs that are keys and not le
 /// keeps its hands off are only ones that it does not know, and the rules for all apps are for them.
 pub(crate) fn runs_commands(w: &WmWindow) -> bool {
     matches!(hands_off(w), Some(TERMINALS_OFF | AGENTS_OFF))
+}
+
+/// The windows where one line runs a program. Most of these are no window, and then nobody can tell them from the bar.
+fn is_run_box(name: &str) -> bool {
+    const NAMES: [&str; 14] =
+        ["krunner", "rofi", "wofi", "fuzzel", "tofi", "bemenu", "dmenu", "gmrun", "xfrun4", "xfce4-appfinder", "lxqt-runner", "ulauncher", "albert", "walker"];
+    let name = name.to_lowercase();
+    NAMES.iter().any(|known| name.rsplit('.').next() == Some(*known))
+}
+
+/// Why nothing of the Dive goes to `w` where the user wants it out of terminals.
+fn takes_commands(w: &WmWindow) -> Option<&'static str> {
+    hands_off(w).filter(|_| runs_commands(w)).or_else(|| is_run_box(&w.app_id).then_some(TERMINALS_OFF))
 }
 
 /// `keys` as people call them.
@@ -109,7 +126,8 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
     if when == When::Never {
         return Ok(Resposta::Livre);
     }
-    let Some(first) = weigh(shared, vai, cena).await? else {
+    let never = when == When::AlwaysNeverTerminal;
+    let Some(first) = weigh(shared, vai, cena, never).await? else {
         remembers(shared, vai).await;
         return Ok(Resposta::Livre);
     };
@@ -126,7 +144,7 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
                 Some(subject) => Some(subject),
                 None => {
                     is_allowed(vai, &shared.lock().await.wm_state)?;
-                    weigh(shared, vai, None).await?
+                    weigh(shared, vai, None, never).await?
                 }
             };
             match (now, yes) {
@@ -149,7 +167,8 @@ pub(crate) async fn solta(shared: &Arc<Mutex<SharedState>>, ponto: (f64, f64), j
     if when == When::Never {
         return Ok(());
     }
-    let seen = Seen::of(shared, janela, None).await;
+    let seen = Seen::of(shared, janela, None).await.kept_out(when == When::AlwaysNeverTerminal);
+    seen.may_reach()?;
     match seen.drop_on(ponto).await {
         Some(_) => Err(HELD.into()),
         None => Ok(()),
@@ -345,10 +364,34 @@ struct Seen {
     scene: Option<Arc<Scene>>,
     /// See [`runs_commands`].
     runs: bool,
+    /// The user wants the Dive out of whatever gives the system a command.
+    never: bool,
     asked: String,
 }
 
 impl Seen {
+    fn kept_out(self, never: bool) -> Self {
+        Self { never, ..self }
+    }
+
+    fn may_reach(&self) -> Result<(), String> {
+        match self.window.as_ref().filter(|_| self.never).and_then(takes_commands) {
+            Some(why) => Err(why.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// The same for what has the keyboard: a page may have a terminal inside. One that does not tell that it is one is a limit of this.
+    async fn may_type(&self) -> Result<(), String> {
+        self.may_reach()?;
+        let Some(scene) = self.scene.as_ref().filter(|_| self.never) else { return Ok(()) };
+        let is_one = match self.focused() {
+            Some(element) if self.client.terminal(element).await == Terminal::Yes => true,
+            _ => self.client.terminal_in(scene, crate::scene::STATE_FOCUSED).await == Terminal::Yes,
+        };
+        if is_one { Err(TERMINALS_OFF.into()) } else { Ok(()) }
+    }
+
     async fn of(shared: &Arc<Mutex<SharedState>>, id: &str, scene: Option<Arc<Scene>>) -> Self {
         if scene.is_none() {
             refresh_windows(shared).await;
@@ -369,7 +412,7 @@ impl Seen {
             None => None,
         };
         let runs = window.as_ref().is_some_and(runs_commands);
-        Self { client, wm, window, scene, runs, asked }
+        Self { client, wm, window, scene, runs, never: false, asked }
     }
 
     fn focused(&self) -> Option<&Element> {
@@ -486,6 +529,9 @@ impl Seen {
             actions::has_draft(&self.client, scene, &element),
         );
         let text = text.unwrap_or_default();
+        if self.never && terminal == Terminal::Yes {
+            return Err(TERMINALS_OFF.into());
+        }
         // To click where a terminal inside a page takes its keys runs nothing.
         let field = element.is_editable() || terminal == Terminal::Yes;
         // The middle button pastes in a field, closes a tab, and opens a link beside the others.
@@ -591,7 +637,11 @@ fn of_lumeos(window: &WmWindow, ops: &[DiveInputOp], asked: &str) -> Result<Rule
 }
 
 /// What has to be asked about `vai`, as the screen is now.
-async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc<Scene>>) -> Result<Option<Subject>, String> {
+async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc<Scene>>, never: bool) -> Result<Option<Subject>, String> {
+    let commands = if never { commands_without_a_window(vai, &shared.lock().await.wm_state) } else { None };
+    if let Some(why) = commands {
+        return Err(why.into());
+    }
     match vai {
         Vai::Brilho | Vai::Cena { .. } => Ok(None),
         Vai::Varios(_) => Err(TOGETHER.into()),
@@ -609,14 +659,16 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
         }
         Vai::Programa { bin, args } => Ok(is_a_command(bin, args).then(|| Subject::of_program(args.last().map_or(bin, String::as_str), bin, &[&[bin.to_string()], *args].concat()))),
         Vai::Texto { tudo, janela, .. } => {
-            let seen = Seen::of(shared, janela, cena).await;
+            let seen = Seen::of(shared, janela, cena).await.kept_out(never);
             let hands = shared.lock().await.confirm.hands(janela);
+            seen.may_type().await?;
             let focus = seen.focus().await;
             seen.text(tudo, &hands, focus).await
         }
         Vai::Arrasto { pontos, janela, .. } => {
             let Some(to) = pontos.last() else { return Ok(None) };
-            let seen = Seen::of(shared, janela, cena).await;
+            let seen = Seen::of(shared, janela, cena).await.kept_out(never);
+            seen.may_reach()?;
             let Some(name) = seen.drop_on(*to).await else { return Ok(None) };
             // The points say where from and where to: another drag is another question.
             let ops: Vec<DiveInputOp> = pontos.iter().map(|&(x, y)| DiveInputOp::PointerMoveAbs { x, y }).collect();
@@ -624,10 +676,15 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
         }
         Vai::Entrada { ops, presas, janela } => {
             let acts = acts_of(ops, presas);
-            if acts.is_empty() {
+            // To move and to scroll are no acts, and there they are left out too. What goes up goes out always.
+            if acts.is_empty() && (!never || ops.iter().all(lets_go)) {
                 return Ok(None);
             }
-            let seen = Seen::of(shared, janela, cena).await;
+            let seen = Seen::of(shared, janela, cena).await.kept_out(never);
+            seen.may_reach()?;
+            if acts.iter().any(|act| !matches!(act, Act::Press { .. })) {
+                seen.may_type().await?;
+            }
             let hands = shared.lock().await.confirm.hands(janela);
             let mut focus = seen.focus().await;
             let mut asks = None;
@@ -650,6 +707,37 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
             Ok(asks)
         }
     }
+}
+
+/// Why `vai` gives the system a command by itself, or puts a terminal before the user, where they want the Dive out of that.
+fn commands_without_a_window(vai: &Vai<'_>, wm: &WmState) -> Option<&'static str> {
+    use WmAction as A;
+    let is_one = |w: &WmWindow| hands_off(w) == Some(TERMINALS_OFF);
+    let touches = match vai {
+        // An app that commands agents may still come to the front: that says nothing to it.
+        Vai::Janela(
+            A::CloseWindow { id } | A::FocusWindow { id } | A::RestoreWindow { id } | A::MinimizeWindow { id } | A::ToggleFloat { id } | A::ToggleFullscreen { id }
+            | A::MoveWindowToWorkspace { id, .. } | A::MoveWindowToOutput { id, .. },
+        ) => wm.windows.iter().any(|w| w.id == *id && is_one(w)),
+        Vai::Mata { janelas } => janelas.iter().any(is_one),
+        Vai::Programa { bin, args } => starts_a_command(bin, args),
+        _ => false,
+    };
+    touches.then_some(TERMINALS_OFF)
+}
+
+/// Whether to start `bin` with `args` opens a terminal or runs a line or a file.
+fn starts_a_command(bin: &str, args: &[String]) -> bool {
+    const RUNNERS: [&str; 22] = [
+        "sh", "bash", "zsh", "fish", "dash", "ksh", "env", "sudo", "doas", "pkexec", "su", "run0", "setsid", "nohup", "systemd-run", "python", "python3", "perl", "ruby", "node", "ssh",
+        "busybox",
+    ];
+    let last = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    let name = last(bin);
+    // What a launcher starts is in its arguments, by the name of its entry.
+    let launches = ["gtk-launch", "gio", "dex", "kioclient", "exo-open"].contains(&name.as_str());
+    is_terminal(&name) || is_run_box(&name) || RUNNERS.contains(&name.as_str())
+        || args.iter().any(|arg| risk::runs(arg) || (launches || arg.ends_with(".desktop")) && !arg.contains("://") && is_terminal(&last(arg)))
 }
 
 /// Whether to start `bin` with `args` does more than to open an app, an address or a document.
@@ -893,7 +981,7 @@ mod tests {
     /// Of what was read, without a compositor to read it from.
     async fn seen(shared: &Arc<Mutex<SharedState>>, window: Option<WmWindow>, runs: bool) -> Seen {
         let st = shared.lock().await;
-        Seen { client: st.scene_client.clone(), wm: st.wm_state.clone(), window, scene: None, runs, asked: String::new() }
+        Seen { client: st.scene_client.clone(), wm: st.wm_state.clone(), window, scene: None, runs, never: false, asked: String::new() }
     }
 
     #[tokio::test]
@@ -971,6 +1059,47 @@ mod tests {
         assert_eq!(antes(&shared, &Vai::Entrada { ops: &moves, presas: &held, janela: SCREEN }, None).await, Ok(Resposta::Livre));
     }
 
+    /// The setting that keeps the Dive out of terminals turns down what gives a command, and never asks about it.
+    #[tokio::test]
+    async fn where_the_user_wants_it_out_of_terminals_it_is_turned_down_without_a_question() {
+        let shared = room("never-terminal", When::AlwaysNeverTerminal).await;
+        let mut cards = cards(&*shared.lock().await);
+        let box_ = WmWindow { id: "2".into(), app_id: "org.kde.krunner".into(), title: "KRunner".into(), ..WmWindow::default() };
+        let code = WmWindow { id: "3".into(), app_id: "code".into(), title: "main.rs".into(), ..WmWindow::default() };
+        shared.lock().await.wm_state.windows.extend([box_, code]);
+        let free = Presas::default();
+        for janela in ["1", "2", "3"] {
+            let why = if janela == "3" { AGENTS_OFF } else { TERMINALS_OFF };
+            // Also what would go without a question where the Dive may ask.
+            for ops in [combo(&["enter"]), combo(&["up"]), vec![typed("ls")], vec![DiveInputOp::PointerScroll { dx: 0.0, dy: 9.0 }]] {
+                assert_eq!(antes(&shared, &Vai::Entrada { ops: &ops, presas: &free, janela }, None).await.unwrap_err(), why, "{janela} {ops:?}");
+            }
+            assert_eq!(antes(&shared, &Vai::Texto { tudo: "ls", presas: &free, janela }, None).await.unwrap_err(), why);
+            assert_eq!(antes(&shared, &Vai::Arrasto { pontos: &[(1.0, 1.0), (2.0, 2.0)], presas: &free, janela }, None).await.unwrap_err(), why);
+            assert_eq!(solta(&shared, (1.0, 1.0), janela).await.unwrap_err(), why);
+            let up = [DiveInputOp::KeySym { keysym: "ctrl".into(), pressed: false }];
+            assert_eq!(antes(&shared, &Vai::Entrada { ops: &up, presas: &free, janela }, None).await, Ok(Resposta::Livre), "to let go goes always");
+        }
+        for action in [WmAction::FocusWindow { id: "1".into() }, WmAction::CloseWindow { id: "1".into() }] {
+            assert_eq!(antes(&shared, &Vai::Janela(&action), None).await.unwrap_err(), TERMINALS_OFF, "{action:?}");
+        }
+        assert_eq!(antes(&shared, &Vai::Janela(&WmAction::FocusWindow { id: "3".into() }), None).await, Ok(Resposta::Livre));
+        assert_eq!(antes(&shared, &Vai::Mata { janelas: &[terminal()] }, None).await.unwrap_err(), TERMINALS_OFF);
+        assert_eq!(antes(&shared, &Vai::Programa { bin: "foot", args: &[] }, None).await.unwrap_err(), TERMINALS_OFF);
+        assert!(cards.none_came());
+    }
+
+    #[test]
+    fn a_terminal_or_a_line_is_a_command_and_an_app_or_an_address_is_not() {
+        let is = |bin: &str, args: &[&str]| starts_a_command(bin, &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        for (bin, args) in [("/usr/bin/foot", &[][..]), ("bash", &["-c", "ls"]), ("krunner", &[]), ("gtk-launch", &["foot.desktop"]), ("gio", &["launch", "/usr/share/applications/org.gnome.Console.desktop"]), ("xdg-open", &["/home/ana/jogo.appimage"])] {
+            assert!(is(bin, args), "{bin} {args:?}");
+        }
+        for (bin, args) in [("firefox", &["https://exemplo.com/terminal"][..]), ("lume-calc", &[]), ("gtk-launch", &["firefox.desktop"]), ("xdg-open", &["mailto:ana@exemplo.com"]), ("code", &[])] {
+            assert!(!is(bin, args), "{bin} {args:?}");
+        }
+    }
+
     /// To end a program is asked every time. The yes is for these windows, and a no ends the request.
     #[tokio::test]
     async fn a_program_ends_only_after_a_yes() {
@@ -996,7 +1125,7 @@ mod tests {
     #[test]
     fn the_questions_only_go_off_by_their_own_word() {
         let read = |asks: serde_json::Value| serde_json::from_value::<DiveConfig>(serde_json::json!({ "asks": asks })).unwrap().asks;
-        assert_eq!((read("never".into()), read("always_but_terminals".into())), (When::Never, When::AlwaysButTerminals));
+        assert_eq!((read("never".into()), read("always_never_terminal".into())), (When::Never, When::AlwaysNeverTerminal));
         for odd in [serde_json::json!("nunca"), serde_json::json!(false), serde_json::json!(null), serde_json::json!(["never"]), serde_json::json!("Never")] {
             assert_eq!(read(odd.clone()), When::Always, "{odd}");
         }
