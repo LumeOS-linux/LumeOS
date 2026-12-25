@@ -438,16 +438,23 @@ struct Hands {
     leash: Option<Leash>,
     /// The clicks that led somewhere wrong.
     volta: Volta,
-    /// The windows that were there at the picture before, and those that came up since: of these the list may be of a box that is gone.
+    /// The windows of the last picture, and those of all the ones before it. Of a window that is in none of these the list may be of a box
+    /// that is gone.
+    shown: HashSet<String>,
     known: HashSet<String>,
-    new: HashSet<String>,
+    /// The frame that the list was read from was the one of another window once. That one may be gone, and the app still tell of it.
+    is_of_another: bool,
 }
 
 impl Hands {
-    /// The windows as they were at a new picture.
-    fn meets(&mut self, wm: &WmState) {
-        self.new = wm.windows.iter().map(|w| w.id.clone()).filter(|id| !self.known.contains(id)).collect();
-        self.known.extend(self.new.iter().cloned());
+    /// A new picture, with these windows on it.
+    fn meets(&mut self, windows: HashSet<String>) {
+        self.known.extend(std::mem::replace(&mut self.shown, windows));
+    }
+
+    /// Whether the list of this window may be of another one.
+    fn doubts(&self, window: &str) -> bool {
+        self.is_of_another || !self.known.contains(window)
     }
 
     fn holds(&self) -> bool {
@@ -613,6 +620,12 @@ struct Look {
     frame: CapturedFrame,
     scene: Option<Arc<Scene>>,
     windows: String,
+    /// The windows that were there right before the picture.
+    shown: HashSet<String>,
+}
+
+fn ids(wm: &WmState) -> HashSet<String> {
+    wm.windows.iter().map(|w| w.id.clone()).collect()
 }
 
 /// The screen in front, and the windows as they were then.
@@ -644,7 +657,7 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
             log::warn!("lume-dived: the picture of {}x{} is made smaller on the way", frame.width, frame.height);
         }
         let scene = tokio::time::timeout(LISTS_IN, crate::actions::refresh_scene(shared, "claude_fast")).await.ok();
-        return Ok(Look { frame, scene, windows: windows_of(&wm) });
+        return Ok(Look { frame, scene, windows: windows_of(&wm), shown: ids(&wm) });
     }
 }
 
@@ -957,7 +970,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let ended = |ok, say: &str| Ended { ok, say: say.into() };
     let mut hands = Hands::default();
     // What was there before the request is not new.
-    hands.meets(&shared.lock().await.wm_state);
+    hands.meets(ids(&shared.lock().await.wm_state));
     let mut talk: Option<Talk> = None;
     let mut seen: Option<CapturedFrame> = None;
     let (mut history, mut told): (Vec<String>, String) = (Vec::new(), String::new());
@@ -1033,17 +1046,16 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         let picture_ms = looked.elapsed().as_millis() as u64;
         let scale = Scale::of(&look.frame);
         hands.volta.sees(&shared.lock().await.wm_state, look.scene.clone());
-        hands.meets(&shared.lock().await.wm_state);
+        hands.meets(look.shown.clone());
+        hands.is_of_another = false;
         if let Some(scene) = look.scene.clone() {
             // While the model thinks.
             let (client, wm) = {
                 let st = shared.lock().await;
                 (st.scene_client.clone(), st.wm_state.clone())
             };
-            // One that came up right before the request was there from the beginning. The frame may tell.
-            if round == 1 && client.was_of_another(&scene).await {
-                hands.new.insert(scene.window_id.clone());
-            }
+            // As long as it is so, and not only at the first picture: the app may tell of the old one for as long as it likes.
+            hands.is_of_another = client.was_of_another(&scene).await;
             tokio::spawn(async move { client.learns_scale(&scene, &wm).await });
         }
         let is_new = seen.as_ref().is_none_or(|seen| seen.base64 != look.frame.base64);
@@ -1480,7 +1492,7 @@ pub(crate) async fn aims_at(shared: &Arc<Mutex<SharedState>>, scene: &Scene, ele
     let why = match still {
         Still::There(at) => return Ok(at),
         Still::Untold if !is_new => return Ok(element.rect.center()),
-        Still::Untold => "its window just came up, and the app does not tell whether the list was of it",
+        Still::Untold => "the app does not tell whether the list was of this window or of the one before it",
         Still::Lost => "it is not there any more",
         Still::Gone(why) => why,
     };
@@ -1490,7 +1502,7 @@ pub(crate) async fn aims_at(shared: &Arc<Mutex<SharedState>>, scene: &Scene, ele
 #[allow(clippy::too_many_arguments)]
 async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, scale: Scale, scene: Option<&Scene>, this: &mut Round, epoch: u64) -> Result<(), String> {
     let place = |x: i64, y: i64| scale.screen((x as f64, y as f64)).ok_or_else(|| format!("{x} {y} is outside of the picture"));
-    let is_new = scene.is_some_and(|scene| hands.new.contains(&scene.window_id));
+    let is_new = scene.is_some_and(|scene| hands.doubts(&scene.window_id));
     let item = async |item: i64| {
         let found = scene.and_then(|scene| Some((scene, listed(scene).find(|e| i64::from(e.id) == item)?)));
         let (scene, element) = found.ok_or_else(|| format!("#{item} is not in the list of this turn"))?;
@@ -1747,6 +1759,22 @@ pub(crate) mod tests {
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
             assert_eq!(asked.lines().nth(1).unwrap().contains("the app that you opened"), goes.is_none(), "{name}: {asked}");
         }
+    }
+
+    /// Which windows may have the list of another one: those that were in no picture before the last, and any while the frame was another's.
+    #[test]
+    fn a_window_is_new_until_a_second_picture_shows_it() {
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<HashSet<_>>();
+        let mut hands = Hands::default();
+        // before the request, and at its first picture
+        hands.meets(ids(&["1"]));
+        hands.meets(ids(&["1", "2"]));
+        // one that came up after the windows were asked for and before the list was read is in no picture yet
+        assert_eq!(["1", "2", "3"].map(|id| hands.doubts(id)), [false, true, true]);
+        hands.meets(ids(&["2"]));
+        assert_eq!(["1", "2"].map(|id| hands.doubts(id)), [false, false]);
+        hands.is_of_another = true;
+        assert!(hands.doubts("2"));
     }
 
     #[test]

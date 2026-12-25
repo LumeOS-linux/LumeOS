@@ -7149,7 +7149,7 @@ pub(crate) mod tests {
                     ("covered", |desk| desk.rows = vec![0, 0], Err("covers it"), Err("covers it")),
                     ("closed", |desk| desk.framed = Framed::Gone, Err("another one now"), Err("another one now")),
                     // the box before it, which the app still tells of
-                    ("idle", |desk| desk.framed = Framed::Idle, Ok(115.0), Err("just came up")),
+                    ("idle", |desk| desk.framed = Framed::Idle, Ok(115.0), Err("the one before it")),
                     ("behind", |desk| desk.front = "2", Err("in front now"), Err("in front now")),
                     ("nobody says what is there", |desk| desk.points = Points::Refused, Ok(115.0), Ok(115.0)),
                     ("lost", |desk| drop(desk.widgets.drain(..)), Err("not there any more"), Err("not there any more")),
@@ -7213,6 +7213,41 @@ pub(crate) mod tests {
                 }
                 assert!(client.was_of_another(&*refresh_scene(&shared, "test").await).await);
                 assert!(desk.lock().unwrap().sent.is_empty(), "it only asks");
+            });
+        }
+
+        /// The box that is gone is still told of, with its buttons, and the model takes its time: it clicks at the second picture of the new one.
+        #[test]
+        fn a_button_of_a_box_that_is_gone_is_not_clicked_at_any_later_picture() {
+            let desk = Desk::new(None, vec![widget("Cancelar", BUTTON, ""), widget("Excluir", BUTTON, "")]);
+            on("a_button_of_a_box_that_is_gone_is_not_clicked_at_any_later_picture", desk, async |shared, desk| {
+                let says = |text: &str| json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": text } } });
+                let over = "printf '%s\\n' '{\"type\":\"result\",\"result\":\"\"}'\n";
+                let reads = "read -r l\nprintf '%s\\n' \"$l\" >> \"$0.asked\"\n";
+                let mut script = format!("{reads}printf '%s\\n' '{}'\n{over}", says("wait 10\n"));
+                // it takes the number from the list that it got
+                script.push_str(&format!("{reads}n=$(printf '%s' \"$l\" | grep -o '#[0-9]* button .\"Excluir' | tail -n 1 | tr -dc 0-9)\nprintf '%s\\n' '{}' | sed \"s/NUMBER/$n/\"\n{over}", says("press #NUMBER\n")));
+                for _ in 0..3 {
+                    script.push_str(&format!("{reads}printf '%s\\n' '{}'\n{over}", says("done \"Feito.\"\n")));
+                }
+                let cli = crate::model_cli::tests::FakeCli::saying("box-gone", &script);
+                let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+                crate::direct::tests::STANDS_IN.set(true);
+                crate::capture::PICTURE.set(Some(CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() }));
+                // the Dive read the first box once, and the second has the front when the request comes
+                refresh_scene(&shared, "test").await;
+                {
+                    let mut desk = desk.lock().unwrap();
+                    (desk.gone, desk.front, desk.title, desk.framed) = (true, "2", "Outra janela", Framed::Idle);
+                }
+                fresh_wm(&shared).await;
+                let allowed = crate::direct::Allowed::here().unwrap();
+                let work = crate::direto::run(&shared, &config, "exclui o arquivo", 0, allowed);
+                let ended = tokio::time::timeout(Duration::from_secs(60), crate::daemon::as_task(&shared, work)).await.expect("it ends");
+                let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+                let clicks = desk.lock().unwrap().sent.iter().filter(|op| op["type"] == "pointer_click").count();
+                assert_eq!((clicks, ended.ok), (0, false), "{asked}");
+                assert!(asked.lines().nth(2).is_some_and(|told| told.contains("the one before it")), "it hears why: {asked}");
             });
         }
 
