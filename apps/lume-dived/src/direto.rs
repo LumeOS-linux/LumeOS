@@ -28,7 +28,7 @@ use crate::direct::{self, Allowed, Ended, Scale, aims, drag, open_eyed, send, se
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::router::normalize_pt;
-use crate::scene::Scene;
+use crate::scene::{Element, Scene, Still};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
 use crate::worker_pool::Thinks;
@@ -438,9 +438,18 @@ struct Hands {
     leash: Option<Leash>,
     /// The clicks that led somewhere wrong.
     volta: Volta,
+    /// The windows that were there at the picture before, and those that came up since: of these the list may be of a box that is gone.
+    known: HashSet<String>,
+    new: HashSet<String>,
 }
 
 impl Hands {
+    /// The windows as they were at a new picture.
+    fn meets(&mut self, wm: &WmState) {
+        self.new = wm.windows.iter().map(|w| w.id.clone()).filter(|id| !self.known.contains(id)).collect();
+        self.known.extend(self.new.iter().cloned());
+    }
+
     fn holds(&self) -> bool {
         self.button.is_some() || !self.keys.is_empty()
     }
@@ -947,6 +956,8 @@ impl Round {
 pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, request: &str, epoch: u64, _: Allowed) -> Ended {
     let ended = |ok, say: &str| Ended { ok, say: say.into() };
     let mut hands = Hands::default();
+    // What was there before the request is not new.
+    hands.meets(&shared.lock().await.wm_state);
     let mut talk: Option<Talk> = None;
     let mut seen: Option<CapturedFrame> = None;
     let (mut history, mut told): (Vec<String>, String) = (Vec::new(), String::new());
@@ -1022,6 +1033,19 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         let picture_ms = looked.elapsed().as_millis() as u64;
         let scale = Scale::of(&look.frame);
         hands.volta.sees(&shared.lock().await.wm_state, look.scene.clone());
+        hands.meets(&shared.lock().await.wm_state);
+        if let Some(scene) = look.scene.clone() {
+            // While the model thinks.
+            let (client, wm) = {
+                let st = shared.lock().await;
+                (st.scene_client.clone(), st.wm_state.clone())
+            };
+            // One that came up right before the request was there from the beginning. The frame may tell.
+            if round == 1 && client.was_of_another(&scene).await {
+                hands.new.insert(scene.window_id.clone());
+            }
+            tokio::spawn(async move { client.learns_scale(&scene, &wm).await });
+        }
         let is_new = seen.as_ref().is_none_or(|seen| seen.base64 != look.frame.base64);
         if is_full {
             cena = None;
@@ -1425,12 +1449,52 @@ fn shown(act: &Act, scene: Option<&Scene>) -> Option<String> {
     })
 }
 
+/// Where to click for an element of the list, right before it. The list is from before the model thought, so the app is asked whether that
+/// is still the one there: the same object with the same name in the frame that was read, wherever it stands by now. An app that does not
+/// say so in time gets the click where the element was, as nothing may be slow there, and one that made the button anew gets it there. Not in
+/// a window that `is_new`: its list may be the one of the box before it, and the one button of that name in this box erases something else.
+/// It is asked once more, and then nothing is clicked. An `Err` begins as in [`surely_nothing`].
+pub(crate) async fn aims_at(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: &Element, is_new: bool) -> Result<(f64, f64), String> {
+    let began = Instant::now();
+    refresh_windows(shared).await;
+    let (client, wm) = {
+        let st = shared.lock().await;
+        (st.scene_client.clone(), st.wm_state.clone())
+    };
+    let is_behind = !scene.window_id.is_empty() && daemon::in_front(&wm).is_some_and(|front| front.id != scene.window_id);
+    let mut still = if is_behind { Still::Gone("another window is in front now") } else { client.still(scene, element, &wm, is_new).await };
+    let first = still;
+    if still == if is_new { Still::Untold } else { Still::Lost } {
+        if let Ok(now) = tokio::time::timeout(LISTS_IN, crate::actions::refresh_scene(shared, "still")).await
+            && now.is_of_the_frame_of(scene)
+        {
+            let mut same = listed(&now).filter(|e| e.name == element.name && e.role == element.role);
+            if let (Some(one), None) = (same.next(), same.next())
+                && (!is_new || one.obj == element.obj)
+            {
+                still = client.still(&now, one, &wm, is_new).await;
+            }
+        }
+    }
+    trace::emit("direct.still", json!({ "first": format!("{first:?}"), "still": format!("{still:?}"), "new": is_new, "us": began.elapsed().as_micros() as u64 }));
+    let why = match still {
+        Still::There(at) => return Ok(at),
+        Still::Untold if !is_new => return Ok(element.rect.center()),
+        Still::Untold => "its window just came up, and the app does not tell whether the list was of it",
+        Still::Lost => "it is not there any more",
+        Still::Gone(why) => why,
+    };
+    Err(format!("não foi feito: nothing was clicked, for {why}. Go by the new picture and its list, or click a place of the picture"))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, scale: Scale, scene: Option<&Scene>, this: &mut Round, epoch: u64) -> Result<(), String> {
     let place = |x: i64, y: i64| scale.screen((x as f64, y as f64)).ok_or_else(|| format!("{x} {y} is outside of the picture"));
-    let item = |item: i64| {
-        let found = scene.into_iter().flat_map(listed).find(|e| i64::from(e.id) == item);
-        found.map(|e| e.rect.center()).ok_or_else(|| format!("#{item} is not in the list of this turn"))
+    let is_new = scene.is_some_and(|scene| hands.new.contains(&scene.window_id));
+    let item = async |item: i64| {
+        let found = scene.and_then(|scene| Some((scene, listed(scene).find(|e| i64::from(e.id) == item)?)));
+        let (scene, element) = found.ok_or_else(|| format!("#{item} is not in the list of this turn"))?;
+        aims_at(shared, scene, element, is_new).await
     };
     // A click is told by itself, in `Hands::click`.
     hands.volta.does(match act {
@@ -1450,7 +1514,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
     match act {
         Act::Move { x, y } => hands.go(shared, place(*x, *y)?).await,
         Act::Click { x, y, button, count } => hands.click(shared, place(*x, *y)?, mouse(*button), (*count).clamp(1, 3)).await,
-        Act::PressItem { item: n } | Act::FocusItem { item: n } => hands.click(shared, item(*n)?, DiveMouseButton::Left, 1).await,
+        Act::PressItem { item: n } | Act::FocusItem { item: n } => hands.click(shared, item(*n).await?, DiveMouseButton::Left, 1).await,
         Act::Drag { x1, y1, x2, y2 } => hands.drag(shared, &[place(*x1, *y1)?, place(*x2, *y2)?]).await,
         Act::Path { points } => hands.drag(shared, &points.iter().map(|&(x, y)| place(x, y)).collect::<Result<Vec<_>, _>>()?).await,
         Act::Scroll { x, y, dx, dy } => {
@@ -1462,7 +1526,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         }
         Act::Type { text, wpm } => Box::pin(direct::write(shared, text, *wpm)).await,
         Act::TypeItem { item: n, text, wpm } => {
-            hands.click(shared, item(*n)?, DiveMouseButton::Left, 1).await?;
+            hands.click(shared, item(*n).await?, DiveMouseButton::Left, 1).await?;
             tokio::time::sleep(Duration::from_millis(80)).await;
             Box::pin(direct::write(shared, text, *wpm)).await
         }

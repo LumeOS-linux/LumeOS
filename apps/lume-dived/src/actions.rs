@@ -6287,6 +6287,15 @@ pub(crate) mod tests {
             Mute,
         }
 
+        /// What the app says of its toplevel.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Framed {
+            Active,
+            /// It is there, and not in use.
+            Idle,
+            Gone,
+        }
+
         /// What the page answers when it is asked where it is.
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum Address {
@@ -6386,6 +6395,10 @@ pub(crate) mod tests {
             /// What was pressed or sent with the keyboard.
             acted: Vec<String>,
             sent: Vec<Value>,
+            /// What the toplevel says of itself.
+            framed: Framed,
+            /// How long the app takes for its next answers, one after the other.
+            slow: VecDeque<Duration>,
             /// lume-comp stopped the turn.
             over: bool,
             /// The turns that were asked about.
@@ -6437,6 +6450,8 @@ pub(crate) mod tests {
                     rows: Vec::new(),
                     acted: Vec::new(),
                     sent: Vec::new(),
+                    framed: Framed::Active,
+                    slow: VecDeque::new(),
                     over: false,
                     checked: Vec::new(),
                 }
@@ -6684,6 +6699,8 @@ pub(crate) mod tests {
                             if asks_point && desk.lock().unwrap().points == Points::Mute {
                                 continue;
                             }
+                            let slow = { desk.lock().unwrap().slow.pop_front() };
+                            tokio::time::sleep(slow.unwrap_or_default()).await;
                             let asks_address = call.header().member().is_some_and(|m| m.as_str() == "GetAttributeValue");
                             if asks_address && desk.lock().unwrap().address == Address::Silent {
                                 continue;
@@ -6813,8 +6830,12 @@ pub(crate) mod tests {
                     };
                     reply(h, &((100, 100 + 40 * row, width, 30),))
                 }
+                ("GetState", "/frame") if desk.lock().unwrap().framed == Framed::Gone => refuse(h),
                 ("GetState", _) => {
                     let mut states = 1u64 << 25 | 1 << 30;
+                    if path == "/frame" && desk.lock().unwrap().framed == Framed::Active {
+                        states |= 1 << 1;
+                    }
                     if let Some(w) = one.filter(Widget::is_field) {
                         states |= 1 << 7 | 1 << if w.one_line { STATE_SINGLE_LINE } else { STATE_MULTI_LINE };
                     }
@@ -7111,6 +7132,87 @@ pub(crate) mod tests {
                 desk.lock().unwrap().widgets[0].name = "Próximo";
                 press().await.unwrap();
                 assert_eq!(desk.lock().unwrap().acted, ["clicked Próximo"]);
+            });
+        }
+
+        /// The list is from before the model thought. What stands elsewhere by now is clicked there, and what is another thing is not.
+        #[test]
+        fn what_the_direct_dive_takes_from_its_list_is_asked_for_right_before_the_click() {
+            let desk = Desk::new(None, vec![widget("Salvar", BUTTON, ""), widget("Cancelar", BUTTON, "")]);
+            on("what_the_direct_dive_takes_from_its_list_is_asked_for_right_before_the_click", desk, async |shared, desk| {
+                type Turns = fn(&mut Desk);
+                // for a window that was there before, and for one that just came up
+                let cases: [(&str, Turns, Result<f64, &str>, Result<f64, &str>); 9] = [
+                    ("as it was", |_| {}, Ok(115.0), Ok(115.0)),
+                    ("moved", |desk| desk.rows = vec![3, 1], Ok(235.0), Ok(235.0)),
+                    ("another", |desk| desk.widgets[0].name = "Excluir", Err("something else"), Err("something else")),
+                    ("covered", |desk| desk.rows = vec![0, 0], Err("covers it"), Err("covers it")),
+                    ("closed", |desk| desk.framed = Framed::Gone, Err("another one now"), Err("another one now")),
+                    // the box before it, which the app still tells of
+                    ("idle", |desk| desk.framed = Framed::Idle, Ok(115.0), Err("just came up")),
+                    ("behind", |desk| desk.front = "2", Err("in front now"), Err("in front now")),
+                    ("nobody says what is there", |desk| desk.points = Points::Refused, Ok(115.0), Ok(115.0)),
+                    ("lost", |desk| drop(desk.widgets.drain(..)), Err("not there any more"), Err("not there any more")),
+                ];
+                for (name, turns, known, new) in cases {
+                    for (is_new, wanted) in [(false, known), (true, new)] {
+                        {
+                            let mut desk = desk.lock().unwrap();
+                            (desk.widgets, desk.rows, desk.framed) = (vec![widget("Salvar", BUTTON, ""), widget("Cancelar", BUTTON, "")], Vec::new(), Framed::Active);
+                            (desk.front, desk.points) = ("1", Points::Told);
+                        }
+                        let scene = refresh_scene(&shared, "test").await;
+                        let save = scene.elements.iter().find(|e| e.name == "Salvar").cloned().unwrap();
+                        turns(&mut desk.lock().unwrap());
+                        let aimed = crate::direto::aims_at(&shared, &scene, &save, is_new).await;
+                        match (&aimed, wanted) {
+                            (Ok((_, y)), Ok(wanted)) => assert_eq!(*y, wanted, "{name}, new: {is_new}"),
+                            (Err(why), Err(wanted)) => assert!(why.starts_with("não foi feito") && why.contains(wanted), "{name}, new: {is_new}: {why}"),
+                            _ => panic!("{name}, new: {is_new}: {aimed:?}"),
+                        }
+                    }
+                }
+                // Two boxes, one after the other, each with one button of that name: the second is no button that was made anew.
+                for is_new in [false, true] {
+                    {
+                        let mut desk = desk.lock().unwrap();
+                        (desk.widgets, desk.points) = (vec![widget("Cancelar", BUTTON, ""), widget("Excluir", BUTTON, "")], Points::Told);
+                    }
+                    let scene = refresh_scene(&shared, "test").await;
+                    let erase = scene.elements.iter().find(|e| e.name == "Excluir").cloned().unwrap();
+                    desk.lock().unwrap().widgets = vec![widget("Excluir", BUTTON, "")];
+                    let aimed = crate::direto::aims_at(&shared, &scene, &erase, is_new).await;
+                    assert_eq!(aimed.is_ok(), !is_new, "{aimed:?}");
+                    assert!(aimed.map_or_else(|why| why.contains("not there any more"), |(_, y)| y == 115.0), "new: {is_new}");
+                }
+                // An app that is busy: the click goes where it was, and in a new window only once the app has told.
+                for (slow, wanted) in [(1, [true, true]), (60, [true, false])] {
+                    for (is_new, wanted) in [false, true].into_iter().zip(wanted) {
+                        {
+                            let mut desk = desk.lock().unwrap();
+                            (desk.widgets, desk.points, desk.front) = (vec![widget("Salvar", BUTTON, ""), widget("Cancelar", BUTTON, "")], Points::Told, "1");
+                        }
+                        let scene = refresh_scene(&shared, "test").await;
+                        let save = scene.elements.iter().find(|e| e.name == "Salvar").cloned().unwrap();
+                        desk.lock().unwrap().slow = std::iter::repeat_n(Duration::from_millis(150), slow).collect();
+                        let began = Instant::now();
+                        let aimed = crate::direto::aims_at(&shared, &scene, &save, is_new).await;
+                        desk.lock().unwrap().slow.clear();
+                        assert_eq!(aimed.is_ok(), wanted, "{slow} slow, new: {is_new}: {aimed:?}");
+                        assert!(is_new || began.elapsed() < Duration::from_millis(250), "{:?}", began.elapsed());
+                        // what is still on its way
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
+                }
+                // The frame that was the one of the window before.
+                let client = { shared.lock().await.scene_client.clone() };
+                assert!(!client.was_of_another(&*refresh_scene(&shared, "test").await).await);
+                {
+                    let mut desk = desk.lock().unwrap();
+                    (desk.gone, desk.front, desk.title) = (true, "2", "Outra janela");
+                }
+                assert!(client.was_of_another(&*refresh_scene(&shared, "test").await).await);
+                assert!(desk.lock().unwrap().sent.is_empty(), "it only asks");
             });
         }
 

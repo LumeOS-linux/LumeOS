@@ -43,6 +43,8 @@ const CALL_TIMEOUT: Duration = Duration::from_millis(250);
 const TEXT_CALL_TIMEOUT: Duration = Duration::from_secs(1);
 const WORDS_TIMEOUT: Duration = Duration::from_millis(500);
 const BUILD_TIMEOUT: Duration = Duration::from_millis(1200);
+/// A click waits no longer than this for the app to say that its target is still there.
+const STILL_IN: Duration = Duration::from_millis(100);
 /// Firefox tells where the things of a page are only from the second time on that it is asked: the first question
 /// wakes it, and it was there 14 to 19 ms later. It is asked again this often, and in all for this long.
 const WAKES_EVERY: Duration = Duration::from_millis(10);
@@ -54,6 +56,7 @@ const MAX_LISTED: usize = 180;
 const PARALLEL_CALLS: usize = 48;
 
 // AtspiStateType bits.
+const STATE_ACTIVE: u32 = 1;
 const STATE_BUSY: u32 = 3;
 const STATE_CHECKED: u32 = 4;
 const STATE_DEFUNCT: u32 = 6;
@@ -241,6 +244,19 @@ impl WindowMapping {
             ((y - self.origin_y) * hit_scale).round() as i32,
         )
     }
+}
+
+/// What the app says of an element right before a click.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Still {
+    /// It is there, and this is a point of it.
+    There((f64, f64)),
+    /// The app does not have that object any more. The page may have made it anew.
+    Lost,
+    /// It is not to be clicked, and why.
+    Gone(&'static str),
+    /// Nobody knows.
+    Untold,
 }
 
 /// Stable D-Bus address of an accessible object.
@@ -569,6 +585,11 @@ impl Scene {
     /// Whether the app says that it shows pages, as a browser and programs made of one do.
     pub fn is_web(&self) -> bool {
         matches!(self.toolkit.as_deref(), Some("Chromium" | "Gecko"))
+    }
+
+    /// Whether it was read from the same toplevel of the same app.
+    pub(crate) fn is_of_the_frame_of(&self, other: &Scene) -> bool {
+        self.window_id == other.window_id && self.frame == other.frame
     }
 
     /// Whether a menu is open over the window. Where, only a picture shows.
@@ -1189,44 +1210,86 @@ impl SceneClient {
             .intersect(&mapping.content)
             .ok_or_else(|| "element is outside the visible window".to_string())?;
 
-        // The bounding-box centre of a wrapped link can be empty space, so ask the app what is
-        // really under each candidate and take the first point owned by the element.
-        let (cx, cy) = visible.center();
-        let dx = (visible.w / 2.0 - 1.0).clamp(0.0, 10.0);
-        let dy = (visible.h / 2.0 - 1.0).clamp(0.0, 8.0);
-        let candidates = [
-            (cx, cy),
-            (visible.x + dx, visible.y + dy),
-            (visible.x + visible.w - dx, visible.y + visible.h - dy),
-        ];
-        let mut covered_by = None;
-        let mut answered = false;
-        for point in candidates {
-            let (sx, sy) = mapping.to_surface(point, hit_scale);
-            match hit_test(&conn, frame, element, sx, sy).await {
-                HitTest::Same => {
-                    return Ok(LiveTarget {
-                        rect,
-                        point,
-                        hit_test: "pass",
-                        covered_by: None,
-                        scrolled,
-                    });
-                }
-                HitTest::Other(name) => {
-                    answered = true;
-                    covered_by.get_or_insert(name);
-                }
-                HitTest::Unknown => {}
-            }
-        }
-        Ok(LiveTarget {
-            rect,
-            point: (cx, cy),
-            hit_test: if answered { "covered" } else { "unknown" },
-            covered_by,
-            scrolled,
+        Ok(match point_of(&conn, frame, element, &visible, mapping, hit_scale).await {
+            Ok(point) => LiveTarget { rect, point, hit_test: "pass", covered_by: None, scrolled },
+            Err(covered_by) => LiveTarget {
+                rect,
+                point: visible.center(),
+                hit_test: if covered_by.is_some() { "covered" } else { "unknown" },
+                covered_by,
+                scrolled,
+            },
         })
+    }
+
+    /// Right before a click on an element of the list that the model had: whether that is still the one there, and where. A box that
+    /// comes up may have been listed with what the one before it had, for its title is the same and the app told of that one a moment
+    /// longer. So a window that `is_new` also has to say that the frame which was read is the one in use.
+    pub(crate) async fn still(&self, scene: &Scene, element: &Element, wm: &WmState, is_new: bool) -> Still {
+        #[cfg(test)]
+        if !self.has_app().await {
+            return Still::There(element.rect.center());
+        }
+        let by = tokio::time::Instant::now() + STILL_IN;
+        let (Ok(conn), Some(frame), Some(was)) = (self.connection().await, &scene.frame, scene.mapping) else { return Still::Untold };
+        let Some(win) = wm.windows.iter().find(|w| w.id == scene.window_id) else { return Still::Gone("its window is gone") };
+        let asks = async { tokio::join!(read_states(&conn, frame), extents(&conn, frame), read_element(&conn, element.obj.clone(), element.page, was, Some(element.menu))) };
+        // What answers in time and tells nothing is no more: an app says so for an object that it does not have.
+        let Ok((states, outer, now)) = tokio::time::timeout_at(by, asks).await else { return Still::Untold };
+        let (Some(states), Some(outer)) = (states, outer) else { return Still::Gone("its window is another one now") };
+        if states >> STATE_DEFUNCT & 1 == 1 {
+            return Still::Gone("its window is another one now");
+        }
+        if is_new && states >> STATE_ACTIVE & 1 == 0 {
+            return Still::Untold;
+        }
+        let mut now = match now {
+            Read::There(now) => *now,
+            Read::Asleep => return Still::Untold,
+            Read::No => return Still::Lost,
+        };
+        if now.name != element.name || now.role != element.role {
+            return Still::Gone("it is something else now");
+        }
+        // The window may be in the middle of a move.
+        let Some(mapping) = WindowMapping::derive(win, outer) else { return Still::Untold };
+        (now.rect.x, now.rect.y) = (now.rect.x + mapping.origin_x - was.origin_x, now.rect.y + mapping.origin_y - was.origin_y);
+        let (x, y) = now.rect.center();
+        let Some(visible) = now.rect.intersect(&mapping.content).filter(|_| now.states >> STATE_SHOWING & 1 == 1 && mapping.content.contains(x, y)) else {
+            return Still::Gone("it is out of sight now");
+        };
+        // It is the one, and only what may lie over it is left to ask. To find the unit of that takes too long here.
+        let Some(unit) = self.known_scale(frame, output_scale(wm, win)).await else { return Still::There(visible.center()) };
+        match tokio::time::timeout_at(by, point_of(&conn, frame, &now, &visible, mapping, unit)).await {
+            Ok(Ok(point)) => Still::There(point),
+            Ok(Err(Some(_))) => Still::Gone("something covers it now"),
+            Ok(Err(None)) | Err(_) => Still::There(visible.center()),
+        }
+    }
+
+    /// Whether the frame of `scene` was read as another window before: that one may be gone, and the app still tell of it.
+    pub(crate) async fn was_of_another(&self, scene: &Scene) -> bool {
+        let st = self.inner.lock().await;
+        scene.frame.is_some() && st.recent.iter().any(|old| old.frame == scene.frame && old.window_id != scene.window_id)
+    }
+
+    /// The unit of [`Self::hit_scale`], when nobody has to ask for it.
+    async fn known_scale(&self, frame: &ObjRef, output_scale: f64) -> Option<f64> {
+        if output_scale == 1.0 {
+            return Some(1.0);
+        }
+        self.inner.lock().await.hit_scales.get(&(frame.bus.clone(), output_scale.to_bits())).copied()
+    }
+
+    /// Finds that unit out, for the clicks that come later.
+    pub(crate) async fn learns_scale(&self, scene: &Scene, wm: &WmState) {
+        let (Some(frame), Some(win)) = (&scene.frame, wm.windows.iter().find(|w| w.id == scene.window_id)) else { return };
+        let scale = output_scale(wm, win);
+        if self.known_scale(frame, scale).await.is_none()
+            && let Ok(conn) = self.connection().await
+        {
+            let _ = tokio::time::timeout(BUILD_TIMEOUT, self.hit_scale(&conn, scene, scale)).await;
+        }
     }
 
     /// Unit an app expects in a hit test. On a scaled monitor Firefox and Chromium want the question
@@ -1981,7 +2044,6 @@ async fn find_frame(conn: &zbus::Connection, win: &WmWindow, wm: &WmState) -> Re
     let close = |title: &str| title.len() > 3 && (wanted.contains(title) || title.contains(&wanted));
     let whole = !exact.is_empty();
     let asked = if whole { exact } else { frames.iter().filter(|(_, n)| close(n)).collect() };
-    const STATE_ACTIVE: u32 = 1;
     let looks = asked.iter().map(|(f, name)| async move {
         let (pid, outer, states) = tokio::join!(process_of(conn, &f.bus), extents(conn, f), read_states(conn, f));
         let fits = outer.and_then(|outer| WindowMapping::derive(win, outer)).is_some();
@@ -2574,6 +2636,23 @@ async fn parent(conn: &zbus::Connection, obj: &ObjRef) -> Option<ObjRef> {
         call(conn, obj, "org.freedesktop.DBus.Properties", "Get", &(ACCESSIBLE, "Parent")).await?;
     let value: OwnedValue = reply.body().deserialize().ok()?;
     to_refs(vec![<(String, OwnedObjectPath)>::try_from(value).ok()?]).pop()
+}
+
+/// The first point of `visible` that really belongs to `element`. The centre of the box around a wrapped link can be empty space, so the
+/// app is asked about each. `Err`: the name of what is there instead, or `None` when nobody tells.
+async fn point_of(conn: &zbus::Connection, frame: &ObjRef, element: &Element, visible: &Rect, mapping: WindowMapping, hit_scale: f64) -> Result<(f64, f64), Option<String>> {
+    let dx = (visible.w / 2.0 - 1.0).clamp(0.0, 10.0);
+    let dy = (visible.h / 2.0 - 1.0).clamp(0.0, 8.0);
+    let mut covered_by = None;
+    for point in [visible.center(), (visible.x + dx, visible.y + dy), (visible.x + visible.w - dx, visible.y + visible.h - dy)] {
+        let (sx, sy) = mapping.to_surface(point, hit_scale);
+        match hit_test(conn, frame, element, sx, sy).await {
+            HitTest::Same => return Ok(point),
+            HitTest::Other(name) => _ = covered_by.get_or_insert(name),
+            HitTest::Unknown => {}
+        }
+    }
+    Err(covered_by)
 }
 
 /// Deepest object at a surface point. Containers answer only for their own children, so this
