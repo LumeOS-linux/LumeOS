@@ -3,6 +3,7 @@
 //! that the request is done. It asks nothing and keeps no list of what may not be done, so it runs in a virtual machine that is
 //! marked for it and nowhere else: see [`Allowed`]. What stays is Esc, the line on the screen and the trace.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -667,13 +668,17 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
         }
         let (ops, count) = piece(&letters[at..], together);
         let to = match &window {
-            Some(id) => vec![id.clone()],
+            Some(id) => Ok(vec![id.clone()]),
             None => {
                 refresh_windows(shared).await;
-                aims(&shared.lock().await.wm_state, None)
+                takers(&mut *shared.lock().await, &ops, None)
             }
         };
-        match first_of(shared, ops, to).await {
+        let went = match to {
+            Ok(to) => first_of(shared, ops, to).await,
+            Err(why) => Err(why),
+        };
+        match went {
             Ok(id) => {
                 // Only a window is read, and so only there anything is taken back.
                 race = race.filter(|_| id != SCREEN);
@@ -891,10 +896,93 @@ pub(crate) fn aims(wm: &WmState, at: Option<(f64, f64)>) -> Vec<String> {
     all
 }
 
+/// Begins as all that surely did nothing: see `direto::surely_nothing`.
+const CAME_UP: &str = "não foi feito: a window opened after the last picture, and this was for it. Nothing went out: look at that window in the new picture first";
+
+/// The picture that the model works from.
+pub(crate) struct Pictured {
+    turn: u64,
+    at: Instant,
+    /// The windows that were there right before it.
+    shown: HashSet<String>,
+    /// And right before the first act of the reply that may open one.
+    thought: Option<HashSet<String>>,
+    /// The process that got the last act.
+    pid: u32,
+    /// The windows that opened since, and got a text or a shortcut.
+    written: HashSet<String>,
+}
+
+impl Pictured {
+    pub(crate) fn of(turn: u64, shown: HashSet<String>) -> Self {
+        Self { turn, at: Instant::now(), shown, thought: None, pid: 0, written: HashSet::new() }
+    }
+
+    /// To call before the first act of a reply, also before an app opens, which does not come by [`takers`].
+    pub(crate) fn begins(&mut self, wm: &WmState) {
+        self.thought.get_or_insert_with(|| wm.windows.iter().map(|w| w.id.clone()).collect());
+    }
+}
+
+/// What `op` may do in a window that the model did not see, but expects. `Some(true)`: a text and Ctrl with a letter or a number, for these
+/// press no button. `Some(false)`: the other keys, but only once one of those went there. `None`: a click, a key that stays down, and Alt
+/// or Super, which reach a button by its letter.
+fn writes(op: &DiveInputOp) -> Option<bool> {
+    match op {
+        DiveInputOp::TypeText { text } => Some(!text.starts_with(char::is_whitespace)),
+        DiveInputOp::KeyCombo { keys } => {
+            let is = |key: &str, names: &[&str]| names.iter().any(|name| key.to_lowercase().starts_with(name));
+            let of_a_menu = keys.iter().any(|key| is(key, &["alt", "super", "meta", "iso_"]));
+            (!of_a_menu).then(|| matches!(&keys[..], [ctrl, key] if is(ctrl, &["ctrl", "control"]) && key.len() == 1 && key.chars().all(|c| c.is_ascii_alphanumeric())))
+        }
+        _ => None,
+    }
+}
+
+/// The same as [`aims`] for what clicks, drags or types. A window that is not on the picture gets nothing, unless it is expected: it opened
+/// after an act of this reply, and is of the program that got it, the one new window of the app that the Dive opened, or the box for a file.
+/// That one gets what [`writes`] says. Only the list of the windows is asked, which was read right before.
+pub(crate) fn takers(st: &mut SharedState, ops: &[DiveInputOp], at: Option<(f64, f64)>) -> Result<Vec<String>, String> {
+    let mut all = aims(&st.wm_state, at);
+    let Some(mut picture) = st.pictured.take_if(|picture| picture.turn == st.turns) else { return Ok(all) };
+    picture.begins(&st.wm_state);
+    let new: Vec<_> = st.wm_state.windows.iter().filter(|w| !picture.shown.contains(&w.id)).collect();
+    let first = st.wm_state.windows.iter().find(|w| Some(&w.id) == all.first());
+    let mut goes = true;
+    if let Some(w) = first.filter(|w| new.iter().any(|new| new.id == w.id)) {
+        let opened = st.opened_since(picture.at).is_some_and(|app| app.is_its(w) && new.iter().filter(|new| app.is_its(new)).count() == 1);
+        let is_expected = !picture.thought.as_ref().is_some_and(|there| there.contains(&w.id)) && w.pid != 0 && (w.pid == picture.pid || opened || daemon::is_portal(w));
+        goes = is_expected && at.is_none() && ops.iter().all(|op| writes(op).is_some_and(|first| first || picture.written.contains(&w.id)));
+        if goes {
+            picture.written.insert(w.id.clone());
+        }
+        all.truncate(1);
+    } else {
+        // Nor does it when lume-comp turns the others down.
+        all.retain(|id| new.iter().all(|w| w.id != *id));
+    }
+    picture.pid = first.map_or(0, |w| w.pid);
+    st.pictured = Some(picture);
+    if goes { Ok(all) } else { Err(CAME_UP.into()) }
+}
+
+/// Whether anything of `ops` presses or types. A key or a button that goes up always goes out, and to move or to scroll does no harm.
+fn presses(ops: &[DiveInputOp]) -> bool {
+    !ops.iter().all(|op| {
+        matches!(
+            op,
+            DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } | DiveInputOp::PointerButton { pressed: false, .. } | DiveInputOp::KeySym { pressed: false, .. }
+        )
+    })
+}
+
 /// Sends `ops` to the window they land on, straight to lume-comp.
 pub(crate) async fn send(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, at: Option<(f64, f64)>) -> Result<(), String> {
     refresh_windows(shared).await;
-    let windows = aims(&shared.lock().await.wm_state, at);
+    let windows = {
+        let mut st = shared.lock().await;
+        if presses(&ops) { takers(&mut st, &ops, at)? } else { aims(&st.wm_state, at) }
+    };
     send_to(shared, ops, windows).await.map(drop)
 }
 
@@ -921,7 +1009,7 @@ async fn first_of(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windo
 
 pub(crate) async fn drag(shared: &Arc<Mutex<SharedState>>, points: &[(f64, f64)], hold: Option<Hold>, from: (f64, f64)) -> Result<(), String> {
     refresh_windows(shared).await;
-    let windows = aims(&shared.lock().await.wm_state, Some(from));
+    let windows = takers(&mut *shared.lock().await, &[], Some(from))?;
     let mut went = Err(NOBODY_THERE.to_string());
     for id in &windows {
         let (sent, elsewhere) = daemon::drag_direct(shared, points, hold, id, pace()).await;

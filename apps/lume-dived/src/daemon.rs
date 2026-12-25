@@ -254,6 +254,8 @@ pub(crate) struct SharedState {
     lent_to: Option<(u64, u64)>,
     /// See `lapis::closes_what_was_left`.
     pub(crate) open_line: Option<crate::lapis::Left>,
+    /// See `direct::takers`.
+    pub(crate) pictured: Option<crate::direct::Pictured>,
     /// See `lapis::gives_the_lock_back`.
     pub(crate) left_locked: Option<crate::lapis::Left>,
     /// The last turn that had a lease: it gets no other.
@@ -465,6 +467,7 @@ impl SharedState {
             outside_at_work: 0,
             lent_to: None,
             open_line: None,
+            pictured: None,
             left_locked: None,
             deaf: true,
             misses: 0,
@@ -1750,7 +1753,7 @@ fn descends(mut pid: u32, from: u32) -> bool {
 }
 
 /// Whether this is the box for a file that the system shows for another program, by its process and not by its title.
-fn is_portal(w: &lume_wm::WmWindow) -> bool {
+pub(crate) fn is_portal(w: &lume_wm::WmWindow) -> bool {
     w.pid != 0 && fs::read_link(format!("/proc/{}/exe", w.pid)).is_ok_and(|exe| is_portal_program(&exe, &w.app_id) && is_trusted(w.pid, &exe))
 }
 

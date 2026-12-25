@@ -24,7 +24,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use crate::capture::{CapturedFrame, capture_screen};
 use crate::cena::{Cena, NoScene};
 use crate::daemon::{self, SharedState, refresh_windows};
-use crate::direct::{self, Allowed, Ended, Scale, aims, drag, open_eyed, send, send_to, windows_of};
+use crate::direct::{self, Allowed, Ended, Scale, takers, drag, open_eyed, send, send_to, windows_of};
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::router::normalize_pt;
@@ -862,9 +862,12 @@ struct Opened {
     at: Instant,
 }
 
+/// Asked right before an app opens, which is the first act of a reply as much as a click is.
 async fn windows_now(shared: &Arc<Mutex<SharedState>>) -> WmState {
     refresh_windows(shared).await;
-    shared.lock().await.wm_state.clone()
+    let st = &mut *shared.lock().await;
+    st.pictured.iter_mut().for_each(|picture| picture.begins(&st.wm_state));
+    st.wm_state.clone()
 }
 
 impl Opened {
@@ -1047,6 +1050,10 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         let scale = Scale::of(&look.frame);
         hands.volta.sees(&shared.lock().await.wm_state, look.scene.clone());
         hands.meets(look.shown.clone());
+        {
+            let mut st = shared.lock().await;
+            st.pictured = Some(direct::Pictured::of(st.turns, look.shown.clone()));
+        }
         hands.is_of_another = false;
         if let Some(scene) = look.scene.clone() {
             // While the model thinks.
@@ -1568,7 +1575,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             }
             // First only the pointer, which tells the window. Then the press, for that one alone.
             refresh_windows(shared).await;
-            let windows = aims(&shared.lock().await.wm_state, Some(at));
+            let windows = takers(&mut *shared.lock().await, &[], Some(at))?;
             let window = send_to(shared, vec![DiveInputOp::PointerMoveAbs { x: at.0, y: at.1 }], windows).await?;
             hands.on_a_leash(shared).await?;
             // Noted before it goes: what may be down is let go of.
@@ -1702,6 +1709,88 @@ pub(crate) mod tests {
         }
     }
 
+    /// Without a question to any app, by the windows that are read before each act anyway. `Excluir` is the click at 100 50.
+    #[tokio::test]
+    async fn a_window_that_is_on_no_picture_gets_only_what_was_written_for_it() {
+        let window = |id: &str, pid: u32, front: bool| lume_wm::WmWindow { pid, ..daemon::tests::window(id, "firefox", (0, 0, 800, 600), front) };
+        let shows = |all: Vec<lume_wm::WmWindow>| lume_wm::WmState { focused_window: all.iter().find(|w| w.focused).map(|w| w.id.clone()), windows: all, ..lume_wm::WmState::default() };
+        // The program of the first window opens a box, and a stranger or nobody known does.
+        let opens = |pid: u32| shows(vec![window("1", 71, false), window("box", pid, true)]);
+        let both = || shows(vec![window("1", 71, true), window("2", 72, false)]);
+        let second = || shows(vec![window("1", 71, false), window("2", 72, true)]);
+        const SAVES: &str = "press ctrl+s\ntype \"oi\"\npress enter\n";
+        // How many acts the reply has, and how many of them go out at the first picture. At the second one all do, for the box is on it.
+        for (name, thinks, before, then, reply, all, goes) in [
+            // it comes up while the model thinks
+            ("thinks-saves", true, None, opens(71), SAVES, 3, 0),
+            ("thinks-click", true, None, opens(71), "click 100 50\n", 1, 0),
+            // or once the first act went out
+            ("saves", false, None, opens(71), SAVES, 3, 3),
+            ("saves-stranger", false, None, opens(72), SAVES, 3, 1),
+            ("saves-unknown", false, None, opens(0), SAVES, 3, 1),
+            ("erases-enter", false, None, opens(71), "click 100 50\npress enter\n", 2, 1),
+            ("erases-ctrl-enter", false, None, opens(71), "click 100 50\npress ctrl+enter\n", 2, 1),
+            ("erases-alt", false, None, opens(71), "click 100 50\npress alt+s\n", 2, 1),
+            ("erases-space", false, None, opens(71), "click 100 50\ntype \" s\"\n", 2, 1),
+            ("erases-hold", false, None, opens(71), "click 100 50\nhold shift\nrelease shift\n", 2, 1),
+            ("ctrl-first", false, None, opens(71), "click 100 50\npress ctrl+a\npress enter\n", 3, 3),
+            ("click", false, None, opens(71), "press f5\nclick 100 50\n", 2, 1),
+            ("drag", false, None, opens(71), "press f5\ndrag 100 50 200 100\n", 2, 1),
+            // it is there, and the window that the picture shows has the front still
+            ("behind", false, None, shows(vec![window("1", 71, true), window("box", 71, false)]), "press f5\nclick 100 50\n", 2, 2),
+            ("brought", false, Some(both()), second(), "press f5\nclick 100 50\n", 2, 2),
+            // a menu is no window
+            ("menu", false, None, shows(vec![window("1", 71, true)]), "press f5\nclick 100 50\n", 2, 2),
+        ] {
+            let name = format!("came-up-{name}");
+            let done: &[&str] = &["done \"Feito.\"\n"];
+            let (cli, mind) = direct::tests::writes(&name, &[&[reply], &[reply], done, done], false);
+            let script = std::fs::read_to_string(&cli.bin).unwrap().replace(">> \"$0.asked\"\n", ">> \"$0.asked\"\nsleep 0.5\n");
+            std::fs::write(&cli.bin, script).unwrap();
+            let (shared, seen, task) = direct::tests::turn_of(&name, "salva", mind).await;
+            let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
+            daemon::tests::after_inputs(&sock, 0, before.unwrap_or_else(|| shows(vec![window("1", 71, true)])));
+            let asked = format!("{}.asked", cli.bin);
+            if thinks {
+                let asked = asked.clone();
+                tokio::spawn(async move {
+                    while !std::fs::read_to_string(&asked).is_ok_and(|asked| asked.ends_with('\n')) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    daemon::tests::after_inputs(&sock, 0, then);
+                });
+            } else {
+                daemon::tests::after_inputs(&sock, 1, then);
+            }
+            let (_, ok, summary) = ends(&shared, task).await;
+            assert!(ok, "{name}: {summary}");
+            let asked = std::fs::read_to_string(asked).unwrap();
+            let told = asked.lines().nth(1).unwrap();
+            assert_eq!(told.contains("a window opened after the last picture"), goes < all, "{name}: {told}");
+            let acts = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).filter(|op| {
+                op["type"] == "pointer_click" || op["type"] == "type_text" || op["type"] == "key_combo" || ["pointer_button", "key_sym"].iter().any(|kind| op["type"] == *kind) && op["pressed"] == true
+            });
+            assert_eq!(acts.count(), goes + all, "{name}");
+        }
+    }
+
+    /// The box opens after the windows were read and before the act goes out. lume-comp turns down the window that has not the keyboard any
+    /// more, and the screen as well: that is the bar and the launcher, and never a window.
+    #[tokio::test]
+    async fn a_box_that_opens_right_before_the_act_gets_nothing_by_the_way_of_the_screen() {
+        for (name, act) in [("astray-screen-refuses-click", "click 100 50\n"), ("astray-screen-refuses-drag", "drag 100 50 200 100\n")] {
+            let (_cli, mind) = direct::tests::writes(name, &[&[act], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, seen, task) = direct::tests::turn_of(name, "salva", mind).await;
+            let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
+            let astray = lume_wm::WmState { focused_window: Some("astray".into()), windows: vec![daemon::tests::window("astray", "firefox", (0, 0, 800, 600), true)], ..lume_wm::WmState::default() };
+            daemon::tests::after_inputs(&sock, 0, astray);
+            let (_, ok, _) = ends(&shared, task).await;
+            assert!(!ok, "{name}: nothing went out");
+            let to: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap_or_default().into()).collect();
+            assert!(!to.is_empty() && to.iter().all(|id| ["astray", direct::SCREEN].contains(&id.as_str())), "{name}: {to:?}");
+        }
+    }
+
     /// To open an app only starts it. What came next in the same reply went to the window that was in front, with its Enter.
     #[tokio::test]
     async fn what_comes_after_an_open_waits_for_the_window_of_that_app() {
@@ -1710,26 +1799,31 @@ pub(crate) mod tests {
             lume_wm::WmState { focused_window: windows.first().map(|w| w.id.clone()), windows, ..lume_wm::WmState::default() }
         };
         let (old, app, other, second) = (("1", "firefox"), ("2", "prova"), ("3", "estranho"), ("4", "prova"));
+        const WRITES: &str = "type \"oi\"\npress enter\n";
         // The first one is in front. What the text and the Enter go to, when they go at all.
         let cases = [
-            ("late", vec![old], Some(vec![app, old]), Some("2")),
-            ("never", vec![old], None, None),
-            ("had-one", vec![old, app], Some(vec![app, old]), Some("2")),
+            ("late", WRITES, vec![old], Some(vec![app, old]), Some("2")),
+            ("address", "press ctrl+l\ntype \"oi\"\n", vec![old], Some(vec![app, old]), Some("2")),
+            // nobody saw what the Enter would press
+            ("enter", "press enter\n", vec![old], Some(vec![app, old]), None),
+            ("two", WRITES, vec![old], Some(vec![app, second, old]), None),
+            ("never", WRITES, vec![old], None, None),
+            ("had-one", WRITES, vec![old, app], Some(vec![app, old]), Some("2")),
             // it is in front already: a second window may be late, or never come, and what is in the first one is not for this
-            ("in-front", vec![app, old], None, None),
-            ("in-front-late", vec![app, old], Some(vec![second, app, old]), Some("4")),
+            ("in-front", WRITES, vec![app, old], None, None),
+            ("in-front-late", WRITES, vec![app, old], Some(vec![second, app, old]), Some("4")),
             // its title changes at 100 ms, and at 400 ms the second window comes
-            ("in-front-titled", vec![app, old], Some(vec![second, app, old]), Some("4")),
-            ("in-front-titled-only", vec![app, old], None, None),
-            ("other-box", vec![old], Some(vec![other, old]), None),
+            ("in-front-titled", WRITES, vec![app, old], Some(vec![second, app, old]), Some("4")),
+            ("in-front-titled-only", WRITES, vec![app, old], None, None),
+            ("other-box", WRITES, vec![old], Some(vec![other, old]), None),
         ];
-        for (opens, (name, before, then, goes)) in ["open", "sys abrir"].into_iter().flat_map(|opens| cases.clone().map(|case| (opens, case))) {
+        for (opens, (name, reply, before, then, goes)) in ["open", "sys abrir"].into_iter().flat_map(|opens| cases.clone().map(|case| (opens, case))) {
             let name = format!("opens-{}-{name}", opens.len());
             let dir = std::env::temp_dir().join(format!("lume-dived-opens-{}-{name}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let (bin, ran) = (dir.join("prova"), dir.join("ran"));
             crate::model_cli::tests::script_at(&bin, &format!("#!/bin/sh\ntouch {}\nexec sleep 20\n", ran.display()));
-            let (cli, mind) = direct::tests::writes(&name, &[&[&format!("{opens} \"prova\"\ntype \"oi\"\npress enter\n")], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (cli, mind) = direct::tests::writes(&name, &[&[&format!("{opens} \"prova\"\n"), reply], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
             let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
             shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "prova".into(), command: bin.to_string_lossy().into_owned() }];
             let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
@@ -1757,7 +1851,7 @@ pub(crate) mod tests {
             let to: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap_or_default().into()).collect();
             assert_eq!((to, ok), (goes.map_or(Vec::new(), |id| vec![id.to_string(); 2]), goes.is_some()), "{name}: {summary}");
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
-            assert_eq!(asked.lines().nth(1).unwrap().contains("the app that you opened"), goes.is_none(), "{name}: {asked}");
+            assert_eq!(asked.lines().nth(1).unwrap().contains("não foi feito"), goes.is_none(), "{name}: {asked}");
         }
     }
 
