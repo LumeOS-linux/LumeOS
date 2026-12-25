@@ -1230,8 +1230,12 @@ fn monitor_from_wm(o: &lume_wm::WmOutput) -> Monitor {
 
 /// The same with each at its home, as [`read`] has them.
 pub fn monitors_at_home(state: &lume_wm::WmState) -> Vec<Monitor> {
+    at_home_in(state, &lume_config_path())
+}
+
+fn at_home_in(state: &lume_wm::WmState, path: &Path) -> Vec<Monitor> {
     let mut mons = monitors_from_wm(state);
-    place_off(&mut mons, &lume_config_path());
+    place_off(&mut mons, path);
     mons
 }
 
@@ -1855,8 +1859,8 @@ pub fn set_mirror_source(pending: &mut [Monitor], name: &str, source: Option<&st
     }
 }
 
-/// Those of the page go to their homes before one of them is turned on: while
-/// it was off they may have moved. What was dragged meanwhile stays dragged.
+/// Those of the page go to their homes before one of them is turned on, or has
+/// its own picture again: until then they may have moved. What was dragged meanwhile stays dragged.
 pub fn unshift(pending: &mut [Monitor]) {
     let specs: Vec<Spec> = pending.iter().map(Monitor::to_spec).collect();
     for (m, s) in pending.iter_mut().zip(settled(pending, &specs)) {
@@ -2922,6 +2926,49 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The page was just opened, by a Settings that knows nothing yet: the panel
+    /// is turned on, or one that mirrors it stops.
+    #[test]
+    fn a_page_just_opened_brings_them_home_too() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let put = [(1920, 0), (0, 0), (3840, 0)];
+        let (dir, path) = layout_dir("opened");
+        let mut all = three_put();
+        for (s, (x, y)) in all.iter_mut().zip(put) {
+            (s.x, s.y) = (x, y);
+        }
+        keep(&path, &all).unwrap();
+        for mirrors in [false, true] {
+            let mut specs = all.clone();
+            if mirrors {
+                specs[1].mirror = Some("eDP-7".into());
+            } else {
+                specs[0].disabled = true;
+            }
+            let specs = pack_specs(&[], specs);
+            assert_ne!(at(&specs), put, "they do move");
+            let mut state = three_told(&specs);
+            if mirrors {
+                let i = state.outputs.iter().position(|o| o.name == "HDMI-A-7").unwrap();
+                let o = state.outputs.remove(i);
+                state.outputs_mirrored = Some(vec![lume_wm::WmOutput { mirror: Some("eDP-7".into()), x: 0, y: 0, ..o }]);
+            }
+            start_again();
+            let mut page = at_home_in(&state, &path);
+            unshift(&mut page);
+            if mirrors {
+                set_mirror_source(&mut page, "HDMI-A-7", None);
+            } else {
+                set_enabled(&mut page, "eDP-7", true);
+            }
+            for chosen in 0..3 {
+                let back: Vec<Spec> = pack_layout(&page, Some(chosen)).iter().map(Monitor::to_spec).collect();
+                assert_eq!(at(&back), put, "mirrors {mirrors}, chosen {chosen}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The Displays page, with the panel off: a new rate moves nobody's home, and
