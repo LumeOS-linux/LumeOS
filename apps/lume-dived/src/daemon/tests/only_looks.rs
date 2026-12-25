@@ -407,14 +407,16 @@ async fn with_a_private_window_in_sight_nothing_goes_to_the_model() {
 #[tokio::test]
 async fn without_a_picture_nothing_is_asked() {
     shut(&ALL);
-    for (way, prompt) in [("short", "o que tem nessa tela?"), ("long", "compara os dois projetos")] {
-        let name = format!("only-looks-unseen-{way}");
+    // Without one of its own a test of the short way gets a blank one, so there the user turned the pictures off.
+    for (way, prompt, shares) in [("short", "o que tem nessa tela?", false), ("long", "compara os dois projetos", false), ("long", "compara os dois projetos", true)] {
+        let name = format!("only-looks-unseen-{way}-{shares}");
         let (sock, _) = fake_comp(&name, "ok");
         let shared = acting(&sock);
         let (cli, heard) = listening(&name, r#"printf '%s\n' '{"type":"result","result":"{\"say\":\"Pronto.\",\"done\":true}"}'"#);
         {
             let mut st = shared.lock().await;
             (st.config.told, st.config.claude_bin, st.status.mode) = (Some(TOLD), Some(cli.bin.clone()), DiveMode::Guide);
+            st.config.share_pictures = shares;
         }
         crate::capture::PICTURE.set(None);
         let mut events = shared.lock().await.events_tx.subscribe();
