@@ -1863,7 +1863,8 @@ pub fn set_mirror_source(pending: &mut [Monitor], name: &str, source: Option<&st
 /// its own picture again: until then they may have moved. What was dragged meanwhile stays dragged.
 pub fn unshift(pending: &mut [Monitor]) {
     let specs: Vec<Spec> = pending.iter().map(Monitor::to_spec).collect();
-    for (m, s) in pending.iter_mut().zip(settled(pending, &specs)) {
+    let homes = settled(pending, &specs);
+    for (m, s) in pending.iter_mut().zip(homes) {
         (m.x, m.y) = (s.x, s.y);
     }
 }
