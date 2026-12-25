@@ -329,6 +329,8 @@ pub fn still_shareable(wm: &WmState, config: &DiveConfig) -> Result<(), String> 
 thread_local! {
     /// What a test gets for a picture, when it has one to give.
     pub(crate) static PICTURE: std::cell::RefCell<Option<CapturedFrame>> = const { std::cell::RefCell::new(None) };
+    /// Why no picture can be taken, also where a test without one would get a blank one.
+    pub(crate) static CAMERA_FAILS: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     /// What a test gets for each look at one place of the screen, in this order. After the last one all of them are the same.
     pub(crate) static PATCHES: std::cell::RefCell<Vec<Option<Vec<u8>>>> = const { std::cell::RefCell::new(Vec::new()) };
     /// What happens right after the next one is taken.
@@ -377,6 +379,9 @@ pub async fn capture_screen(
     // A test must never take a picture of the screen of whoever runs it.
     #[cfg(test)]
     if true {
+        if let Some(why) = CAMERA_FAILS.get() {
+            return Err(why.into());
+        }
         let shot = PICTURE.with_borrow(|given| given.clone().ok_or_else(|| "no pictures in tests".into()));
         if let Some(then) = AFTER_SHOT.take() {
             then();

@@ -403,27 +403,35 @@ async fn with_a_private_window_in_sight_nothing_goes_to_the_model() {
     shut(&[]);
 }
 
-/// An answer about a screen that nobody saw would be a guess.
+/// An answer about a screen that nobody saw would be a guess: nothing goes to the model, and the user reads why.
 #[tokio::test]
 async fn without_a_picture_nothing_is_asked() {
+    use crate::capture::{CAMERA_FAILS, PICTURE};
+    const NO_GRIM: &str = "failed to spawn grim: No such file or directory (os error 2)";
     shut(&ALL);
-    // Without one of its own a test of the short way gets a blank one, so there the user turned the pictures off.
-    for (way, prompt, shares) in [("short", "o que tem nessa tela?", false), ("long", "compara os dois projetos", false), ("long", "compara os dois projetos", true)] {
-        let name = format!("only-looks-unseen-{way}-{shares}");
-        let (sock, _) = fake_comp(&name, "ok");
-        let shared = acting(&sock);
-        let (cli, heard) = listening(&name, r#"printf '%s\n' '{"type":"result","result":"{\"say\":\"Pronto.\",\"done\":true}"}'"#);
+    for (way, prompt) in [("short", "o que tem nessa tela?"), ("long", "compara os dois projetos")] {
+        for (what, fails, shares, reads) in
+            [("off", None, false, "olhar a tela está desligado"), ("grim", Some(NO_GRIM), true, "falta o programa grim"), ("late", Some("screen capture timed out (grim)"), true, "consegui ver a tela")]
         {
-            let mut st = shared.lock().await;
-            (st.config.told, st.config.claude_bin, st.status.mode) = (Some(TOLD), Some(cli.bin.clone()), DiveMode::Guide);
-            st.config.share_pictures = shares;
+            let name = format!("only-looks-unseen-{way}-{what}");
+            let (sock, _) = fake_comp(&name, "ok");
+            let shared = acting(&sock);
+            let (cli, heard) = listening(&name, r#"printf '%s\n' '{"type":"result","result":"{\"say\":\"Pronto.\",\"done\":true}"}'"#);
+            {
+                let mut st = shared.lock().await;
+                (st.config.told, st.config.claude_bin, st.status.mode) = (Some(TOLD), Some(cli.bin.clone()), DiveMode::Guide);
+                st.config.share_pictures = shares;
+            }
+            PICTURE.set(Some(taken()));
+            CAMERA_FAILS.set(fails);
+            let mut events = shared.lock().await.events_tx.subscribe();
+            assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok, "{name}");
+            let (ok, summary) = finished(&mut events).await;
+            let got = fs::read_to_string(&heard).unwrap_or_default();
+            println!("{name}: the user reads «{summary}», and the model got {} bytes", got.len());
+            assert!(!ok && got.is_empty() && summary.contains(reads), "{name}: {ok}: {summary}: {got}");
+            CAMERA_FAILS.set(None);
         }
-        crate::capture::PICTURE.set(None);
-        let mut events = shared.lock().await.events_tx.subscribe();
-        assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok, "{name}");
-        let (ok, summary) = finished(&mut events).await;
-        let got = fs::read_to_string(&heard).unwrap_or_default();
-        assert!(!ok && got.is_empty() && !summary.is_empty(), "{name}: {ok}: {summary}: {got}");
     }
     shut(&[]);
 }
