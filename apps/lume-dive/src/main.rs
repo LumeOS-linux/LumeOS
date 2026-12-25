@@ -80,7 +80,7 @@ const GUIDE_LINGER: Duration = Duration::from_millis(1500);
 
 /// Two presses of Esc within this are one gesture, as in lume-comp.
 const ESC_PAIR: Duration = Duration::from_millis(450);
-/// The second click of two in a row on the button that changes the AI agrees to nothing.
+/// The second click of two in a row on what brings up the text agrees to nothing.
 const READS_FIRST: Duration = Duration::from_secs(1);
 
 const GEMINI_FAST_MODELS: &[(&str, &str)] = &[
@@ -453,8 +453,8 @@ struct DiveApp {
     lets_go_of: Option<watch::Sender<bool>>,
     /// The user turned the Dive on here, and it is not on yet.
     turned_on: bool,
-    /// When the button changed the AI. The one that says that the user understood takes its place then, under a text they did not read yet.
-    switched: Option<Instant>,
+    /// When a click brought up the text about what goes to the AI. The button that says that the user understood may be right where they clicked.
+    text_came: Option<Instant>,
     /// When an Esc in the pill last ended something: the second of a pair closes nothing.
     ended_by_esc: Option<Instant>,
     settings_open: bool,
@@ -1516,7 +1516,7 @@ impl Application for DiveApp {
             stays_out: false,
             lets_go_of: None,
             turned_on: false,
-            switched: None,
+            text_came: None,
             ended_by_esc: None,
             settings_open: flags.open_settings,
             panel: None,
@@ -1858,17 +1858,18 @@ impl Application for DiveApp {
                 // The daemon answers with the settings: until then nothing is on.
                 let on = self.turns_on();
                 let asks = self.asks_for_the_ai();
-                if on && self.switched.is_some_and(|at| at.elapsed() < READS_FIRST) {
+                if on && self.text_came.is_some_and(|at| at.elapsed() < READS_FIRST) {
                     return Task::none();
                 }
                 if on && (asks || self.status.has_to_tell) && self.settings_open {
                     // The click counts under the text that it is about, and that one is not here.
                     self.settings_open = false;
+                    self.text_came = Some(Instant::now());
                     self.tell_off();
                     return Task::batch([self.sync_panel(), self.sync_guides()]);
                 }
                 if asks {
-                    self.switched = Some(Instant::now());
+                    self.text_came = Some(Instant::now());
                     return self.update(Msg::SelectEngine(DiveEngine::Claude));
                 }
                 self.turned_on = on;
@@ -3676,6 +3677,10 @@ mod tests {
         hud.settings_open = true;
         let _ = hud.update(Msg::ToggleEnabled);
         assert!(!hud.settings_open && !hud.turned_on && hud.current_bubble().as_deref() == Some(tells.as_str()));
+        // nor does the second click of two in a row, which nobody read anything before
+        let _ = hud.update(Msg::ToggleEnabled);
+        assert!(!hud.turned_on);
+        hud.text_came = Some(Instant::now() - READS_FIRST);
         let _ = hud.update(Msg::ToggleEnabled);
         assert!(hud.turned_on && !hud.config.enabled, "the daemon turns it on");
         let _ = hud.update(event(status(false)));
@@ -3716,6 +3721,9 @@ mod tests {
         hud.settings_open = true;
         let _ = hud.update(Msg::ToggleEnabled);
         assert!(!hud.settings_open && hud.config.engine == DiveEngine::Gemini);
+        let _ = hud.update(Msg::ToggleEnabled);
+        assert_eq!(hud.config.engine, DiveEngine::Gemini, "two in a row");
+        hud.text_came = Some(Instant::now() - READS_FIRST);
         let was = hud.config.clone();
         let _ = hud.update(Msg::ToggleEnabled);
         assert_eq!(serde_json::to_value(&hud.config).unwrap(), serde_json::to_value(DiveConfig { engine: DiveEngine::Claude, ..was }).unwrap(), "and nothing else");
@@ -3724,7 +3732,7 @@ mod tests {
         // the second click of two in a row was not for this
         let _ = hud.update(Msg::ToggleEnabled);
         assert!(!hud.turned_on);
-        hud.switched = Some(Instant::now() - READS_FIRST);
+        hud.text_came = Some(Instant::now() - READS_FIRST);
         let _ = hud.update(Msg::ToggleEnabled);
         assert!(hud.turned_on);
     }
