@@ -46,9 +46,14 @@ impl Default for AccelParams {
 }
 
 impl AccelParams {
-    /// Of Android `sdk` (`Build.VERSION.SDK_INT`) at its pointer speed `setting`.
-    pub fn of(sdk: u8, setting: i8) -> Self {
-        Self { scale: ballistics::slow(sdk, setting) as f32, curved: sdk >= ballistics::CURVED, ..Self::default() }
+    /// Of this Android (`Build.VERSION.SDK_INT`, and [`ballistics::FLAT`]) at its pointer speed
+    /// `setting`.
+    pub fn of(android: u8, setting: i8) -> Self {
+        let p = Self { scale: ballistics::slow(android, setting) as f32, ..Self::default() };
+        match android & ballistics::FLAT {
+            0 => Self { curved: android >= ballistics::CURVED, ..p },
+            _ => Self { acceleration: 1.0, ..p },
+        }
     }
 
     pub fn gain(&self, speed_raw: Option<f32>) -> f32 {
@@ -276,6 +281,16 @@ mod tests {
         assert_eq!(p.gain(Some(1000.0)), p.gain(None));
         assert!((p.gain(Some(f32::INFINITY)) - 0.64 * 15.04).abs() < 1e-3);
         assert_eq!(AccelParams::of(34, 0), AccelParams::default());
+    }
+
+    #[test]
+    fn an_android_that_does_not_accelerate_is_as_fast_at_any_speed() {
+        for (sdk, px) in [(34, 1.0), (36, 2.0416)] {
+            let p = AccelParams::of(sdk | ballistics::FLAT, 0);
+            for v in [None, Some(100.0), Some(1000.0), Some(4000.0)] {
+                assert!((p.gain(v) - px).abs() < 1e-3, "{sdk} {v:?}");
+            }
+        }
     }
 
     #[test]

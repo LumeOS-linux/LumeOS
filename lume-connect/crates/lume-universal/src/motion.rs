@@ -159,7 +159,7 @@ pub struct Answer {
 }
 
 impl Motion {
-    pub fn new(keys: &Keys, sdk: u8, now: Instant) -> Self {
+    pub fn new(keys: &Keys, android: u8, now: Instant) -> Self {
         Self {
             seal: Gcm::new(&keys.motion_desktop),
             open: Gcm::new(&keys.motion_device),
@@ -168,7 +168,7 @@ impl Motion {
             place: Place::default(),
             moved: None,
             moving: Duration::ZERO,
-            accel: Ballistics::new(sdk, now),
+            accel: Ballistics::new(android, now),
             way: (0.0, 0.0),
             step: 0,
             waiting: VecDeque::new(),
@@ -195,6 +195,11 @@ impl Motion {
     /// The device's pointer speed setting. The app reckons with the same one.
     pub fn speed(&mut self, setting: Option<i8>) {
         self.accel.setting = setting.unwrap_or(0).clamp(-7, 7);
+    }
+
+    /// Which Android it is: whether it accelerates can change ([`crate::ballistics::FLAT`]).
+    pub fn android(&mut self, android: u8) {
+        self.accel.android = android;
     }
 
     /// The mouse went this far. Android would have given it `gain` times the way, by the speed

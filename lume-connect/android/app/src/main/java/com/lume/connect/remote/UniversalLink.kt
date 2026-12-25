@@ -1,6 +1,7 @@
 package com.lume.connect.remote
 
 import android.content.Context
+import android.database.ContentObserver
 import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
@@ -89,6 +90,10 @@ class UniversalLink(
             if (id == Display.DEFAULT_DISPLAY) scope.launch { session?.tellStatus() }
         }
     }
+    /** What the pointer does with a mouse: its speed, whether it accelerates. */
+    private val onPointer = object : ContentObserver(main) {
+        override fun onChange(self: Boolean) = changed()
+    }
     private val onNetwork = Networks(vpn = false)
     private val onVpn = Networks(vpn = true)
 
@@ -116,6 +121,10 @@ class UniversalLink(
     @Volatile
     private var paused = prefs().getBoolean(PAUSED, false)
 
+    /** Whether Android accelerates a mouse here; null: not known, taken to be as its version does. */
+    @Volatile
+    private var flat: Boolean? = null
+
     private val _state = MutableStateFlow(UniversalState(inject = inject()))
     val state: StateFlow<UniversalState> = _state.asStateFlow()
 
@@ -130,6 +139,9 @@ class UniversalLink(
     fun start() {
         if (job?.isActive == true) return
         displays().registerDisplayListener(onDisplay, main)
+        for (key in FLAT_AT_0 + "pointer_speed") {
+            runCatching { context.contentResolver.registerContentObserver(Settings.System.getUriFor(key), false, onPointer) }
+        }
         runCatching {
             networks().registerNetworkCallback(
                 NetworkRequest.Builder()
@@ -166,6 +178,7 @@ class UniversalLink(
         job = null
         watching = null
         displays().unregisterDisplayListener(onDisplay)
+        context.contentResolver.unregisterContentObserver(onPointer)
         runCatching { networks().unregisterNetworkCallback(onNetwork) }
         runCatching { networks().unregisterNetworkCallback(onVpn) }
         lan.clear()
@@ -193,6 +206,20 @@ class UniversalLink(
     fun changed() {
         _state.value = _state.value.copy(inject = inject())
         scope.launch { session?.tellStatus() }
+        scope.launch { readFlat() }
+    }
+
+    private fun android() = Build.VERSION.SDK_INT or if (flat == true) Ballistics.FLAT else 0
+
+    /** Shizuku asks: an app is not told of settings that are not public. */
+    private suspend fun readFlat() {
+        if (shizuku.status.value != ShizukuStatus.READY) return
+        val said = shizuku.execChecked(FLAT_AT_0.joinToString("; ") { "settings get system $it" }).getOrNull() ?: return
+        val now = said.lines().any { it.trim() == "0" }
+        if (flat == now) return
+        flat = now
+        Log.i(TAG, "the mouse is ${if (now) "not " else ""}accelerated here")
+        session?.tellAndroid()
     }
 
     /**
@@ -277,8 +304,10 @@ class UniversalLink(
         @Volatile
         private var better = false
         private var motion: UniversalMotion? = null
-        private val glide = Glide(System::nanoTime, Ballistics(Build.VERSION.SDK_INT)) { write(Which.MOUSE, it) }
+        private val glide = Glide(System::nanoTime, Ballistics(android())) { write(Which.MOUSE, it) }
         private var datagrams: DatagramChannel? = null
+        @Volatile
+        private var motionPort = 0
         /** When the desktop was last heard, and the last line its keyboard got. */
         @Volatile
         private var heard = 0L
@@ -312,6 +341,7 @@ class UniversalLink(
                 _state.value = _state.value.copy(connected = true, far = HomeAddress.isTailnet(host), tailscaleOff = false)
                 Log.i(TAG, "sealed channel to ${host.hostAddress}")
                 tellStatus()
+                scope.launch { readFlat() }
                 val moves = UniversalMotion(keys, SystemClock::elapsedRealtime, glide::way, ::take, ::inTurn)
                 motion = moves
                 Thread({
@@ -353,7 +383,13 @@ class UniversalLink(
                 runCatching { read(c, moves) }
                 runCatching { c.close() }
             }, "lume-universal-motion").start()
-            say(ToDesktop.motion((c.localAddress as InetSocketAddress).port, Build.VERSION.SDK_INT))
+            motionPort = (c.localAddress as InetSocketAddress).port
+            tellAndroid()
+        }
+
+        fun tellAndroid() {
+            glide.accel.android = android()
+            if (motionPort != 0) say(ToDesktop.motion(motionPort, glide.accel.android))
         }
 
         private fun read(c: DatagramChannel, moves: UniversalMotion) {
@@ -569,6 +605,8 @@ class UniversalLink(
         private const val STEP = 0x0b
         private const val PLACE = 0x0c
         private const val HID_CHECK_MS = 900L
+        /** What turns the acceleration of a mouse off: Samsung's setting, Android's own. */
+        private val FLAT_AT_0 = listOf("enhance_pointer_precision", "mouse_pointer_acceleration_enabled")
 
         /** The built-in screen in px, as it is turned now. */
         @Suppress("DEPRECATION")

@@ -43,7 +43,7 @@ class GlideTest {
 
     @Test
     fun howeverItComesThePointerGoesAsFar() {
-        for (sdk in listOf(34, 36)) for (seed in 1..20) {
+        for (sdk in listOf(34, 36, 36 or Ballistics.FLAT)) for (seed in 1..20) {
             val r = Random(seed)
             val one = Glide({ now }, Ballistics(sdk)) { out += now / ms to String(it).trim().substringAfter("\"report\":").removeSuffix("}") }
             out.clear()

@@ -311,7 +311,8 @@ pub enum FromDevice {
     Pong(u32),
     /// A HID device it had made is gone.
     HidGone(Which),
-    /// It takes datagrams on this port ([`crate::motion`]), and is this Android.
+    /// It takes datagrams on this port ([`crate::motion`]), and is this Android
+    /// (`Build.VERSION.SDK_INT`, and [`crate::ballistics::FLAT`]). Said again when that changes.
     Motion { port: u16, sdk: u8 },
 }
 

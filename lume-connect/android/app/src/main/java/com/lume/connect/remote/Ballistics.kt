@@ -14,7 +14,7 @@ import kotlin.math.roundToInt
  * it that far at the speed it will see here, which the air changed. Both ends reckoning alike,
  * where the times are the same the report is the mouse's own, however this Android accelerates.
  */
-internal class Ballistics(private val sdk: Int) {
+internal class Ballistics(android: Int) {
     private class At(val t: Long, val x: Double, val y: Double)
 
     private val seen = ArrayDeque<At>()
@@ -22,6 +22,10 @@ internal class Ballistics(private val sdk: Int) {
     private var y = 0.0
     private var owedX = 0.0
     private var owedY = 0.0
+
+    /** `SDK_INT`, and [FLAT]. */
+    @Volatile
+    var android = android
 
     /** Android's pointer speed, -7..7; null when it could not be read. */
     @Volatile
@@ -68,8 +72,10 @@ internal class Ballistics(private val sdk: Int) {
     }
 
     private fun gain(now: Long, dx: Double, dy: Double): Double {
+        val android = android
+        if (android and FLAT != 0) return 1.0
         val speed = speed(now, x + dx, y + dy) ?: return 1.0
-        if (sdk < 36) {
+        if (android < 36) {
             val v = speed * 2.0.pow((setting ?: 0).coerceIn(-7, 7) / 4.0)
             return 1 + ((v - 500) / 2500).coerceIn(0.0, 1.0) * 2
         }
@@ -126,11 +132,13 @@ internal class Ballistics(private val sdk: Int) {
         return hypot((tx * t2t2 - t2x * tt2) / den, (ty * t2t2 - t2y * tt2) / den)
     }
 
-    private companion object {
-        const val STOPPED_NS = 40_000_000L
-        const val HORIZON_NS = 100_000_000L
-        const val SAMPLES = 20
+    companion object {
+        /** Beside the version, in the same byte: a mouse is not accelerated here (a setting). */
+        const val FLAT = 0x80
+        private const val STOPPED_NS = 40_000_000L
+        private const val HORIZON_NS = 100_000_000L
+        private const val SAMPLES = 20
         /** More than any curve gives. */
-        const val MOST = 5.0
+        private const val MOST = 5.0
     }
 }

@@ -714,6 +714,8 @@ async fn talk(
                                 m.visiting();
                             }
                             motion = Some((m, sock));
+                        } else if let Some((m, _)) = &mut motion {
+                            m.android(sdk);
                         }
                         Event::Android { peer: peer.into(), id, sdk }
                     }

@@ -20,5 +20,6 @@ class BallisticsTest {
         assertEquals(listOf(1.0, 1.865, 2.814, 1.967, 2.416, 2.128, 1.0, 3.0, 3.0), gains(34, 0))
         assertEquals(listOf(1.0, 1.132, 1.531, 1.175, 1.364, 1.243, 1.0, 3.0, 3.0), gains(34, -5))
         assertEquals(listOf(1.0, 1.182, 1.63, 1.226, 1.487, 1.338, 1.0, 3.684, 3.684), gains(36, 0))
+        assertEquals(List(9) { 1.0 }, gains(36 or Ballistics.FLAT, 0))
     }
 }

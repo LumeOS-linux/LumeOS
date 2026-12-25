@@ -16,6 +16,9 @@ const SAMPLES: usize = 20;
 
 /// The first Android with [`curve`].
 pub const CURVED: u8 = 36;
+/// Beside the version, in the same byte: a mouse is not accelerated here. A setting of the device
+/// ([`crate::adb::pointer_speed`]); Samsung's One UI has it so from the start.
+pub const FLAT: u8 = 0x80;
 /// What a slow mouse goes there, before the setting.
 const SLOW: f64 = 3.19;
 
@@ -35,10 +38,10 @@ pub fn curve(speed: f64) -> f64 {
 
 /// How many px a step of a slow mouse goes at Android's pointer speed `setting`, -7..=7: up to
 /// Android 15 one at 0; in 16 two.
-pub fn slow(sdk: u8, setting: i8) -> f64 {
+pub fn slow(android: u8, setting: i8) -> f64 {
     const TENTHS: [u8; 15] = [1, 2, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 18, 20];
     let setting = setting.clamp(-7, 7);
-    if sdk < CURVED {
+    if android & !FLAT < CURVED {
         return (f64::from(setting) / 4.0).exp2();
     }
     0.64 * SLOW * f64::from(TENTHS[(setting + 7) as usize]) / 10.0
@@ -46,8 +49,8 @@ pub fn slow(sdk: u8, setting: i8) -> f64 {
 
 #[derive(Debug, Clone)]
 pub struct Ballistics {
-    /// `Build.VERSION.SDK_INT`.
-    pub sdk: u8,
+    /// `Build.VERSION.SDK_INT`, and [`FLAT`].
+    pub android: u8,
     /// Android's pointer speed, -7..=7.
     pub setting: i8,
     began: Instant,
@@ -57,8 +60,8 @@ pub struct Ballistics {
 }
 
 impl Ballistics {
-    pub fn new(sdk: u8, now: Instant) -> Self {
-        Self { sdk, setting: 0, began: now, at: (0.0, 0.0), seen: VecDeque::new() }
+    pub fn new(android: u8, now: Instant) -> Self {
+        Self { android, setting: 0, began: now, at: (0.0, 0.0), seen: VecDeque::new() }
     }
 
     /// The mouse makes this report; how many times it goes further than a slow one.
@@ -77,8 +80,11 @@ impl Ballistics {
     }
 
     fn gain(&self) -> f64 {
+        if self.android & FLAT != 0 {
+            return 1.0;
+        }
         let Some(speed) = self.speed() else { return 1.0 };
-        if self.sdk < CURVED {
+        if self.android < CURVED {
             let v = speed * (f64::from(self.setting) / 4.0).exp2();
             return 1.0 + ((v - 500.0) / 2500.0).clamp(0.0, 1.0) * 2.0;
         }
@@ -142,17 +148,19 @@ mod tests {
         }
     }
 
-    /// Px of one report from the corner, measured on the Android 14 and 16 emulators.
+    /// Px of one report from the corner, measured on the Android 14 and 16 emulators and, flat, on a
+    /// Galaxy S22 (at 4000 steps/s).
     #[test]
     fn a_slow_mouse_goes_as_far_as_measured() {
-        for (sdk, setting, raw, px) in [(34, 0, 800.0, 800.0), (36, 0, 400.0, 817.0), (36, -7, 800.0, 163.0), (36, 3, 400.0, 1062.0)] {
+        for (sdk, setting, raw, px) in [(34, 0, 800.0, 800.0), (36, 0, 400.0, 817.0), (36, -7, 800.0, 163.0), (36, 3, 400.0, 1062.0), (36 | FLAT, 0, 200.0, 408.0)] {
             assert!((raw * slow(sdk, setting) - px).abs() < 1.0, "{sdk} {setting}: {}", raw * slow(sdk, setting));
         }
     }
 
-    const WANT: [(u8, i8, [f64; 9]); 3] = [
+    const WANT: [(u8, i8, [f64; 9]); 4] = [
         (34, 0, [1.0, 1.865, 2.814, 1.967, 2.416, 2.128, 1.0, 3.0, 3.0]),
         (34, -5, [1.0, 1.132, 1.531, 1.175, 1.364, 1.243, 1.0, 3.0, 3.0]),
         (36, 0, [1.0, 1.182, 1.63, 1.226, 1.487, 1.338, 1.0, 3.684, 3.684]),
+        (36 | FLAT, 0, [1.0; 9]),
     ];
 }

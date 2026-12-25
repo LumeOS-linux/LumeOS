@@ -2756,7 +2756,7 @@ mod tests {
         std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\nD='{}'\ncase \"$1\" in\n  track-devices) cat \"$D/track\"; exec sleep 1000;;\n  -s) S=$2; [ \"$2\" = DEAD ] && [ \"$5\" = hid ] && exit 1; shift 2; case \"$*\" in\n    'shell dumpsys display') cat \"$D/display\";;\n    'shell settings get system pointer_speed; getprop ro.build.version.sdk') echo $S >> \"$D/speeds\"; echo 0;;\n    'shell -T hid -') exec cat > \"$D/hid-$S-$$\";;\n  esac;;\nesac\n",
+                "#!/bin/sh\nD='{}'\ncase \"$1\" in\n  track-devices) cat \"$D/track\"; exec sleep 1000;;\n  -s) S=$2; [ \"$2\" = DEAD ] && [ \"$5\" = hid ] && exit 1; shift 2; case \"$*\" in\n    'shell dumpsys display') cat \"$D/display\";;\n    'shell settings get system pointer_speed; '*) echo $S >> \"$D/speeds\"; echo 0;;\n    'shell -T hid -') exec cat > \"$D/hid-$S-$$\";;\n  esac;;\nesac\n",
                 dir.display()
             ),
         )
