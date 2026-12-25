@@ -36,6 +36,9 @@ mod nevoa;
 mod once;
 mod pad;
 mod phone;
+// The same file the Sidecar counts in: one allowance for both.
+#[path = "../../../lume-connect/crates/lume-protocol/src/relay_use.rs"]
+mod relay_use;
 mod room;
 mod screen;
 mod seal;
@@ -752,13 +755,17 @@ impl App {
                     let told = if self.unlock == Unlock::Tries { self.still_locked(Unlock::Away) } else { Task::none() };
                     return Task::batch([next, told]);
                 }
+                if trouble == Trouble::Spent {
+                    // By itself: where it was turned off on the phone meanwhile, it stays so.
+                    return if is_locked { self.look_again() } else { self.open(Pick::Usual, true) };
+                }
                 self.disconnect(match trouble {
                     Trouble::Choose(others) => {
                         self.others = others;
                         self.name = phone::expected_name(&self.options.wanted);
                         return self.leave(Notice::Choose);
                     }
-                    Trouble::Away => Why::Away,
+                    Trouble::Away | Trouble::Spent => Why::Away,
                     Trouble::Shizuku => Why::Shizuku,
                     Trouble::NoKey => Why::NoKey,
                     Trouble::Unproven => Why::Unproven,
@@ -1535,6 +1542,17 @@ mod tests {
         app.phase = Phase::Live;
         let _ = app.update(Message::Session(app.number, session::Event::Ended(Trouble::Away)));
         assert_eq!(app.phase, Phase::Notice(Notice::Off(Why::Away)));
+    }
+
+    #[test]
+    fn the_relay_s_allowance_that_ran_out_ends_nothing() {
+        for phase in [Phase::Live, Phase::Notice(Notice::Locked)] {
+            let mut app = locked();
+            app.phase = phase;
+            let _ = app.update(Message::Session(app.number, session::Event::Ended(Trouble::Spent)));
+            // It was begun again at once, which without a screen, as here, is all it comes to.
+            assert_eq!(app.phase, Phase::Notice(Notice::Off(Why::Failed)));
+        }
     }
 
     #[test]

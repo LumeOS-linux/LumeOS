@@ -252,6 +252,10 @@ fn run(
     if stopped() {
         return Err(Trouble::Stopped);
     }
+    // Unless the phone had said that it is over.
+    if !matches!(ended, Err(Trouble::TurnedOff)) && link.spent.load(Ordering::Acquire) {
+        return Err(Trouble::Spent);
+    }
     let failure = shared.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
     let Err(trouble) = ended else { return Ok(()) };
     Err(ended_by(failure, trouble, shared.seen.load(Ordering::Relaxed)))

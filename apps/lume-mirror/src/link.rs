@@ -6,7 +6,9 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -18,8 +20,9 @@ use zeroize::Zeroizing;
 
 use crate::input::Message;
 use crate::phone::{Phone, Trouble, Way, adb, relay};
-use crate::session::Ask;
+use crate::relay_use::{self, RelayUse};
 use crate::seal::{Keys, Offer, Opener, Sealer};
+use crate::session::Ask;
 
 const SERVER: &[u8] = include_bytes!("../assets/lume-mirror-server.dex");
 /// Says where the phone's side is kept (`D`), with nothing there that can be
@@ -127,6 +130,8 @@ fn clock() -> Duration {
 /// Ends the connection, whoever waits for it.
 pub struct Hangup {
     pipes: Vec<Pipe>,
+    /// Over the relay, heard from once what went through is written down.
+    counted: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     /// Goes with it.
     _forward: Option<Forward>,
 }
@@ -134,6 +139,10 @@ pub struct Hangup {
 impl Drop for Hangup {
     fn drop(&mut self) {
         self.pipes.iter().for_each(Pipe::close);
+        // The program may be about to end, and the count with it.
+        if let Some(counted) = &self.counted {
+            let _ = counted.recv_timeout(Duration::from_millis(400));
+        }
     }
 }
 
@@ -258,15 +267,18 @@ pub struct Link {
     pub video: Video,
     pub control: Control,
     pub hangup: Hangup,
+    /// It ended because the relay's allowance did, and may be had again, lighter.
+    pub spent: Arc<AtomicBool>,
 }
 
 impl Link {
     fn new(keys: &Keys, (video, control): (Pipe, Pipe), forward: Option<Forward>) -> io::Result<Link> {
-        let hangup = Hangup { pipes: vec![video.try_clone()?, control.try_clone()?], _forward: forward };
+        let hangup = Hangup { pipes: vec![video.try_clone()?, control.try_clone()?], counted: None, _forward: forward };
         Ok(Link {
             video: Video(Opener::new(video, keys, "video")),
             control: Control { to: Sealer::new(control, keys, "control"), since: clock() },
             hangup,
+            spent: Arc::default(),
         })
     }
 }
@@ -443,7 +455,11 @@ fn over_relay(phone: &Phone, ask: &Ask) -> Result<Link, Trouble> {
     let (url, token) = relay().ok_or(Trouble::Away)?;
     let offer = Offer::new()?;
     let session = STANDARD.encode(ring_random()?).replace(['+', '/', '='], "x");
-    let quality = Quality { size: ask.quality.size.min(1280), mbps: ask.quality.mbps.min(5), ..ask.quality };
+    // The month's allowance spent, the least that can still be read.
+    let relay_use = RelayUse::of_the_person();
+    let is_spent = relay_use.as_ref().is_some_and(|u| used(u, 0));
+    let most = if is_spent { 1 } else { 5 };
+    let quality = Quality { size: ask.quality.size.min(1280), mbps: ask.quality.mbps.min(most), ..ask.quality };
     let how = format!("relay='{url}' session={session}{}", manner(ask));
     let started = start(phone, &offer, &how, quality)?;
     let keys = offer.agree(&started.key)?;
@@ -451,17 +467,22 @@ fn over_relay(phone: &Phone, ask: &Ask) -> Result<Link, Trouble> {
 
     let join = serde_json::json!({
         "type": "stream_join", "token": token, "session": session, "peer_key": key,
+        // It counts what goes through (`used`): the relay takes no other.
+        "v": 2,
     });
     let (ours, theirs) = UnixStream::pair()?;
     theirs.set_nonblocking(true)?;
     let (met, meets) = std::sync::mpsc::channel();
+    let spent = Arc::new(AtomicBool::new(false));
+    // One that is as light as it gets goes on.
+    let ends = (!is_spent).then(|| spent.clone());
     std::thread::Builder::new().name("lume-mirror-relay".into()).spawn(move || {
         #[allow(deprecated)] // The one the rest of LumeOS has.
         let provider = rustls::crypto::ring::default_provider();
         let _ = provider.install_default();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
         let ended = match rt {
-            Ok(rt) => rt.block_on(carry(url, join.to_string(), theirs, &met)),
+            Ok(rt) => rt.block_on(carry(url, join.to_string(), theirs, &met, relay_use, ends)),
             Err(e) => Err(e.to_string()),
         };
         // Who waits hears why; who doesn't anymore has seen the pair close.
@@ -473,7 +494,10 @@ fn over_relay(phone: &Phone, ask: &Ask) -> Result<Link, Trouble> {
         .map_err(|e| Trouble::Failed(format!("the relay: {e}")))?;
     log::info!("{} over the relay", phone.name);
     let video = Pipe::Unix(ours.try_clone()?);
-    Ok(Link::new(&keys, (video, Pipe::Unix(ours)), None)?)
+    let mut link = Link::new(&keys, (video, Pipe::Unix(ours)), None)?;
+    link.spent = spent;
+    link.hangup.counted = Some(meets);
+    Ok(link)
 }
 
 fn ring_random() -> Result<[u8; 24], Trouble> {
@@ -489,9 +513,11 @@ async fn carry(
     join: String,
     local: UnixStream,
     met: &std::sync::mpsc::Sender<Result<(), String>>,
+    relay_use: Option<RelayUse>,
+    ends: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.map_err(|e| e.to_string())?;
+    let (mut ws, _) = tokio_tungstenite::connect_async_with_config(&url, None, true).await.map_err(|e| e.to_string())?;
     ws.send(Frame::text(join)).await.map_err(|e| e.to_string())?;
     let until = Instant::now() + Duration::from_secs(18);
     loop {
@@ -508,9 +534,12 @@ async fn carry(
 
     let (mut from, mut to) = tokio::net::UnixStream::from_std(local).map_err(|e| e.to_string())?.into_split();
     let (mut out, mut frames) = ws.split();
+    let carried = AtomicU64::new(0);
+    let relay_use = relay_use.map(Arc::new);
     let up = async {
         let mut buf = vec![0; 4096];
         while let Ok(n @ 1..) = from.read(&mut buf).await {
+            carried.fetch_add(n as u64, Ordering::Relaxed);
             if out.send(Frame::binary(buf[..n].to_vec())).await.is_err() {
                 break;
             }
@@ -520,17 +549,70 @@ async fn carry(
     let down = async {
         while let Some(Ok(frame)) = frames.next().await {
             match frame {
-                Frame::Binary(data) if to.write_all(&data).await.is_err() => break,
+                Frame::Binary(data) => {
+                    carried.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    if to.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
                 Frame::Close(_) => break,
                 _ => {}
+            }
+        }
+    };
+    let count = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            // Off this thread, which carries the picture: it waits for the disk. Once begun it ends.
+            let more = carried.swap(0, Ordering::Relaxed);
+            let Some(u) = relay_use.clone().filter(|_| more > 0) else { continue };
+            let is_spent = tokio::task::spawn_blocking(move || used(&u, more)).await.unwrap_or(false);
+            if let Some(ends) = ends.as_ref().filter(|_| is_spent) {
+                log::info!("the relay's allowance is spent: again, lighter");
+                ends.store(true, Ordering::Release);
+                break;
             }
         }
     };
     tokio::select! {
         () = up => {}
         () = down => {}
+        () = count => {}
+    }
+    if let Some(u) = &relay_use {
+        used(u, carried.swap(0, Ordering::Relaxed));
     }
     Ok(())
+}
+
+/// Writes down what went over the relay, says so when a mark of the month is reached, and gives
+/// whether its allowance is spent.
+fn used(kept: &RelayUse, carried: u64) -> bool {
+    let now = match kept.add(&relay_use::month(SystemTime::now()), carried) {
+        Ok(now) => now,
+        Err(e) => {
+            log::warn!("the use of the relay was not written down: {e}");
+            return false;
+        }
+    };
+    let gb = now.allowance / 1_000_000_000;
+    let said = match now.tell {
+        Some(100) => Some((
+            "Limite da internet do mês atingido",
+            format!("O Sidecar e o Espelho já usaram {gb} GB pela VPS. Fora de casa, a imagem fica mais simples até o mês virar."),
+        )),
+        Some(_) => Some((
+            "70% da internet do mês usada",
+            format!("O Sidecar e o Espelho podem usar {gb} GB por mês pela VPS."),
+        )),
+        None => None,
+    };
+    if let Some((title, body)) = said {
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("notify-send").args(["-a", "Lume", title, &body]).status();
+        });
+    }
+    now.spent()
 }
 
 #[cfg(test)]
@@ -619,7 +701,7 @@ mod tests {
         let wakes = env("LUME_PROOF_WAKES").as_deref() != Some("0");
         let names = env("LUME_PROOF_NAMES").as_deref() == Some("1");
         let again = env("LUME_PROOF_AGAIN").is_some();
-        let Link { mut video, mut control, hangup } = connect(&phone, &ask(wakes, again)).unwrap();
+        let Link { mut video, mut control, hangup, .. } = connect(&phone, &ask(wakes, again)).unwrap();
         println!("{} CONNECTED", at());
         std::thread::spawn(move || {
             let mut pictures = 0;
@@ -688,16 +770,20 @@ mod tests {
         let phone = found.unwrap();
         assert_eq!(phone.way, Way::Connect(id));
         let since = Instant::now();
-        let Link { mut video, control: _control, hangup } =
-            connect(&phone, &ask(true, false)).unwrap();
+        let Link { mut video, control: _control, hangup, spent } = connect(&phone, &ask(true, false)).unwrap();
         println!("CONNECTED after {} ms", since.elapsed().as_millis());
+        let connected = Instant::now();
         // Nothing may wait for ever.
+        let hangup = Arc::new(std::sync::Mutex::new(Some(hangup)));
+        let late = hangup.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(20));
-            drop(hangup);
+            late.lock().unwrap().take();
         });
         let (mut all, mut pictures, mut keys, mut size) = (Vec::new(), 0, 0, None);
-        while pictures < 30 {
+        // To see the relay's allowance run out, more of them are asked for.
+        let wanted = std::env::var("LUME_PROOF_PICTURES").map_or(30, |n| n.parse().unwrap());
+        while pictures < wanted {
             match video.next() {
                 Ok(Seen::Size(width, height)) => size = Some((width, height)),
                 Ok(Seen::Config(data)) => all.extend(data),
@@ -717,6 +803,8 @@ mod tests {
             }
         }
         println!("PICTURES {pictures}, of them whole {keys}, {size:?}, {} bytes", all.len());
+        hangup.lock().unwrap().take();
+        println!("SPENT {} {} ms", spent.load(Ordering::Acquire), connected.elapsed().as_millis());
         std::fs::write(out, all).unwrap();
         assert!(keys > 0 && size.is_some());
     }
