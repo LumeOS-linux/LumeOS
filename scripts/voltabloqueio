@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# voltabloqueio: the way out when the lock screen is stuck: closes the locker and opens another one. Typed on a text console
+# (Ctrl+Alt+F3), where the keyboard may be another one: only letters, and nothing to choose. It never unlocks the session:
+# who keeps it locked is the compositor, with a locker or without. What it says is in Portuguese, for its user.
+u=$(id -u); d=${XDG_RUNTIME_DIR:-/run/user/$u}; self=$HOME/.local/bin/lume-lock-session
+[ "$u" != 0 ] || { echo "Entre com o seu usuário, não com o root."; exit 1; }
+s=$(loginctl show-user "$u" -p Display --value 2>/dev/null)
+[ -n "$s" ] && pgrep -u "$u" -x lume-comp >/dev/null || { echo "Não há sessão gráfica sua no ar: volte ao login (Ctrl+Alt+F1 ou F2) e entre."; exit 1; }
+vt=$(loginctl show-session "$s" -p VTNr --value 2>/dev/null)
+trancada() { [ "$(loginctl show-session "$s" -p LockedHint --value 2>/dev/null)" = yes ]; }
+trancada || { echo "A sua sessão não consta trancada: não mexi em nada. Volte com Ctrl+Alt+F${vt:-1}."; exit 1; }
+# The one that shows the password now, by what lume-lock-session wrote and if it is still there.
+novo() { read -r q p _ < "$d/lume-lock.state" 2>/dev/null || return 1; [ "$q" = locked ] && [ "$p" -gt 0 ] 2>/dev/null && kill -0 "$p" 2>/dev/null && case " $velhos " in *" $p "*) return 1;; esac; }
+aberta() { echo "ATENÇÃO: a sessão deixou de constar trancada. Volte com Ctrl+Alt+F${vt:-1} e tranque de novo (Super+L)."; exit 2; }
+# $1: how many times to look, each a quarter of a second.
+espera() { i=0; while [ "$i" -lt "$1" ]; do trancada || aberta; novo && return 0; sleep 0.25; i=$((i+1)); done; return 1; }
+nomes='lume-lock|swaylock|hyprlock|gtklock'
+read -r _ dito _ < "$d/lume-lock.state" 2>/dev/null || dito=
+velhos=$(pgrep -u "$u" -x "$nomes" | tr '\n' ' ')" $dito"
+echo "Fecho a tela de senha travada e abro outra. A sessão continua trancada."
+pkill -KILL -u "$u" -x "$nomes"
+# Who watches it opens another one by itself. If nobody does, or it gave up:
+if ! espera 16; then
+    systemd-run --user --quiet --collect "$self" --now || echo "Não consegui pedir outra tela de senha."
+    espera 40 || { echo "Não abriu. A sessão segue trancada e nada se perdeu. Tente outra vez: voltabloqueio"; echo "Último recurso, que FECHA os apps sem salvar: pkill -KILL -x lume-comp"; exit 1; }
+fi
+echo "Pronto. Volte com Ctrl+Alt+F${vt:-1} e ponha a sua senha."
