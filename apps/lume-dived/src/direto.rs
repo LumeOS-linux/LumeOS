@@ -1694,7 +1694,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         Act::Sys { name, fields } => {
             hands.let_go(shared).await;
             let ato = sistema::Ato::of(name, fields)?;
-            let (before, at) = (before_it(shared, ato.opens_a_page()).await, Instant::now());
+            let (before, at) = (before_it(shared, ato.opens()).await, Instant::now());
             this.of_the_system.push(Box::pin(sistema::faz(shared, epoch, &ato)).await?);
             // It says whether any window came, and not whether that one is of the app and in front.
             this.waits_for(shared, before, at).await;
@@ -1879,6 +1879,40 @@ pub(crate) mod tests {
             let heard = asked.lines().nth(1).unwrap();
             assert_eq!(heard.contains("não foi feito"), hears.is_some(), "{name}: {heard}");
             assert!(hears.is_none_or(|hears| heard.contains(hears)), "{name}: {heard}");
+        }
+    }
+
+    /// An app of the system may be no more than an address for the browser, which the model did not write. It comes to the front with the talk
+    /// that it had.
+    #[tokio::test]
+    async fn an_app_that_is_an_address_waits_for_the_page_too() {
+        let before: Shown = &[("text", "Texto", "", false), ("1", "Ana", ANA, false)];
+        let (raised, comes): (Shown, Shown) = (&[("1", "Ana", ANA, false), ("text", "Texto", "", false)], &[("1", "Lia", LIA, false), ("text", "Texto", "", false)]);
+        for (name, exec, then, goes) in [("raised", LIA, raised, 0), ("raised-app", "--app=", raised, 0), ("comes", LIA, comes, 2), ("comes-app", "--app=", comes, 2)] {
+            let name = format!("app-page-{name}");
+            let dir = sistema::tests::system(&name, &[("navegador", "touch ran\nexec sleep 20")]);
+            let exec = if exec == LIA { LIA.to_string() } else { format!("{exec}{LIA}") };
+            std::fs::write(dir.join("apps/conversas.desktop"), format!("[Desktop Entry]\nType=Application\nName=Conversas\nExec={}/bin/navegador {exec}\n", dir.display())).unwrap();
+            let done: &[&str] = &["done \"Feito.\"\n"];
+            let (cli, mind) = direct::tests::writes(&name, &[&["sys abrir \"Conversas\"\ntype \"oi\"\npress enter\n"], done, done], false);
+            let pages = told(before);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
+            daemon::tests::after_inputs(&sock, 0, showing(before));
+            let ran = dir.join("ran");
+            tokio::spawn(async move {
+                while !ran.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                *pages.lock().unwrap() = then;
+                daemon::tests::after_inputs(&sock, 0, showing(then));
+            });
+            let (_, _, summary) = ends(&shared, task).await;
+            let to: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap_or_default().into()).collect();
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!(to, vec!["1"; goes], "{name}: {summary}: {asked}");
+            assert!(dir.join("ran").exists() && asked.lines().nth(1).unwrap().contains("the address of the one that was there") == (goes == 0), "{name}: {asked}");
         }
     }
 

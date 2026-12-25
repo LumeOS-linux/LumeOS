@@ -74,9 +74,9 @@ fn text<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
 }
 
 impl Ato {
-    /// Whether it opens an address of the web.
-    pub(crate) fn opens_a_page(&self) -> bool {
-        self.nome == "abrir" && [&self.alvo, &self.valor].iter().any(|text| text.starts_with("http://") || text.starts_with("https://"))
+    /// Whether it opens something. That may be a page, also when only the file of an app says so.
+    pub(crate) fn opens(&self) -> bool {
+        self.nome == "abrir"
     }
 
     /// As a line gives it: the name, and the fields in their order.
@@ -493,7 +493,8 @@ impl Hands<'_> {
             }
         };
         let before: HashSet<String> = self.windows().await?.windows.into_iter().map(|w| w.id).collect();
-        let site = Some(with).filter(|with| with.starts_with("http"));
+        // An app may be no more than a page: `firefox https://…`, or `--app=https://…`.
+        let site = args.iter().find_map(|word| page_in(word)).or(Some(with).filter(|with| with.starts_with("http")));
         daemon::launch(self.shared, self.epoch, (&bin, site), &args, (None, None), || Ok(())).await?;
         let also = if also.is_empty() { String::new() } else { format!(". Parecidos: {}", also.join("; ")) };
         let is_new = |wm: &WmState| wm.windows.iter().any(|w| !before.contains(&w.id) && !is_the_dive(w));
@@ -1006,6 +1007,12 @@ fn command_of(app: &App, with: Option<&str>) -> Result<Vec<String>, String> {
     Ok(line)
 }
 
+/// The address of the web in a word of a command.
+fn page_in(word: &str) -> Option<&str> {
+    let lower = word.to_ascii_lowercase();
+    ["https://", "http://"].iter().filter_map(|begins| lower.find(begins)).min().map(|at| &word[at..])
+}
+
 fn is_address(text: &str) -> bool {
     ["http://", "https://", "/", "~/"].iter().any(|begins| text.starts_with(begins))
 }
@@ -1024,7 +1031,7 @@ fn file_or_site(text: &str) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::Ordering;
 
@@ -1036,7 +1043,7 @@ mod tests {
     }
 
     /// A folder with programs that only write what they are told, and what else this test has of a system.
-    fn system(name: &str, programs: &[(&str, &str)]) -> PathBuf {
+    pub(crate) fn system(name: &str, programs: &[(&str, &str)]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("lume-dived-sistema-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for sub in ["bin", "apps", "light"] {
@@ -1152,6 +1159,13 @@ mod tests {
         assert_eq!(line(r#""/opt/My App/x" "a \"b\"" --p=100%%"#, None).unwrap(), ["/opt/My App/x", r#"a "b""#, "--p=100%"]);
         assert_eq!(line("flatpak run @@u %U @@", Some("https://a.b/")).unwrap(), ["flatpak", "run", "@@u", "https://a.b/", "@@"]);
         assert!(line("x", Some("https://a.b/")).is_err() && line(r#"x "a"#, None).is_err());
+    }
+
+    #[test]
+    fn the_page_of_a_command_is_found_in_any_word_of_it() {
+        for (word, page) in [("https://a.b/c", Some("https://a.b/c")), ("--app=https://a.b/?u=http://c.d", Some("https://a.b/?u=http://c.d")), ("HTTP://a.b", Some("HTTP://a.b")), ("--new-window", None), ("/home/a/https", None)] {
+            assert_eq!(page_in(word), page, "{word}");
+        }
     }
 
     #[test]
