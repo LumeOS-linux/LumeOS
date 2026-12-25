@@ -202,7 +202,7 @@ impl AgentIface {
         #[zbus(connection)] conn: &Connection,
         action_id: String,
         message: String,
-        icon_name: String,
+        _icon_name: String,
         details: HashMap<String, String>,
         cookie: String,
         identities: Vec<(String, HashMap<String, OwnedValue>)>,
@@ -233,7 +233,7 @@ impl AgentIface {
             let ids = identities_from(&kinds, me);
             let lookup = apps();
             let requester = Requester::find(&details, lookup.as_ref());
-            Shown::new(&action_id, &message, &icon_name, &details, ids, requester)
+            Shown::new(&action_id, &message, &details, ids, requester)
         })
         .await
         {

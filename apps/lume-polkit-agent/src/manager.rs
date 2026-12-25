@@ -670,7 +670,6 @@ pub mod tests {
         Shown::new(
             "org.example.do",
             "Authentication is required",
-            "",
             &HashMap::new(),
             ids,
             Requester::default(),

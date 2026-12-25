@@ -12,7 +12,7 @@ use cosmic::Element;
 use cosmic::iced::widget::Space;
 use cosmic::iced::widget::text::{LineHeight, Wrapping};
 use cosmic::iced::{Alignment, Color, Length, Padding, Pixels};
-use cosmic::widget::{Column, Id, Row, button, container, image, mouse_area, scrollable, svg};
+use cosmic::widget::{Column, Id, Row, button, container, mouse_area, scrollable};
 use lume_ui::palette::{Palette, READS, mix, over, toward};
 use lume_ui::shell::avatar::avatar;
 use lume_ui::shell::button::{Kind, Size, button as control};
@@ -86,11 +86,8 @@ fn content<'a>(d: &'a Dialog, p: &Palette) -> Element<'a, Msg> {
 /// Who asks, and for what.
 fn head<'a>(d: &'a Dialog, p: &Palette) -> Element<'a, Msg> {
     let icon: Element<'a, Msg> = match &d.icon {
-        Some(at) if at.extension().is_some_and(|e| e == "svg") => {
-            svg(svg::Handle::from_path(at)).width(ICON).height(ICON).into()
-        }
-        Some(at) => image(image::Handle::from_path(at)).width(ICON).height(ICON).into(),
-        // No icon in the theme for the app nor the action.
+        Some(icon) => icon.view(ICON),
+        // No app that is known for certain, nor an icon of ours for the action.
         None => inset(
             container(glyph(LOCK_SVG, ICON / 2.0, p.fg)).center(ICON),
             *p,

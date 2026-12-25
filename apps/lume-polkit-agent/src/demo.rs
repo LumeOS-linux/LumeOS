@@ -43,7 +43,7 @@ fn shown(state: &str) -> Shown {
         chain: "lume-settings".into(),
         ..Requester::default()
     };
-    let mut s = Shown::new("org.freedesktop.packagekit.system-update", message, "", &HashMap::new(), users, requester);
+    let mut s = Shown::new("org.freedesktop.packagekit.system-update", message, &HashMap::new(), users, requester);
     s.vendor = Some("The PackageKit Project".into());
     s
 }

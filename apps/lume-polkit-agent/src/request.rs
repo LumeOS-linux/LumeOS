@@ -452,8 +452,6 @@ pub struct Shown {
     /// polkit's sentence (from the installed policy, or what a root caller
     /// such as pkexec passed).
     pub message: String,
-    /// The action's icon name.
-    pub icon_name: String,
     pub requester: Requester,
     /// The vendor of the action, when the policy is installed.
     pub vendor: Option<String>,
@@ -466,7 +464,6 @@ impl Shown {
     pub fn new(
         action_id: &str,
         message: &str,
-        icon_name: &str,
         details: &HashMap<String, String>,
         identities: Vec<Identity>,
         requester: Requester,
@@ -486,7 +483,6 @@ impl Shown {
         Shown {
             action_id: clean(action_id, 120),
             message: clean(message, 300),
-            icon_name: clean(icon_name, 120),
             requester,
             vendor: vendor_of(action_id),
             program,
@@ -663,7 +659,7 @@ mod tests {
         assert_eq!(r.name, "");
         assert_eq!(r.icon, None);
         assert_eq!(r.chain, "/tmp/lume-settings (pid 50)");
-        let s = Shown::new("a.b", "msg", "", &HashMap::new(), vec![], r);
+        let s = Shown::new("a.b", "msg", &HashMap::new(), vec![], r);
         assert_eq!(s.title(), "An application wants to make changes.");
     }
 
@@ -705,19 +701,18 @@ mod tests {
         let read = table(&[]);
         let r = Requester::find_with(&HashMap::new(), &Apps, &read);
         assert_eq!(r, Requester::default());
-        let s = Shown::new("a.b", "msg", "", &HashMap::new(), vec![], r);
+        let s = Shown::new("a.b", "msg", &HashMap::new(), vec![], r);
         assert_eq!(s.title(), "An application wants to make changes.");
     }
 
     #[test]
     fn what_runs_is_shown_for_pkexec_only() {
         let d = HashMap::from([("command_line".to_string(), "/usr/bin/true".to_string())]);
-        let s = Shown::new(PKEXEC_ACTION, "m", "", &d, vec![], Requester::default());
+        let s = Shown::new(PKEXEC_ACTION, "m", &d, vec![], Requester::default());
         assert_eq!(s.program.as_deref(), Some("/usr/bin/true"));
         let s = Shown::new(
             "org.example.other",
             "m",
-            "",
             &d,
             vec![],
             Requester::default(),

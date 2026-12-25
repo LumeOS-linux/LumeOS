@@ -16,7 +16,7 @@ use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow
 use cosmic::widget::{self, button, column, container, image, row, svg, text};
 use lume_ui::palette::{self, Palette};
 
-use crate::request::Shown;
+use crate::request::{PKEXEC_ACTION, Shown};
 use crate::secret::Secret;
 
 /// The card's width and corner radius (concentric with the 32 px capsules at
@@ -46,6 +46,8 @@ pub(crate) const LOCK_SVG: &[u8] = include_bytes!("../assets/lock_fill.svg");
 pub(crate) const CHEVRON_RIGHT_SVG: &[u8] = include_bytes!("../assets/chevron_right.svg");
 pub(crate) const CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../assets/chevron_down.svg");
 pub(crate) const CHECK_SVG: &[u8] = include_bytes!("../assets/check.svg");
+/// LumeOS's own icon of updates: the one of the approved drawing.
+pub(crate) const UPDATE_SVG: &[u8] = include_bytes!("../assets/update.svg");
 pub(crate) const ALERT_SVG: &[u8] = include_bytes!("../assets/exclamationmark_circle_fill.svg");
 
 #[derive(Debug, Clone)]
@@ -96,6 +98,52 @@ pub enum Note {
     Unavailable,
 }
 
+/// The icon beside the title; with none it is the plate with a lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Icon {
+    /// Of the app that asks, when it is known for certain.
+    App(PathBuf),
+    /// Ours, to install or update software.
+    Update,
+}
+
+/// PackageKit's actions that install software or update it, and ours. Not the
+/// one of a package nobody known has signed: our icon would vouch for it.
+const UPDATES: &[&str] = &[
+    "org.lumeos.update.apply",
+    "org.freedesktop.packagekit.package-install",
+    "org.freedesktop.packagekit.package-reinstall",
+    "org.freedesktop.packagekit.system-update",
+    "org.freedesktop.packagekit.upgrade-system",
+    "org.freedesktop.packagekit.trigger-offline-update",
+    "org.freedesktop.packagekit.trigger-offline-upgrade",
+];
+const UPDATE_HELPER: &str = "/usr/lib/lumeos/lume-update-helper";
+
+impl Icon {
+    /// The theme is asked for an app's icon only, never for an action's: there
+    /// an update looks like the store it is not.
+    fn of(shown: &Shown, theme: impl Fn(&str) -> Option<PathBuf>) -> Option<Icon> {
+        if let Some(app) = shown.requester.icon.as_deref().and_then(theme) {
+            return Some(Icon::App(app));
+        }
+        // Our helper by pkexec's own action, where its policy is not installed.
+        let runs = shown.program.as_deref().and_then(|line| line.split(' ').next());
+        let ours = shown.action_id == PKEXEC_ACTION && runs == Some(UPDATE_HELPER);
+        (ours || UPDATES.contains(&shown.action_id.as_str())).then_some(Icon::Update)
+    }
+
+    pub(crate) fn view<'a, M: 'a>(&self, size: f32) -> Element<'a, M> {
+        match self {
+            Icon::App(p) if p.extension().is_some_and(|e| e == "svg") => {
+                svg(svg::Handle::from_path(p)).width(size).height(size).into()
+            }
+            Icon::App(p) => image(image::Handle::from_path(p)).width(size).height(size).into(),
+            Icon::Update => svg(svg::Handle::from_memory(UPDATE_SVG)).width(size).height(size).into(),
+        }
+    }
+}
+
 /// One request on screen.
 pub struct Dialog {
     pub serial: u64,
@@ -118,19 +166,12 @@ pub struct Dialog {
     pub echo: bool,
     pub busy: bool,
     pub note: Option<Note>,
-    pub(crate) icon: Option<PathBuf>,
+    pub(crate) icon: Option<Icon>,
 }
 
 impl Dialog {
     pub fn new(serial: u64, shown: Arc<Shown>, picked: usize) -> Dialog {
-        let icon = shown
-            .requester
-            .icon
-            .as_deref()
-            .and_then(lume_shell_core::icons::lookup)
-            .or_else(|| lume_shell_core::icons::lookup(&shown.icon_name))
-            .or_else(|| lume_shell_core::icons::lookup("dialog-password"))
-            .or_else(|| lume_shell_core::icons::lookup("system-lock-screen"));
+        let icon = Icon::of(&shown, lume_shell_core::icons::lookup);
         Dialog {
             serial,
             shown,
@@ -217,13 +258,7 @@ impl Dialog {
 
         // The app's icon with the lock.
         let icon: Element<'a, Msg> = match &self.icon {
-            Some(p) if p.extension().is_some_and(|e| e == "svg") => {
-                svg(svg::Handle::from_path(p)).width(64).height(64).into()
-            }
-            Some(p) => image(image::Handle::from_path(p))
-                .width(64)
-                .height(64)
-                .into(),
+            Some(icon) => icon.view(64.0),
             None => fallback_icon(look),
         };
         let badge = disc(
@@ -1017,6 +1052,75 @@ mod tests {
             HEARD.lock().unwrap().push(r.args().to_string());
         }
         fn flush(&self) {}
+    }
+
+    fn asked(action: &str, details: &[(&str, &str)], app: Option<&str>) -> Shown {
+        let details = details.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let requester = crate::request::Requester {
+            name: app.map_or_else(String::new, |_| "An App".into()),
+            icon: app.map(Into::into),
+            ..Default::default()
+        };
+        Shown::new(action, "m", &details, Vec::new(), requester)
+    }
+
+    /// A theme with a drawing for every name but `no-icon`.
+    fn theme(name: &str) -> Option<PathBuf> {
+        (name != "no-icon").then(|| PathBuf::from(format!("/theme/{name}.svg")))
+    }
+
+    #[test]
+    fn an_update_has_our_icon_and_the_theme_is_not_asked() {
+        let never = |name: &str| -> Option<PathBuf> { panic!("the theme was asked for {name}") };
+        for action in UPDATES {
+            assert_eq!(Icon::of(&asked(action, &[], None), never), Some(Icon::Update), "{action}");
+        }
+        let pkexec = |line| Icon::of(&asked(PKEXEC_ACTION, &[("command_line", line)], None), never);
+        assert_eq!(pkexec("/usr/lib/lumeos/lume-update-helper --apply"), Some(Icon::Update));
+        assert_eq!(pkexec("/usr/lib/lumeos/lume-update-helper-2"), None);
+        assert_eq!(pkexec("/tmp/x /usr/lib/lumeos/lume-update-helper"), None);
+        // Only pkexec says what runs.
+        let other = asked("org.example.do", &[("command_line", UPDATE_HELPER)], None);
+        assert_eq!(Icon::of(&other, never), None);
+    }
+
+    #[test]
+    fn any_other_action_with_no_app_has_the_lock() {
+        for action in ["org.example.do", PKEXEC_ACTION, "org.freedesktop.packagekit.package-remove", "org.freedesktop.packagekit.package-install-untrusted", "org.lumeos.update.apply.not", ""] {
+            assert_eq!(Icon::of(&asked(action, &[], None), theme), None, "{action}");
+        }
+    }
+
+    #[test]
+    fn an_app_that_is_known_keeps_its_own_icon() {
+        for action in ["org.example.do", "org.lumeos.update.apply"] {
+            let app = Icon::of(&asked(action, &[], Some("an-app")), theme);
+            assert_eq!(app, Some(Icon::App("/theme/an-app.svg".into())), "{action}");
+        }
+        // One the theme has no icon of is as one with no app.
+        assert_eq!(Icon::of(&asked("org.example.do", &[], Some("no-icon")), theme), None);
+        assert_eq!(Icon::of(&asked("org.lumeos.update.apply", &[], Some("no-icon")), theme), Some(Icon::Update));
+    }
+
+    /// The drawing that is built in is one that is drawn.
+    #[test]
+    fn our_icon_is_drawn() {
+        use cosmic::iced::core::renderer::{Headless, Style};
+        use cosmic::iced::core::{Font, Size, mouse};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        let new = <cosmic::Renderer as Headless>::new(Font::DEFAULT, 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
+        let icon: Element<'_, Msg> = Icon::Update.view(48.0);
+        let mut ui = UserInterface::build(icon, Size::new(48.0, 48.0), Cache::default(), &mut renderer);
+        let style = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: 1.0 };
+        ui.draw(&mut renderer, &cosmic::theme::system_dark(), &style, mouse::Cursor::Unavailable);
+        let shot = renderer.screenshot(Size::new(48, 48), 1.0, Color::WHITE);
+        let at = |x: usize, y: usize| <[u8; 3]>::try_from(&shot[(y * 48 + x) * 4..][..3]).unwrap();
+        // The dark plate, and the star on it.
+        assert!(at(24, 5).iter().all(|c| *c < 0x60), "{:?}", at(24, 5));
+        let star = at(34, 15);
+        assert!(star[0] > 0xe0 && star[2] < 0xa0, "{star:?}");
     }
 
     /// Asks with an answer that may be seen, types `answer` and draws it.
