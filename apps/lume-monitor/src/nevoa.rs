@@ -20,7 +20,9 @@ use crate::look::Look;
 use crate::table::Scope;
 
 /// The scopes' menu, from the window's corner: its lines begin with the title.
-pub const MENU_AT: (f32, f32) = (10.0, 38.0);
+pub fn menu_at() -> (f32, f32) {
+    (10.0, window::height() + 2.0)
+}
 /// The title's inset in the bar, and its room there.
 const TITLE_INSET: f32 = 13.0;
 const TITLE_W: f32 = 119.0;
@@ -105,7 +107,7 @@ pub fn action<'a>(glyph: impl Into<Element<'a, Message>>, on: Option<Message>, l
         }
         s
     };
-    widget::button::custom(container(glyph).center(side))
+    widget::button::custom(container(glyph).center_x(side).center_y(window::tool_h()))
         .padding(0)
         .class(cosmic::style::Button::Custom {
             active: Box::new(move |focused, _| style(None, focused)),
@@ -124,7 +126,7 @@ pub fn search<'a>(content: impl Into<Element<'a, Message>>, focused: bool, width
     let (fill, line, line_w) = if focused { (c.fill, look.palette.accent, t.focus_w) } else { (c.fill, c.line, t.edge_w) };
     container(content)
         .width(width)
-        .height(t.height)
+        .height(window::tool_h())
         .padding([0.0, t.pad_x])
         .align_y(Alignment::Center)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
@@ -184,6 +186,20 @@ fn small<'a, M: 'a>(content: impl Into<Element<'a, M>>, pad: [f32; 2], look: &Lo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_control_of_the_bar_has_8_over_it() {
+        if !on() {
+            return;
+        }
+        let p = Palette::new(true, Color::WHITE, 1.0);
+        let look = Look::new(p, true);
+        let tabs = lume_ui::shell::segmented::segmented(vec![("CPU".into(), true, Message::Noop), ("Memory".into(), false, Message::Noop)], p).in_bar().view();
+        for tool in [action(widget::Space::new(), Some(Message::Noop), &look), search(widget::Space::new(), true, 150.0, &look), tabs] {
+            let tall = window::size_of(tool).height;
+            assert!(tall > 0.0 && (window::height() - tall) / 2.0 >= 8.0, "{tall}");
+        }
+    }
 
     #[test]
     fn the_search_gives_way_to_the_tabs_in_a_narrower_window() {

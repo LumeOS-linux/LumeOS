@@ -5655,7 +5655,7 @@ impl Application for App {
         // Typing a path (Go to Folder): the field over the toolbar's middle,
         // its suggestions hanging under it over the folder.
         if let Some(edit) = &self.path_edit {
-            let field_h = if new { lume_ui::tokens::now().field.height } else { lume_ui::glass::CAPSULE_H };
+            let field_h = if new { look::bar_control_h() } else { lume_ui::glass::CAPSULE_H };
             let bar_h = if new { look::bar_h() } else { lume_ui::unified::STRIP_H };
             let top = (bar_h - field_h) / 2.0;
             // The new one leaves the window's buttons in sight, and is solid.

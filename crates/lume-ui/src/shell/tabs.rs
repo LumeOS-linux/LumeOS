@@ -200,8 +200,15 @@ impl<'a, M: Clone + 'static> From<Tabs<'a, M>> for Element<'a, M> {
     }
 }
 
+/// How tall a tab in a track is: as in a strip, or what the track has for it.
+fn on_track_h(set: &Set) -> f32 {
+    set.tab.height.min(set.tab.track_h - 2.0 * set.tab.track_inset)
+}
+
 fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'a, M>, look: Look, closable: bool, place: In) -> Element<'a, M> {
     let t = &set.tab;
+    let height = if place == In::Track { on_track_h(set) } else { t.height };
+    let radius = t.radius.min(height / 2.0);
     let (active, shared, p) = (item.active, place != In::Bar, *p);
     let label = |words: &'a str| {
         text::styled(words, Style::Control, active)
@@ -220,9 +227,9 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
     let side = if shared && closable { t.close_edge + room } else { t.pad_x };
     let name: Element<'a, M> = if place == In::Track {
         let room = Beside { sides: t.pad_x, close: if closable { t.close_edge + room } else { t.pad_x } };
-        Element::new(Titled { name: name.into(), active, room, height: t.height })
+        Element::new(Titled { name: name.into(), active, room, height })
     } else {
-        let name = widget::container(name).center_y(t.height).padding([0.0, side]);
+        let name = widget::container(name).center_y(height).padding([0.0, side]);
         if shared { name.center_x(Length::Fill).into() } else { name.into() }
     };
     let style = move |veil: Option<Color>, focused: bool| {
@@ -231,7 +238,7 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
             Some(veil) if !active => Background::Color(veil),
             _ => button::plate(look.plate),
         });
-        s.border_radius = t.radius.into();
+        s.border_radius = radius.into();
         if look.line.a > 0.0 {
             (s.border_width, s.border_color) = (set.sheet.line_w, look.line);
         }
@@ -257,7 +264,7 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
     if !look.raised {
         lift.shadows = Default::default();
     }
-    let ring = focus::ring(relief(pill, lift, t.radius), t.radius, &p).in_bar();
+    let ring = focus::ring(relief(pill, lift, radius), radius, &p).in_bar();
     // Out of it, it would be over the tab beside.
     let pill: Element<'a, M> = if place == In::Track { ring.inside().into() } else { ring.into() };
     if !closable {
@@ -267,7 +274,7 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
     let close = close(set, &p, ink, "Close Tab".into(), item.on_close);
     let around = (t.close_button - t.close) / 2.0;
     if !shared {
-        return Element::new(Grown { parts: [pill, close], active, room, edge: t.pad_x - around, height: t.height });
+        return Element::new(Grown { parts: [pill, close], active, room, edge: t.pad_x - around, height });
     }
     if let Some(name) = asked {
         let room = Beside { sides: t.pad_x, close: t.close_edge + room };
@@ -275,7 +282,7 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
     }
     let close = widget::container(close)
         .align_right(Length::Fill)
-        .center_y(t.height)
+        .center_y(height)
         .padding(cosmic::iced::Padding { right: t.close_edge - around, ..Default::default() });
     if active {
         cosmic::iced::widget::Stack::with_children(vec![pill, close.into()]).into()
@@ -823,7 +830,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Trail<'_, M> {
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
-        let (t, all) = (&self.set.tab, limits.max().width);
+        let (t, tall, all) = (&self.set.tab, on_track_h(self.set), limits.max().width);
         let n = self.children.len() - 1;
         let after = self.children[n].as_widget_mut().layout(&mut tree.children[n], renderer, &layout::Limits::new(Size::ZERO, Size::new(all, t.track_h)));
         let own = t.track_after + after.size().width;
@@ -842,13 +849,13 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Trail<'_, M> {
         state.by = state.by.clamp(0.0, state.most);
         let from = x + t.track_inset - state.by;
         let (tabs, trees) = (&mut self.children[..n], &mut tree.children);
-        let limits = layout::Limits::new(Size::new(each, 0.0), Size::new(each, t.height));
+        let limits = layout::Limits::new(Size::new(each, 0.0), Size::new(each, tall));
         let mut nodes: Vec<_> = tabs
             .iter_mut()
             .zip(trees)
             .enumerate()
             .map(|(i, (tab, tree))| {
-                let at = Point::new(from + step * i as f32, (t.track_h - t.height) / 2.0);
+                let at = Point::new(from + step * i as f32, (t.track_h - tall) / 2.0);
                 tab.as_widget_mut().layout(tree, renderer, &limits).move_to(at)
             })
             .collect();
@@ -1297,7 +1304,7 @@ mod tests {
                 let (each, last) = (parts[0].width, parts[n]);
                 assert!(track.x >= 0.0 && last.x + last.width <= room + 0.01, "{n} in {window}: {track:?} {last:?}");
                 assert_eq!(last.x, track.x + track.width + 4.0);
-                assert!((75.0..=180.0).contains(&each) && parts[..n].iter().all(|tab| (tab.width, tab.height) == (each, 26.0)));
+                assert!((75.0..=180.0).contains(&each) && parts[..n].iter().all(|tab| (tab.width, tab.height) == (each, 24.0)));
                 let off = (aside[0] + track.x + track.width / 2.0 - window / 2.0).abs();
                 let touches = track.x == 0.0 || last.x + last.width > room - 1.0;
                 assert!(off <= 1.0 || touches, "{n} in {window}: {off} off the middle");
@@ -1414,7 +1421,7 @@ mod tests {
     #[test]
     fn a_side_fades_only_where_it_hides_tabs_and_the_ends_stay_round() {
         use cosmic::iced::advanced::renderer::{Headless, Style};
-        const ROOM: (usize, usize) = (260, 30);
+        const ROOM: (usize, usize) = (260, 28);
         let red = Color::from_rgb8(0xFF, 0x00, 0x00);
         let fill = |_: &cosmic::Theme| widget::container::Style { background: Some(Background::Color(Color::from_rgb8(0xFF, 0x00, 0x00))), ..Default::default() };
         for (n, active, sides) in [(8, 0, [false, true]), (8, 4, [true, true]), (8, 7, [true, false])] {
@@ -1437,10 +1444,10 @@ mod tests {
             let at = |x: f32, y: usize| <[u8; 3]>::try_from(&rgba[(y * ROOM.0 + x as usize) * 4..][..3]).unwrap();
             let (from, to) = (track.x + 2.0, track.x + track.width - 3.0);
             for ((x, step), hides) in [(from, 1.0), (to, -1.0)].into_iter().zip(sides) {
-                let [near, far] = [1.0, 22.0].map(|off| at(x + step * off, 15));
+                let [near, far] = [1.0, 22.0].map(|off| at(x + step * off, 14));
                 assert!((near[2] > 0xC0) == hides, "{active}: {near:?}");
                 assert_eq!(far, [0xFF, 0, 0], "{active}");
-                for y in [2, 27] {
+                for y in [2, 25] {
                     assert_eq!(at(x, y), [0xFF; 3], "{active}: out of the round end");
                 }
             }

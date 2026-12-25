@@ -575,7 +575,7 @@ fn back_and_forward_never_move() {
             // An arrow does what it did, all over it; with nowhere to go it
             // does nothing, nor is it the bar, which drags the window and,
             // pressed twice, maximizes it.
-            let y = lume_ui::shell::window::line_h() / 2.0;
+            let y = look::bar_h() / 2.0;
             let mut press = |x: f32, then: f32| {
                 let (at, then) = (Point::new(x, y), Point::new(then, y));
                 let mut said = Vec::new();
@@ -699,7 +699,7 @@ fn the_places_scroll_over_the_bar() {
     if !look::nevoa() {
         return;
     }
-    let line = lume_ui::shell::window::line_h() / 2.0;
+    let line = look::bar_h() / 2.0;
     let folder = |n: usize| PathBuf::from(format!("/tmp/place {n:02}"));
     let mut sim = Sim::new();
     sim.app.bookmarks = (0..40).map(|n| (folder(n), format!("Place {n:02}"))).collect();
@@ -777,7 +777,70 @@ fn the_corner_closes_only_a_maximized_window() {
             said.iter().any(|m| matches!(m, Message::Lights(Of::Press(Light::Close))))
         };
         assert_eq!(press(Point::new(SIZE.width - 0.5, 0.5)), maximized, "the corner");
-        assert!(press(Point::new(SIZE.width - 17.0, 17.0)), "maximized {maximized}: the button");
+        assert!(press(Point::new(SIZE.width - 17.0, look::bar_h() / 2.0)), "maximized {maximized}: the button");
+    }
+}
+
+/// All that is pressed in the bar has as much over it as under it, 8 at least,
+/// and the title and the first one of the places are on the same line, in any
+/// width and with the search open; the window's three buttons are there too.
+#[test]
+fn nothing_in_the_bar_is_at_the_window_s_top() {
+    use lume_ui::lights::{Event as Of, Light};
+    #[derive(Default)]
+    struct Bar(Vec<Rectangle>);
+    impl Operation for Bar {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+
+        fn focusable(&mut self, _: Option<&Id>, bounds: Rectangle, _: &mut dyn operation::Focusable) {
+            if bounds.y < look::bar_h() {
+                self.0.push(bounds);
+            }
+        }
+    }
+    if !look::nevoa() {
+        return;
+    }
+    let (high, mut sim) = (look::bar_h(), sim(View::List));
+    assert_eq!(high, 44.0);
+    for open in [false, true] {
+        if open {
+            sim.send(Message::SearchToggle);
+        }
+        for w in [520.0, 640.0, 1000.0, 1900.0] {
+            sim.app.window_w = w;
+            let size = Size::new(w, SIZE.height);
+            let mut bar = Bar::default();
+            let mut ui = UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);
+            ui.operate(&sim.renderer, &mut bar);
+            sim.cache = ui.into_cache();
+            let on_page: Vec<_> = bar.0.iter().filter(|at| at.x >= sim.app.content_x()).collect();
+            // What clears an open field is inside of it.
+            assert!(on_page.len() >= if w < 600.0 { 3 } else { 5 }, "{open} {w}: {on_page:?}");
+            for at in on_page {
+                assert!(at.y >= 8.0 && at.y + at.height <= high - 8.0, "{open} {w}: {at:?}");
+                assert!((at.center_y() - high / 2.0).abs() <= 1.0, "{open} {w}: {at:?} is off the line");
+            }
+            for maximized in [false, true] {
+                sim.app.maximized = maximized;
+                for (n, light) in [Light::Close, Light::Zoom, Light::Minimize].into_iter().enumerate() {
+                    for y in [0.5, high / 2.0, high - 0.5] {
+                        let at = Point::new(w - 17.0 - 32.0 * n as f32, y);
+                        let mut said = Vec::new();
+                        for event in [mouse::Event::CursorMoved { position: at }, mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                            let mut ui = UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);
+                            let _ = ui.update(&[Event::Mouse(event)], mouse::Cursor::Available(at), &mut sim.renderer, &mut clipboard::Null, &mut said);
+                            sim.cache = ui.into_cache();
+                        }
+                        let pressed = said.iter().any(|m| matches!(m, Message::Lights(Of::Press(of)) if *of == light));
+                        assert!(pressed, "{open} {w}, maximized {maximized}: {light:?} at {at:?}");
+                    }
+                }
+            }
+            sim.app.maximized = false;
+        }
     }
 }
 
@@ -1176,11 +1239,12 @@ fn names_are_read_in_a_narrow_window() {
                 before = shown.len();
                 // The folder under them.
                 let (_, folder) = words.iter().find(|(text, _)| text == long).expect("the folder");
-                let (_, told) = words
+                let told = words
                     .iter()
                     .find(|(text, _)| !text.starts_with('“') && (text.ends_with(" selected") || text.ends_with(" items")))
-                    .expect("how many there are");
-                assert!(folder.width >= 60.0 && folder.x + folder.width <= told.x, "{what}: {folder:?}, {told:?}");
+                    .map_or((String::new(), w), |(text, at)| (text.clone(), at.x));
+                assert_eq!(told.0.is_empty(), look::nevoa(), "{what}: {told:?}");
+                assert!(folder.width >= 60.0 && folder.x + folder.width <= told.1, "{what}: {folder:?}, {told:?}");
             }
         }
     }
@@ -1218,18 +1282,55 @@ fn the_folder_is_read_under_the_list() {
                     if let Some((_, at)) = count {
                         assert!(folder.x + folder.width <= at.x, "{what}: {folder:?}, {at:?}");
                     }
+                    if look::nevoa() {
+                        assert!(count.is_none(), "{what}: {count:?}");
+                        continue;
+                    }
                     // Nothing comes back in a smaller window.
                     let now = count.map_or(2, |(text, _)| usize::from(!text.ends_with(" available")));
                     assert!(now >= told, "{what}: {count:?} comes back");
                     told = now;
                 }
-                assert!(size > 13.0 || selected || told == 0, "{name}: at {size} there was room for all");
+                assert!(look::nevoa() || size > 13.0 || selected || told == 0, "{name}: at {size} there was room for all");
                 gave.push(told);
             }
         }
     }
-    assert!(gave.contains(&1), "the free space never went alone: {gave:?}");
+    assert!(look::nevoa() || gave.contains(&1), "the free space never went alone: {gave:?}");
     lume_ui::text::set_scale(was);
+}
+
+/// In the new look there is only the path under the folder: neither how many
+/// there are nor what is free, whatever is shown and chosen. A folder of the
+/// path is still pressed.
+#[test]
+fn only_the_path_is_under_the_folder() {
+    if !look::nevoa() {
+        return;
+    }
+    for view in [View::List, View::Grid] {
+        let mut sim = sim(view);
+        sim.app.tab_mut().free = Some(3_400_000_000);
+        sim.app.tab_mut().location = Location::Path(PathBuf::from("/tmp/some/folder"));
+        for selected in [false, true] {
+            sim.app.tab_mut().selected = if selected { [2].into() } else { Default::default() };
+            let words = words(&mut sim, SIZE.width);
+            let foot: Vec<_> = words.iter().filter(|(text, at)| at.y > SIZE.height - 24.0 && at.x >= sim.app.content_x() && !text.is_empty()).collect();
+            assert!(foot.iter().any(|(text, _)| text == "folder"), "{view:?}, {selected}: {words:?}");
+            assert!(foot.iter().all(|(text, _)| ["/", "tmp", "some", "folder", "…"].contains(&text.as_str())), "{view:?}, {selected}: {foot:?}");
+            let told = words.iter().find(|(text, _)| text.contains("available") || text.ends_with(" items") || text.contains(" of ") && text.ends_with(" selected"));
+            assert!(told.is_none(), "{view:?}, {selected}: {told:?}");
+            let at = foot.iter().find(|(text, _)| text == "some").expect("the folder it is in").1.center();
+            let mut said = Vec::new();
+            for event in [mouse::Event::CursorMoved { position: at }, mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                let mut ui = UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+                let _ = ui.update(&[Event::Mouse(event)], mouse::Cursor::Available(at), &mut sim.renderer, &mut clipboard::Null, &mut said);
+                sim.cache = ui.into_cache();
+            }
+            let gone = said.iter().any(|m| matches!(m, Message::Go(Location::Path(path)) if path.ends_with("some")));
+            assert!(gone, "{view:?}, {selected}: {said:?}");
+        }
+    }
 }
 
 /// Where a search has no room for the folders' column, each row has its own

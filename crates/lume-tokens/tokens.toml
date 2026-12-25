@@ -789,10 +789,13 @@ between = 2.0
 # with the lights, and only its height is of here.
 [window]
 bar_h = 52.0
-# One with controls of the app's in it. They and the window's buttons are in
-# the middle of `bar_h` all the same, so that these are where they are in any
-# other window, ours or of who leaves its bar to the compositor.
+# One with controls of the app's in it, and how tall they are: they, the title
+# and the window's buttons are in the middle of it. One with nothing but a title
+# is `bar_h`, as the compositor's own.
 bar_h_tools = 52.0
+tool_h = 28.0
+# The header bar of an app of COSMIC's, which lays it out itself.
+bar_h_cosmic = 52.0
 pad_x = 6.0
 gap = 8.0
 # A button: how wide it is pressed, its disc, its glyph.
@@ -843,7 +846,8 @@ close = 12.0
 close_button = 20.0
 close_gap = 8.0
 close_edge = 10.0
-# In a track (`Tabs::track`): how tall it is, what is between it and a tab and
+# In a track (`Tabs::track`): how tall it is (a tab there no taller than what
+# is left of it), what is between it and a tab and
 # between two of them, how wide each tab is, the least it gets before the track
 # scrolls (with its letter: here at 13 px, so 72 at 12.5), how far a side that
 # hides tabs fades, and what is between the track and the button after it.
@@ -1344,7 +1348,8 @@ veil_light_idle = [0.56, 0.56, 0.60]
 
 [nevoa.window]
 bar_h = 34.0
-bar_h_tools = 36.0
+bar_h_tools = 44.0
+bar_h_cosmic = 36.0
 pad_x = 1.0
 button = 32.0
 disc = 24.0
@@ -1354,6 +1359,7 @@ side_gray = { dark = 42.0, light = 235.0 }
 
 [nevoa.tab]
 height = 26.0
+track_h = 28.0
 radius = 13.0
 text = 12.0
 close = 11.0

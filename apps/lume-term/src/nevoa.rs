@@ -1116,6 +1116,18 @@ impl App {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_control_of_the_bar_has_8_over_it() {
+        if !on() {
+            return;
+        }
+        let p = Palette::new(true, Color::WHITE, 1.0);
+        for tool in [window::control(icons::more(), "Terminal Menu", false, p, Message::MenuToggle), widget::Space::new().height(tokens::now().tab.track_h).into()] {
+            let tall = window::size_of(tool).height;
+            assert!(tall > 0.0 && (window::height() - tall) / 2.0 >= 8.0, "{tall}");
+        }
+    }
+
     /// The page's side of the bar begins where the sessions end, and counts
     /// them once: the title is 14 px in.
     #[test]
@@ -1131,7 +1143,8 @@ mod tests {
         let at = |what: &str| words.iter().find(|(said, _)| said == what).unwrap_or_else(|| panic!("{what} in {words:?}")).1;
         assert_eq!(at("SESSIONS").x, HEAD_IN);
         assert_eq!(at("A session").x, SIDE_W + 14.0);
-        assert!((at("SESSIONS").center_y() - 17.0).abs() <= 1.0 && (at("A session").center_y() - 17.0).abs() <= 1.0, "{words:?}");
+        let line = window::height() / 2.0;
+        assert!((at("SESSIONS").center_y() - line).abs() <= 1.0 && (at("A session").center_y() - line).abs() <= 1.0, "{words:?}");
         sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
     }
 

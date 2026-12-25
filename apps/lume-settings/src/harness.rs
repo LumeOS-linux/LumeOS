@@ -2376,7 +2376,7 @@ fn back_and_forward_are_where_the_page_begins() {
         return;
     }
     // On the line of the window's buttons, whatever the bar's height is.
-    let y = lume_ui::shell::window::line_h() / 2.0;
+    let y = lume_ui::shell::window::height() / 2.0;
     let w = &lume_ui::tokens::now().window;
     let (back, forward_at) = (SIDEBAR_W + w.lead_x, SIDEBAR_W + w.lead_x + NAV_BTN + 2.0);
     for (section, first) in [(Section::Wifi, "Wi-Fi"), (Section::About, "General"), (Section::Displays, "Displays")] {
@@ -2489,7 +2489,7 @@ fn the_search_is_on_the_line_of_the_title() {
         }
     }
     let _alone = own_letters();
-    let (bar, line) = (lume_ui::shell::window::height(), lume_ui::shell::window::line_h());
+    let (bar, line) = (lume_ui::shell::window::height(), lume_ui::shell::window::height());
     for letters in [1.0, 18.0 / 13.0] {
         lume_ui::text::set_scale(letters);
         for query in ["", "wi"] {
@@ -2498,6 +2498,7 @@ fn the_search_is_on_the_line_of_the_title() {
             let _ = b.draw();
             let field = b.operate(Field(None)).expect("the search");
             assert!((field.center_y() - line / 2.0).abs() <= 1.0, "{letters} {query:?}: {field:?}");
+            assert!(letters > 1.0 || field.y >= 8.0 && field.y + field.height <= bar - 8.0, "{query:?}: {field:?} is not 8 from the top");
             assert!(field.y >= 0.0 && field.y + field.height <= bar && field.x + field.width <= SIDEBAR_W, "{letters} {query:?}: {field:?}");
             assert!(press_twice(&mut b, field.center()).is_empty(), "{letters} {query:?}: a press on it moves the window");
         }
@@ -2575,7 +2576,7 @@ fn arrows_snapshot() {
                 }
                 b.scale = scale;
                 if scene == "ponteiro" {
-                    b.cursor = mouse::Cursor::Available(Point::new({ let w = &lume_ui::tokens::now().window; SIDEBAR_W + w.lead_x + NAV_BTN / 2.0 }, lume_ui::shell::window::line_h() / 2.0));
+                    b.cursor = mouse::Cursor::Available(Point::new({ let w = &lume_ui::tokens::now().window; SIDEBAR_W + w.lead_x + NAV_BTN / 2.0 }, lume_ui::shell::window::height() / 2.0));
                 }
                 let _ = b.draw();
                 let (w, h) = ((size.0 * scale).round() as u32, (size.1 * scale).round() as u32);

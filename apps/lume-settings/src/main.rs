@@ -799,7 +799,7 @@ impl App {
                 .on_submit(|_| Message::SearchSubmit);
             let clear = (!self.query.is_empty()).then(|| Message::Query(String::new()));
             // In the bar, on the line of the title.
-            return widget::container(widgets::search_box(input, clear, &look)).padding([0.0, NAV_PAD_X]).into();
+            return widget::container(widgets::search_box(input, clear, true, &look)).padding([0.0, NAV_PAD_X]).into();
         }
         let input_px = widgets::scaled_px(widgets::FONT_CTL);
         let line = widgets::line_px(input_px);
@@ -963,7 +963,7 @@ impl App {
         let t = lume_ui::tokens::now();
         let arrow = |glyph, on: bool, message: Message| -> Element<'_, Message> {
             let color = if on { p.fg } else { p.off(p.fg, t.control.disabled) };
-            let glyph = widget::container(symbol(glyph, 13.0, Weight::Medium).class(cosmic::style::Text::Color(color))).center(NAV_BTN);
+            let glyph = widget::container(symbol(glyph, 13.0, Weight::Medium).class(cosmic::style::Text::Color(color))).center_x(NAV_BTN).center_y(frame::tool_h());
             if !on {
                 return glyph.into();
             }
