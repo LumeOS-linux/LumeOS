@@ -185,9 +185,36 @@ pub(crate) async fn is_open(socket: &Path) -> Result<(), String> {
 /// No answer about the session is waited for longer.
 const SEEN_IN: Duration = Duration::from_secs(1);
 
+/// What logind says of the session that the process of `lume-comp` is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Session {
+    /// Where logind has it.
+    path: String,
+    /// The same of the session that it takes for the one with the screen of the user.
+    shown: String,
+    active: bool,
+    state: String,
+    kind: String,
+    locked: bool,
+}
+
+impl Session {
+    /// Whether the screen shows it and nobody locked it. All of it has to be said, and the same by both: beside it a user may have an old
+    /// one that closes, and one without a screen that is active too.
+    fn is_in_sight(&self) -> Result<(), String> {
+        let why = match self {
+            _ if self.path != self.shown => "lume-comp is in another session than the one of the screen",
+            _ if !self.active || self.state != "active" => "another terminal is in sight",
+            _ if self.kind != "wayland" => "the session of lume-comp has no screen",
+            _ if self.locked => "the session is locked",
+            _ => return Ok(()),
+        };
+        Err(why.into())
+    }
+}
+
 /// Whether the session of `lume-comp` is the one that the screen shows, and nobody locked it: on another terminal (Ctrl+Alt+F3) lume-comp
-/// goes on and says nothing of that. logind knows, by the process that answers on the socket, or by the user when lume-comp belongs to no
-/// session.
+/// goes on and says nothing of that. logind knows, by the process that answers on the socket. In no session is a no.
 async fn is_seen(socket: &Path) -> Result<(), String> {
     #[cfg(test)]
     if true {
@@ -202,33 +229,25 @@ async fn is_seen(socket: &Path) -> Result<(), String> {
     let manager = zbus::Proxy::new(bus, LOGIND, "/org/freedesktop/login1", "org.freedesktop.login1.Manager").await.map_err(fails)?;
     let peer = tokio::net::UnixStream::connect(socket).await.and_then(|comp| comp.peer_cred()).map_err(|err| err.to_string())?;
     let pid = peer.pid().and_then(|pid| u32::try_from(pid).ok()).ok_or("nobody knows the process of lume-comp")?;
-    let of_process: Result<OwnedObjectPath, _> = manager.call("GetSessionByPID", &(pid,)).await;
-    let session = match of_process {
-        Ok(session) => session,
-        Err(_) => {
-            let user: OwnedObjectPath = manager.call("GetUser", &(peer.uid(),)).await.map_err(fails)?;
-            let user = zbus::Proxy::new(bus, LOGIND, user, "org.freedesktop.login1.User").await.map_err(fails)?;
-            let (_, session): (String, OwnedObjectPath) = user.get_property("Display").await.map_err(fails)?;
-            session
-        }
+    let path: OwnedObjectPath = manager.call("GetSessionByPID", &(pid,)).await.map_err(fails)?;
+    let user: OwnedObjectPath = manager.call("GetUser", &(peer.uid(),)).await.map_err(fails)?;
+    // Asked anew each time, and not as it was told last.
+    let of = async |path: &OwnedObjectPath, what: &'static str| {
+        let proxy = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(bus).destination(LOGIND)?.path(path.clone())?.interface(what)?;
+        proxy.cache_properties(zbus::proxy::CacheProperties::No).build().await
     };
-    let session = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(bus)
-        .destination(LOGIND)
-        .and_then(|proxy| proxy.path(session))
-        .and_then(|proxy| proxy.interface("org.freedesktop.login1.Session"))
-        .map_err(fails)?
-        // Asked anew each time, and not as it was told last.
-        .cache_properties(zbus::proxy::CacheProperties::No)
-        .build()
-        .await
-        .map_err(fails)?;
-    if !session.get_property::<bool>("Active").await.map_err(fails)? {
-        return Err("another terminal is in sight".into());
-    }
-    if session.get_property::<bool>("LockedHint").await.map_err(fails)? {
-        return Err("the session is locked".into());
-    }
-    Ok(())
+    let user = of(&user, "org.freedesktop.login1.User").await.map_err(fails)?;
+    let session = of(&path, "org.freedesktop.login1.Session").await.map_err(fails)?;
+    let (_, shown): (String, OwnedObjectPath) = user.get_property("Display").await.map_err(fails)?;
+    let told = Session {
+        path: path.to_string(),
+        shown: shown.to_string(),
+        active: session.get_property("Active").await.map_err(fails)?,
+        state: session.get_property("State").await.map_err(fails)?,
+        kind: session.get_property("Type").await.map_err(fails)?,
+        locked: session.get_property("LockedHint").await.map_err(fails)?,
+    };
+    told.is_in_sight()
 }
 
 /// Whether the pictures that went out stay on this computer for a while.
@@ -296,6 +315,25 @@ pub(crate) fn may_hear() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the session of lume-comp counts, and only with all of it in order.
+    #[test]
+    fn the_session_in_sight_is_the_one_of_lume_comp_open_and_with_a_screen() {
+        let own = Session { path: "/s/20".into(), shown: "/s/20".into(), active: true, state: "active".into(), kind: "wayland".into(), locked: false };
+        assert_eq!(own.is_in_sight(), Ok(()));
+        for (name, other) in [
+            ("an old one", Session { state: "closing".into(), ..own.clone() }),
+            ("an old one that is not active", Session { state: "closing".into(), active: false, ..own.clone() }),
+            ("one without a screen", Session { path: "/s/3".into(), shown: "/s/3".into(), kind: "unspecified".into(), ..own.clone() }),
+            ("two that do not agree", Session { shown: "/s/7".into(), ..own.clone() }),
+            ("the user has none with a screen", Session { shown: "/".into(), ..own.clone() }),
+            ("another terminal", Session { active: false, state: "online".into(), ..own.clone() }),
+            ("on a terminal", Session { kind: "tty".into(), ..own.clone() }),
+            ("locked", Session { locked: true, ..own.clone() }),
+        ] {
+            assert!(other.is_in_sight().is_err(), "{name}");
+        }
+    }
 
     /// The mark goes and comes back, or could not be read once: what began by one rule does not go on by another.
     #[test]
