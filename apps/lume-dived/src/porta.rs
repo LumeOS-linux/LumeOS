@@ -167,7 +167,7 @@ mod tests {
             ("Passe {", &[("porta.rs", 3)]),
             (".window_to_output(", &[("sistema.rs", 1)]),
             ("daemon::send_admitted(", &[("sistema.rs", 1)]),
-            ("kill_process(pid", &[("sistema.rs", 1)]),
+            ("kill_process(pid, ", &[("sistema.rs", 1)]),
         ];
         let sources = crate::sources::code_in("src");
         for (says, wanted) in ways {

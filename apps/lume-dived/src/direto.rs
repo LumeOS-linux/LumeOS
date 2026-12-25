@@ -1908,7 +1908,8 @@ pub(crate) mod tests {
     async fn a_line_that_fails_lets_go_at_once_whatever_the_reason() {
         let act = |act| Read::Act(lume_dive_lines::Line { act, said: "a line".into(), index: 0 });
         for (name, id, read, why) in [
-            ("scene-after-an-act", "1", act(Act::Draw(lume_dive_lines::scene::Part::End)), "may have changed the screen"),
+            // told of the board first, for that is the same at the next picture
+            ("scene-after-an-act", "1", act(Act::Draw(lume_dive_lines::scene::Part::End)), "takes no scene now"),
             ("line-left-open", "half", act(Act::Press { keys: vec!["b".into()] }), "still open"),
             ("unreadable", "1", Read::Bad(lume_dive_lines::Bad { said: "pres b".into(), why: "no such command".into(), index: 0 }), "could not be read"),
             ("fails", "1", act(Act::Click { x: 9000, y: 9000, button: Button::Left, count: 1 }), "outside of the picture"),
