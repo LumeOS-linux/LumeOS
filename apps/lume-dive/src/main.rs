@@ -331,6 +331,8 @@ enum Msg {
     ToggleKeepPictures,
     ToggleSettings,
     Stop,
+    /// A press on the field, which had no keyboard until then.
+    FieldPressed,
     HideHud,
     QuitApp,
     DragStart,
@@ -435,6 +437,9 @@ struct DiveApp {
     focused: bool,
     /// It was asked for, and is not there yet.
     grabs: bool,
+    /// The user pressed Stop, and has not asked for the field since: the keyboard is for their window. lume-comp gives it to a surface that
+    /// begins to take it within half a second of a click on it, and that click was on Stop. An Esc for the app went to the pill (25/12/2026).
+    stays_out: bool,
     /// Tells the request that waits for it that the window has the keyboard again: Dive reads which one is in front as
     /// the turn begins.
     lets_go_of: Option<watch::Sender<bool>>,
@@ -914,6 +919,7 @@ impl DiveApp {
     /// Puts the user in the field, for a shortcut or the button that turns the Dive on. lume-comp gives the keyboard to
     /// a surface that is there only by a click on it, but to a new one that takes it at once: so the pill gets another.
     fn grab(&mut self) -> Task<Msg> {
+        self.stays_out = false;
         if self.hud_visible && self.offers_field() && !self.focused && self.drag.is_none() {
             self.grabs = true;
             self.leaving.extend(self.panel.take());
@@ -1176,7 +1182,7 @@ impl DiveApp {
     /// Whether the HUD has a field to type in now. While the Dive works only its question has one: what it types is for the
     /// window in front.
     fn takes_keyboard(&self) -> bool {
-        self.hud_visible && (self.offers_field() || self.question.is_some())
+        self.hud_visible && (self.offers_field() && !self.stays_out || self.question.is_some())
     }
 
     /// Ends the question on the HUD at once, since it may be over what Dive is about to click, and gives the
@@ -1454,6 +1460,7 @@ impl Application for DiveApp {
             hud_visible,
             focused: false,
             grabs: false,
+            stays_out: false,
             lets_go_of: None,
             turned_on: false,
             ended_by_esc: None,
@@ -1628,6 +1635,7 @@ impl Application for DiveApp {
                 DaemonEvent::HudOpenSettings => {
                     self.hud_visible = true;
                     self.settings_open = true;
+                    self.stays_out = false;
                     self.drag = None;
                     self.snap_hud_to_focused_output();
                     // Whoever turns to something else did not say yes.
@@ -1808,15 +1816,19 @@ impl Application for DiveApp {
             }
             Msg::ToggleSettings => {
                 self.settings_open = !self.settings_open;
+                self.stays_out = false;
                 return Task::batch([self.answer(false), self.sync_panel()]);
             }
             Msg::Stop => {
-                self.question = None;
-                let stops = self.what_stops();
-                let written = self.lets_go();
-                return Task::batch([self.sync_panel(), self.ends(written, stops, None)]);
+                self.stays_out = true;
+                return self.stop();
+            }
+            Msg::FieldPressed => {
+                self.stays_out = false;
+                return self.sync_panel();
             }
             Msg::HideHud => {
+                self.stays_out = false;
                 self.hud_visible = false;
                 self.question = None;
                 self.settings_open = false;
@@ -2113,6 +2125,14 @@ impl DiveApp {
         true
     }
 
+    /// Ends what runs or is on its way, and the microphone.
+    fn stop(&mut self) -> Task<Msg> {
+        self.question = None;
+        let stops = self.what_stops();
+        let written = self.lets_go();
+        Task::batch([self.sync_panel(), self.ends(written, stops, None)])
+    }
+
     /// Esc with the keyboard in the pill: ends what is on its way or runs, else closes the settings if they are open, else
     /// the pill.
     fn escaped(&mut self) -> Task<Msg> {
@@ -2124,7 +2144,7 @@ impl DiveApp {
         }
         if self.offers_stop() {
             self.ended_by_esc = Some(Instant::now());
-            return self.update(Msg::Stop);
+            return self.stop();
         }
         if !self.takes_keyboard() || self.ended_by_esc.is_some_and(|at| at.elapsed() < ESC_PAIR) {
             return Task::none();
@@ -2197,6 +2217,7 @@ impl DiveApp {
                 .id(Self::field())
                 .on_input(Msg::PromptChanged)
                 .on_submit(|_| Msg::SubmitPrompt)
+                .on_focus(Msg::FieldPressed)
                 .style(glass_input_style())
                 .padding([5, 11])
                 .size(13.0)
@@ -3384,6 +3405,49 @@ mod tests {
         assert_eq!(hud.how_to_stop(), None);
         let _ = hud.update(in_window(DivePhase::Idle, "Notas"));
         assert_eq!(hud.how_to_stop(), None);
+    }
+
+    /// lume-comp gives the keyboard to a surface that begins to take it right after a click on it. After Stop that click was not for the
+    /// field, and the next Esc of the user is for their app: it closes the line that the Dive left open there.
+    #[test]
+    fn after_the_stop_button_the_window_keeps_the_keyboard_until_the_user_asks_for_the_field() {
+        let stopped = || {
+            let mut hud = at_login();
+            let _ = hud.update(event(DaemonEvent::Status { status: DiveStatus { phase: DivePhase::Acting, turn: 1, ..DiveStatus::default() } }));
+            assert!(hud.offers_stop());
+            let _ = hud.update(Msg::Stop);
+            // However late the turn ends.
+            let _ = hud.update(event(DaemonEvent::Status { status: DiveStatus { phase: DivePhase::Idle, turn: 1, ..DiveStatus::default() } }));
+            assert_eq!((hud.hud_visible, hud.offers_field(), hud.keyboard()), (true, true, KeyboardInteractivity::None), "the field shows, and takes nothing");
+            hud
+        };
+        // The daemon hides the pill that shows, and the pill asks to be shown again, for the field.
+        let mut hud = stopped();
+        let _ = hud.update(event(DaemonEvent::HudVisibility { visible: false, toggled: true }));
+        assert!(hud.hud_visible, "the first press is for the field");
+        let _ = hud.update(event(DaemonEvent::HudVisibility { visible: true, toggled: false }));
+        assert_eq!((hud.grabs, hud.keyboard()), (true, KeyboardInteractivity::OnDemand), "the shortcut");
+        for (name, asks) in [("a press on the field", Msg::FieldPressed), ("the settings", Msg::ToggleSettings), ("their shortcut", event(DaemonEvent::HudOpenSettings))] {
+            let mut hud = stopped();
+            let _ = hud.update(asks);
+            assert_eq!((hud.hud_visible, hud.keyboard()), (true, KeyboardInteractivity::OnDemand), "{name}");
+        }
+        // hidden and there again, it is as any other time
+        let mut hud = stopped();
+        let _ = hud.update(Msg::HideHud);
+        let _ = hud.update(event(DaemonEvent::HudVisibility { visible: true, toggled: true }));
+        assert_eq!(hud.keyboard(), KeyboardInteractivity::OnDemand);
+        // and a request that ends by itself changes nothing
+        let mut hud = at_login();
+        for phase in [DivePhase::Acting, DivePhase::Idle] {
+            let _ = hud.update(event(DaemonEvent::Status { status: DiveStatus { phase, turn: 1, ..DiveStatus::default() } }));
+        }
+        assert_eq!(hud.keyboard(), KeyboardInteractivity::OnDemand);
+        // an Esc in the pill leaves the user in it
+        let mut hud = in_the_field();
+        asks(&mut hud, "rola pra baixo");
+        let _ = hud.on_escape();
+        assert!(hud.offers_field() && hud.keyboard() == KeyboardInteractivity::OnDemand);
     }
 
     #[test]
