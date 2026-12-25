@@ -1,0 +1,52 @@
+# Compares cold release builds of the same commit on GitHub-hosted and Blacksmith runners.
+# No cargo cache on purpose: every run measures the whole build.
+name: Runner benchmark
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/runner-fix]
+    paths: [.github/workflows/runner-bench.yml]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-build:
+    name: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - ubuntu-24.04
+          - blacksmith-4vcpu-ubuntu-2404
+          - blacksmith-8vcpu-ubuntu-2404
+          - blacksmith-16vcpu-ubuntu-2404
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Linux build environment
+        uses: ./.github/actions/setup-linux
+
+      - name: Download crates
+        run: cargo fetch --locked
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          start=$SECONDS
+          cargo build --release --workspace --locked
+          secs=$((SECONDS - start))
+          {
+            echo "### ${{ matrix.runner }}"
+            echo "- cargo build --release: ${secs}s"
+            echo "- vCPU: $(nproc), RAM: $(free -g | awk '/^Mem/{print $2}') GB, CPU: $(lscpu | sed -n 's/^Model name: *//p')"
+            echo "- disk left: $(df -h --output=avail . | tail -1 | tr -d ' ')"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
