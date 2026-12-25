@@ -3,7 +3,7 @@
 //!
 //! It listens only while the configuration has a device to wait for, only on the home network's
 //! own addresses (the private ones of the interfaces with a default route: never every
-//! interface, never a container's or another VPN's) and on Tailscale's, for what comes in by that
+//! interface, never a container's or a VPN's) and, if told to, on Tailscale's, for what comes in by that
 //! interface from an address of its own, and tells each of those devices where, over the
 //! Lume Connect bus. A connection that has not proved the pairing within [`HANDSHAKE_WAIT`] is
 //! closed, and so is one of a device that is not waited for.
@@ -82,7 +82,7 @@ pub struct Options {
     /// an emulator has the host at another one).
     pub announce: Option<IpAddr>,
     /// On this computer's Tailscale address too, for a device on another network, with the same
-    /// key. `LUME_UNIVERSAL_NET_TAILNET=0`: at home only.
+    /// key: only with `LUME_UNIVERSAL_NET_TAILNET=1`, until it is proved on a real one.
     pub tailnet: bool,
     /// `lumed`'s local socket, to tell the devices where to dial.
     pub lumed: PathBuf,
@@ -111,7 +111,7 @@ impl Options {
             port: var("LUME_UNIVERSAL_NET_PORT").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_PORT),
             bind: var("LUME_UNIVERSAL_NET_BIND").and_then(|v| v.parse().ok()),
             announce: var("LUME_UNIVERSAL_NET_ANNOUNCE").and_then(|v| v.parse().ok()),
-            tailnet: var("LUME_UNIVERSAL_NET_TAILNET").is_none_or(|v| v != "0"),
+            tailnet: var("LUME_UNIVERSAL_NET_TAILNET").is_some_and(|v| v == "1"),
             lumed: var("LUME_SOCKET")
                 .map(PathBuf::from)
                 .or_else(|| var("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("lume-connect.sock")))
