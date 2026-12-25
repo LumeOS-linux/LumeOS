@@ -388,13 +388,10 @@ impl<H: Hands, S: Store> Engine<H, S> {
 
     /// Asked to leave in order: give everything back.
     pub fn quit(&mut self, now: Now) {
-        // The filter before any routine's volume or brightness.
-        let filter = Key::of(FILTER);
-        if self.claims.remove(&filter).is_some()
-            && let Some(d) = self.owed.owed.iter().find(|d| d.key() == filter).cloned()
-        {
-            self.give_back(now, d);
-        }
+        // The filter before any routine's volume or brightness, and each debt tried once:
+        // what does not answer takes its whole limit.
+        self.claims.remove(&Key::of(FILTER));
+        self.pay_all(now);
         let ids: Vec<String> = self.runs.keys().cloned().collect();
         for id in ids {
             if self.running(&id) {
@@ -404,7 +401,6 @@ impl<H: Hands, S: Store> Engine<H, S> {
         for id in self.trials.keys().cloned().collect::<Vec<_>>() {
             self.untry(now, &id);
         }
-        self.pay_all(now);
     }
 
     // ---- commands of the socket (CONTRATO, 8) ----

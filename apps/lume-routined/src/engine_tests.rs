@@ -648,8 +648,10 @@ fn a_new_order_in_the_file_changes_who_wins() {
     assert_eq!(t.e.hands().values[&Key::by(VOLUME, "speakers")], json!(70), "the value from before both");
 }
 
-fn volume_and_gray() -> Routine {
-    let mut r = on_firefox("both", "sound.volume", json!({"level": 20}));
+/// The gray last: neither the order of the steps nor of the names puts it first.
+fn volume_brightness_and_gray() -> Routine {
+    let mut r = on_firefox("all", "sound.volume", json!({"level": 20}));
+    r.steps.push(lume_routines::routine::Step::new("screen.brightness", json!({"display": "internal", "level": 30})));
     r.steps.push(lume_routines::routine::Step::new("screen.gray", json!({"on": true})));
     r
 }
@@ -657,12 +659,13 @@ fn volume_and_gray() -> Routine {
 #[test]
 fn a_sound_that_does_not_answer_does_not_hold_the_gray() {
     let sound = Key::by(VOLUME, "speakers");
+    let light = Key::by(BRIGHTNESS, "internal");
     let gray = || {
-        let mut t = T::new(Fake::with_filter("none"), vec![volume_and_gray()]);
+        let mut t = T::new(Fake::with_filter("none"), vec![volume_brightness_and_gray()]);
         t.go(S);
         t.front(yt());
-        assert_eq!((t.filter().as_str(), t.e.owed().owed.len()), ("greyscale", 2));
-        t.e.hands().dead.push(sound.clone());
+        assert_eq!((t.filter().as_str(), t.e.owed().owed.len()), ("greyscale", 3));
+        t.e.hands().dead.extend([sound.clone(), light.clone()]);
         t.e.hands().reads.clear();
         t
     };
@@ -674,24 +677,27 @@ fn a_sound_that_does_not_answer_does_not_hold_the_gray() {
     let disk = gray().e.store().clone();
     assert_eq!(disk.owed.owed[0].resource, VOLUME, "the volume was owed first");
     let mut hands = Fake::with_filter("greyscale");
-    hands.dead.push(sound.clone());
+    hands.dead.extend([sound.clone(), light.clone()]);
     let paid = T::with(hands, disk, Some(list(vec![])));
     for (what, mut t) in [("left", left), ("quit", quit), ("paid", paid)] {
         assert_eq!(t.filter(), "none", "{what}");
         assert_eq!(t.e.hands().reads[0], Key::of(FILTER), "{what}: the filter before the sound");
-        assert_eq!(t.e.store().owed.owed.len(), 1, "{what}: the volume still owed");
+        assert_eq!(t.e.store().owed.owed.len(), 2, "{what}: the rest still owed");
+        let reads = t.e.hands().reads.clone();
+        assert_eq!(reads.iter().filter(|k| **k == sound).count(), 1, "{what}: asked once, not twice");
         t.front(term()); // nothing starts again in the ones that did not see it left
         t.e.hands().dead.clear();
-        t.e.hands().values.insert(sound.clone(), json!(20));
+        t.e.hands().values.extend([(sound.clone(), json!(20)), (light.clone(), json!(30))]);
         t.go(RETRY + S);
         assert_eq!(t.e.hands().values[&sound], json!(70), "{what}: once it answers");
+        assert_eq!(t.e.hands().values[&light], json!(80), "{what}: once it answers");
         assert!(t.e.store().owed.owed.is_empty(), "{what}");
     }
 }
 
 #[test]
 fn what_stays_away_is_tried_less_and_less_but_the_filter_always() {
-    let mut t = T::new(Fake::with_filter("none"), vec![volume_and_gray()]);
+    let mut t = T::new(Fake::with_filter("none"), vec![volume_brightness_and_gray()]);
     t.go(S);
     t.front(yt());
     t.e.hands().dead.extend([Key::of(FILTER), Key::by(VOLUME, "speakers")]);
