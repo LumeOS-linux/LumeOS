@@ -1403,6 +1403,8 @@ fn a_title_of_two_letters_is_none() {
             sim.app.tab_mut().title = title.into();
             for w in std::iter::once(NARROW).chain((520..=1400).step_by(20).map(|w| w as f32)) {
                 sim.app.window_w = w;
+                // As the view says it, before the bar: the title is after the sidebar.
+                lume_ui::sidebar::declare(sim.app.core.main_window_id().unwrap(), sim.app.sidebar_w(), true);
                 let (said, fit) = (sim.app.bar_title(), sim.app.bar_fit());
                 let room = sim.app.bar_room() - fit.tools(sim.app.search_w());
                 let three: String = title.chars().take(3).chain(['…']).collect();
