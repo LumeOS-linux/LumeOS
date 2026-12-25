@@ -968,7 +968,8 @@ public final class MirrorServer {
                             .getDeclaredMethod("getService", String.class).invoke(null, "window");
                     while (true) {
                         Thread.sleep(is ? STILL_MS : ASKS_MS);
-                        if (!wanted() || (!is && !hasMoved)) continue;
+                        // Behind the lock it is as it was: once unlocked, the same app is there.
+                        if (!wanted() || (!is && !hasMoved) || isLocked()) continue;
                         hasMoved = false;
                         is = isIt(windows, display());
                     }
