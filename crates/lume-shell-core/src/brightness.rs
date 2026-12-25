@@ -64,7 +64,7 @@ const VCP_BRIGHTNESS: u8 = 10;
 const VCP_CONTRAST: u8 = 12;
 
 async fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(cmd).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().await.ok()?;
+    let out = Command::new(cmd).args(args).stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output().await.ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -103,6 +103,7 @@ async fn read_ddc(bus: u32) -> (Option<f32>, Option<f32>) {
         .args(["getvcp", &a, &b, "--bus", &bus.to_string(), "--brief"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await;
     let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();

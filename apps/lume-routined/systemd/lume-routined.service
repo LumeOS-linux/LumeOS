@@ -1,7 +1,8 @@
 [Unit]
 Description=Lume Routines: when something happens, do something, and put back what was there
-PartOf=graphical-session.target
-After=graphical-session.target
+# graphical-session.target never comes up under lume-comp: its own target is the one there.
+PartOf=graphical-session.target lume-comp-session.target
+After=graphical-session.target lume-comp-session.target
 
 [Service]
 Type=simple
@@ -15,4 +16,4 @@ RestartSec=2
 TimeoutStopSec=20
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=graphical-session.target lume-comp-session.target

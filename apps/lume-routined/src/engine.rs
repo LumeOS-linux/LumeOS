@@ -28,8 +28,10 @@ pub const LOOP_STARTS: usize = 6;
 pub const LOOP_SPAN: Duration = Duration::from_secs(60);
 /// How long `try` runs.
 pub const TRY_FOR: Duration = Duration::from_secs(5);
-/// A read or a give-back that failed is tried again after this.
+/// A read or a give-back that failed is tried again after this. The filter always; the
+/// rest twice as long each time, up to [`RETRY_MAX`] (a display turned off may stay so).
 pub const RETRY: Duration = Duration::from_secs(5);
+pub const RETRY_MAX: Duration = Duration::from_secs(300);
 /// On start the triggers wait for the debts this long at most.
 pub const PAY_FIRST_FOR: Duration = Duration::from_secs(10);
 
@@ -44,6 +46,11 @@ pub struct Key {
 impl Key {
     pub fn of(resource: &str) -> Self {
         Self { resource: resource.into(), by: None }
+    }
+    /// The order things are given back: the filter before what runs a command, that may
+    /// take its whole limit.
+    fn turn(&self) -> bool {
+        self.resource != FILTER
     }
     pub fn by(resource: &str, by: &str) -> Self {
         Self { resource: resource.into(), by: Some(by.into()) }
@@ -63,6 +70,8 @@ pub trait Hands {
     /// Sets it and comes back once it is so, with what is there now (a backlight of few
     /// steps lands near what was asked).
     fn write(&mut self, key: &Key, value: &Value) -> Result<Value, String>;
+    /// The sound output in use, by its name: what is changed there is given back there.
+    fn sink(&mut self) -> Result<String, String>;
     /// The displays `all` means, by the id a brightness takes.
     fn displays(&mut self) -> Vec<String>;
 }
@@ -238,8 +247,8 @@ pub struct Engine<H: Hands, S: Store> {
     trials: BTreeMap<String, Trial>,
     owed: Owed,
     claims: BTreeMap<Key, Vec<Claim>>,
-    /// Debts whose give-back failed, tried again at this time.
-    retry_at: Option<Instant>,
+    /// What failed and is tried again: how many times it did, and when.
+    late: BTreeMap<Key, (u32, Instant)>,
     /// Until the old debts are paid (or this time passes), no trigger is looked at.
     paying_until: Option<Instant>,
     front: Option<Front>,
@@ -263,7 +272,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
             trials: BTreeMap::new(),
             owed: Owed { v: 1, ..owed },
             claims: BTreeMap::new(),
-            retry_at: None,
+            late: BTreeMap::new(),
             paying_until: Some(now.at + PAY_FIRST_FOR),
             front: None,
             locked: false,
@@ -313,7 +322,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
             };
             leaving.into_iter().chain(r.waits.iter().map(|(at, _)| *at))
         });
-        runs.chain(self.trials.values().map(|t| t.until)).chain(self.retry_at).chain(self.paying_until).min()
+        runs.chain(self.trials.values().map(|t| t.until)).chain(self.late.values().map(|(_, at)| *at)).chain(self.paying_until).min()
     }
 
     // ---- inputs ----
@@ -326,24 +335,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
     }
 
     pub fn tick(&mut self, now: Now) {
-        if self.retry_at.is_some_and(|t| t <= now.at) {
-            self.retry_at = None;
-            self.pay_all(now);
-            // And what a claim could not put in place.
-            let late: Vec<Key> = self
-                .owed
-                .owed
-                .iter()
-                .filter(|d| {
-                    let top = self.claims.get(&d.key()).and_then(|c| c.first());
-                    top.is_some_and(|t| d.was.is_some() || !same(&d.set, &t.value))
-                })
-                .map(Debt::key)
-                .collect();
-            for k in late {
-                self.settle(now, &k);
-            }
-        }
+        self.try_again(now);
         if self.paying_until.is_some_and(|t| t <= now.at) {
             self.paying_until = None;
         }
@@ -393,6 +385,13 @@ impl<H: Hands, S: Store> Engine<H, S> {
 
     /// Asked to leave in order: give everything back.
     pub fn quit(&mut self, now: Now) {
+        // The filter before any routine's volume or brightness.
+        let filter = Key::of(FILTER);
+        if self.claims.remove(&filter).is_some()
+            && let Some(d) = self.owed.owed.iter().find(|d| d.key() == filter).cloned()
+        {
+            self.give_back(now, d);
+        }
         let ids: Vec<String> = self.runs.keys().cloned().collect();
         for id in ids {
             if self.running(&id) {
@@ -761,8 +760,9 @@ impl<H: Hands, S: Store> Engine<H, S> {
             self.out.push(Out::CloseAsk { key });
         }
         let restore = !by_itself || self.routine(id).is_none_or(|r| r.end.restore);
-        let keys: Vec<Key> =
+        let mut keys: Vec<Key> =
             self.claims.iter().filter(|(_, c)| c.iter().any(|c| c.routine == id)).map(|(k, _)| k.clone()).collect();
+        keys.sort_by_key(Key::turn);
         for k in keys {
             let claims = self.claims.get_mut(&k).unwrap();
             claims.retain(|c| c.routine != id);
@@ -798,7 +798,9 @@ impl<H: Hands, S: Store> Engine<H, S> {
                     return;
                 }
                 "app.leave" => {
-                    if let Some(window) = self.runs.get(id).and_then(|r| r.window.clone()) {
+                    // In a try the window in front is the one he tries it from.
+                    if !self.trials.contains_key(id)
+                        && let Some(window) = self.runs.get(id).and_then(|r| r.window.clone()) {
                         self.out.push(Out::Minimize { window });
                     }
                 }
@@ -837,7 +839,13 @@ impl<H: Hands, S: Store> Engine<H, S> {
             }
             "sound.volume" => {
                 let level = self.catalog.value(entry, s, "level").and_then(Value::as_u64).unwrap_or(40);
-                vec![(Key::of(VOLUME), json!(level))]
+                match self.hands.sink() {
+                    Ok(sink) => vec![(Key::by(VOLUME, &sink), json!(level))],
+                    Err(why) => {
+                        self.refuse(now, id, &s.id, &Key::of(VOLUME), "failed", why);
+                        return;
+                    }
+                }
             }
             "screen.brightness" => {
                 let level = self.catalog.value(entry, s, "level").and_then(Value::as_u64).unwrap_or(30);
@@ -919,7 +927,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
                     return;
                 }
                 let Some(cur) = self.read(now, &top.routine, &top.action, key) else {
-                    self.again_soon(now);
+                    self.again_soon(now, key);
                     return;
                 };
                 if !d.ours(&cur) {
@@ -935,7 +943,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
                 self.owed.owed[at].action = top.action.clone();
                 if !self.save_owed(now) {
                     self.owed.owed[at] = d;
-                    self.again_soon(now);
+                    self.again_soon(now, key);
                     return;
                 }
                 self.change(now, &top, key, cur);
@@ -959,7 +967,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
                         self.refuse(now, &top.routine, &top.action, key, "failed", why);
                         self.unclaim(key, &top.routine);
                         if self.owed.owed.iter().any(|d| &d.key() == key) {
-                            self.again_soon(now);
+                            self.again_soon(now, key);
                         }
                         return;
                     }
@@ -995,9 +1003,38 @@ impl<H: Hands, S: Store> Engine<H, S> {
         self.save_owed(now);
     }
 
-    fn again_soon(&mut self, now: Now) {
-        let at = now.at + RETRY;
-        self.retry_at = Some(self.retry_at.map_or(at, |t| t.min(at)));
+    fn again_soon(&mut self, now: Now, key: &Key) {
+        let (times, at) = self.late.entry(key.clone()).or_insert((0, now.at));
+        let wait = if key.resource == FILTER { RETRY } else { RETRY.saturating_mul(1 << (*times).min(10)).min(RETRY_MAX) };
+        *times += 1;
+        *at = now.at + wait;
+    }
+
+    /// What failed, when its time comes: given back, or put where its claims say.
+    fn try_again(&mut self, now: Now) {
+        let mut due: Vec<Key> = self.late.iter().filter(|(_, (_, at))| *at <= now.at).map(|(k, _)| k.clone()).collect();
+        due.sort_by_key(Key::turn);
+        for k in due {
+            let top = self.claims.get(&k).and_then(|c| c.first()).map(|t| t.value.clone());
+            let debt = self.owed.owed.iter().find(|d| d.key() == k).cloned();
+            match (debt, top) {
+                (Some(d), None) => self.give_back(now, d),
+                (Some(d), Some(v)) if d.was.is_some() || !same(&d.set, &v) => self.settle(now, &k),
+                _ => {}
+            }
+            // Not put off again: it is done, or there is nothing left to do.
+            if self.late.get(&k).is_some_and(|(_, at)| *at <= now.at) {
+                self.late.remove(&k);
+            }
+        }
+        self.first_paid();
+    }
+
+    /// The old debts are paid: the triggers may be looked at (by the caller, if it does).
+    fn first_paid(&mut self) {
+        if self.owed.owed.iter().all(|d| self.claims.get(&d.key()).is_some_and(|c| !c.is_empty())) {
+            self.paying_until = None;
+        }
     }
 
     /// Gives a debt back, if what is there is still what we set.
@@ -1006,12 +1043,13 @@ impl<H: Hands, S: Store> Engine<H, S> {
         match self.hands.read(&key) {
             Err(why) => {
                 log::warn!("{}: could not read it to give back: {why}", key.resource);
-                self.again_soon(now);
+                self.again_soon(now, &key);
             }
             Ok(cur) if !d.ours(&cur) => self.drop_debt(now, &key, "kept"),
             Ok(cur) => match self.hands.write(&key, &d.before) {
                 Ok(_) => {
                     self.owed.owed.retain(|x| x.key() != key);
+                    self.late.remove(&key);
                     self.save_owed(now);
                     self.store.record(&Record {
                         action: Some(d.action.clone()),
@@ -1023,33 +1061,33 @@ impl<H: Hands, S: Store> Engine<H, S> {
                 }
                 Err(why) => {
                     log::warn!("{}: could not give back: {why}", key.resource);
-                    self.again_soon(now);
+                    self.again_soon(now, &key);
                 }
             },
         }
     }
 
-    /// Pays every debt no claim holds (on start, on retry, on leaving).
+    /// Pays every debt no claim holds (on start, on leaving), the filter first. Looks at no
+    /// trigger: nothing starts while leaving.
     fn pay_all(&mut self, now: Now) {
-        let free: Vec<Debt> = self
+        let mut free: Vec<Debt> = self
             .owed
             .owed
             .iter()
             .filter(|d| self.claims.get(&d.key()).is_none_or(|c| c.is_empty()))
             .cloned()
             .collect();
+        free.sort_by_key(|d| d.key().turn());
         for d in free {
             self.give_back(now, d);
         }
-        if self.owed.owed.iter().all(|d| self.claims.get(&d.key()).is_some_and(|c| !c.is_empty())) && self.paying_until.is_some() {
-            self.paying_until = None;
-            self.look(now);
-        }
+        self.first_paid();
     }
 
     fn drop_debt(&mut self, now: Now, key: &Key, what: &str) {
         let Some(d) = self.owed.owed.iter().find(|d| &d.key() == key).cloned() else { return };
         self.owed.owed.retain(|x| &x.key() != key);
+        self.late.remove(key);
         self.save_owed(now);
         // The routines on it stop holding it, until they start again.
         self.claims.remove(key);

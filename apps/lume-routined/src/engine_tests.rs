@@ -23,6 +23,12 @@ struct Fake {
     stuck: bool,
     /// The steps a brightness has.
     step: Option<u64>,
+    /// The sound output in use; "speakers" when empty.
+    sink: String,
+    /// These do not answer.
+    dead: Vec<Key>,
+    /// Every read, in order.
+    reads: Vec<Key>,
     displays: Vec<String>,
 }
 
@@ -30,7 +36,8 @@ impl Fake {
     fn with_filter(f: &str) -> Self {
         let mut x = Fake { displays: vec!["internal".into(), "bus-4".into()], ..Default::default() };
         x.values.insert(Key::of(FILTER), json!(f));
-        x.values.insert(Key::of(VOLUME), json!(70));
+        x.values.insert(Key::by(VOLUME, "speakers"), json!(70));
+        x.values.insert(Key::by(VOLUME, "headphones"), json!(25));
         x.values.insert(Key::by(BRIGHTNESS, "internal"), json!(80));
         x.values.insert(Key::by(BRIGHTNESS, "bus-4"), json!(60));
         x
@@ -42,13 +49,14 @@ impl Fake {
 
 impl Hands for Fake {
     fn read(&mut self, key: &Key) -> Result<Value, String> {
-        if self.blind {
+        self.reads.push(key.clone());
+        if self.blind || self.dead.contains(key) {
             return Err("no compositor".into());
         }
         self.values.get(key).cloned().ok_or_else(|| "none".into())
     }
     fn write(&mut self, key: &Key, value: &Value) -> Result<Value, String> {
-        if self.blind || self.stuck {
+        if self.blind || self.stuck || self.dead.contains(key) {
             return Err("no compositor".into());
         }
         let there = match self.step.filter(|_| key.resource == BRIGHTNESS) {
@@ -62,6 +70,9 @@ impl Hands for Fake {
             return Err("the answer was lost".into());
         }
         Ok(there)
+    }
+    fn sink(&mut self) -> Result<String, String> {
+        Ok(if self.sink.is_empty() { "speakers".into() } else { self.sink.clone() })
     }
     fn displays(&mut self) -> Vec<String> {
         self.displays.clone()
@@ -347,11 +358,11 @@ fn the_one_higher_in_the_list_wins_and_the_value_from_before_comes_back() {
     let mut t = T::new(Fake::with_filter("none"), vec![mk("a", "firefox", 20), mk("b", "firefox", 50)]);
     t.go(S);
     t.front(yt());
-    assert_eq!(t.e.hands().values[&Key::of(VOLUME)], json!(20), "the one above wins");
+    assert_eq!(t.e.hands().values[&Key::by(VOLUME, "speakers")], json!(20), "the one above wins");
     t.e.set(t.now, "a", false).unwrap();
-    assert_eq!(t.e.hands().values[&Key::of(VOLUME)], json!(50), "then the one below");
+    assert_eq!(t.e.hands().values[&Key::by(VOLUME, "speakers")], json!(50), "then the one below");
     t.front(term());
-    assert_eq!(t.e.hands().values[&Key::of(VOLUME)], json!(70), "and the value from before the first");
+    assert_eq!(t.e.hands().values[&Key::by(VOLUME, "speakers")], json!(70), "and the value from before the first");
     assert!(t.e.owed().owed.is_empty());
 }
 
@@ -627,9 +638,142 @@ fn a_new_order_in_the_file_changes_who_wins() {
     let mut t = T::new(Fake::with_filter("none"), vec![a.clone(), b.clone()]);
     t.go(S);
     t.front(yt());
-    assert_eq!(t.e.hands().values[&Key::of(VOLUME)], json!(20));
+    assert_eq!(t.e.hands().values[&Key::by(VOLUME, "speakers")], json!(20));
     t.e.reload(t.now, Some(list(vec![b, a])));
-    assert_eq!(t.e.hands().values[&Key::of(VOLUME)], json!(50));
+    assert_eq!(t.e.hands().values[&Key::by(VOLUME, "speakers")], json!(50));
     t.front(term());
-    assert_eq!(t.e.hands().values[&Key::of(VOLUME)], json!(70), "the value from before both");
+    assert_eq!(t.e.hands().values[&Key::by(VOLUME, "speakers")], json!(70), "the value from before both");
+}
+
+fn volume_and_gray() -> Routine {
+    let mut r = on_firefox("both", "sound.volume", json!({"level": 20}));
+    r.steps.push(lume_routines::routine::Step::new("screen.gray", json!({"on": true})));
+    r
+}
+
+#[test]
+fn a_sound_that_does_not_answer_does_not_hold_the_gray() {
+    let sound = Key::by(VOLUME, "speakers");
+    let gray = || {
+        let mut t = T::new(Fake::with_filter("none"), vec![volume_and_gray()]);
+        t.go(S);
+        t.front(yt());
+        assert_eq!((t.filter().as_str(), t.e.owed().owed.len()), ("greyscale", 2));
+        t.e.hands().dead.push(sound.clone());
+        t.e.hands().reads.clear();
+        t
+    };
+    // Leaving the app, leaving the session, and paying on start: the filter first of all.
+    let mut left = gray();
+    left.front(term());
+    let mut quit = gray();
+    quit.e.quit(quit.now);
+    let disk = gray().e.store().clone();
+    assert_eq!(disk.owed.owed[0].resource, VOLUME, "the volume was owed first");
+    let mut hands = Fake::with_filter("greyscale");
+    hands.dead.push(sound.clone());
+    let paid = T::with(hands, disk, Some(list(vec![])));
+    for (what, mut t) in [("left", left), ("quit", quit), ("paid", paid)] {
+        assert_eq!(t.filter(), "none", "{what}");
+        assert_eq!(t.e.hands().reads[0], Key::of(FILTER), "{what}: the filter before the sound");
+        assert_eq!(t.e.store().owed.owed.len(), 1, "{what}: the volume still owed");
+        t.front(term()); // nothing starts again in the ones that did not see it left
+        t.e.hands().dead.clear();
+        t.e.hands().values.insert(sound.clone(), json!(20));
+        t.go(RETRY + S);
+        assert_eq!(t.e.hands().values[&sound], json!(70), "{what}: once it answers");
+        assert!(t.e.store().owed.owed.is_empty(), "{what}");
+    }
+}
+
+#[test]
+fn what_stays_away_is_tried_less_and_less_but_the_filter_always() {
+    let mut t = T::new(Fake::with_filter("none"), vec![volume_and_gray()]);
+    t.go(S);
+    t.front(yt());
+    t.e.hands().dead.extend([Key::of(FILTER), Key::by(VOLUME, "speakers")]);
+    t.front(term());
+    t.e.hands().reads.clear();
+    t.go(Duration::from_secs(1000));
+    let of = |t: &mut T, r: &str| t.e.hands().reads.iter().filter(|k| k.resource == r).count();
+    assert_eq!(of(&mut t, FILTER), 200, "every 5 s");
+    assert!((6..=9).contains(&of(&mut t, VOLUME)), "5, 10, 20… 300 s: {}", of(&mut t, VOLUME));
+}
+
+#[test]
+fn the_volume_goes_back_to_the_output_it_was_changed_on() {
+    let r = on_firefox("quiet", "sound.volume", json!({"level": 20}));
+    let (speakers, headphones) = (Key::by(VOLUME, "speakers"), Key::by(VOLUME, "headphones"));
+    // The headphones at another level, and at the routine's by chance.
+    for at in [25, 20] {
+        let mut hands = Fake::with_filter("none");
+        hands.values.insert(headphones.clone(), json!(at));
+        let mut t = T::new(hands, vec![r.clone()]);
+        t.go(S);
+        t.front(yt());
+        assert_eq!(t.e.hands().values[&speakers], json!(20));
+        t.e.hands().sink = "headphones".into(); // he plugs them in
+        t.front(term());
+        assert_eq!(t.e.hands().values[&speakers], json!(70), "the speakers as before");
+        assert_eq!(t.e.hands().values[&headphones], json!(at), "the headphones untouched");
+        assert!(t.e.owed().owed.is_empty());
+    }
+}
+
+#[test]
+fn after_the_session_falls_only_the_gray_that_is_owed_goes() {
+    let mut t = T::new(Fake::with_filter("none"), vec![youtube()]);
+    t.go(S);
+    t.front(yt());
+    let disk = t.e.store().clone();
+    // The session falls with the compositor: `pay` reaches nobody and the debt stays.
+    let mut hands = Fake::with_filter("greyscale");
+    hands.blind = true;
+    let pay = T::with(hands, disk, Some(Routines::default()));
+    assert_eq!(pay.e.owed().owed.len(), 1);
+    let disk = Disk { owed: pay.e.owed().clone(), ..Disk::default() };
+    // The next session comes up gray, from lume-comp's config.
+    let mut next = T::with(Fake::with_filter("greyscale"), disk, Some(list(vec![youtube()])));
+    assert_eq!(next.filter(), "none");
+    assert!(next.e.store().owed.owed.is_empty());
+    // A gray he put himself is not owed, and stays from a session to the next.
+    let mut his = T::with(Fake::with_filter("greyscale"), Disk::default(), Some(list(vec![youtube()])));
+    his.go(Duration::from_secs(60));
+    assert_eq!(his.filter(), "greyscale");
+    assert!(his.e.hands().writes.is_empty());
+}
+
+#[test]
+fn nothing_starts_while_leaving_or_with_a_broken_file() {
+    // The first payment waits for the compositor, with the app already in front.
+    let waiting = || {
+        let mut t = T::new(Fake::with_filter("none"), vec![youtube()]);
+        t.go(S);
+        t.front(yt());
+        let disk = Disk { owed: t.e.owed().clone(), ..Disk::default() };
+        let mut hands = Fake::with_filter("greyscale");
+        hands.blind = true;
+        let mut t = T::with(hands, disk, Some(list(vec![youtube()])));
+        t.front(yt());
+        t.e.hands().blind = false;
+        t
+    };
+    let mut t = waiting();
+    t.e.quit(t.now);
+    assert_eq!(t.filter(), "none");
+    let mut t = waiting();
+    t.e.reload(t.now, None);
+    assert_eq!(t.filter(), "none");
+    assert!(t.asks().is_empty());
+}
+
+#[test]
+fn leaving_the_app_in_a_try_minimizes_nothing() {
+    let mut t = T::new(Fake::with_filter("none"), vec![]);
+    t.go(S);
+    t.front(yt());
+    t.e.try_it(t.now, youtube()).unwrap();
+    let k = t.asks()[0];
+    t.e.answered(t.now, k, 2);
+    assert!(!t.outs().iter().any(|o| matches!(o, Out::Minimize { .. })));
 }

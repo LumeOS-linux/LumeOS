@@ -13,6 +13,9 @@ use crate::routine::{Routine, Step, good_id};
 /// The catalog's own version: an entry `since` a later one is of a newer Lume.
 pub const VERSION: u32 = 1;
 
+/// The longest `end.after_ms`: as the longest wait. More would leave the change on for good.
+pub const END_MAX_MS: u64 = 7_200_000;
+
 pub const JSON: &str = include_str!("../catalog.json");
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -134,6 +137,9 @@ impl Catalog {
         for (i, s) in r.steps.iter().enumerate() {
             self.step(&format!("do[{i}]"), s, "routine")?;
         }
+        if r.end.after_ms.is_some_and(|ms| ms > END_MAX_MS) {
+            return Err(Fault::invalid("end.after_ms", "too long"));
+        }
         Ok(())
     }
 
@@ -250,6 +256,12 @@ mod tests {
         let mut r = example();
         r.steps.push(Step::new("sound.volume", serde_json::json!({"level": 140})));
         assert_eq!(c.check(&r).unwrap_err().at, "do[2].params.level");
+
+        let mut r = example();
+        r.end.after_ms = Some(END_MAX_MS);
+        assert_eq!(c.check(&r), Ok(()));
+        r.end.after_ms = Some(END_MAX_MS + 1);
+        assert_eq!(c.check(&r).unwrap_err().at, "end.after_ms");
     }
 
     #[test]
