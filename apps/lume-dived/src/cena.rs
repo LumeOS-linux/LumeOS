@@ -1172,7 +1172,9 @@ pub(crate) mod tests {
         static STUCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// It tells so at once, and paints when it can.
         static HASTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        static COMING: std::cell::RefCell<Vec<(Instant, CapturedFrame)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static COMING: std::cell::RefCell<Vec<(Instant, RgbImage)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The most that the page was behind.
+        static BEHIND: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
         pub(crate) static DREW: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
@@ -1180,11 +1182,18 @@ pub(crate) mod tests {
 
     /// Puts on the screen what the page has painted by `now`.
     pub(super) fn paints(now: Instant) {
-        COMING.with_borrow_mut(|coming| {
-            while coming.first().is_some_and(|(due, _)| *due <= now) {
-                crate::capture::PICTURE.set(Some(coming.remove(0).1));
-            }
+        let shown = COMING.with_borrow_mut(|coming| {
+            let due = coming.iter().take_while(|(due, _)| *due <= now).count();
+            coming.drain(..due).last()
         });
+        // Only what is seen is made to a picture: that takes longer than the hands do, and the page would never be behind.
+        if let Some((_, paper)) = shown {
+            use base64::Engine;
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&paper).unwrap();
+            let base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            crate::capture::PICTURE.set(Some(CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, base64, ..CapturedFrame::default() }));
+        }
     }
 
     /// As `Lapis::settles`: once the page has taken the last shape.
@@ -1239,12 +1248,9 @@ pub(crate) mod tests {
         }
 
         fn shows(&self) {
-            use base64::Engine;
-            let mut bytes = Vec::new();
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&self.paper).unwrap();
-            let base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
             let due = COMING.with_borrow(|coming| coming.last().map(|(due, _)| *due)).into_iter().chain([Instant::now() + LATE.get()]).max().unwrap() + EACH.get();
-            COMING.with_borrow_mut(|coming| coming.push((due, CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, base64, ..CapturedFrame::default() })));
+            COMING.with_borrow_mut(|coming| coming.push((due, self.paper.clone())));
+            BEHIND.set(BEHIND.get().max(due.saturating_duration_since(Instant::now())));
             if LATE.get().is_zero() && EACH.get().is_zero() {
                 paints(Instant::now());
             }
@@ -1328,10 +1334,10 @@ pub(crate) mod tests {
     /// `shape` as an app would show it.
     pub(crate) fn paint(paper: &mut RgbImage, shape: &Shape) {
         let near = around(shape, &letter);
-        for (x, y, pixel) in paper.enumerate_pixels_mut() {
-            if !meet(&Rect { x: f64::from(x), y: f64::from(y), w: 0.0, h: 0.0 }, &near, HEAD + 2.0) {
-                continue;
-            }
+        let off = HEAD + 2.0;
+        let of = |from: f64, size: f64, most: u32| ((from - off).max(0.0) as u32).min(most)..((from + size + off).max(0.0) as u32 + 1).min(most);
+        let (wide, high) = paper.dimensions();
+        for (x, y) in of(near.y, near.h, high).flat_map(|y| of(near.x, near.w, wide).map(move |x| (x, y))) {
             let depth = depth(shape, (f64::from(x), f64::from(y)), &letter);
             let color = match shape {
                 Shape::Ellipse { paint, .. } | Shape::Rectangle { paint, .. } | Shape::Polygon { paint, .. } if depth > -1.0 => if depth < 1.0 { paint.line } else { paint.fill },
@@ -1340,7 +1346,7 @@ pub(crate) mod tests {
                 Shape::Text { color, .. } if depth > 3.0 && x % 5 < 2 => *color,
                 _ => continue,
             };
-            pixel.0 = color.rgb();
+            paper.put_pixel(x, y, image::Rgb(color.rgb()));
         }
     }
 
@@ -1546,6 +1552,7 @@ pub(crate) mod tests {
         let (ok, says, drew, asked) = drawn("behind", &[&["scene ilustracao\n", &many(), END]], &[]).await;
         assert!(ok && says == "Desenhei o lugar." && asked.len() == 1, "{says}");
         assert_eq!(drew.len(), 21, "{drew:?}");
+        assert!(BEHIND.get() > Duration::from_secs(2), "the page was not behind: {:?}", BEHIND.get());
     }
 
     /// Nobody knows what is there, and the user reads that it is not over.
@@ -1569,6 +1576,7 @@ pub(crate) mod tests {
         let (ok, says, drew, asked) = drawn("hasty", &[&["scene ilustracao\n", &many(), END]], &[]).await;
         assert!(!ok && says.contains("faltou uma figura") && asked.len() == 1, "{says}");
         assert_eq!(drew.len(), 21, "{drew:?}");
+        assert!(BEHIND.get() > Duration::from_secs(2), "the page was not behind: {:?}", BEHIND.get());
     }
 
     /// It said that it took all, and the last ones are not there: that is a page that has not painted yet sooner than a loss.
