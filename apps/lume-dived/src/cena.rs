@@ -1105,6 +1105,8 @@ pub(crate) mod tests {
         static THERE: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
         /// So long after a shape the screen shows it.
         static LATE: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+        /// So long the page is at each shape, one after the other.
+        static EACH: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
         /// Pictures that were held against the plan.
         pub(super) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// The hands draw a polygon corner by corner, and no undo takes it back whole.
@@ -1155,7 +1157,7 @@ pub(crate) mod tests {
             COMING.take();
             fake.shows();
             // It stands there before anybody asks for a drawing.
-            paints(Instant::now() + LATE.get());
+            paints(Instant::now() + LATE.get() + EACH.get());
             fake
         }
 
@@ -1164,8 +1166,9 @@ pub(crate) mod tests {
             let mut bytes = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&self.paper).unwrap();
             let base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-            COMING.with_borrow_mut(|coming| coming.push((Instant::now() + LATE.get(), CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, base64, ..CapturedFrame::default() })));
-            if LATE.get().is_zero() {
+            let due = COMING.with_borrow(|coming| coming.last().map(|(due, _)| *due)).into_iter().chain([Instant::now() + LATE.get()]).max().unwrap() + EACH.get();
+            COMING.with_borrow_mut(|coming| coming.push((due, CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, base64, ..CapturedFrame::default() })));
+            if LATE.get().is_zero() && EACH.get().is_zero() {
                 paints(Instant::now());
             }
         }
@@ -1429,6 +1432,16 @@ pub(crate) mod tests {
         let (ok, says, drew, _) = drawn("corners-last", &[&[PLACE, END]], &[Fine, Lost]).await;
         assert!(ok, "{says}");
         assert_eq!(drew, ["polygon", "polygon", "polygon", "left"]);
+    }
+
+    /// 20 polygons went out in 1.6 s, the page was at them for seconds, and 19 came twice (24/12/2026).
+    #[tokio::test]
+    async fn of_many_shapes_that_the_page_paints_seconds_later_none_is_drawn_twice() {
+        EACH.set(Duration::from_millis(200));
+        let many: String = (0..20).map(|i| format!("free red4 {0} {1} {2} {1} {2} {3} {0} {3}\n", 20 + i % 5 * 190, 60 + i / 5 * 160, 140 + i % 5 * 190, 160 + i / 5 * 160)).collect();
+        let (ok, says, drew, asked) = drawn("behind", &[&["scene ilustracao\n", &many, END]], &[]).await;
+        assert!(ok && says == "Desenhei o lugar." && asked.len() == 1, "{says}");
+        assert_eq!(drew.len(), 21, "{drew:?}");
     }
 
     /// Nothing is missing, and one picture tells it: after the background, and at the end.
