@@ -59,6 +59,7 @@ interface LumeActions {
     fun clipSync(on: Boolean) {}
     fun allowDrag() {}
     fun allowPointer() {}
+    fun pauseUniversal(on: Boolean) {}
     fun sidecar(to: SidecarUi) {}
     fun startSidecar() {}
     fun moveHeadset(to: String) {}
@@ -108,6 +109,7 @@ internal fun UniversalState.say(): String = when (inject) {
     Inject.HID -> "Mouse e teclado completos"
     Inject.TOUCH -> "Toque e texto"
     Inject.NONE -> "Só pelo cabo"
+    Inject.PAUSED -> "Pausado"
 }
 
 internal fun SystemHealthReport?.say(): String {

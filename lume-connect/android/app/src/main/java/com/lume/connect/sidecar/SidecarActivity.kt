@@ -92,6 +92,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.lume.connect.LumeApp
+import com.lume.connect.inuse.Road
+import com.lume.connect.inuse.Turn
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -133,6 +135,7 @@ class SidecarActivity : ComponentActivity() {
     private val pinSkipped = mutableStateOf(false)
     /** Let go, but Android's pin was left on (see [SidecarLock.unpin]): the hint says how to unpin. */
     private val leftPinned = mutableStateOf(false)
+    private val openedAt = SystemClock.elapsedRealtime()
     private val lockBack = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
             Log.i(LOCK_TAG, "back swallowed: the Sidecar is locked")
@@ -189,6 +192,9 @@ class SidecarActivity : ComponentActivity() {
             var wasConnected = false
             sidecarClient.stats.collect { st ->
                 if (wasConnected && !st.connected) letGo("connection lost")
+                if (current === this@SidecarActivity && st.connected != wasConnected) {
+                    (application as LumeApp).inUse.sidecar(if (st.connected) Turn(openedAt, (application as LumeApp).inUse.desktop(), roadOf(st.hostUsed)) else null)
+                }
                 wasConnected = st.connected
             }
         }
@@ -271,13 +277,7 @@ class SidecarActivity : ComponentActivity() {
                     sidecarClient.requestResize(w, h)
                     SidecarResolution.label(next)
                 },
-                onDisconnect = {
-                    letGo("closed")
-                    sidecarClient.close()
-                    casRenderer?.stop()
-                    casRenderer = null
-                    finish()
-                },
+                onDisconnect = { disconnect() },
                 onRegisterSurfaceView = { view ->
                     videoContainerView = view
                     view.setEdgesLocked(locked.value)
@@ -393,6 +393,21 @@ class SidecarActivity : ComponentActivity() {
             delay(1500)
             refreshPinned()
         }
+    }
+
+    /** The person ends it, here or from its notification. */
+    private fun disconnect() {
+        letGo("closed")
+        client?.close()
+        casRenderer?.stop()
+        casRenderer = null
+        finish()
+    }
+
+    private fun roadOf(host: String): Road = when {
+        host == SidecarTargets.USB_HOST -> Road.CABLE
+        SidecarHosts.isTailscale(host) -> Road.TAILNET
+        else -> Road.WIFI
     }
 
     /** Lets go when the session ends while locked (closed, PC gone, `sidecar_stop`, finishing). */
@@ -527,7 +542,10 @@ class SidecarActivity : ComponentActivity() {
         // Leaving for good (not a recreation): let go first, so no pin outlives the Sidecar unasked.
         if (isFinishing) letGo("finishing")
         if (::inputController.isInitialized) inputController.release()
-        if (current === this) current = null
+        if (current === this) {
+            current = null
+            (application as LumeApp).inUse.sidecar(null)
+        }
         client?.close()
         client = null
         casRenderer?.stop()
@@ -616,6 +634,11 @@ class SidecarActivity : ComponentActivity() {
     companion object {
         /** The one with the session. Main thread only. */
         private var current: SidecarActivity? = null
+
+        fun end() {
+            current?.disconnect()
+        }
+
         private const val LOCK_TAG = "SidecarLock"
         private const val STATE_ASKED = "sidecar_asked"
         private const val STATE_LOCKED = "sidecar_locked"

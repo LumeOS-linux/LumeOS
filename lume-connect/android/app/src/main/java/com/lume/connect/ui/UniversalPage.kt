@@ -28,6 +28,7 @@ internal fun UniversalPage(ui: LumeUi, act: LumeActions, wide: Boolean) {
                 "Pelo Wi‑Fi",
                 when {
                     !u.possible -> "Ainda não: por enquanto, só com o cabo"
+                    u.inject == Inject.PAUSED -> "Pausado neste aparelho"
                     u.inject == Inject.NONE -> "Falta permitir"
                     u.connected -> "Pronto: empurre o ponteiro para além da borda"
                     u.wanted -> "Procurando o computador"
@@ -42,10 +43,18 @@ internal fun UniversalPage(ui: LumeUi, act: LumeActions, wide: Boolean) {
                     else when (u.inject) {
                         Inject.HID -> "Mouse e teclado completos, pelo Shizuku."
                         Inject.TOUCH -> "Clique, arrasto, rolagem e texto. Sem botão direito e sem destaque ao passar por cima; as teclas só valem em campos de texto. Com o Shizuku ativo, mouse e teclado ficam completos."
+                        Inject.PAUSED -> "O mouse do computador não entra aqui, nem pelo cabo. O lugar na borda da tela fica guardado."
                         Inject.NONE -> "Ligue o Lume na acessibilidade do Android para usar o mouse e o teclado do computador sem o cabo. O Lume não lê o que aparece na tela."
                     },
                     fontSize = 13.sp, lineHeight = 18.sp, color = c.sub,
                 )
+            }
+            if (u.possible && u.inject == Inject.PAUSED) {
+                Spacer(Modifier.height(14.dp))
+                LumeButton("Religar", { act.pauseUniversal(false) })
+            } else if (u.possible && u.connected && u.inject != Inject.NONE) {
+                Spacer(Modifier.height(14.dp))
+                LumeButton("Pausar", { act.pauseUniversal(true) })
             }
             if (u.possible && u.inject == Inject.NONE) {
                 Spacer(Modifier.height(14.dp))

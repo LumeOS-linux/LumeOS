@@ -12,12 +12,16 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.lume.connect.LumeApp
+import com.lume.connect.inuse.InUseReceiver
+import com.lume.connect.inuse.Turn
+import com.lume.connect.inuse.Use
 import com.lume.connect.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 /** The app's one persistent service: the link with the computer, and the routines. */
@@ -40,14 +44,14 @@ class LumeForegroundService : Service() {
         if (app.runsRoutines) app.routines.engine.start()
 
         scope.launch {
-            app.connectionManager.connectionState.collectLatest { st ->
+            app.connectionManager.connectionState.combine(app.inUse.universal) { st, turn -> st to turn }.collectLatest { (st, turn) ->
                 val text = if (st.connected) {
                     "Conectado (${st.transport}) • ${st.onlineDevices.size} aparelho(s)"
                 } else {
                     st.statusLabel
                 }
                 val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(NOTIF_ID, buildNotification(text))
+                if (app.inUse.shown(Use.UNIVERSAL)) nm.notify(NOTIF_ID, buildNotification(text, turn))
             }
         }
     }
@@ -71,7 +75,11 @@ class LumeForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun buildNotification(text: String): Notification {
+    private fun buildNotification(text: String, universal: Turn? = null): Notification {
+        val inUse = (application as LumeApp).inUse
+        if (universal != null) {
+            return inUse.fill(NotificationCompat.Builder(this, LumeApp.CHANNEL_DAEMON), Use.UNIVERSAL, universal).build()
+        }
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -85,11 +93,12 @@ class LumeForegroundService : Service() {
             .setOngoing(true)
             .setSilent(true)
             .setContentIntent(openIntent)
+            .setDeleteIntent(InUseReceiver.intent(this, Use.UNIVERSAL, InUseReceiver.GONE))
             .build()
     }
 
     companion object {
-        private const val NOTIF_ID = 4780
+        private val NOTIF_ID = Use.UNIVERSAL.id
 
         fun ensureRunning(context: Context) {
             val intent = Intent(context, LumeForegroundService::class.java)

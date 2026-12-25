@@ -46,6 +46,8 @@ data class UniversalState(
     /** The desktop waits for this device: it sits beyond an edge there. */
     val wanted: Boolean = false,
     val connected: Boolean = false,
+    /** Connected, and the desktop goes by the cable. */
+    val cable: Boolean = false,
     val inject: Inject = Inject.NONE,
 )
 
@@ -85,9 +87,6 @@ class UniversalLink(
         }
     }
 
-    private val _state = MutableStateFlow(UniversalState(inject = inject()))
-    val state: StateFlow<UniversalState> = _state.asStateFlow()
-
     @Volatile
     private var session: Session? = null
 
@@ -95,6 +94,14 @@ class UniversalLink(
     @Volatile
     private var hidBroken = false
 
+    /** By the person, from here ([pause]). Kept: a restart of the app does not bring it back. */
+    @Volatile
+    private var paused = prefs().getBoolean(PAUSED, false)
+
+    private val _state = MutableStateFlow(UniversalState(inject = inject()))
+    val state: StateFlow<UniversalState> = _state.asStateFlow()
+
+    /** Android grants it only while this app is the one in front: in most visits it does nothing. */
     @Suppress("DEPRECATION")
     private val wifiLock by lazy {
         (context.getSystemService(Context.WIFI_SERVICE) as WifiManager)
@@ -160,6 +167,25 @@ class UniversalLink(
         scope.launch { session?.tellStatus() }
     }
 
+    /**
+     * This device takes nothing of the desktop's mouse until it is told to again. What there is of
+     * it here goes now, network or not; the desktop is told, so it does not come by the cable. Its
+     * place at the edge there stays.
+     */
+    fun pause(on: Boolean) {
+        paused = on
+        prefs().edit().putBoolean(PAUSED, on).apply()
+        _state.value = _state.value.copy(inject = inject())
+        scope.launch {
+            session?.run {
+                tellStatus()
+                if (on) drop()
+            }
+        }
+    }
+
+    private fun prefs() = context.getSharedPreferences("lume_universal", Context.MODE_PRIVATE)
+
     /** The pairing changed: the keys are others. */
     fun restart() {
         session?.close()
@@ -167,6 +193,7 @@ class UniversalLink(
     }
 
     private fun inject(): Inject = when {
+        paused -> Inject.PAUSED
         shizuku.status.value == ShizukuStatus.READY && !hidBroken -> Inject.HID
         PointerService.instance != null -> Inject.TOUCH
         else -> Inject.NONE
@@ -254,6 +281,7 @@ class UniversalLink(
         private fun idleSilence() = if (resting) REST_SILENCE_MS else IDLE_SILENCE_MS
 
         private fun take(m: FromDesktop) {
+            if (paused && m !is FromDesktop.Ping && m !is FromDesktop.Rest && m !is FromDesktop.HidClose && m != FromDesktop.Leave) return
             when (m) {
                 is FromDesktop.Ping -> say(ToDesktop.pong(m.n))
                 FromDesktop.Enter -> {
@@ -269,6 +297,7 @@ class UniversalLink(
                 }
                 is FromDesktop.Rest -> {
                     resting = m.on
+                    _state.value = _state.value.copy(cable = m.on)
                     if (!visiting) sock.soTimeout = idleSilence()
                 }
                 is FromDesktop.HidOpen -> open(m)
@@ -276,6 +305,12 @@ class UniversalLink(
                 is FromDesktop.HidClose -> shut(m.which)
                 is FromDesktop.Pointer, is FromDesktop.Text, is FromDesktop.Key -> PointerService.instance?.take(m)
             }
+        }
+
+        /** The mouse and the keyboard go, and what they held with them. */
+        fun drop() {
+            Which.entries.forEach(::shut)
+            leave()
         }
 
         private fun leave() {
@@ -342,7 +377,7 @@ class UniversalLink(
         private fun over() {
             if (session === this) {
                 session = null
-                _state.value = _state.value.copy(connected = false)
+                _state.value = _state.value.copy(connected = false, cable = false)
             }
             leave()
             Which.entries.forEach(::shut)
@@ -355,6 +390,7 @@ class UniversalLink(
 
     companion object {
         private const val TAG = "LumeUniversal"
+        private const val PAUSED = "paused"
         private const val CONNECT_MS = 2_000
         private const val HANDSHAKE_MS = 2_000
         /** The desktop pings every 25 s, and four times a second during a visit. */

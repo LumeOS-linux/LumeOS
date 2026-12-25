@@ -7,6 +7,7 @@ import android.content.Context
 import com.lume.connect.connection.LumeConnectionManager
 import com.lume.connect.connection.LumeSettings
 import com.lume.connect.health.SystemHealthChecker
+import com.lume.connect.inuse.InUse
 import com.lume.connect.pair.PairRecord
 import com.lume.connect.remote.UniversalLink
 import com.lume.connect.shizuku.ShizukuManager
@@ -40,6 +41,9 @@ class LumeApp : Application(), RoutinesHost {
     lateinit var universal: UniversalLink
         private set
 
+    lateinit var inUse: InUse
+        private set
+
     override lateinit var routines: RoutinesRuntime
         private set
 
@@ -62,6 +66,7 @@ class LumeApp : Application(), RoutinesHost {
         sidecarAsk = SidecarAsk(this, appScope)
         universal = UniversalLink(this, settings, shizukuManager)
         connectionManager = LumeConnectionManager(this, settings, shizukuManager, universal)
+        inUse = InUse(this).also { it.start(appScope, universal, connectionManager) }
         routines = RoutinesRuntime(this, if (runsRoutines) ShizukuShell(shizukuManager) else NoShell)
         healthChecker = SystemHealthChecker(this, shizukuManager, connectionManager, routines.handover)
 
@@ -86,6 +91,12 @@ class LumeApp : Application(), RoutinesHost {
         }
         nm.createNotificationChannel(daemon)
         nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_IN_USE, "Em uso pelo computador", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Aparece enquanto o Sidecar ou o Espelho está ativo, com o botão para desativar"
+                setShowBadge(false)
+            }
+        )
+        nm.createNotificationChannel(
             NotificationChannel(CHANNEL_ASK, "Pedidos do computador", NotificationManager.IMPORTANCE_DEFAULT).apply {
                 description = "Pergunta antes de abrir o Sidecar ou de aceitar um endereço novo"
             }
@@ -94,6 +105,7 @@ class LumeApp : Application(), RoutinesHost {
 
     companion object {
         const val CHANNEL_DAEMON = "lume_daemon"
+        const val CHANNEL_IN_USE = "lume_in_use"
         const val CHANNEL_ASK = "lume_ask"
     }
 }
