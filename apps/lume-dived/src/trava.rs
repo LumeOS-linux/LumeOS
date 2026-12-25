@@ -315,12 +315,13 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) ->
     if is_scene && preso.is_some() {
         return Err(Mudou::Ato);
     }
-    if let Some(preso) = preso {
-        let campo = preso.campo.ok_or(Mudou::Ato)?;
-        return prova(shared, &janela, olhar.as_ref(), &campo).await;
-    }
-    let (now, wm, client) = agora(shared, &janela, olhar.as_ref()).await?;
-    if let (Some(was), Some(now)) = (&olhar, &now) {
+    // Once the field is proved the rest is asked as ever: a click that comes next is on something else.
+    let is_proved = preso.is_some();
+    let (now, wm, client) = match preso {
+        Some(preso) => prova(shared, &janela, olhar.as_ref(), &preso.campo.ok_or(Mudou::Ato)?).await?,
+        None => agora(shared, &janela, olhar.as_ref()).await?,
+    };
+    if let (Some(was), Some(now), false) = (&olhar, &now, is_proved) {
         was.compara(now, is_scene)?;
         if at.is_none() && !is_scene && !was.same_keyboard(now) {
             return Err(Mudou::Foco);
@@ -396,19 +397,19 @@ async fn agora(shared: &Arc<Mutex<SharedState>>, janela: &Option<String>, was: O
 
 /// The one way on after an act without a new picture: the click was on `campo`, and that has the keyboard now, in the same page. Then what comes
 /// next is for it.
-async fn prova(shared: &Arc<Mutex<SharedState>>, janela: &Option<String>, was: Option<&Olhar>, campo: &Campo) -> Result<(), Mudou> {
+async fn prova(shared: &Arc<Mutex<SharedState>>, janela: &Option<String>, was: Option<&Olhar>, campo: &Campo) -> Result<(Option<Olhar>, lume_wm::WmState, crate::scene::SceneClient), Mudou> {
     let was = was.ok_or(Mudou::Ato)?;
     let by = Instant::now() + FOCUS_IN;
     loop {
-        let (now, ..) = agora(shared, janela, Some(was)).await?;
+        let (now, wm, client) = agora(shared, janela, Some(was)).await?;
         let now = now.ok_or(Mudou::Calado)?;
         was.compara(&now, false)?;
         if now.is_only_in(&campo.0, &campo.1) {
             let mut st = shared.lock().await;
             if let Some(visto) = &mut st.visto {
-                (visto.preso, visto.olhar) = (None, Some(now));
+                (visto.preso, visto.olhar) = (None, Some(now.clone()));
             }
-            return Ok(());
+            return Ok((Some(now), wm, client));
         }
         if Instant::now() >= by {
             return Err(Mudou::Ato);
@@ -744,6 +745,23 @@ mod tests {
             crate::capture::PICTURE.set(now.map(|now| CapturedFrame { base64: now.into(), ..CapturedFrame::default() }));
             let spot = Element { rect: crate::scene::Rect { x: 500.0, y: 400.0, w: 10.0, h: 10.0 }, ..botao() };
             assert_eq!(vai(&shared, &click(&spot)).await.is_ok(), goes, "{name}");
+        }
+    }
+
+    /// The field is proved, and the button went somewhere else because of what was done in it: under the point is another one now.
+    #[tokio::test]
+    async fn what_a_click_lands_on_is_asked_after_a_field_was_proved_too() {
+        let spot = Element { rect: crate::scene::Rect { x: 500.0, y: 400.0, w: 10.0, h: 10.0 }, ..botao() };
+        for (name, first) in [("click", click(&campo())), ("select", tecla(&["ctrl", "a"]))] {
+            for (now, goes) in [("a", true), ("b", false)] {
+                let (shared, ..) = vista(&format!("proved-{name}-{goes}"), Some(mostra("1", SITE, Some(&campo()), &[]))).await;
+                crate::capture::PICTURE.set(Some(CapturedFrame { base64: "a".into(), ..CapturedFrame::default() }));
+                assert!(vai(&shared, &first).await.is_ok(), "{name}");
+                crate::capture::PICTURE.set(Some(CapturedFrame { base64: now.into(), ..CapturedFrame::default() }));
+                let went = vai(&shared, &click(&spot)).await;
+                assert_eq!(went.is_ok(), goes, "{name}: {went:?}");
+                assert!(goes || went.is_err_and(|why| why.contains("in that place")), "{name}: for what is there, and not for the act before it");
+            }
         }
     }
 
