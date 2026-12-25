@@ -24,7 +24,7 @@ const KEY: Duration = Duration::from_millis(40);
 /// The app shows a tool or a colour within this, or it is not chosen.
 const SHOWS: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 600 });
 /// Readings that have to say the same when it is by what is not there: one that came in part would say it too.
-const TWICE: usize = 2;
+const TWICE: usize = 1;
 /// A shape that two points make: nothing between them, and a frame on each side.
 const FORM: Pace = Pace { before: Duration::from_millis(17), after: Duration::from_millis(17), every: Duration::from_millis(12), rests: Duration::from_millis(20), stride: f64::INFINITY };
 /// Clicks in one batch. A stop comes between two of them.
