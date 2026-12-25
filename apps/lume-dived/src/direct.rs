@@ -628,7 +628,7 @@ async fn carry_out_one(shared: &Arc<Mutex<SharedState>>, act: &Act, scale: Scale
             trace::emit("input.sent", json!({ "backend": "direct", "ops": ops, "ms": began.elapsed().as_millis() as u64, "error": went.as_ref().err() }));
             went?;
         }
-        Act::Type { text, wpm } => Box::pin(write(shared, text, *wpm)).await?,
+        Act::Type { text, wpm } => Box::pin(write(shared, text, *wpm, false)).await?,
         Act::Keys { keys } => {
             let keys = keys.split('+').map(|key| key.trim().to_string()).filter(|key| !key.is_empty()).collect();
             send(shared, crate::actions::with_key_names(&[DiveInputOp::KeyCombo { keys }]), None).await?;
@@ -646,7 +646,7 @@ async fn carry_out_one(shared: &Arc<Mutex<SharedState>>, act: &Act, scale: Scale
 
 /// Types `text` where the keyboard is: `wpm` words a minute, of five letters each, or as fast as programs keep up with. Each letter has
 /// its own time from the first one on, so what a send takes is not added to the pace.
-pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Option<u16>) -> Result<(), String> {
+pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Option<u16>, is_of_a_scene: bool) -> Result<(), String> {
     let letters: Vec<char> = text.chars().filter(|letter| *letter != '\r').collect();
     daemon::will_type(shared, text).await;
     if let Some(wpm) = wpm {
@@ -660,6 +660,8 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
     let mut at = 0;
     // The window that took the first letter gets all of them: what the user goes to meanwhile is not for this text.
     let mut window: Option<String> = None;
+    // One for all of it.
+    let mut passe: Option<Arc<Passe>> = None;
     while at < letters.len() {
         tokio::time::sleep_until((start + gaps(at)).into()).await;
         // Without a pace nothing is made up for: a program that was slow gets no pile of letters.
@@ -675,7 +677,15 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
             }
         };
         let went = match to {
-            Ok(to) => first_of(shared, ops, to).await,
+            Ok(to) => match &passe {
+                Some(passe) => first_of(shared, ops, to, De::Texto(passe)).await,
+                None => first_part(shared, text, ops, to, is_of_a_scene).await.map(|(id, one)| {
+                    let one = Arc::new(one);
+                    race.iter_mut().for_each(|race| race.passe = Some(Arc::clone(&one)));
+                    passe = Some(one);
+                    id
+                }),
+            },
             Err(why) => Err(why),
         };
         match went {
@@ -711,6 +721,22 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
     }
     record.end = "done";
     Ok(())
+}
+
+/// The first part of `text`, and which window took it, with the pass for the rest.
+async fn first_part(shared: &Arc<Mutex<SharedState>>, text: &str, ops: Vec<DiveInputOp>, windows: Vec<String>, is_of_a_scene: bool) -> Result<(String, Passe), String> {
+    let mut went = Err(NOBODY_THERE.to_string());
+    for id in windows {
+        let presas = shared.lock().await.presas.clone();
+        let vai = if is_of_a_scene { Vai::Cena { janela: &id } } else { Vai::Texto { tudo: text, presas: &presas, janela: &id } };
+        let passe = porta::passes(shared, &vai).await?;
+        let (sent, elsewhere) = daemon::send_direct(shared, ops.clone(), &id, &passe).await;
+        went = sent.map(|()| (id, passe));
+        if !elsewhere {
+            break;
+        }
+    }
+    went
 }
 
 /// The next part of a text and how many of its letters are in it. Line ends and tabs are the keys they are.
@@ -773,7 +799,7 @@ impl Race {
             let scene = crate::actions::scene_of(&shared, &wm).await;
             Some((client, scene.focused_field()?.clone()))
         });
-        Self { field: None, finds: Some(finds), reads: None, empties: false, held: None, last: None }
+        Self { field: None, finds: Some(finds), reads: None, empties: false, held: None, last: None, passe: None }
     }
 
     /// Whether a word stays in the field. It looks at the last read, if that is there, and begins the next.
@@ -850,7 +876,8 @@ impl Race {
             }
             let now = left.min(BACK_TOGETHER);
             let backs = (0..now).map(|_| DiveInputOp::KeyCombo { keys: vec!["BackSpace".into()] }).collect();
-            first_of(shared, backs, vec![window.into()]).await?;
+            let passe = self.passe.clone();
+            first_of(shared, backs, vec![window.into()], passe.as_deref().map_or(De::Ia, De::Texto)).await?;
             left -= now;
             tokio::time::sleep(RHYTHM).await;
         }
@@ -996,22 +1023,35 @@ pub(crate) async fn send(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>
         let mut st = shared.lock().await;
         if presses(&ops) { takers(&mut st, &ops, at)? } else { aims(&st.wm_state, at) }
     };
-    send_to(shared, ops, windows).await.map(drop)
+    send_to(shared, ops, windows, De::Ia).await.map(drop)
 }
 
 /// The same for the first of `windows` that is there. Which one it was.
-pub(crate) async fn send_to(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windows: Vec<String>) -> Result<String, String> {
+pub(crate) async fn send_to(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windows: Vec<String>, de: De<'_>) -> Result<String, String> {
     let began = Instant::now();
     let told = trace::without_typing(&json!(ops));
-    let went = first_of(shared, ops, windows).await;
+    let went = first_of(shared, ops, windows, de).await;
     trace::emit("input.sent", json!({ "backend": "direct", "ops": told, "ms": began.elapsed().as_millis() as u64, "error": went.as_ref().err() }));
     went
 }
 
-async fn first_of(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windows: Vec<String>) -> Result<String, String> {
+async fn first_of(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windows: Vec<String>, de: De<'_>) -> Result<String, String> {
     let mut went = Err(NOBODY_THERE.to_string());
     for id in &windows {
-        let (sent, elsewhere) = daemon::send_direct(shared, ops.clone(), id).await;
+        let (one, presas);
+        let passe = match de {
+            De::Texto(passe) => passe,
+            De::Cena => {
+                one = porta::passes(shared, &Vai::Cena { janela: id }).await?;
+                &one
+            }
+            De::Ia => {
+                presas = shared.lock().await.presas.clone();
+                one = porta::passes(shared, &Vai::Entrada { ops: &ops, presas: &presas, janela: id }).await?;
+                &one
+            }
+        };
+        let (sent, elsewhere) = daemon::send_direct(shared, ops.clone(), id, passe).await;
         went = sent.map(|()| id.clone());
         if !elsewhere {
             break;
@@ -1024,8 +1064,11 @@ pub(crate) async fn drag(shared: &Arc<Mutex<SharedState>>, points: &[(f64, f64)]
     refresh_windows(shared).await;
     let windows = takers(&mut *shared.lock().await, &[], Some(from))?;
     let mut went = Err(NOBODY_THERE.to_string());
+    let mut presas = shared.lock().await.presas.clone();
+    presas.teclas.extend(hold.map(|hold| format!("{hold:?}")));
     for id in &windows {
-        let (sent, elsewhere) = daemon::drag_direct(shared, points, hold, id, pace()).await;
+        let passe = porta::passes(shared, &Vai::Arrasto { pontos: points, presas: &presas, janela: id }).await?;
+        let (sent, elsewhere) = daemon::drag_direct(shared, points, hold, id, pace(), &passe).await;
         went = sent;
         if !elsewhere {
             break;
@@ -1114,7 +1157,7 @@ pub(crate) mod tests {
     #[test]
     fn a_word_is_stuck_only_in_a_field_that_empties() {
         let letters: Vec<char> = "the quick brown fox".chars().collect();
-        let race = || Race { field: None, finds: None, reads: None, empties: false, held: None, last: None };
+        let race = || Race { field: None, finds: None, reads: None, empties: false, held: None, last: None, passe: None };
         // a common field, also one that had something in it before
         for before in ["", "old words "] {
             let mut field = race();
@@ -1522,14 +1565,14 @@ pub(crate) mod tests {
         // it was somebody else's, in part or whole
         for shows in ["old quick br", "xquick br"] {
             crate::scene::tests::FIELD.set(Some(Box::new(move || Some(shows.into()))));
-            let mut race = Race { field: Some((client.clone(), element.clone())), finds: None, reads: None, empties: true, held: None, last: None };
+            let mut race = Race { field: Some((client.clone(), element.clone())), finds: None, reads: None, empties: true, held: None, last: None, passe: None };
             assert!(daemon::as_task(&shared, race.takes_back(&shared, &letters, 12, "1")).await.is_err(), "{shows}");
             assert_eq!(backs(), 0, "{shows}");
         }
         // it is what was typed here, and the keyboard is elsewhere by now
         crate::scene::tests::FIELD.set(Some(Box::new(|| Some("quck br".into()))));
         crate::scene::tests::ELSEWHERE.set(true);
-        let mut race = Race { field: Some((client.clone(), element.clone())), finds: None, reads: None, empties: true, held: None, last: None };
+        let mut race = Race { field: Some((client.clone(), element.clone())), finds: None, reads: None, empties: true, held: None, last: None, passe: None };
         assert!(daemon::as_task(&shared, race.takes_back(&shared, &letters, 12, "1")).await.is_err());
         assert_eq!(backs(), 0);
         crate::scene::tests::ELSEWHERE.set(false);
@@ -1537,7 +1580,7 @@ pub(crate) mod tests {
         let log = Arc::clone(&seen);
         let shows = move || Some(if sent(&log).iter().any(|op| op["keys"][0] == "BackSpace") { "qucx" } else { "quck br" }.into());
         crate::scene::tests::FIELD.set(Some(Box::new(shows)));
-        let mut race = Race { field: Some((client.clone(), element.clone())), finds: None, reads: None, empties: true, held: None, last: None };
+        let mut race = Race { field: Some((client.clone(), element.clone())), finds: None, reads: None, empties: true, held: None, last: None, passe: None };
         assert!(daemon::as_task(&shared, race.takes_back(&shared, &letters, 12, "1")).await.is_err());
         assert_eq!(backs(), BACK_TOGETHER);
         seen.lock().unwrap().clear();
@@ -1548,7 +1591,7 @@ pub(crate) mod tests {
             Some("quck br".chars().take(7usize.saturating_sub(gone)).collect())
         };
         crate::scene::tests::FIELD.set(Some(Box::new(shows)));
-        let mut race = Race { field: Some((client, element)), finds: None, reads: None, empties: true, held: None, last: None };
+        let mut race = Race { field: Some((client, element)), finds: None, reads: None, empties: true, held: None, last: None, passe: None };
         let halt = Arc::clone(&shared.lock().await.halt);
         let stops = async {
             while backs() == 0 {

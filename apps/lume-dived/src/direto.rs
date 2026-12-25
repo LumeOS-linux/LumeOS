@@ -29,6 +29,7 @@ use crate::daemon::{self, SharedState, refresh_windows};
 use crate::direct::{self, Allowed, Ended, Scale, takers, drag, open_eyed, send, send_to, windows_of};
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
+use crate::porta::De;
 use crate::router::normalize_pt;
 use crate::scene::{Element, Field, PageNow, Scene, Still};
 use crate::times::{self, Part, Spent};
@@ -497,7 +498,7 @@ impl Hands {
         let was = self.names();
         let mut up = true;
         if let Some((button, window)) = self.button.take() {
-            up &= send_to(shared, vec![DiveInputOp::PointerButton { button, pressed: false }], vec![window]).await.is_ok();
+            up &= send_to(shared, vec![DiveInputOp::PointerButton { button, pressed: false }], vec![window], De::Ia).await.is_ok();
         }
         for keysym in std::mem::take(&mut self.keys) {
             up &= send(shared, vec![DiveInputOp::KeySym { keysym, pressed: false }], None).await.is_ok();
@@ -522,7 +523,7 @@ impl Hands {
                 })
                 .collect();
             for two in way.chunks(2) {
-                send_to(shared, two.to_vec(), vec![window.clone()]).await?;
+                send_to(shared, two.to_vec(), vec![window.clone()], De::Ia).await?;
                 tokio::time::sleep(FRAME).await;
             }
         } else {
@@ -838,7 +839,7 @@ async fn gives_room(shared: &Arc<Mutex<SharedState>>, id: &str, at: (f64, f64)) 
     let size = |place: Option<(i32, i32, i32, i32)>| place.map_or(0, |(_, _, width, height)| i64::from(width) * i64::from(height));
     let before = place().await;
     let click = DiveInputOp::PointerClick { x: Some(at.0), y: Some(at.1), button: DiveMouseButton::Left, count: 2 };
-    let sent = send_to(shared, vec![click], vec![id.into()]).await;
+    let sent = send_to(shared, vec![click], vec![id.into()], De::Ia).await;
     let mut now = before;
     while sent.is_ok() && size(now) <= size(before) && began.elapsed() < GROWS_IN {
         tokio::time::sleep(NEXT).await;
@@ -1720,11 +1721,11 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             hands.at = Some(at);
             Ok(())
         }
-        Act::Type { text, wpm } => Box::pin(direct::write(shared, text, *wpm)).await,
+        Act::Type { text, wpm } => Box::pin(direct::write(shared, text, *wpm, false)).await,
         Act::TypeItem { item: n, text, wpm } => {
             hands.click(shared, item(*n).await?, DiveMouseButton::Left, 1).await?;
             tokio::time::sleep(Duration::from_millis(80)).await;
-            Box::pin(direct::write(shared, text, *wpm)).await
+            Box::pin(direct::write(shared, text, *wpm, false)).await
         }
         Act::Press { keys } => send(shared, combo(keys.clone()), None).await,
         Act::Hold { key } => {
@@ -1753,18 +1754,18 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             // First only the pointer, which tells the window. Then the press, for that one alone.
             refresh_windows(shared).await;
             let windows = takers(&mut *shared.lock().await, &[], Some(at))?;
-            let window = send_to(shared, vec![DiveInputOp::PointerMoveAbs { x: at.0, y: at.1 }], windows).await?;
+            let window = send_to(shared, vec![DiveInputOp::PointerMoveAbs { x: at.0, y: at.1 }], windows, De::Ia).await?;
             hands.on_a_leash(shared).await?;
             // Noted before it goes: what may be down is let go of.
             hands.button = Some((mouse(*button), window.clone()));
-            send_to(shared, vec![DiveInputOp::PointerButton { button: mouse(*button), pressed: true }], vec![window]).await?;
+            send_to(shared, vec![DiveInputOp::PointerButton { button: mouse(*button), pressed: true }], vec![window], De::Ia).await?;
             tokio::time::sleep(FRAME * 3).await;
             Ok(())
         }
         Act::ReleaseMouse { .. } => {
             if let Some((button, window)) = hands.button.clone() {
                 tokio::time::sleep(FRAME * 3).await;
-                send_to(shared, vec![DiveInputOp::PointerButton { button, pressed: false }], vec![window]).await?;
+                send_to(shared, vec![DiveInputOp::PointerButton { button, pressed: false }], vec![window], De::Ia).await?;
                 hands.button = None;
             }
             Ok(())

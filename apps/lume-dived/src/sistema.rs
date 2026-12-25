@@ -22,6 +22,7 @@ use tokio::sync::Mutex;
 use crate::brake::{Action, Brake};
 use crate::daemon::{self, STOPPED, SharedState, halted, in_front, in_task, refresh_windows};
 use crate::direct::Allowed;
+use crate::porta::{self, Vai};
 use crate::router::normalize_pt;
 use crate::trace;
 
@@ -343,6 +344,7 @@ impl Hands<'_> {
 
     /// Asks lume-comp for it.
     async fn send(self, action: WmAction) -> Result<(), String> {
+        let _passe = porta::passes(self.shared, &Vai::Janela(&action)).await?;
         let admitted = Brake::admit(self.shared, &Action::Direct(&action)).await?;
         admitted.brake.check()?;
         self.shared.lock().await.went_out();
@@ -426,6 +428,7 @@ impl Hands<'_> {
         if !others.is_empty() {
             return Err(format!("o mesmo programa tem outras janelas, que fechariam junto: {}", others.join("; ")));
         }
+        let _passe = porta::passes(self.shared, &Vai::Mata { janelas: &found }).await?;
         let pids: Vec<Pid> = pids.into_iter().filter_map(|pid| Pid::from_raw(pid as i32)).collect();
         for signal in [Signal::TERM, Signal::KILL] {
             let clear = Brake::admit(self.shared, &Action::Program).await?.clear().await?;
@@ -457,6 +460,7 @@ impl Hands<'_> {
             return Ok(format!("«{title}» já estava em {output}"));
         }
         let action = WmAction::MoveWindowToOutput { id: window.id.clone(), output: output.clone() };
+        let _passe = porta::passes(self.shared, &Vai::Janela(&action)).await?;
         let admitted = Brake::admit(self.shared, &Action::Direct(&action)).await?;
         match admitted.window_to_output(&window.id, &output).await {
             Ok(there) => {
@@ -524,6 +528,7 @@ impl Hands<'_> {
         let panel = panel.ok_or(NO_BRIGHTNESS)?;
         let before = level_of(&panel).ok_or("não consegui ler o brilho da tela")?;
         let aim = wanted.from(before);
+        let _passe = porta::passes(self.shared, &Vai::Brilho).await?;
         let ran = self.run("brightnessctl", &["set", &format!("{aim}%"), "-q"], Duration::from_secs(2)).await?;
         told(before, aim, level_of(&panel), &ran, "")
     }
@@ -547,6 +552,7 @@ impl Hands<'_> {
         let read = async || self.run("ddcutil", &["getvcp", "10", "--bus", bus, "--brief"], Duration::from_secs(3)).await.map(|ran| vcp_in(&ran.said));
         let before = read().await?.ok_or_else(|| format!("não consegui ler o brilho de {name}"))?;
         let aim = wanted.from(before);
+        let _passe = porta::passes(self.shared, &Vai::Brilho).await?;
         let ran = self.run("ddcutil", &["setvcp", "10", &aim.to_string(), "--bus", bus], Duration::from_secs(3)).await?;
         told(before, aim, read().await?, &ran, &format!(" em {name}"))
     }

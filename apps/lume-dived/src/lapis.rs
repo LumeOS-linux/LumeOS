@@ -15,6 +15,7 @@ use tokio::sync::Mutex;
 
 use crate::daemon::{self, SharedState};
 use crate::direct;
+use crate::porta::{self, De, Vai};
 use crate::quadro::{Board, Names, Paints, Tool, named};
 use crate::scene::Scene;
 use crate::trace;
@@ -174,7 +175,7 @@ pub(crate) async fn closes_what_was_left(shared: &Arc<Mutex<SharedState>>) -> Re
         return Err(format!("{STAYS_OPEN} (the windows do not answer)"));
     }
     let ops = crate::actions::with_key_names(&[DiveInputOp::KeyCombo { keys: vec!["escape".into()] }]);
-    direct::send_to(shared, ops, vec![window]).await.map_err(|why| format!("{STAYS_OPEN} ({why})"))?;
+    direct::send_to(shared, ops, vec![window], De::Cena).await.map_err(|why| format!("{STAYS_OPEN} ({why})"))?;
     shared.lock().await.open_line = None;
     Ok(())
 }
@@ -514,7 +515,7 @@ impl Lapis {
                 if !self.becomes(shared, Sign::Writes, true).await {
                     return Err(after("no field came for the text"));
                 }
-                direct::write(shared, text, None).await.map_err(after)?;
+                direct::write(shared, text, None, true).await.map_err(after)?;
                 self.keys(shared, "escape").await.map_err(|missed| after(missed.why))?;
                 if !self.becomes(shared, Sign::Writes, false).await {
                     return Err(after("the text stays open"));
@@ -870,7 +871,7 @@ impl Lapis {
     /// To the window of the drawing and to no other, whatever is in front by now.
     async fn send(&mut self, shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>) -> Result<(), String> {
         self.waits(ops.len()).await;
-        direct::send_to(shared, ops, vec![self.window.clone()]).await.map(drop)
+        direct::send_to(shared, ops, vec![self.window.clone()], De::Cena).await.map(drop)
     }
 
     async fn keys(&mut self, shared: &Arc<Mutex<SharedState>>, keys: &str) -> Result<(), Missed> {
@@ -881,7 +882,8 @@ impl Lapis {
     async fn strokes(&mut self, shared: &Arc<Mutex<SharedState>>, points: &[(f64, f64)], pace: Pace) -> Result<(), Missed> {
         self.waits(STROKE).await;
         let began = Instant::now();
-        let (went, elsewhere) = daemon::drag_direct(shared, points, None, &self.window, pace).await;
+        let passe = porta::passes(shared, &Vai::Cena { janela: &self.window }).await.map_err(before)?;
+        let (went, elsewhere) = daemon::drag_direct(shared, points, None, &self.window, pace, &passe).await;
         trace::emit("input.sent", json!({ "backend": "direct", "ops": [{ "type": "drag", "points": points }], "ms": began.elapsed().as_millis() as u64, "error": went.as_ref().err() }));
         went.map_err(|why| Missed { nothing: elsewhere, why })
     }

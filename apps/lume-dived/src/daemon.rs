@@ -53,6 +53,7 @@ use crate::eleven_realtime::{
 use crate::lumeos_apps;
 use crate::named::Reads;
 use crate::glide::Halt;
+use crate::porta;
 use crate::look::{self, Marks};
 use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt};
 use crate::scene::{About, Element, Rect, Scene, SceneClient};
@@ -254,6 +255,8 @@ pub(crate) struct SharedState {
     lent_to: Option<(u64, u64)>,
     /// See `lapis::closes_what_was_left`.
     pub(crate) open_line: Option<crate::lapis::Left>,
+    /// What the direct Dive holds down.
+    pub(crate) presas: porta::Presas,
     /// See `direct::takers`.
     pub(crate) pictured: Option<crate::direct::Pictured>,
     /// See `lapis::gives_the_lock_back`.
@@ -467,6 +470,7 @@ impl SharedState {
             outside_at_work: 0,
             lent_to: None,
             open_line: None,
+            presas: porta::Presas::default(),
             pictured: None,
             left_locked: None,
             deaf: true,
@@ -3543,6 +3547,8 @@ pub(crate) async fn launch(
     if !present {
         return Err(format!("'{bin}' is not installed"));
     }
+    // It is kept until the program began: nothing opens without it.
+    let _passe = porta::passes(shared, &porta::Vai::Programa { bin, args }).await?;
     // A stop while the app was looked up: it does not open.
     let mut cmd = app_command(bin)?;
     let mut in_the_editor = lumeos_apps::opened_in_the_editor(bin, args);
@@ -4825,9 +4831,14 @@ pub(crate) async fn how_to_stop(shared: &Arc<Mutex<SharedState>>) -> &'static st
     if shared.lock().await.status.one_escape { "Esc para" } else { "Esc duas vezes para" }
 }
 
+const NOT_FOR_THIS: &str = "não foi feito: this was let out for another window";
+
 /// Sends one batch of the direct Dive to `id`, a window or [`crate::direct::SCREEN`], with nothing asked and nothing looked at first. Also whether lume-comp
 /// turned it down because the point or the keyboard is of something else: then nothing was pressed.
-pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, id: &str) -> (Result<(), String>, bool) {
+pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, id: &str, passe: &porta::Passe) -> (Result<(), String>, bool) {
+    if !passe.serve(id) {
+        return (Err(NOT_FOR_THIS.into()), false);
+    }
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
     let mut lease = match take_lease(shared).await {
@@ -4835,8 +4846,10 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveI
         Err(err) => return (Err(err.to_string()), false),
     };
     let sent_at = Instant::now();
+    let told = ops.clone();
     let sent = lease.send(ops, &Pinned::anywhere(id)).await;
     if sent.is_ok() {
+        shared.lock().await.presas.follows(&told);
         times::mine(shared).await.acted(sent_at);
     }
     let elsewhere = sent.as_ref().err().is_some_and(|err| is_elsewhere(err, id));
@@ -4876,8 +4889,12 @@ pub(crate) async fn drag_direct(
     hold: Option<lume_wm::drag::Hold>,
     id: &str,
     pace: lume_wm::drag::Pace,
+    passe: &porta::Passe,
 ) -> (Result<(), String>, bool) {
     use lume_wm::drag::Broke;
+    if !passe.serve(id) {
+        return (Err(NOT_FOR_THIS.into()), false);
+    }
     let epoch = task_gen(shared).await;
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
@@ -4917,6 +4934,7 @@ pub(crate) async fn drag_direct(
 pub(crate) async fn drop_the_lease(shared: &Arc<Mutex<SharedState>>) {
     let mut st = shared.lock().await;
     (st.lease, st.leased_turn) = (None, None);
+    st.presas = porta::Presas::default();
     st.set_lease_active(false);
 }
 
