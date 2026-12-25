@@ -1216,11 +1216,13 @@ const COMING_ON: &str = "Dive is starting. It waits for LumeOS to listen for Esc
 
 /// What goes to the AI, before the first of it does. Whoever changes what it tells of counts `TOLD` up, and the user is asked again.
 const TELLS: &str = "O Dive está desligado. Antes de ligar, leia.\n\
-     Quando você pede algo, ele envia para a IA, pela internet:\n\
+     Neste computador ele só olha e conversa: não clica, não escreve e não abre programas.\n\
+     Quando você pede algo, ele envia pela internet, para a IA (Claude, da Anthropic):\n\
+     • o que você escreveu para ele;\n\
      • uma imagem da tela, com tudo o que estiver visível nela, como mensagens, e-mails e documentos;\n\
      • os títulos das janelas abertas, também das que estão atrás;\n\
      • textos que ele lê dos programas.\n\
-     Com um gerenciador de senhas à vista, ele não tira a imagem.\n\
+     Com um gerenciador de senhas à vista, a imagem não vai; o resto pode ir.\n\
      Ligar o Dive também liga a acessibilidade do sistema: os outros programas da sua conta passam a poder ler o texto das janelas.";
 const UNDERSTOOD: &str = "Entendi, ligar";
 /// In the place of the button that lets it act, where nobody let it.
@@ -3616,7 +3618,7 @@ mod tests {
         let _ = hud.update(event(status(true)));
         assert_eq!(hud.current_bubble().as_deref(), Some(TELLS));
         assert!(hud.offers_control() && hud.turn_on_label() == UNDERSTOOD);
-        for part in ["pela internet", "imagem da tela", "títulos das janelas", "textos que ele lê"] {
+        for part in ["pela internet", "Claude", "o que você escreveu", "imagem da tela", "títulos das janelas", "textos que ele lê"] {
             assert!(TELLS.contains(part), "{part}");
         }
         // In the settings there is no room for it: the click leads to it, and turns nothing on.
