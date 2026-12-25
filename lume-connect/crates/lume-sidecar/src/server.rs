@@ -323,7 +323,36 @@ impl FrameSource {
 }
 
 type ActiveInputSlot = Arc<RwLock<Option<(String, mpsc::Sender<RawFrame>)>>>;
-type ActiveCancelSlot = Arc<Mutex<Option<(Arc<AtomicBool>, Arc<Notify>)>>>;
+type ActiveCancelSlot = Arc<Mutex<Place>>;
+
+/// The one place there is for a session, and the devices that lost it to another one.
+#[derive(Default)]
+struct Place {
+    on: Option<Holder>,
+    /// Each until its app comes back by itself and is told ([`take_over`]), or [`OUSTED_FOR`].
+    ousted: HashMap<String, tokio::time::Instant>,
+}
+
+/// The session that is on, how to stop it, and its device.
+struct Holder {
+    stop: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    device: String,
+}
+
+/// A session is over however its task ends: what it left in [`Place`] turns nobody away.
+struct OverOnDrop(Arc<AtomicBool>);
+
+impl Drop for OverOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// For how long an app that lost its session tries again by itself (60 s), and a little more.
+const OUSTED_FOR: Duration = Duration::from_secs(65);
+const ANOTHER_DEVICE: &str =
+    "Outro aparelho está usando o Sidecar. Para usar neste, abra o Sidecar de novo";
 
 /// Connections the server holds at once, in any state. A session takes two (video and input).
 const MAX_CONNECTIONS: usize = 64;
@@ -413,7 +442,7 @@ pub async fn run_server(
     let addr: SocketAddr = listener.local_addr()?;
     info!(%addr, "lume-sidecar server listening");
 
-    let active_cancel: ActiveCancelSlot = Arc::new(Mutex::new(None));
+    let active_cancel = ActiveCancelSlot::default();
     let active_input: ActiveInputSlot = Arc::new(RwLock::new(None));
     let gate = Gate::default();
 
@@ -636,7 +665,7 @@ where
     // and leaves it alone.
     let transport = settle_transport(&hello);
     let came = peer.transport();
-    let (session_stop, stop_notify) = match take_over(transport, came, &active_cancel).await {
+    let (session_stop, stop_notify) = match take_over(&hello.device_id, transport, came, &active_cancel).await {
         Ok(session) => session,
         Err(why) => {
             warn!(%peer, device = %hello.device_name, "{why}");
@@ -649,6 +678,7 @@ where
             return Err(why.into());
         }
     };
+    let _over = OverOnDrop(session_stop.clone());
 
     // Either side may be the long one: a tablet held upright is 1600x2560.
     let req_w = hello.width.clamp(480, 3840) & !1;
@@ -1803,7 +1833,13 @@ fn remember_size(width: u32, height: u32, scale: f32) {
 /// under `transport` (the choice that holds for its device): that one is stopped, given a moment
 /// to let go of `sidecar.sock` (lume-comp takes one client at a time), and this one is the one
 /// to stop next. Refused, nothing is touched: the session on goes on.
+///
+/// The app of a session that is stopped takes it for a link that failed and comes back at once:
+/// with two devices open, each would take the place from the other for ever. So the first time a
+/// device comes back while another one that took its place is on, it is refused, and its app stops
+/// there. The next time is someone opening it by hand, and takes the place.
 async fn take_over(
+    device: &str,
     transport: Option<crate::transport::TransportChoice>,
     came: crate::transport::Transport,
     active_cancel: &ActiveCancelSlot,
@@ -1813,11 +1849,26 @@ async fn take_over(
     }
     let session_stop = Arc::new(AtomicBool::new(false));
     let stop_notify = Arc::new(Notify::new());
-    let mut guard = active_cancel.lock().await;
-    if let Some((prev_stop, prev_notify)) = guard.replace((session_stop.clone(), stop_notify.clone())) {
-        let was_stopped = prev_stop.swap(true, Ordering::Relaxed);
-        prev_notify.notify_waiters();
-        drop(guard);
+    let mut place = active_cancel.lock().await;
+    let now = tokio::time::Instant::now();
+    place.ousted.retain(|_, since| now.duration_since(*since) < OUSTED_FOR);
+    let was_ousted = place.ousted.remove(device).is_some();
+    let another = place
+        .on
+        .as_ref()
+        .filter(|on| on.device != device && !on.stop.load(Ordering::Relaxed))
+        .map(|on| on.device.clone());
+    if let Some(another) = another {
+        if was_ousted {
+            return Err(ANOTHER_DEVICE);
+        }
+        place.ousted.insert(another, now);
+    }
+    let holder = Holder { stop: session_stop.clone(), notify: stop_notify.clone(), device: device.into() };
+    if let Some(prev) = place.on.replace(holder) {
+        let was_stopped = prev.stop.swap(true, Ordering::Relaxed);
+        prev.notify.notify_waiters();
+        drop(place);
         if !was_stopped {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
@@ -2433,25 +2484,71 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_connection_the_wrong_way_leaves_the_session_on_alone() {
         use crate::transport::{Transport, TransportChoice};
-        let on_stop = Arc::new(AtomicBool::new(false));
-        let on_notify = Arc::new(Notify::new());
-        let slot: ActiveCancelSlot = Arc::new(Mutex::new(Some((on_stop.clone(), on_notify.clone()))));
+        let slot = ActiveCancelSlot::default();
+        let (on_stop, _) = take_over("tab", None, Transport::Usb, &slot).await.expect("nobody on");
         let cable = Some(TransportChoice { transport: Transport::Usb, changed_at_ms: 5 });
 
-        let refused = take_over(cable, Transport::Wifi, &slot).await;
+        let refused = take_over("tab", cable, Transport::Wifi, &slot).await;
         assert!(refused.is_err(), "refused over Wi-Fi");
         assert!(!on_stop.load(Ordering::Relaxed), "the session on was not stopped");
-        let kept = slot.lock().await.as_ref().map(|(stop, _)| Arc::ptr_eq(stop, &on_stop));
+        let kept = slot.lock().await.on.as_ref().map(|on| Arc::ptr_eq(&on.stop, &on_stop));
         assert_eq!(kept, Some(true), "still the one to stop next");
 
-        let (taken, _) = take_over(cable, Transport::Usb, &slot).await.expect("by the cable");
+        let (taken, _) = take_over("tab", cable, Transport::Usb, &slot).await.expect("by the cable");
         assert!(on_stop.load(Ordering::Relaxed), "the one before is stopped");
-        let now = slot.lock().await.as_ref().map(|(stop, _)| Arc::ptr_eq(stop, &taken));
+        let now = slot.lock().await.on.as_ref().map(|on| Arc::ptr_eq(&on.stop, &taken));
         assert_eq!(now, Some(true), "the new one is the one to stop next");
 
         // No choice (an app of before) or automatic: any way takes the place.
-        assert!(take_over(None, Transport::Wifi, &slot).await.is_ok());
+        assert!(take_over("tab", None, Transport::Wifi, &slot).await.is_ok());
         let auto = Some(TransportChoice { transport: Transport::Auto, changed_at_ms: 9 });
-        assert!(take_over(auto, Transport::Wifi, &slot).await.is_ok());
+        assert!(take_over("tab", auto, Transport::Wifi, &slot).await.is_ok());
+    }
+
+    async fn opens(device: &str, slot: &ActiveCancelSlot) -> Result<Arc<AtomicBool>, &'static str> {
+        take_over(device, None, crate::transport::Transport::Wifi, slot).await.map(|(stop, _)| stop)
+    }
+
+    /// Two devices with the Sidecar open do not take the place from each other for ever: the app
+    /// that comes back by itself is told once, and opening it by hand takes the place.
+    #[tokio::test(start_paused = true)]
+    async fn the_device_that_lost_its_place_is_told_once() {
+        let slot = ActiveCancelSlot::default();
+        let phone = opens("phone", &slot).await.unwrap();
+        let tab = opens("tab", &slot).await.expect("the last one opened has the place");
+        assert!(phone.load(Ordering::Relaxed));
+
+        assert_eq!(opens("phone", &slot).await.unwrap_err(), ANOTHER_DEVICE);
+        assert!(!tab.load(Ordering::Relaxed), "the one on goes on");
+
+        let phone = opens("phone", &slot).await.expect("opened again by hand");
+        assert!(tab.load(Ordering::Relaxed));
+        assert_eq!(opens("tab", &slot).await.unwrap_err(), ANOTHER_DEVICE);
+        assert!(!phone.load(Ordering::Relaxed));
+    }
+
+    /// One device whose link dropped comes back, noticed here (its session over) or not.
+    #[tokio::test(start_paused = true)]
+    async fn a_device_alone_always_comes_back() {
+        let slot = ActiveCancelSlot::default();
+        for _ in 0..3 {
+            let unnoticed = opens("phone", &slot).await.expect("back");
+            assert!(!unnoticed.load(Ordering::Relaxed));
+        }
+        slot.lock().await.on.as_ref().unwrap().stop.store(true, Ordering::Relaxed);
+        assert!(opens("phone", &slot).await.is_ok());
+    }
+
+    /// The other one gone, or a long time after, nobody is turned away.
+    #[tokio::test(start_paused = true)]
+    async fn losing_the_place_is_forgotten() {
+        let slot = ActiveCancelSlot::default();
+        opens("phone", &slot).await.unwrap();
+        drop(OverOnDrop(opens("tab", &slot).await.unwrap()));
+        assert!(opens("phone", &slot).await.is_ok(), "the tablet is gone");
+
+        opens("tab", &slot).await.unwrap();
+        tokio::time::advance(OUSTED_FOR).await;
+        assert!(opens("phone", &slot).await.is_ok(), "too long ago to be the app by itself");
     }
 }
