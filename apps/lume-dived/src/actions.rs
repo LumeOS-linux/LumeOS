@@ -932,7 +932,7 @@ pub(crate) async fn scene_of(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> 
     let (client, blocked) = {
         let st = shared.lock().await;
         let blocked = focused_window(wm)
-            .is_some_and(|w| crate::onde::is_private(&w.app_id, &w.title, &st.config));
+            .is_some_and(|w| crate::onde::is_private_window(w, &st.config));
         (st.scene_client.clone(), blocked)
     };
     // Sensitive windows are never read, not even their labels.
@@ -954,7 +954,7 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
     if !config.share_pictures {
         return Err("looking at the screen is turned off in the HUD (Picture)".into());
     }
-    if crate::onde::is_private(&win.app_id, &win.title, &config) {
+    if crate::onde::is_private_window(win, &config) {
         return Err("a private window is in front, so Dive does not look".into());
     }
     let started = Instant::now();

@@ -1254,6 +1254,7 @@ const TELLS: &str = "O Dive está desligado. Antes de ligar, leia.\n\
      • os títulos das janelas abertas, também das que estão atrás;\n\
      • textos que ele lê dos programas.\n\
      Gerenciadores de senhas que ele conhece (Bitwarden, KeePassXC, 1Password, Enpass, Senhas e Chaves): a janela deles nunca é enviada, e com um deles à vista ele não envia nada e avisa. Outros ele não reconhece, e talvez nem a extensão deles no navegador.\n\
+     A tela do celular ou do tablet espelhada (Mirror, scrcpy) também: com ela à vista, ele não envia nada.\n\
      Para parar uma resposta, use o botão de parar, na janela do Dive: o Esc não a para.\n\
      Ligar o Dive também liga a acessibilidade do sistema: os outros programas da sua conta passam a poder ler o texto das janelas. Ao desligar o Dive, ela volta ao que era.";
 const UNDERSTOOD: &str = "Entendi, ligar";

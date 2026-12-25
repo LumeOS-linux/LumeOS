@@ -20,6 +20,11 @@ pub fn default_blocked_app_ids() -> Vec<String> {
         "swaylock",
         "gtklock",
         "org.lumeos.mirror",
+        // The programs of the windows with a phone or a tablet in them, whatever they call themselves.
+        "lume-mirror",
+        "lumeos.sidecar",
+        "lume-sidecar",
+        "scrcpy",
     ]
     .into_iter()
     .map(String::from)
@@ -188,6 +193,9 @@ mod tests {
         assert!(is_window_blocked("polkit-gnome-authentication-agent-1", "Authenticate", &cfg));
         // Phone Mirroring: what is on the phone is nobody else's.
         assert!(is_window_blocked("org.lumeos.Mirror", "Galaxy S22 Ultra", &cfg));
+        for app in ["scrcpy", "Scrcpy", "com.genymobile.scrcpy", "scrcpy.bin", "lume-mirror", "lume-sidecar", "org.lumeos.Sidecar"] {
+            assert!(is_window_blocked(app, "Tab S7 Lite", &cfg), "{app}");
+        }
         assert!(!is_window_blocked("firefox", "Rust docs", &cfg));
         assert!(!is_window_blocked("com.mitchellh.ghostty", "cargo test", &cfg));
     }

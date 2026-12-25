@@ -227,6 +227,21 @@ async fn nothing_private_is_on_a_picture_where_it_only_looks() {
         assert!(still_shareable(&wm, &config).is_ok(), "{title}: where it may act only the program counts");
         shut(&ALL);
     }
+    // the phone and the tablet: by the program, by the title of who shows them without a name, and a page about one is no screen of it
+    for (app, title, private) in [
+        ("scrcpy", "SM-S908E", true),
+        ("com.genymobile.scrcpy", "Tab S7 Lite", true),
+        ("", "Galaxy S22 Ultra", true),
+        ("", "Tab S7 Lite", true),
+        ("org.lumeos.Mirror", "S22", true),
+        ("lume-sidecar", "Tablet", true),
+        ("chromium", "Galaxy S22 Ultra: preço e ficha", false),
+    ] {
+        let mut wm = alone("1", "firefox", PLACE);
+        wm.windows.push(WmWindow { title: title.into(), ..window("2", app, (0, 0, 300, 200), false) });
+        assert_eq!(still_shareable(&wm, &emptied).is_err(), private, "{app}: {title}");
+        assert_eq!(crate::onde::told_of(wm, &emptied).windows.len(), if private { 1 } else { 2 }, "{app}: {title}");
+    }
     vault.minimized = true;
     wm.windows[1] = vault;
     assert!(still_shareable(&wm, &config).is_ok(), "away");
@@ -255,6 +270,41 @@ async fn nothing_private_is_on_a_picture_where_it_only_looks() {
     assert!(crate::onde::is_open(&mute).await.is_err(), "it takes the question and says nothing");
     let _ = fs::remove_file(&mute);
     shut(&[]);
+}
+
+/// The window says nothing of what it shows: the program that runs does. One that nobody can read of goes by what the window says.
+#[tokio::test]
+async fn a_window_with_another_title_is_told_by_its_program() {
+    let dir = std::env::temp_dir().join(format!("lume-dived-programs-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let config = DiveConfig { told: Some(TOLD), blocked_app_ids: Vec::new(), ..DiveConfig::default() };
+    for (program, private) in [("scrcpy", true), ("lume-mirror", true), ("lume-sidecar", true), ("keepassxc", true), ("caderno", false)] {
+        let at = dir.join(program);
+        crate::model_cli::tests::program_at(&at, "/bin/sleep");
+        let mut runs = std::process::Command::new(&at).arg("60").spawn().unwrap();
+        for _ in 0..400 {
+            if fs::read_link(format!("/proc/{}/exe", runs.id())).is_ok_and(|exe| exe == at) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut wm = alone("1", "firefox", PLACE);
+        wm.windows.push(WmWindow { title: "Sala".into(), pid: runs.id(), ..window("2", "org.example.Sala", (0, 0, 300, 200), false) });
+        shut(&ALL);
+        let (goes, told) = (still_shareable(&wm, &config).is_ok(), crate::onde::told_of(wm.clone(), &config).windows.len());
+        shut(&[]);
+        let acts = still_shareable(&wm, &config).is_ok();
+        let _ = (runs.kill(), runs.wait());
+        assert_eq!((goes, told), (!private, if private { 1 } else { 2 }), "{program}");
+        assert!(acts, "{program}: where it may act only the window in front counts");
+        // it is gone, so nobody can say what it was
+        shut(&ALL);
+        assert!(still_shareable(&wm, &config).is_ok(), "{program}");
+        wm.windows[1].title = "Galaxy S22 Ultra".into();
+        assert!(still_shareable(&wm, &config).is_err(), "{program}: the title still counts");
+        shut(&[]);
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// The lume-comp of the user is older than this Dive, and to look needs nothing of it.
@@ -320,6 +370,7 @@ async fn with_a_private_window_in_sight_nothing_goes_to_the_model() {
         for (place, app, locks, minimized, goes) in [
             ("sight", KEEPASS, &ALL[..], false, false),
             ("page", "chromium", &ALL, false, false),
+            ("phone", "scrcpy", &ALL, false, false),
             ("away", KEEPASS, &ALL, true, true),
             ("page-away", "chromium", &ALL, true, true),
             ("open", KEEPASS, &[], false, true),
@@ -346,6 +397,7 @@ async fn with_a_private_window_in_sight_nothing_goes_to_the_model() {
             assert_eq!(!got.is_empty(), goes, "{name}: {summary}: {got}");
             assert_eq!(summary.contains("gerenciador de senhas"), !goes, "{name}: {summary}");
             assert!(goes || summary == SENT_NOTHING || summary.starts_with("Parei"), "{name}: {summary}");
+            assert!(goes || summary.contains("celular"), "{name}: {summary}");
             // Where the Dive may act it is told of it, to leave it alone.
             assert_eq!(got.contains(TITLE), place == "open", "{name}");
             // What the tools say to a model goes by the same rule.

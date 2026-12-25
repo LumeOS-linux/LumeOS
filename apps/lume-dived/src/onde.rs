@@ -11,7 +11,7 @@ use std::time::Duration;
 use lume_dive_core::config::DiveConfig;
 use lume_dive_core::safety::{default_blocked_app_ids, is_window_blocked};
 use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend, Serves};
-use lume_wm::{DiveMode, WmState};
+use lume_wm::{DiveMode, WmState, WmWindow};
 use serde_json::Value;
 use zbus::zvariant::OwnedObjectPath;
 
@@ -21,7 +21,7 @@ pub(crate) const ONLY_LOOKS: &str = "refused: on this computer Lume Dive only lo
 /// The same for the user, who asked for something to be done.
 pub(crate) const ONLY_LOOKED: &str = "Neste computador o Dive só olha e conversa, então não fez nada na tela. Peça que ele explique como fazer.";
 /// The same, when a private window was in sight.
-pub(crate) const SENT_NOTHING: &str = "Há um gerenciador de senhas à vista, então não enviei nada: nem imagem, nem textos, nem títulos de janelas. Minimize-o e pergunte de novo.";
+pub(crate) const SENT_NOTHING: &str = "Há à vista uma janela que eu nunca envio (gerenciador de senhas, pedido de senha, ou a tela do celular ou do tablet), então não enviei nada: nem imagem, nem textos, nem títulos de janelas. Minimize-a e pergunte de novo.";
 /// The same for who asks to change it.
 pub(crate) const NOT_HERE: &str = "Neste computador o Dive só olha e conversa: ele não pode clicar nem escrever.";
 /// Why the Dive does not come on.
@@ -110,7 +110,9 @@ pub(crate) fn has_to_tell(config: &DiveConfig) -> bool {
 /// Whether a window, or a tab, is one that the user keeps private. Where the Dive only looks the names that the user reads of are always
 /// among them, whatever `dive.json` lists, and a title is enough: the vault of a browser is a page of it.
 pub(crate) fn is_private(app_id: &str, title: &str, config: &DiveConfig) -> bool {
-    const VAULTS: [&str; 9] = ["bitwarden", "keepass", ".kdbx", "1password", "enpass", "seahorse", "senhas e chaves", "passwords and keys", "gnome-keyring"];
+    const VAULTS: [&str; 10] = ["scrcpy", "bitwarden", "keepass", ".kdbx", "1password", "enpass", "seahorse", "senhas e chaves", "passwords and keys", "gnome-keyring"];
+    /// The whole title that the commands of this system give to the screen of a phone or of a tablet. A page about one is not that.
+    const MIRRORED: [&str; 2] = ["galaxy s22 ultra", "tab s7 lite"];
     if is_window_blocked(app_id, title, config) {
         return true;
     }
@@ -120,7 +122,14 @@ pub(crate) fn is_private(app_id: &str, title: &str, config: &DiveConfig) -> bool
     let made_with = default_blocked_app_ids();
     let added = config.blocked_app_ids.iter().map(|name| name.trim().to_lowercase()).filter(|name| !name.is_empty() && !made_with.contains(name));
     let title_says = VAULTS.into_iter().map(String::from).chain(added).any(|name| title.to_lowercase().contains(&name));
-    title_says || is_window_blocked(app_id, title, &DiveConfig { blocked_app_ids: made_with, ..DiveConfig::default() })
+    title_says || MIRRORED.contains(&title.trim().to_lowercase().as_str()) || is_window_blocked(app_id, title, &DiveConfig { blocked_app_ids: made_with, ..DiveConfig::default() })
+}
+
+/// The same for a window, where the program behind it counts too: one that chose its own title and `app_id` is still told by the file that
+/// runs. lume-comp may not say which process that is, and it may not be read: then only what the window says counts.
+pub(crate) fn is_private_window(w: &WmWindow, config: &DiveConfig) -> bool {
+    let runs = || std::fs::read_link(format!("/proc/{}/exe", w.pid)).ok()?.file_name().map(|name| name.to_string_lossy().into_owned());
+    is_private(&w.app_id, &w.title, config) || !acts_here() && w.pid != 0 && runs().is_some_and(|program| is_private(&program, "", config))
 }
 
 /// Asked right before anything of the screen is put together for a model, be it the picture, a text or the title of a window: when one
@@ -138,8 +147,8 @@ pub(crate) fn may_show(wm: &WmState, config: &DiveConfig) -> Result<(), String> 
     }
     // Whether another window covers it is not asked: a window may be translucent.
     let on_top: Vec<i32> = wm.workspaces.iter().filter(|desktop| desktop.active).map(|desktop| desktop.id).collect();
-    let is_shown = |w: &&lume_wm::WmWindow| !w.minimized && (on_top.is_empty() || on_top.contains(&w.workspace_id));
-    match wm.windows.iter().filter(is_shown).find(|w| is_private(&w.app_id, &w.title, config)) {
+    let is_shown = |w: &&WmWindow| !w.minimized && (on_top.is_empty() || on_top.contains(&w.workspace_id));
+    match wm.windows.iter().filter(is_shown).find(|w| is_private_window(w, config)) {
         Some(w) => Err(format!("{PRIVATE_IN_SIGHT}: '{}'. The user has to minimize it first", w.app_id)),
         None => Ok(()),
     }
@@ -149,7 +158,7 @@ pub(crate) fn may_show(wm: &WmState, config: &DiveConfig) -> Result<(), String> 
 /// it may have to leave one alone.
 pub(crate) fn told_of(mut wm: WmState, config: &DiveConfig) -> WmState {
     if !acts_here() {
-        wm.windows.retain(|w| !is_private(&w.app_id, &w.title, config));
+        wm.windows.retain(|w| !is_private_window(w, config));
     }
     wm
 }
@@ -171,7 +180,7 @@ pub(crate) fn may_help() -> Result<(), String> {
 
 /// What the user reads when a request ends in the middle for `why`. `None`: it is another reason.
 pub(crate) fn held_back(why: &str) -> Option<&'static str> {
-    [(PRIVATE_IN_SIGHT, "Parei: apareceu um gerenciador de senhas, e daí em diante não enviei mais nada. Minimize-o e pergunte de novo."), (MAY_BE_LOCKED, "Parei: a tela foi bloqueada ou deixou de estar à vista, e daí em diante não enviei mais nada."), (NOBODY_TOLD, "Parei: o sistema deixou de dizer quais janelas estão abertas, e daí em diante não enviei mais nada.")]
+    [(PRIVATE_IN_SIGHT, "Parei: apareceu uma janela que eu nunca envio (gerenciador de senhas, pedido de senha, ou a tela do celular ou do tablet), e daí em diante não enviei mais nada. Minimize-a e pergunte de novo."), (MAY_BE_LOCKED, "Parei: a tela foi bloqueada ou deixou de estar à vista, e daí em diante não enviei mais nada."), (NOBODY_TOLD, "Parei: o sistema deixou de dizer quais janelas estão abertas, e daí em diante não enviei mais nada.")]
         .into_iter()
         .find_map(|(what, says)| why.starts_with(what).then_some(says))
 }

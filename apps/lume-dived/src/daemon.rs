@@ -27,7 +27,7 @@ use lume_dive_core::protocol::{
 };
 use lume_dive_core::safety::{
     AGENTS_OFF, SETTINGS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_own_window, is_settings_file, is_terminal,
-    is_window_blocked, shows_settings_file, shows_settings_folder,
+    shows_settings_file, shows_settings_folder,
 };
 use lume_wm::lume_comp::{
     DIVE_IS_OFF, DiveFailure, DiveLeaseClient, DiveStreamEvent, DiveTurnClient, InputRefused, LumeCompBackend, Serves, classify_dive_error,
@@ -8883,7 +8883,7 @@ pub(crate) fn only_scrolls(ops: &[DiveInputOp]) -> bool {
 
 /// Why `ops` may not go to `w`, whatever the point they are on.
 pub(crate) fn left_alone(w: &lume_wm::WmWindow, config: &DiveConfig, ops: &[DiveInputOp]) -> Option<String> {
-    if onde::is_private(&w.app_id, &w.title, config) {
+    if onde::is_private_window(w, config) {
         return Some(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", w.app_id));
     }
     hands_off(w).filter(|why| !(only_scrolls(ops) && may_be_shown(why))).map(String::from)
@@ -8918,7 +8918,7 @@ pub(crate) fn input_lands(
         .as_deref()
         .and_then(|id| wm.windows.iter().find(|w| w.id == id))
         .or_else(|| wm.windows.iter().find(|w| w.focused));
-    let blocked = |w: &lume_wm::WmWindow| onde::is_private(&w.app_id, &w.title, config);
+    let blocked = |w: &lume_wm::WmWindow| onde::is_private_window(w, config);
     let only_scrolls = only_scrolls(ops);
     let programs = std::cell::RefCell::new(BTreeSet::new());
     let gets_it = |w: &lume_wm::WmWindow| {
@@ -9462,6 +9462,7 @@ pub(crate) mod tests {
     use crate::brake::Touch;
     use crate::model_cli::tests::FakeCli;
     use lume_dive_core::config::{GEMINI_OFF, SAFETY_VERSION};
+    use lume_dive_core::safety::is_window_blocked;
     use lume_wm::{WmWindow, WmWorkspace};
     use serde_json::Value;
 
