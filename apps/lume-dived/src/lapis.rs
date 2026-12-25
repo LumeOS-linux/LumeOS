@@ -883,7 +883,7 @@ impl Lapis {
         self.waits(STROKE).await;
         let began = Instant::now();
         let passe = porta::passes(shared, &Vai::Cena { janela: &self.window }).await.map_err(before)?;
-        let (went, elsewhere) = daemon::drag_direct(shared, points, None, &self.window, pace, &passe).await;
+        let (went, elsewhere) = daemon::drag_direct(shared, points, None, &self.window, pace, &passe, De::Cena).await;
         trace::emit("input.sent", json!({ "backend": "direct", "ops": [{ "type": "drag", "points": points }], "ms": began.elapsed().as_millis() as u64, "error": went.as_ref().err() }));
         went.map_err(|why| Missed { nothing: elsewhere, why })
     }

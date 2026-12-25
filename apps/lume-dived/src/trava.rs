@@ -7,7 +7,7 @@
 //! that had not the keyboard, and that field has it now.
 //!
 //! Not seen: an app that takes a key only after it went on to something else, a talk that is another one under the same address and with the
-//! same field, and a box in an app that tells nothing of itself, for which only the picture around a click is compared.
+//! same field, and in an app that tells nothing of itself whatever a picture of it does not show.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 use crate::capture::CapturedFrame;
 use crate::cena::Photo;
 use crate::daemon::{self, SharedState, refresh_windows};
-use crate::porta::{De, Vai};
+use crate::porta::{De, Presas, Vai};
 use crate::scene::{Element, Olhar, Scene, Still};
 use crate::trace;
 
@@ -56,6 +56,10 @@ pub(crate) enum Mudou {
     Foco,
     Alvo,
     Calado,
+    /// The picture of an app that tells nothing of itself.
+    Imagem,
+    /// Letters are commands with the key that is held.
+    Presa,
     NuncaVisto,
 }
 
@@ -69,6 +73,8 @@ impl Mudou {
             Self::Foco => "keyboard",
             Self::Alvo => "target",
             Self::Calado => "not_told",
+            Self::Imagem => "picture",
+            Self::Presa => "held_key",
             Self::NuncaVisto => "no_picture",
         }
     }
@@ -82,35 +88,69 @@ impl Mudou {
             Self::Foco => "the keyboard is somewhere else than in your picture",
             Self::Alvo => "what is there now is not what your picture has in that place",
             Self::Calado => "the app does not tell any more what it shows",
+            Self::Imagem => "the window does not look as in your picture, and its app tells nothing of itself",
+            Self::Presa => "a key is held down that makes commands of the letters: release it first, and for a shortcut use press",
             Self::NuncaVisto => "there is no picture that it was written for",
         };
         format!("não foi feito: {why}. This did not go out. Look at the new picture, and go on from there")
     }
 }
 
-impl Visto {
-    /// To call with the picture that the model gets, the window that was in front then, and the list that was read with it.
-    pub(crate) async fn de(shared: &Arc<Mutex<SharedState>>, janela: Option<String>, cena: Option<Arc<Scene>>, foto: Option<CapturedFrame>) {
-        let (client, wm, turn) = {
+/// What the window in front says of itself at one moment.
+#[derive(Clone)]
+pub(crate) struct Antes {
+    janela: Option<String>,
+    olhar: Option<Olhar>,
+}
+
+impl Antes {
+    /// To call right before a picture: what came after this is no part of what the model is told.
+    pub(crate) async fn le(shared: &Arc<Mutex<SharedState>>) -> Self {
+        let (client, wm) = {
             let st = shared.lock().await;
-            (st.scene_client.clone(), st.wm_state.clone(), st.turns)
+            (st.scene_client.clone(), st.wm_state.clone())
         };
-        // Another one that came since then is no part of the picture, and so nothing goes to it.
-        let olhar = match daemon::in_front(&wm).filter(|w| Some(&w.id) == janela.as_ref()) {
+        let front = daemon::in_front(&wm);
+        let olhar = match front {
             Some(w) => client.olha(w, &wm).await,
             None => None,
         };
-        shared.lock().await.visto = Some(Self { turn, janela, cena, olhar, foto: foto.map(Arc::new), preso: None });
+        Self { janela: front.map(|w| w.id.clone()), olhar }
+    }
+
+    /// Whether it is still so, once the picture and the list are there.
+    pub(crate) async fn vale(&self, shared: &Arc<Mutex<SharedState>>) -> bool {
+        refresh_windows(shared).await;
+        let now = Self::le(shared).await;
+        self.janela == now.janela
+            && match (&self.olhar, &now.olhar) {
+                (Some(was), Some(now)) => was.same(now),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Visto {
+    /// The picture that the model gets, what the window said right before it, and the list that was read with it.
+    pub(crate) async fn de(shared: &Arc<Mutex<SharedState>>, antes: Antes, cena: Option<Arc<Scene>>, foto: Option<CapturedFrame>) {
+        let mut st = shared.lock().await;
+        st.visto = Some(Self { turn: st.turns, janela: antes.janela, cena, olhar: antes.olhar, foto: foto.map(Arc::new), preso: None });
     }
 }
 
 /// The page or the app that this reply opened is in front, and nobody saw it: from here on it is the screen that a text is for. Whether one of
 /// its fields has the keyboard. Nothing but a text goes out then, see `Round::holds_back`.
 pub(crate) async fn abriu(shared: &Arc<Mutex<SharedState>>) -> bool {
-    let janela = daemon::in_front(&shared.lock().await.wm_state).map(|w| w.id.clone());
-    Visto::de(shared, janela, None, None).await;
-    let st = shared.lock().await;
-    st.visto.as_ref().and_then(|visto| visto.olhar.as_ref()).is_some_and(Olhar::tem_campo)
+    let antes = Antes::le(shared).await;
+    let has_field = antes.olhar.as_ref().is_some_and(Olhar::tem_campo);
+    Visto::de(shared, antes, None, None).await;
+    has_field
+}
+
+/// A drawing is for the board of the picture. What the same reply clicked or pressed before it may have put another one there.
+pub(crate) async fn espera_a_foto(shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+    if esta_preso(&*shared.lock().await) { Err(Mudou::Ato.says()) } else { Ok(()) }
 }
 
 /// Whether something went out since the picture that may have changed the screen.
@@ -118,30 +158,39 @@ pub(crate) fn esta_preso(st: &SharedState) -> bool {
     st.visto.as_ref().filter(|visto| visto.turn == st.turns).map_or(!cfg!(test), |visto| visto.preso.is_some())
 }
 
-/// To call once `vai` was let out, and before it goes: from then on the screen may be another one.
-pub(crate) fn sai(st: &mut SharedState, vai: &Vai<'_>) {
+/// To call right before `vai` goes: from then on the screen may be another one.
+pub(crate) fn sai(st: &mut SharedState, vai: &Vai<'_>, de: De<'_>) {
     let turn = st.turns;
+    if matches!(de, De::Cena | De::TextoDaCena(_)) {
+        // It looks at what it drew.
+        return;
+    }
     let Some(visto) = st.visto.as_mut().filter(|visto| visto.turn == turn) else { return };
     let campo = match vai {
-        Vai::Entrada { ops, .. } => match muda(ops) {
+        Vai::Entrada { ops, presas, .. } => match muda(ops, presas) {
             None => return,
+            // A line break in a text, where the field takes more than one.
+            Some(_) if matches!(de, De::Texto(_)) && is_a_break(ops) && visto.olhar.as_ref().is_some_and(Olhar::tem_linhas) => return,
             Some(at) => at.and_then(|at| visto.campo_em(at)),
         },
         Vai::Arrasto { .. } | Vai::Janela(_) | Vai::Programa { .. } | Vai::Mata { .. } => None,
-        // The brightness is no matter of a window, a text is compared by its parts, and a scene looks at what it drew.
+        // The brightness is no matter of a window, and a text goes out by its parts.
         Vai::Texto { .. } | Vai::Brilho | Vai::Cena { .. } => return,
     };
     visto.preso = Some(Preso { campo });
 }
 
 /// A key that is only held along with others.
-fn with_others(key: &str) -> bool {
+pub(crate) fn with_others(key: &str) -> bool {
     ["shift", "control", "ctrl", "alt", "super", "meta", "iso_level"].iter().any(|name| key.to_lowercase().starts_with(name))
 }
 
 /// Whether `ops` may change the screen, and where the one plain click is that they are. To move and to scroll shows more of the same thing, a
-/// key that only goes with others does nothing by itself, and letters go where the keyboard is.
-fn muda(ops: &[DiveInputOp]) -> Option<Option<(f64, f64)>> {
+/// key that only goes with others does nothing by itself, and letters go where the keyboard is. With such a key held all of it does more.
+fn muda(ops: &[DiveInputOp], presas: &Presas) -> Option<Option<(f64, f64)>> {
+    if !presas.teclas.is_empty() && ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. } | DiveInputOp::PointerScroll { .. })) {
+        return Some(None);
+    }
     if let [DiveInputOp::PointerClick { x: Some(x), y: Some(y), button: lume_wm::DiveMouseButton::Left, count: 1 }] = ops {
         return Some(Some((*x, *y)));
     }
@@ -154,23 +203,28 @@ fn muda(ops: &[DiveInputOp]) -> Option<Option<(f64, f64)>> {
     ops.iter().any(changes).then_some(None)
 }
 
-/// Whether nothing of `ops` is pressed or typed.
-fn is_harmless(ops: &[DiveInputOp]) -> bool {
+fn is_a_break(ops: &[DiveInputOp]) -> bool {
+    matches!(ops, [DiveInputOp::KeyCombo { keys }] if matches!(&keys[..], [key] if key == "Return"))
+}
+
+/// Whether nothing of `ops` is pressed or typed. The wheel is a key of its own with another one held.
+fn is_harmless(ops: &[DiveInputOp], presas: &Presas) -> bool {
     ops.iter().all(|op| match op {
-        DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } | DiveInputOp::PointerButton { pressed: false, .. } => true,
+        DiveInputOp::PointerScroll { .. } => presas.teclas.is_empty(),
+        DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerButton { pressed: false, .. } => true,
         DiveInputOp::KeySym { keysym, pressed } => !pressed || with_others(keysym),
         _ => false,
     })
 }
 
-/// Where the pointer presses.
+/// Where the pointer does something.
 fn aperta(ops: &[DiveInputOp]) -> Option<(f64, f64)> {
     let mut at = None;
     for op in ops {
         match op {
             DiveInputOp::PointerMoveAbs { x, y } => at = Some((*x, *y)),
             DiveInputOp::PointerClick { x, y, .. } => return x.zip(*y).or(at),
-            DiveInputOp::PointerButton { pressed: true, .. } => return at,
+            DiveInputOp::PointerButton { pressed: true, .. } | DiveInputOp::PointerScroll { .. } => return at,
             _ => {}
         }
     }
@@ -183,6 +237,16 @@ impl Visto {
         let field = self.cena.as_ref()?.elements_at(at.0, at.1).into_iter().next().filter(|e| e.is_editable())?;
         self.olhar.as_ref().filter(|olhar| !olhar.has_the_keyboard(&field.obj)).map(|_| field.clone())
     }
+}
+
+/// The same, with the controls in hand since then: to get them may have taken a while. Then it goes.
+pub(crate) async fn ainda(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>, since: Instant) -> Result<(), String> {
+    const AT_ONCE: Duration = Duration::from_millis(3);
+    if since.elapsed() > AT_ONCE {
+        deixa(shared, vai, de).await?;
+    }
+    sai(&mut *shared.lock().await, vai, de);
+    Ok(())
 }
 
 /// Whether `vai` may go out by what is on the screen right now. It is asked again before each part of a text and each stroke of a scene.
@@ -199,7 +263,9 @@ pub(crate) async fn deixa(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: D
 async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) -> Result<(), Mudou> {
     let is_scene = matches!(de, De::Cena | De::TextoDaCena(_));
     let at = match vai {
-        Vai::Entrada { ops, .. } if is_harmless(ops) => return Ok(()),
+        Vai::Entrada { ops, presas, .. } if is_harmless(ops, presas) => return Ok(()),
+        Vai::Entrada { ops, presas, .. } if presas.com_atalho() && ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { .. })) => return Err(Mudou::Presa),
+        Vai::Texto { presas, .. } if presas.com_atalho() => return Err(Mudou::Presa),
         Vai::Entrada { ops, .. } => aperta(ops),
         Vai::Arrasto { pontos, .. } => pontos.first().copied(),
         Vai::Texto { .. } | Vai::Cena { .. } => None,
@@ -214,7 +280,10 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) ->
         };
         (visto.janela.clone(), visto.cena.clone(), visto.olhar.clone(), visto.foto.clone(), visto.preso.clone())
     };
-    if let Some(preso) = preso.filter(|_| !is_scene) {
+    if is_scene && preso.is_some() {
+        return Err(Mudou::Ato);
+    }
+    if let Some(preso) = preso {
         let campo = preso.campo.ok_or(Mudou::Ato)?;
         return prova(shared, &janela, olhar.as_ref(), &campo).await;
     }
@@ -225,7 +294,16 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) ->
             return Err(Mudou::Foco);
         }
     }
-    let Some(at) = at else { return Ok(()) };
+    let Some(at) = at else {
+        // An app that tells nothing of itself has only its looks. In the middle of a text they change by the text.
+        let is_part = matches!((vai, de), (Vai::Entrada { .. }, De::Texto(_)));
+        if olhar.is_some() || is_scene || is_part || janela.is_none() {
+            return Ok(());
+        }
+        let Some(w) = daemon::in_front(&wm) else { return Err(Mudou::Janela) };
+        let rect = crate::scene::Rect { x: w.x.into(), y: w.y.into(), w: w.width.into(), h: w.height.into() };
+        return parece(shared, foto, Mudou::Imagem, |was, now| was.is_alike(now, rect)).await;
+    };
     if let Some(cena) = &cena
         && let Some(element) = cena.elements_at(at.0, at.1).into_iter().next()
     {
@@ -236,13 +314,18 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) ->
         };
     }
     // Nothing of the list is there, so the picture has to tell.
-    let foto = foto.ok_or(Mudou::Alvo)?;
+    parece(shared, foto, Mudou::Alvo, |was, now| was.is_alike_around(now, at)).await
+}
+
+/// Whether the screen looks as in the picture, by `is`.
+async fn parece(shared: &Arc<Mutex<SharedState>>, foto: Option<Arc<CapturedFrame>>, not: Mudou, is: impl Fn(&Photo, &Photo) -> bool) -> Result<(), Mudou> {
+    let foto = foto.ok_or(not)?;
     let now = crate::direto::photo_now(shared).await.ok_or(Mudou::Calado)?;
     if foto.base64 == now.base64 {
         return Ok(());
     }
     let (was, now) = tokio::join!(Photo::of((*foto).clone()), Photo::of(now));
-    if was.zip(now).is_some_and(|(was, now)| was.is_alike_around(&now, at)) { Ok(()) } else { Err(Mudou::Alvo) }
+    if was.zip(now).is_some_and(|(was, now)| is(&was, &now)) { Ok(()) } else { Err(not) }
 }
 
 /// The same after the user said yes: the window that the act is for has to come back to the front first. The time only ends the wait.
@@ -326,13 +409,18 @@ mod tests {
             (DiveInputOp::PointerMoveAbs { x: 1.0, y: 2.0 }, None),
             (DiveInputOp::PointerScroll { dx: 0.0, dy: 3.0 }, None),
         ] {
-            assert_eq!(muda(std::slice::from_ref(&op)), wanted, "{op:?}");
+            assert_eq!(muda(std::slice::from_ref(&op), &Presas::default()), wanted, "{op:?}");
         }
-        assert!(is_harmless(&[DiveInputOp::PointerMoveAbs { x: 1.0, y: 2.0 }, key("a", false)]) && !is_harmless(&[text()]) && is_harmless(&[key("Shift_L", true)]) && !is_harmless(&[key("Return", true)]));
+        let (none, held) = (Presas::default(), Presas { teclas: vec!["Control_L".into()], ..Presas::default() });
+        let harmless = |ops: &[DiveInputOp]| is_harmless(ops, &none);
+        assert!(harmless(&[DiveInputOp::PointerMoveAbs { x: 1.0, y: 2.0 }, key("a", false)]) && !harmless(&[text()]) && harmless(&[key("Shift_L", true)]) && !harmless(&[key("Return", true)]));
+        // Ctrl with the wheel makes the page larger, and with a click opens another tab.
+        let wheel = [DiveInputOp::PointerScroll { dx: 0.0, dy: 3.0 }];
+        assert!(harmless(&wheel) && !is_harmless(&wheel, &held) && muda(&wheel, &held) == Some(None) && muda(&[click(Left, 1)], &held) == Some(None));
         assert_eq!(aperta(&[DiveInputOp::PointerMoveAbs { x: 5.0, y: 6.0 }, DiveInputOp::PointerButton { button: Left, pressed: true }]), Some((5.0, 6.0)));
     }
 
-    use crate::porta::{self, Presas};
+    use crate::porta;
     use crate::scene::tests::{element, mostra};
     use lume_wm::DiveMouseButton::Left;
     use lume_wm::{WmState, WmWindow};
@@ -365,12 +453,16 @@ mod tests {
         crate::scene::tests::OLHAR.set(Some(Box::new(move |_| shows.lock().unwrap().clone())));
         let win: WmWindow = janelas("1").windows[0].clone();
         let cena = Scene { elements: vec![campo(), botao()], ..Scene::empty(1, Some(&win), "") };
-        Visto::de(&shared, Some("1".into()), Some(Arc::new(cena)), Some(CapturedFrame { base64: "a".into(), ..CapturedFrame::default() })).await;
+        let antes = Antes::le(&shared).await;
+        Visto::de(&shared, antes, Some(Arc::new(cena)), Some(CapturedFrame { base64: "a".into(), ..CapturedFrame::default() })).await;
         (shared, tela, sock, seen)
     }
 
     async fn vai(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<(), String> {
-        porta::passes(shared, &Vai::Entrada { ops, presas: &Presas::default(), janela: "1" }).await.map(drop)
+        let presas = shared.lock().await.presas.clone();
+        let vai = Vai::Entrada { ops, presas: &presas, janela: "1" };
+        porta::passes(shared, &vai).await?;
+        ainda(shared, &vai, De::Ia, Instant::now()).await
     }
 
     fn click(on: &Element) -> [DiveInputOp; 1] {
@@ -432,7 +524,7 @@ mod tests {
             if name != "never-told" {
                 assert!(vai(&shared, &click(&campo())).await.is_ok(), "{name}");
             } else {
-                sai(&mut *shared.lock().await, &Vai::Entrada { ops: &click(&campo()), presas: &Presas::default(), janela: "1" });
+                sai(&mut *shared.lock().await, &Vai::Entrada { ops: &click(&campo()), presas: &Presas::default(), janela: "1" }, De::Ia);
             }
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -463,6 +555,8 @@ mod tests {
             ("page", on(Some(&campo()), Some("https://site.com/b"), &["/menu"]), "1", false, false),
             ("page-untold", on(Some(&campo()), None, &["/menu"]), "1", false, false),
             ("box", on(Some(&campo()), SITE, &["/menu", "/box"]), "1", false, false),
+            // the box of one question that asks another by now
+            ("other-question", on(Some(&campo()), SITE, &["/menu Excluir B?"]), "1", false, false),
             ("keyboard", on(Some(&botao()), SITE, &["/menu"]), "1", false, true),
             ("no-keyboard", on(None, SITE, &["/menu"]), "1", false, true),
             ("silent", None, "1", false, false),
@@ -505,6 +599,39 @@ mod tests {
             crate::capture::PICTURE.set(now.map(|now| CapturedFrame { base64: now.into(), ..CapturedFrame::default() }));
             let spot = Element { rect: crate::scene::Rect { x: 500.0, y: 400.0, w: 10.0, h: 10.0 }, ..botao() };
             assert_eq!(vai(&shared, &click(&spot)).await.is_ok(), goes, "{name}");
+        }
+    }
+
+    /// A letter with Ctrl held is a command, and closes the page.
+    #[tokio::test]
+    async fn no_text_goes_out_with_a_key_held_that_makes_commands() {
+        for (held, goes) in [("Control_L", false), ("Alt_L", false), ("Super_L", false), ("Shift_L", true)] {
+            let (shared, _tela, _sock, seen) = vista(&format!("held-{held}"), Some(mostra("1", SITE, Some(&campo()), &[]))).await;
+            shared.lock().await.presas.teclas.push(held.into());
+            let went = daemon::as_task(&shared, crate::direct::write(&shared, "w", None, false)).await;
+            assert_eq!((went.is_ok(), daemon::tests::inputs(&seen)), (goes, usize::from(goes)), "{held}: {went:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_line_break_ends_a_text_but_where_the_field_takes_more_lines() {
+        let lines = Element { states: campo().states | 1 << crate::scene::STATE_MULTI_LINE, ..campo() };
+        for (name, on, goes) in [("one-line", campo(), false), ("lines", lines, true)] {
+            let (shared, _tela, _sock, seen) = vista(&format!("break-{name}"), Some(mostra("1", SITE, Some(&on), &[]))).await;
+            let went = daemon::as_task(&shared, crate::direct::write(&shared, "ab\ncd", None, false)).await;
+            assert_eq!((went.is_ok(), daemon::tests::inputs(&seen)), (goes, if goes { 3 } else { 2 }), "{name}: {went:?}");
+        }
+    }
+
+    /// The page goes on between the picture and the list that comes after it.
+    #[tokio::test]
+    async fn what_the_window_said_before_the_picture_has_to_hold_after_it() {
+        let was = || Some(mostra("1", SITE, Some(&campo()), &[]));
+        for (name, then, holds) in [("same", was(), true), ("page", Some(mostra("1", Some("https://site.com/b"), Some(&campo()), &[])), false), ("box", Some(mostra("1", SITE, Some(&campo()), &["/box"])), false), ("silent", None, false)] {
+            let (shared, tela, ..) = vista(&format!("before-{name}"), was()).await;
+            let antes = Antes::le(&shared).await;
+            *tela.lock().unwrap() = then;
+            assert_eq!(antes.vale(&shared).await, holds, "{name}");
         }
     }
 }

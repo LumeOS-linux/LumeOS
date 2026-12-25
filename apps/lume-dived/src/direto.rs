@@ -626,9 +626,10 @@ struct Look {
     frame: CapturedFrame,
     scene: Option<Arc<Scene>>,
     windows: String,
-    /// The windows that were there right before the picture, and the one in front.
+    /// The windows that were there right before the picture.
     shown: HashSet<String>,
-    front: Option<String>,
+    /// What the window in front said right before it.
+    antes: trava::Antes,
 }
 
 fn ids(wm: &WmState) -> HashSet<String> {
@@ -659,6 +660,8 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
     let _time = times::part(shared, Part::Picture).await;
     let mut tries = 0;
     loop {
+        refresh_windows(shared).await;
+        let antes = trava::Antes::le(shared).await;
         let (frame, wm) = picture(shared).await?;
         tries += 1;
         if tries < LOOKS && before.is_some_and(|before| before.base64 == frame.base64) {
@@ -669,7 +672,7 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
             log::warn!("lume-dived: the picture of {}x{} is made smaller on the way", frame.width, frame.height);
         }
         let scene = tokio::time::timeout(LISTS_IN, crate::actions::refresh_scene(shared, "claude_fast")).await.ok();
-        return Ok(Look { frame, scene, windows: windows_of(&wm), shown: ids(&wm), front: daemon::in_front(&wm).map(|w| w.id.clone()) });
+        return Ok(Look { frame, scene, windows: windows_of(&wm), shown: ids(&wm), antes });
     }
 }
 
@@ -981,7 +984,8 @@ impl Opened {
         })?;
         // Nobody saw this page: it gets a text, and no click.
         shared.lock().await.pictured.iter_mut().for_each(|picture| picture.shows_another(&id));
-        if !trava::abriu(shared).await {
+        // Only once: what came up between two texts is no part of what the first one was for.
+        if self.took.is_none() && !trava::abriu(shared).await {
             return Err("não foi feito: the page that you opened does not tell any more which field has the keyboard, so this did not go out. Look at the new picture first".into());
         }
         self.took = Some((id, there.unwrap_or_default()));
@@ -1237,6 +1241,19 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         if let Some(scene) = look.scene.take() {
             look.scene = Some(list_again(shared, &mut listed_before, scene).await);
         }
+        // The page may have gone on while the picture was taken and the list was read, and then they are of two screens.
+        for _ in 0..2 {
+            if look.antes.vale(shared).await {
+                break;
+            }
+            look = match self::look(shared, None).await {
+                Ok(look) => look,
+                Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
+            };
+            if let Some(scene) = look.scene.take() {
+                look.scene = Some(list_again(shared, &mut listed_before, scene).await);
+            }
+        }
         let picture_ms = looked.elapsed().as_millis() as u64;
         let scale = Scale::of(&look.frame);
         hands.volta.sees(&shared.lock().await.wm_state, look.scene.clone());
@@ -1245,7 +1262,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             let mut st = shared.lock().await;
             st.pictured = Some(direct::Pictured::of(st.turns, look.shown.clone()));
         }
-        trava::Visto::de(shared, look.front.clone(), look.scene.clone(), Some(look.frame.clone())).await;
+        trava::Visto::de(shared, look.antes.clone(), look.scene.clone(), Some(look.frame.clone())).await;
         hands.is_of_another = false;
         if let Some(scene) = look.scene.clone() {
             // While the model thinks.
@@ -1569,6 +1586,13 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
         _ => {}
     }
     if let Act::Draw(part) = line.act {
+        if !this.drew
+            && let Err(why) = trava::espera_a_foto(shared).await
+        {
+            // It is no fault of the board.
+            this.broken = Some(why);
+            return;
+        }
         let Some(cena) = cena else {
             if this.drawn.contains(&line.said) {
                 return;
@@ -2119,6 +2143,34 @@ pub(crate) mod tests {
             // Only in the page that took the first text there is anything to write again.
             let again = |broken: &String| (broken.contains("may have come in incomplete") && broken.contains("write it again"), broken.contains("Write nothing and erase nothing here"));
             assert!(this.broken.iter().map(again).all(|told| told == (name == "loses-it", name != "loses-it")), "{name}: {:?}", this.broken);
+        }
+    }
+
+    /// A box with a field comes up between two texts for a page. It is no part of what they are for.
+    #[tokio::test]
+    async fn a_box_that_comes_between_two_texts_gets_none() {
+        let (paper, chat): (Shown, Shown) = (&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, false)]);
+        for (name, boxes) in [("none", &[][..]), ("box", &["/box"][..])] {
+            let (sock, seen) = daemon::tests::fake_comp(&format!("between-{name}"), "ok");
+            let shared = daemon::tests::acting(&sock);
+            shared.lock().await.wm_state = showing(chat);
+            daemon::tests::after_inputs(&sock, 0, showing(chat));
+            let _pages = told(chat);
+            let sent = Arc::clone(&seen);
+            crate::scene::tests::OLHAR.set(Some(Box::new(move |_| {
+                let boxes = if daemon::tests::inputs(&sent) > 0 { boxes } else { &[] };
+                Some(crate::scene::tests::mostra("1", Some(LIA), Some(&crate::scene::tests::campo()), boxes))
+            })));
+            let was = HashMap::from([("1".to_string(), NEWS.to_string())]);
+            let mut this = Round { held: Some(Held::Page), opened: Some(Opened { app: daemon::Opening::of("xdg-open", Some(LIA)), before: showing(paper), pages: was, at: Instant::now(), took: None }), ..Round::default() };
+            let (mut hands, mut cena) = (Hands::default(), None);
+            let scale = Scale::of(&CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
+            for text in ["oi", "ai"] {
+                let line = Read::Act(lume_dive_lines::Line { act: Act::Type { text: text.into(), wpm: None }, said: "a line".into(), index: 0 });
+                daemon::as_task(&shared, carry_out(&shared, line, &mut this, &mut hands, &mut cena, scale, None, 0, Instant::now())).await;
+            }
+            assert_eq!(daemon::tests::inputs(&seen), if boxes.is_empty() { 2 } else { 1 }, "{name}: {:?}", this.broken);
+            assert_eq!(this.broken.is_some_and(|broken| broken.contains("a box or a menu came up")), !boxes.is_empty(), "{name}");
         }
     }
 

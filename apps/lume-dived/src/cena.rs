@@ -1090,12 +1090,39 @@ pub(crate) struct Photo {
 }
 
 impl Photo {
-    /// Whether the same is drawn about `at`, over a word and less than two lines. The noise of a JPEG is far below this.
+    /// Whether the same is drawn about `at`, over a word and less than two lines. One short word in the place of another is a few pixels.
     pub(crate) fn is_alike_around(&self, now: &Self, (x, y): Point) -> bool {
+        /// Two pictures of one screen are the same to the last bit but where something beside it changed.
         const OTHER: f64 = 40.0;
-        let spots = (-6..=6).flat_map(|dy| (-30..=30).map(move |dx| (x + f64::from(dx) * 2.0, y + f64::from(dy) * 2.0)));
-        let pairs: Vec<bool> = spots.filter_map(|at| Some((self.pixel(at)?, now.pixel(at)?))).filter_map(|(was, is)| Some(far(self.get(was.0, was.1)?, now.get(is.0, is.1)?) > OTHER)).collect();
-        !pairs.is_empty() && pairs.iter().filter(|other| **other).count() * 20 < pairs.len()
+        const FEW: usize = 3;
+        let rect = Rect { x: x - 60.0, y: y - 12.0, w: 120.0, h: 24.0 };
+        let (Some((cx, cy)), true) = (self.pixel((x, y)), self.scale == now.scale) else { return false };
+        let (wide, high) = ((rect.w / 2.0 * self.scale) as i32, (rect.h / 2.0 * self.scale) as i32);
+        let there = (-high..=high).flat_map(|dy| (-wide..=wide).map(move |dx| (cx + dx, cy + dy)));
+        there.filter(|&(x, y)| match (self.get(x, y), now.get(x, y)) {
+            (Some(was), Some(is)) => far(was, is) > OTHER,
+            (None, None) => false,
+            _ => true,
+        }).take(FEW + 1).count() <= FEW
+    }
+
+    /// Whether `rect` shows about the same, made small: a caret that blinks and a clock are none of it, a line that came is.
+    pub(crate) fn is_alike(&self, now: &Self, rect: Rect) -> bool {
+        const CELL: f64 = 16.0;
+        const OTHER: f64 = 6.0;
+        const FEW: usize = 2;
+        let (across, down) = ((rect.w / CELL) as i32, (rect.h / CELL) as i32);
+        if self.scale != now.scale || across < 1 || down < 1 {
+            return false;
+        }
+        let mean = |photo: &Self, (column, row): (i32, i32)| {
+            let (left, top) = photo.pixel((rect.x + f64::from(column) * CELL, rect.y + f64::from(row) * CELL))?;
+            let side = (CELL * photo.scale).max(1.0) as i32;
+            let all: Vec<[u8; 3]> = (0..side).flat_map(|dy| (0..side).map(move |dx| (left + dx, top + dy))).filter_map(|(x, y)| photo.get(x, y)).collect();
+            Some(all.iter().map(|pixel| pixel.iter().map(|part| f64::from(*part)).sum::<f64>() / 3.0).sum::<f64>() / all.len().max(1) as f64)
+        };
+        let cells = (0..down).flat_map(|row| (0..across).map(move |column| (column, row)));
+        cells.filter(|cell| mean(self, *cell).zip(mean(now, *cell)).is_some_and(|(was, is)| (was - is).abs() > OTHER)).take(FEW + 1).count() <= FEW
     }
 
     pub(crate) async fn of(frame: CapturedFrame) -> Option<Self> {
@@ -1380,24 +1407,40 @@ pub(crate) mod tests {
         }
     }
 
-#[test]
+    #[test]
     fn a_place_is_compared_and_the_rest_of_the_screen_is_not() {
-        let paper = |ink: &[(u32, u32)]| {
+        // Two short words as an app of 13 points draws them, five by seven, one pixel to a stroke.
+        const SIM: [&str; 7] = [".###..#......", "#.........#.#", "#.....#..#.#.#", ".##...#..#.#.#", "...#..#..#.#.#", "...#..#..#.#.#", "###...#..#.#.#"];
+        const NAO: [&str; 7] = ["#...#..#.#....", "##..#.#.#.....", "#.#.#..###..##", "#.#.#.#..#.#.#", "#..##.#..#.#.#", "#..##.#..#.#.#", "#...#..###..##"];
+        let photo = |words: &[(u32, u32, [&str; 7])]| {
             let mut pixels = RgbImage::from_pixel(800, 600, image::Rgb([250; 3]));
-            for &(x, y) in ink {
-                for (dx, dy) in (0..40).flat_map(|dx| (0..16).map(move |dy| (dx, dy))) {
-                    pixels.put_pixel(x + dx, y + dy, image::Rgb([20; 3]));
+            for (x, y, word) in words {
+                for (dy, line) in (0u32..).zip(word) {
+                    for (dx, dot) in (0u32..).zip(line.chars()) {
+                        if dot == '#' {
+                            pixels.put_pixel(x + dx, y + dy, image::Rgb([30; 3]));
+                        }
+                    }
                 }
             }
-            Photo { pixels, x: 0.0, y: 0.0, scale: 1.0 }
+            // As the screen comes: made to a picture that loses a little.
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 85).encode_image(&pixels).unwrap();
+            Photo { pixels: image::load_from_memory(&bytes).unwrap().to_rgb8(), x: 0.0, y: 0.0, scale: 1.0 }
         };
-        let (was, moved, gone) = (paper(&[(100, 100)]), paper(&[(100, 100), (600, 400)]), paper(&[]));
-        assert!(was.is_alike_around(&was, (120.0, 108.0)) && was.is_alike_around(&moved, (120.0, 108.0)));
-        assert!(!was.is_alike_around(&gone, (120.0, 108.0)) && !was.is_alike_around(&moved, (620.0, 408.0)));
+        let at = (107.0, 103.0);
+        let was = photo(&[(100, 100, SIM)]);
+        assert!(was.is_alike_around(&photo(&[(100, 100, SIM)]), at) && was.is_alike_around(&photo(&[(100, 100, SIM), (600, 400, NAO)]), at));
+        assert!(!was.is_alike_around(&photo(&[(100, 100, NAO)]), at), "one short word for another");
+        assert!(!was.is_alike_around(&photo(&[]), at) && !was.is_alike_around(&photo(&[(100, 100, SIM), (600, 400, NAO)]), (607.0, 403.0)));
         assert!(!was.is_alike_around(&was, (5000.0, 5000.0)), "what is not on the picture is not known");
+        // All of a window: a few letters are the caret and the clock, lines of them are not.
+        let window = Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 };
+        let many: Vec<_> = (0..12).map(|i| (100 + 16 * i, 300, NAO)).collect();
+        assert!(was.is_alike(&photo(&[(100, 100, SIM)]), window) && !was.is_alike(&photo(&many), window));
     }
 
-        fn photo_of(shapes: &[Shape]) -> Photo {
+    fn photo_of(shapes: &[Shape]) -> Photo {
         let mut paper = RgbImage::from_pixel(800, 600, image::Rgb([255; 3]));
         shapes.iter().for_each(|shape| paint(&mut paper, shape));
         Photo { pixels: paper, x: 0.0, y: 0.0, scale: 1.0 }

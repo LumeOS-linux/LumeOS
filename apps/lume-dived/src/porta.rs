@@ -19,9 +19,16 @@ use crate::trava;
 pub(crate) struct Presas {
     pub(crate) teclas: Vec<String>,
     pub(crate) botao: bool,
+    /// Where the pointer was put last.
+    pub(crate) ponteiro: Option<(f64, f64)>,
 }
 
 impl Presas {
+    /// A key that makes a command of a letter.
+    pub(crate) fn com_atalho(&self) -> bool {
+        self.teclas.iter().any(|key| trava::with_others(key) && !key.to_lowercase().starts_with("shift"))
+    }
+
     /// These went out.
     pub(crate) fn follows(&mut self, ops: &[DiveInputOp]) {
         for op in ops {
@@ -33,6 +40,7 @@ impl Presas {
                     }
                 }
                 DiveInputOp::PointerButton { pressed, .. } => self.botao = *pressed,
+                DiveInputOp::PointerMoveAbs { x, y } | DiveInputOp::PointerClick { x: Some(x), y: Some(y), .. } => self.ponteiro = Some((*x, *y)),
                 _ => {}
             }
         }
@@ -105,7 +113,10 @@ pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> R
             Resposta::Sim => trava::volta(shared, vai, de).await?,
         }
     }
-    trava::sai(&mut *shared.lock().await, vai);
+    // What takes the controls first says so when it goes, see `trava::ainda`.
+    if matches!(vai, Vai::Janela(_) | Vai::Programa { .. } | Vai::Mata { .. }) {
+        trava::sai(&mut *shared.lock().await, vai, de);
+    }
     Ok(Passe { janela })
 }
 
@@ -141,6 +152,8 @@ mod tests {
         assert_eq!(presas.teclas, ["Shift_L", "Alt_L"]);
         presas.follows(&[key("Shift_L", false)]);
         assert_eq!(presas.teclas, ["Alt_L"]);
+        presas.follows(&[DiveInputOp::PointerMoveAbs { x: 3.0, y: 4.0 }]);
+        assert_eq!(presas.ponteiro, Some((3.0, 4.0)));
         assert!(solta(&[key("a", false)]) && !solta(&[key("a", false), key("b", true)]) && !solta(&[]));
     }
 

@@ -53,7 +53,7 @@ use crate::eleven_realtime::{
 use crate::lumeos_apps;
 use crate::named::Reads;
 use crate::glide::Halt;
-use crate::porta;
+use crate::{porta, trava};
 use crate::look::{self, Marks};
 use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt};
 use crate::scene::{About, Element, Rect, Scene, SceneClient};
@@ -4838,16 +4838,22 @@ const NOT_FOR_THIS: &str = "não foi feito: this was let out for another window"
 
 /// Sends one batch of the direct Dive to `id`, a window or [`crate::direct::SCREEN`], with nothing asked and nothing looked at first. Also whether lume-comp
 /// turned it down because the point or the keyboard is of something else: then nothing was pressed.
-pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, id: &str, passe: &porta::Passe) -> (Result<(), String>, bool) {
+pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, id: &str, passe: &porta::Passe, de: porta::De<'_>) -> (Result<(), String>, bool) {
     if !passe.serve(id) {
         return (Err(NOT_FOR_THIS.into()), false);
     }
+    let began = Instant::now();
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
     let mut lease = match take_lease(shared).await {
         Ok(lease) => lease,
         Err(err) => return (Err(err.to_string()), false),
     };
+    let presas = shared.lock().await.presas.clone();
+    if let Err(why) = trava::ainda(shared, &porta::Vai::Entrada { ops: &ops, presas: &presas, janela: id }, de, began).await {
+        return_lease(shared, Some(lease)).await;
+        return (Err(why), false);
+    }
     let sent_at = Instant::now();
     let told = ops.clone();
     let sent = lease.send(ops, &Pinned::anywhere(id)).await;
@@ -4893,24 +4899,33 @@ pub(crate) async fn drag_direct(
     id: &str,
     pace: lume_wm::drag::Pace,
     passe: &porta::Passe,
+    de: porta::De<'_>,
 ) -> (Result<(), String>, bool) {
     use lume_wm::drag::Broke;
     if !passe.serve(id) {
         return (Err(NOT_FOR_THIS.into()), false);
     }
     let epoch = task_gen(shared).await;
+    let began = Instant::now();
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
     let lease = match take_lease(shared).await {
-        Ok(lease) => lease.into_client(),
+        Ok(lease) => lease,
         Err(err) => return (Err(err.to_string()), false),
     };
+    let presas = shared.lock().await.presas.clone();
+    if let Err(why) = trava::ainda(shared, &porta::Vai::Arrasto { pontos: points, presas: &presas, janela: id }, de, began).await {
+        return_lease(shared, Some(lease)).await;
+        return (Err(why), false);
+    }
+    let lease = lease.into_client();
     let sent_at = Instant::now();
     let went = lume_wm::drag::drag(lease, id, points, hold, pace, halted(shared, epoch)).await;
     if went.is_ok() {
         times::mine(shared).await.acted(sent_at);
     }
     let mut st = shared.lock().await;
+    st.presas.ponteiro = points.last().copied();
     st.lent_to = None;
     let (client, went, elsewhere) = match went {
         Ok(client) => (Some(client).filter(|_| st.may_act(epoch)), Ok(()), false),

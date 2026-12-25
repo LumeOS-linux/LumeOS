@@ -430,6 +430,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
             (st.wm_state.clone(), open_eyed(&st.config))
         };
         let blind = round == 1 && without;
+        let antes = trava::Antes::le(shared).await;
         let mut page = String::new();
         let frame = if blind {
             Ok(CapturedFrame::default())
@@ -449,7 +450,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
         };
         let picture_ms = looked.elapsed().as_millis() as u64;
         volta.sees(&wm, None);
-        trava::Visto::de(shared, in_front(&wm).map(|w| w.id.clone()), None, Some(frame.clone()).filter(|_| !blind)).await;
+        trava::Visto::de(shared, antes, None, Some(frame.clone()).filter(|_| !blind)).await;
 
         doing::waits(shared, doing::FOR_THE_MODEL).await;
         let asked = Instant::now();
@@ -731,7 +732,7 @@ async fn first_part(shared: &Arc<Mutex<SharedState>>, text: &str, ops: Vec<DiveI
         let presas = shared.lock().await.presas.clone();
         let vai = if is_of_a_scene { Vai::Cena { janela: &id } } else { Vai::Texto { tudo: text, presas: &presas, janela: &id } };
         let passe = porta::passes(shared, &vai).await?;
-        let (sent, elsewhere) = daemon::send_direct(shared, ops.clone(), &id, &passe).await;
+        let (sent, elsewhere) = daemon::send_direct(shared, ops.clone(), &id, &passe, if is_of_a_scene { De::TextoDaCena(&passe) } else { De::Texto(&passe) }).await;
         went = sent.map(|()| (id, passe));
         if !elsewhere {
             break;
@@ -1043,7 +1044,8 @@ async fn first_of(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windo
         let passe = match de {
             De::Texto(passe) | De::TextoDaCena(passe) => {
                 // What it was let out for, once more before each part.
-                trava::deixa(shared, &Vai::Entrada { ops: &ops, presas: &porta::Presas::default(), janela: id }, de).await?;
+                presas = shared.lock().await.presas.clone();
+                trava::deixa(shared, &Vai::Entrada { ops: &ops, presas: &presas, janela: id }, de).await?;
                 passe
             }
             De::Cena => {
@@ -1056,7 +1058,7 @@ async fn first_of(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windo
                 &one
             }
         };
-        let (sent, elsewhere) = daemon::send_direct(shared, ops.clone(), id, passe).await;
+        let (sent, elsewhere) = daemon::send_direct(shared, ops.clone(), id, passe, de).await;
         went = sent.map(|()| id.clone());
         if !elsewhere {
             break;
@@ -1073,7 +1075,7 @@ pub(crate) async fn drag(shared: &Arc<Mutex<SharedState>>, points: &[(f64, f64)]
     presas.teclas.extend(hold.map(|hold| format!("{hold:?}")));
     for id in &windows {
         let passe = porta::passes(shared, &Vai::Arrasto { pontos: points, presas: &presas, janela: id }).await?;
-        let (sent, elsewhere) = daemon::drag_direct(shared, points, hold, id, pace(), &passe).await;
+        let (sent, elsewhere) = daemon::drag_direct(shared, points, hold, id, pace(), &passe, De::Ia).await;
         went = sent;
         if !elsewhere {
             break;

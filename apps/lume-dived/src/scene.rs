@@ -2111,32 +2111,62 @@ pub(crate) struct Olhar {
     /// The address of the page in a browser.
     pagina: Option<String>,
     is_browser: bool,
-    /// What has the keyboard: its role, its name and its place.
-    foco: Vec<(ObjRef, u32, String, Rect, bool)>,
-    /// The boxes and the menus that are open, and whether each is a box.
-    caixas: Vec<(ObjRef, bool)>,
+    /// What has the keyboard.
+    foco: Vec<Foco>,
+    /// The boxes and the menus that are open.
+    caixas: Vec<Caixa>,
+}
+
+#[derive(Debug, Clone)]
+struct Foco {
+    obj: ObjRef,
+    role: u32,
+    name: String,
+    rect: Rect,
+    is_field: bool,
+    /// It says that it takes more than one line.
+    has_lines: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Caixa {
+    obj: ObjRef,
+    /// An app may use the box of one question for the next one.
+    name: String,
+    /// And no menu.
+    is_box: bool,
 }
 
 impl Olhar {
     /// Whether one field that takes a text has the keyboard, and nothing else.
     pub(crate) fn tem_campo(&self) -> bool {
-        matches!(&self.foco[..], [(.., true)])
+        matches!(&self.foco[..], [Foco { is_field: true, .. }])
+    }
+
+    /// The same for one that says that it takes more than one line: a line break is a part of the text there.
+    pub(crate) fn tem_linhas(&self) -> bool {
+        matches!(&self.foco[..], [Foco { is_field: true, has_lines: true, .. }])
     }
 
     pub(crate) fn has_the_keyboard(&self, obj: &ObjRef) -> bool {
-        self.foco.iter().any(|(has, ..)| has == obj)
+        self.foco.iter().any(|has| has.obj == *obj)
     }
 
     /// Whether the field `obj` has it, still with this name, and nothing else has.
     pub(crate) fn is_only_in(&self, obj: &ObjRef, name: &str) -> bool {
         let said = |name: &str| name.split_whitespace().collect::<Vec<_>>().join(" ");
-        matches!(&self.foco[..], [(has, _, called, _, true)] if has == obj && said(called) == said(name))
+        matches!(&self.foco[..], [has] if has.is_field && has.obj == *obj && said(&has.name) == said(name))
     }
 
     /// A field grows with its text, so its place only has to be about the same.
     pub(crate) fn same_keyboard(&self, now: &Self) -> bool {
         self.foco.len() == now.foco.len()
-            && self.foco.iter().zip(&now.foco).all(|(was, now)| (&was.0, was.1, &was.2) == (&now.0, now.1, &now.2) && (was.3 == now.3 || was.3.intersect(&now.3).is_some()))
+            && self.foco.iter().zip(&now.foco).all(|(was, now)| (&was.obj, was.role, &was.name) == (&now.obj, now.role, &now.name) && (was.rect == now.rect || was.rect.intersect(&now.rect).is_some()))
+    }
+
+    /// Whether both are of one moment, as far as an act cares.
+    pub(crate) fn same(&self, now: &Self) -> bool {
+        self.pagina == now.pagina && self.caixas == now.caixas && self.same_keyboard(now)
     }
 
     /// Whether the same page is there, without a box that was not. A menu of the app is no matter for a scene, which opens some.
@@ -2145,8 +2175,7 @@ impl Olhar {
         if self.is_browser && (now.pagina.is_none() || self.pagina != now.pagina) {
             return Err(Mudou::Pagina);
         }
-        let is_new = |(obj, is_box): &&(ObjRef, bool)| (*is_box || !is_scene) && !self.caixas.iter().any(|(old, _)| old == obj);
-        if now.caixas.iter().any(|one| is_new(&one)) { Err(Mudou::Caixa) } else { Ok(()) }
+        if now.caixas.iter().any(|one| (one.is_box || !is_scene) && !self.caixas.contains(one)) { Err(Mudou::Caixa) } else { Ok(()) }
     }
 }
 
@@ -2168,14 +2197,15 @@ async fn olhar_de(conn: &zbus::Connection, frame: &ObjRef, is_browser: bool) -> 
         let (role, name, area, states) = tokio::join!(read_role(conn, &obj), property(conn, &obj, "Name"), extents(conn, &obj), read_states(conn, &obj));
         let (x, y, w, h) = area.unwrap_or_default();
         let rect = Rect { x: x.into(), y: y.into(), w: w.into(), h: h.into() };
-        Some((role?, name.unwrap_or_default(), rect, states? >> STATE_EDITABLE & 1 == 1)).map(|(role, name, rect, editable)| (obj, role, name, rect, editable))
+        let (role, states) = (role?, states?);
+        Some(Foco { obj, role, name: name.unwrap_or_default(), rect, is_field: states >> STATE_EDITABLE & 1 == 1, has_lines: states >> STATE_MULTI_LINE & 1 == 1 })
     });
     let foco = join_all(looks).await.into_iter().collect::<Option<Vec<_>>>()?;
     // The page itself is said to have the keyboard along with its field.
-    let foco = foco.into_iter().filter(|(_, role, ..)| !DOCUMENT_ROLES.contains(role)).collect();
+    let foco = foco.into_iter().filter(|has| !DOCUMENT_ROLES.contains(&has.role)).collect();
     let boxes = once(caixas)?.into_iter().map(|obj| async move {
-        let is_box = read_role(conn, &obj).await.is_none_or(|role| [2, 16].contains(&role));
-        (obj, is_box)
+        let (role, name) = tokio::join!(read_role(conn, &obj), property(conn, &obj, "Name"));
+        Caixa { obj, name: name.unwrap_or_default(), is_box: role.is_none_or(|role| [2, 16].contains(&role)) }
     });
     Some(Olhar { frame: frame.clone(), pagina, is_browser, foco, caixas: join_all(boxes).await })
 }
@@ -3081,8 +3111,9 @@ pub(crate) mod tests {
             frame: ObjRef::for_test("a", id),
             pagina: pagina.map(String::from),
             is_browser: pagina.is_some(),
-            foco: campo.iter().map(|e| (e.obj.clone(), 79, e.name.clone(), e.rect, e.is_editable())).collect(),
-            caixas: caixas.iter().map(|path| (ObjRef::for_test("a", path), true)).collect(),
+            foco: campo.iter().map(|e| Foco { obj: e.obj.clone(), role: 79, name: e.name.clone(), rect: e.rect, is_field: e.is_editable(), has_lines: e.has(STATE_MULTI_LINE) }).collect(),
+            // Each by its place, and what it is called after a space.
+            caixas: caixas.iter().map(|said| said.split_once(' ').unwrap_or((said, ""))).map(|(path, name)| Caixa { obj: ObjRef::for_test("a", path), name: name.into(), is_box: true }).collect(),
         }
     }
 
