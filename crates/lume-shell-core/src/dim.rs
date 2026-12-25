@@ -135,7 +135,7 @@ fn is_all_target(output: &str) -> bool {
 fn connected_connectors(monitors: &[Monitor]) -> Vec<String> {
     monitors
         .iter()
-        .filter(|m| !m.disabled && !m.name.is_empty() && m.name != "FALLBACK")
+        .filter(|m| !m.disabled && m.mirror.is_none() && !m.name.is_empty() && m.name != "FALLBACK")
         .map(|m| m.name.clone())
         .collect()
 }

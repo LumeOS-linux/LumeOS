@@ -445,11 +445,12 @@ async fn watch_wm_outputs(tx: mpsc::UnboundedSender<Input>, mut wm: watch::Recei
     }
 }
 
-/// The outputs, and those that are off, without what moves as they are used:
+/// The outputs, with those that mirror and those that are off, without what moves as they are used:
 /// the focus and the desktop each one shows.
 fn layout(wm: &WmState) -> Vec<WmOutput> {
     // A panel may come back with the lid as one that is off.
-    wm.outputs.iter().chain(wm.outputs_off.iter().flatten()).map(|o| WmOutput { focused: false, active_workspace: 0, ..o.clone() }).collect()
+    let away = [&wm.outputs_mirrored, &wm.outputs_off].into_iter().flatten().flatten();
+    wm.outputs.iter().chain(away).map(|o| WmOutput { focused: false, active_workspace: 0, ..o.clone() }).collect()
 }
 
 /// Outputs coming and going on Hyprland's socket2. Reconnects.
