@@ -2645,6 +2645,47 @@ mod tests {
         }
     }
 
+    /// And from each step Extend puts the three back where the real one had them.
+    #[test]
+    fn from_each_real_step_extend_goes_back_to_the_first_layout() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = layout_dir("real");
+        let steps: Vec<(String, lume_wm::WmState)> = include_str!("../tests/superp-estados.jsonl")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                (v["passo"].as_str().unwrap().to_string(), serde_json::from_value(v["state"].take()).unwrap())
+            })
+            .collect();
+        let place = |specs: &[Spec]| {
+            let mut at: Vec<_> = specs.iter().map(|s| (s.name.clone(), s.x, s.y)).collect();
+            at.sort();
+            at
+        };
+        let first: Vec<Spec> = Projectable::of(&steps.iter().find(|(n, _)| n == "tudo_ligado").unwrap().1).monitors.iter().map(Monitor::to_spec).collect();
+        println!("CASA {:?}", place(&first));
+        assert_eq!(pack_specs(&[], first.clone()), first, "the first layout holds together");
+        for (name, state) in &steps {
+            for again in [false, true] {
+                keep(&path, &first).unwrap();
+                if again {
+                    home_store().lock().unwrap().loaded = false;
+                }
+                let mons = three_read(state, &path);
+                let homes = home_store().lock().unwrap().homes.clone();
+                for p in Projection::ALL {
+                    let (asked, saved) = plan(&mons, &homes, p).unwrap();
+                    assert_eq!(place(&saved), place(&first), "{name} {p:?} saves");
+                    if p == Projection::Extend {
+                        assert_eq!(place(&asked), place(&first), "{name} asks");
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A `lume-comp` of `sock` with `state`, which an ask changes by `on_ask`.
     /// What it was asked comes out.
     fn comp(sock: &Path, state: lume_wm::WmState, on_ask: fn(&mut lume_wm::WmState, u64)) -> tokio::sync::mpsc::UnboundedReceiver<lume_wm::WmAction> {
