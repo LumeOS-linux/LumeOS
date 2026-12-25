@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use futures_util::StreamExt;
 use lume_routines::catalog::Catalog;
 use lume_routines::routine::Routine;
+use lume_routines::texts;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -27,6 +28,8 @@ pub enum Input {
     Locked(bool),
     Answered(AskKey, usize),
     AskClosed(AskKey),
+    /// The button of a rest's notice.
+    Resumed(AskKey),
     Cmd { msg: Value, conn: u64, reply: oneshot::Sender<Value> },
     Watch(mpsc::UnboundedSender<String>),
     /// A connection closed: its trials give back.
@@ -38,6 +41,9 @@ pub enum Input {
 #[derive(Debug)]
 pub enum Effect {
     Ask { key: AskKey, title: String, text: String, answers: Vec<String>, timeout_ms: u64 },
+    /// Told, not asked: it does not pass Do Not Disturb, and stays in the Notification Centre
+    /// until it is closed. `resume`: with the button to go on at once.
+    Tell { key: AskKey, title: String, text: String, resume: bool },
     CloseAsk(AskKey),
     Minimize(String),
 }
@@ -94,6 +100,7 @@ pub fn engine_loop(rt: Handle, paths: Paths, rx: Receiver<Input>, fx: mpsc::Unbo
             }
             Some(Input::Answered(k, i)) => e.answered(n, k, i),
             Some(Input::AskClosed(k)) => e.ask_closed(k),
+            Some(Input::Resumed(k)) => e.resumed(n, k),
             Some(Input::Cmd { msg, conn, reply }) => {
                 let r = command(&mut e, n, &msg, conn, &mut trials);
                 let _ = reply.send(r);
@@ -153,6 +160,14 @@ impl Publisher {
             match o {
                 Out::Ask { key, routine, text, answers, timeout_ms } => {
                     let _ = self.fx.send(Effect::Ask { key, title: e.name_of(&routine), text, answers, timeout_ms });
+                }
+                Out::Rest { key, routine, until_ms } => {
+                    let text = texts::resting(until_ms, texts::h24());
+                    let _ = self.fx.send(Effect::Tell { key, title: e.name_of(&routine), text, resume: true });
+                }
+                Out::Loop { key, routine } => {
+                    let text = format!("{}.", texts::error("loop").unwrap_or_default());
+                    let _ = self.fx.send(Effect::Tell { key, title: e.name_of(&routine), text, resume: false });
                 }
                 Out::CloseAsk { key } => {
                     let _ = self.fx.send(Effect::CloseAsk(key));
@@ -299,6 +314,23 @@ pub async fn watch_routines(path: std::path::PathBuf, tx: Sender<Input>) {
 
 const NOTIF: &str = "org.freedesktop.Notifications";
 const NOTIF_PATH: &str = "/org/freedesktop/Notifications";
+/// How long what is told stays over the windows; then it is in the Notification Centre.
+const TELL_MS: i32 = 10_000;
+const RESUME: &str = "resume";
+
+/// Puts a card on the screen, and gives its id.
+async fn show(conn: &zbus::Connection, icon: &str, title: &str, text: &str, actions: Vec<String>, pierce: bool, ms: i32) -> zbus::Result<u32> {
+    let mut hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+    if pierce {
+        hints.insert("x-lume-pierce", true.into());
+    }
+    hints.insert("resident", true.into());
+    hints.insert("urgency", 1u8.into());
+    conn.call_method(Some(NOTIF), NOTIF_PATH, Some(NOTIF), "Notify", &("Routines", 0u32, icon, title, text, actions, hints, ms))
+        .await?
+        .body()
+        .deserialize::<u32>()
+}
 
 /// Questions through the bar's notifications (with `x-lume-pierce`: he asked to be asked,
 /// so it passes Do Not Disturb), and windows to minimize.
@@ -325,29 +357,20 @@ pub async fn effects(mut rx: mpsc::UnboundedReceiver<Effect>, tx: Sender<Input>)
                     actions.push(format!("a{i}"));
                     actions.push(a.clone());
                 }
-                let mut hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-                hints.insert("x-lume-pierce", true.into());
-                hints.insert("resident", true.into());
-                hints.insert("urgency", 1u8.into());
                 let title = if title.is_empty() { "Routines".to_string() } else { title };
-                let reply = conn
-                    .call_method(
-                        Some(NOTIF),
-                        NOTIF_PATH,
-                        Some(NOTIF),
-                        "Notify",
-                        &("Routines", 0u32, "dialog-question", text.as_str(), title.as_str(), actions, hints, timeout_ms as i32),
-                    )
-                    .await
-                    .and_then(|m| m.body().deserialize::<u32>());
-                match reply {
+                match show(&conn, "dialog-question", &text, &title, actions, true, timeout_ms as i32).await {
                     Ok(id) => {
                         shown.lock().unwrap().insert(id, key);
                         // Nobody answered: it goes on as it was, and the card goes.
                         let (conn, shown, tx) = (conn.clone(), shown.clone(), tx.clone());
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
-                            if shown.lock().unwrap().remove(&id).is_some() {
+                            // Of this question still: another bar counts its cards from one again.
+                            let ours = {
+                                let mut s = shown.lock().unwrap();
+                                s.get(&id) == Some(&key) && s.remove(&id).is_some()
+                            };
+                            if ours {
                                 close(&conn, id).await;
                                 let _ = tx.send(Input::AskClosed(key));
                             }
@@ -357,6 +380,16 @@ pub async fn effects(mut rx: mpsc::UnboundedReceiver<Effect>, tx: Sender<Input>)
                         log::warn!("the question could not be shown: {e}");
                         let _ = tx.send(Input::AskClosed(key));
                     }
+                }
+            }
+            Effect::Tell { key, title, text, resume } => {
+                let title = if title.is_empty() { "Routines".to_string() } else { title };
+                let actions = if resume { vec![RESUME.to_string(), "Resume Now".to_string()] } else { Vec::new() };
+                match show(&conn, "dialog-information", &title, &text, actions, false, TELL_MS).await {
+                    Ok(id) => {
+                        shown.lock().unwrap().insert(id, key);
+                    }
+                    Err(e) => log::warn!("the notice could not be shown: {e}"),
                 }
             }
             Effect::CloseAsk(key) => {
@@ -392,6 +425,7 @@ async fn answers(conn: zbus::Connection, shown: Arc<Mutex<HashMap<u32, AskKey>>>
         let p = zbus::Proxy::new(&conn, NOTIF, NOTIF_PATH, NOTIF).await?;
         let mut invoked = p.receive_signal("ActionInvoked").await?;
         let mut closed = p.receive_signal("NotificationClosed").await?;
+        let mut owner = p.receive_owner_changed().await?;
         loop {
             tokio::select! {
                 Some(m) = invoked.next() => {
@@ -399,6 +433,7 @@ async fn answers(conn: zbus::Connection, shown: Arc<Mutex<HashMap<u32, AskKey>>>
                     let Some(key) = shown.lock().unwrap().remove(&id) else { continue };
                     match action.strip_prefix('a').and_then(|i| i.parse::<usize>().ok()) {
                         Some(i) => { let _ = tx.send(Input::Answered(key, i)); }
+                        None if action == RESUME => { let _ = tx.send(Input::Resumed(key)); }
                         None => { let _ = tx.send(Input::AskClosed(key)); }
                     }
                     // Resident, so it would stay in the Notification Centre. After the answer: a
@@ -408,6 +443,13 @@ async fn answers(conn: zbus::Connection, shown: Arc<Mutex<HashMap<u32, AskKey>>>
                 Some(m) = closed.next() => {
                     let Ok((id, _reason)) = m.body().deserialize::<(u32, u32)>() else { continue };
                     if let Some(key) = shown.lock().unwrap().remove(&id) {
+                        let _ = tx.send(Input::AskClosed(key));
+                    }
+                }
+                Some(_) = owner.next() => {
+                    // The bar went, and its cards with it: the next one gives their numbers to others.
+                    let gone: Vec<AskKey> = shown.lock().unwrap().drain().map(|(_, key)| key).collect();
+                    for key in gone {
                         let _ = tx.send(Input::AskClosed(key));
                     }
                 }

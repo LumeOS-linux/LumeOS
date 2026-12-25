@@ -23,9 +23,17 @@ use lume_routines::routine::{AppRef, Routine, Routines, Step};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// More starts than this in [`LOOP_SPAN`]: the routine stops, gives back, and stays with `loop`.
+/// More starts than this in [`LOOP_SPAN`]: the routine gives back and rests, see [`REST`].
 pub const LOOP_STARTS: usize = 6;
 pub const LOOP_SPAN: Duration = Duration::from_secs(60);
+/// How long it rests: the first time, the second... and the last of these from then on.
+pub const REST: [Duration; 5] =
+    [Duration::from_secs(60), Duration::from_secs(120), Duration::from_secs(240), Duration::from_secs(480), Duration::from_secs(600)];
+/// This long without having to rest, and the next rest is the first again.
+pub const REST_FORGET: Duration = Duration::from_secs(1800);
+/// A start this soon after we minimized a window, with no click of his, was our own doing.
+/// Nothing but such starts is a real loop: that one stays stopped, with `loop`.
+pub const OURS_WITHIN: Duration = Duration::from_secs(2);
 /// How long `try` runs.
 pub const TRY_FOR: Duration = Duration::from_secs(5);
 /// A read or a give-back that failed is tried again after this. The filter always; the
@@ -123,7 +131,8 @@ impl Debt {
 pub struct Record {
     pub at_ms: u64,
     pub routine: String,
-    /// `start`, `end`, `set`, `back`, `kept` (his change stays), `fail`, `stop_all`, `resume`.
+    /// `start`, `end`, `set`, `back`, `kept` (his change stays), `fail`, `stop_all`, `resume`,
+    /// `rest` (`to`: until when) and `rested` (`why`: what ended it).
     pub what: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
@@ -147,6 +156,12 @@ pub struct Now {
 }
 
 impl Now {
+    /// Whether `d` went by since `then`. The wall clock counts too: the other one stands
+    /// still while the computer sleeps.
+    fn past(self, then: Now, d: Duration) -> bool {
+        self.at.saturating_duration_since(then.at) >= d || self.ms.saturating_sub(then.ms) >= d.as_millis() as u64
+    }
+
     pub fn later(self, d: Duration) -> Self {
         Self { at: self.at + d, ms: self.ms + d.as_millis() as u64 }
     }
@@ -160,7 +175,7 @@ pub struct Front {
     pub title: String,
 }
 
-/// A question on screen: the routine's, the n-th it asked.
+/// A question or a notice on screen: the n-th there was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AskKey {
     pub n: u64,
@@ -170,6 +185,11 @@ pub struct AskKey {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Out {
     Ask { key: AskKey, routine: String, text: String, answers: Vec<String>, timeout_ms: u64 },
+    /// It rests until then, with a button to go on at once ([`Engine::resumed`]).
+    Rest { key: AskKey, routine: String, until_ms: u64 },
+    /// It is stopped, with `loop`.
+    Loop { key: AskKey, routine: String },
+    /// Any of the three.
     CloseAsk { key: AskKey },
     Minimize { window: String },
     /// `pc.json` changed.
@@ -201,12 +221,37 @@ enum Phase {
     Held,
 }
 
+/// It started too often: until then it does nothing.
+#[derive(Debug, Clone, Copy)]
+struct Rest {
+    since: Now,
+    long: Duration,
+    /// Its notice: the button there is for this rest alone.
+    key: AskKey,
+}
+
+impl Rest {
+    fn until(&self) -> Now {
+        self.since.later(self.long)
+    }
+}
+
 #[derive(Debug)]
 struct Run {
     phase: Phase,
     since_ms: Option<u64>,
-    starts: VecDeque<Instant>,
+    /// Each of the last minute, and whether it was our own doing ([`OURS_WITHIN`]).
+    starts: VecDeque<(Instant, bool)>,
+    rest: Option<Rest>,
+    /// How many rests in a row, and when the last one began.
+    rests: usize,
+    rested_at: Option<Now>,
     error: Option<&'static str>,
+    /// The notice that says `loop`.
+    said_loop: Option<AskKey>,
+    /// The trigger is on, running or not, and since when.
+    here: bool,
+    came_at: Option<Instant>,
     /// When the trigger last went away, for `again_after_ms`.
     left_at: Option<Instant>,
     window: Option<String>,
@@ -217,7 +262,22 @@ struct Run {
 
 impl Default for Run {
     fn default() -> Self {
-        Self { phase: Phase::Idle, since_ms: None, starts: VecDeque::new(), error: None, left_at: None, window: None, ask: None, waits: Vec::new() }
+        Self {
+            phase: Phase::Idle,
+            since_ms: None,
+            starts: VecDeque::new(),
+            rest: None,
+            rests: 0,
+            rested_at: None,
+            error: None,
+            said_loop: None,
+            here: false,
+            came_at: None,
+            left_at: None,
+            window: None,
+            ask: None,
+            waits: Vec::new(),
+        }
     }
 }
 
@@ -256,6 +316,8 @@ pub struct Engine<H: Hands, S: Store> {
     front: Option<Front>,
     locked: bool,
     asks: u64,
+    /// When we last minimized a window with no click of his.
+    moved_at: Option<Instant>,
     trial_seq: u64,
     out: Vec<Out>,
 }
@@ -280,6 +342,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
             front: None,
             locked: false,
             asks: 0,
+            moved_at: None,
             trial_seq: 0,
             out: Vec::new(),
         };
@@ -323,7 +386,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
                 Phase::Leaving { until } => Some(until),
                 _ => None,
             };
-            leaving.into_iter().chain(r.waits.iter().map(|(at, _)| *at))
+            leaving.into_iter().chain(r.rest.map(|x| x.until().at)).chain(r.waits.iter().map(|(at, _)| *at))
         });
         runs.chain(self.trials.values().map(|t| t.until)).chain(self.late.values().map(|(_, at)| *at)).chain(self.paying_until).min()
     }
@@ -359,7 +422,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
             let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut run.waits).into_iter().partition(|(at, _)| *at <= now.at);
             run.waits = kept;
             for (_, rest) in due {
-                self.steps(now, &id, rest);
+                self.steps(now, &id, rest, false);
             }
         }
         self.look(now);
@@ -374,7 +437,15 @@ impl<H: Hands, S: Store> Engine<H, S> {
         self.runs.get_mut(&id).unwrap().ask = None;
         let Some(ask) = self.routine(&id).and_then(|r| r.steps.iter().find(|s| s.id == "ask").cloned()) else { return };
         let Some(answer) = ask.answers().into_iter().nth(i) else { return };
-        self.steps(now, &id, answer.steps);
+        self.steps(now, &id, answer.steps, true);
+    }
+
+    /// He pressed the button of a rest's notice. Only of the one there is: pressed late, with
+    /// the routine turned off, stopped or in another rest, it does nothing.
+    pub fn resumed(&mut self, now: Now, key: AskKey) {
+        let Some(id) = self.runs.iter().find(|(_, r)| r.rest.is_some_and(|x| x.key == key)).map(|(id, _)| id.clone()) else { return };
+        self.end_rest(now, &id, "resumed");
+        self.look(now);
     }
 
     /// The question was closed, or nobody answered: it goes on as it was.
@@ -388,6 +459,10 @@ impl<H: Hands, S: Store> Engine<H, S> {
 
     /// Asked to leave in order: give everything back.
     pub fn quit(&mut self, now: Now) {
+        self.quit_for(now, "quit");
+    }
+
+    fn quit_for(&mut self, now: Now, why: &str) {
         // The filter before any routine's volume or brightness, and each debt tried once:
         // what does not answer takes its whole limit.
         self.claims.remove(&Key::of(FILTER));
@@ -397,6 +472,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
             if self.running(&id) {
                 self.finish(now, &id, false);
             }
+            self.release(now, &id, why);
         }
         for id in self.trials.keys().cloned().collect::<Vec<_>>() {
             self.untry(now, &id);
@@ -412,14 +488,17 @@ impl<H: Hands, S: Store> Engine<H, S> {
             r.enabled = on;
             r.rev += 1;
         }
-        if let Some(run) = self.runs.get_mut(id) {
-            run.error = None;
-            run.starts.clear();
-        }
         if !on && self.running(id) {
             self.finish(now, id, false);
         }
         self.save_routines()?;
+        if on {
+            // Asked for by hand: no more rest, but the next one is as long as it would have been.
+            self.end_rest(now, id, "resumed");
+            self.end_loop(id);
+        } else {
+            self.release(now, id, "off");
+        }
         self.look(now);
         Ok(())
     }
@@ -440,7 +519,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
     pub fn stop_all(&mut self, now: Now) -> Result<(), Refusal> {
         self.writable()?;
         self.routines.paused = true;
-        self.quit(now);
+        self.quit_for(now, "stop_all");
         self.store.record(&Record::bare(now, "", "stop_all"));
         if let Err(e) = self.save_routines() {
             self.routines.paused = true; // Said as not saved, but stopped all the same.
@@ -453,9 +532,9 @@ impl<H: Hands, S: Store> Engine<H, S> {
     pub fn resume(&mut self, now: Now) -> Result<(), Refusal> {
         self.writable()?;
         self.routines.paused = false;
-        for r in self.runs.values_mut() {
-            r.error = None;
-            r.starts.clear();
+        for id in self.runs.keys().cloned().collect::<Vec<_>>() {
+            self.end_loop(&id);
+            let r = self.runs.get_mut(&id).unwrap();
             if r.phase == Phase::Held {
                 r.phase = Phase::Idle;
             }
@@ -502,13 +581,12 @@ impl<H: Hands, S: Store> Engine<H, S> {
                 self.finish(now, &r.id, false);
             }
             if let Some(run) = self.runs.get_mut(&r.id) {
-                run.error = None;
-                run.starts.clear();
                 run.phase = Phase::Idle;
             }
             self.routines.routines[at] = r.clone();
         }
         self.save_routines()?;
+        self.release(now, &r.id, "edited");
         self.look(now);
         Ok(r)
     }
@@ -533,9 +611,10 @@ impl<H: Hands, S: Store> Engine<H, S> {
         if self.running(id) {
             self.finish(now, id, false);
         }
-        self.runs.remove(id);
         self.routines.routines.remove(at);
         self.save_routines()?;
+        self.release(now, id, "deleted");
+        self.runs.remove(id);
         self.out.push(Out::State);
         Ok(())
     }
@@ -574,7 +653,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
     pub fn reload(&mut self, now: Now, routines: Option<Routines>) {
         let Some(new) = routines else {
             // Broken by hand: what runs gives back, and nothing runs until it reads again.
-            self.quit(now);
+            self.quit_for(now, "edited");
             self.readable = false;
             self.out.push(Out::State);
             return;
@@ -589,12 +668,13 @@ impl<H: Hands, S: Store> Engine<H, S> {
                 if self.running(&id) {
                     self.finish(now, &id, false);
                 }
+                self.release(now, &id, "edited");
                 self.runs.remove(&id);
             }
         }
         self.rank_again(now);
         if self.routines.paused {
-            self.quit(now);
+            self.quit_for(now, "stop_all");
         }
         self.out.push(Out::State);
         self.look(now);
@@ -616,7 +696,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
                 json!({
                     "id": r.id, "rev": r.rev, "name": r.name, "icon": icon(r), "enabled": r.enabled,
                     "active": active, "waiting": [], "since_ms": if active { run.and_then(|x| x.since_ms) } else { None },
-                    "error": error,
+                    "resting_until_ms": run.and_then(|x| x.rest).map(|x| x.until().ms), "error": error,
                 })
             })
             .collect();
@@ -702,6 +782,18 @@ impl<H: Hands, S: Store> Engine<H, S> {
             let window = self.front.as_ref().map(|f| f.window.clone());
             let after = r.end.after_ms.or_else(|| self.catalog.trigger(&r.when.id)?.end_after_ms).unwrap_or(0);
             let run = self.runs.entry(id.clone()).or_default();
+            // While it rests as well: how long he was out of the app is asked at the end.
+            if on != run.here {
+                run.here = on;
+                *(if on { &mut run.came_at } else { &mut run.left_at }) = Some(now.at);
+            }
+            if let Some(rest) = run.rest {
+                if !now.past(rest.since, rest.long) {
+                    continue;
+                }
+                self.end_rest(now, &id, "over");
+            }
+            let run = self.runs.get_mut(&id).unwrap();
             // Only `loop` holds it until he turns it on again; another error is tried at the next start.
             if run.error == Some("loop") && !matches!(run.phase, Phase::Active | Phase::Leaving { .. }) {
                 continue;
@@ -742,16 +834,14 @@ impl<H: Hands, S: Store> Engine<H, S> {
     }
 
     fn start(&mut self, now: Now, id: &str) {
+        let ours = self.moved_at.is_some_and(|t| now.at.duration_since(t) <= OURS_WITHIN);
         let run = self.runs.entry(id.to_string()).or_default();
-        while run.starts.front().is_some_and(|t| now.at.duration_since(*t) >= LOOP_SPAN) {
+        while run.starts.front().is_some_and(|(t, _)| now.at.duration_since(*t) >= LOOP_SPAN) {
             run.starts.pop_front();
         }
-        run.starts.push_back(now.at);
+        run.starts.push_back((now.at, ours));
         if run.starts.len() > LOOP_STARTS {
-            run.error = Some("loop");
-            run.phase = Phase::Idle;
-            self.store.record(&Record { code: Some("loop".into()), ..Record::bare(now, id, "fail") });
-            self.out.push(Out::State);
+            self.brake(now, id);
             return;
         }
         run.error = None;
@@ -761,7 +851,66 @@ impl<H: Hands, S: Store> Engine<H, S> {
         self.store.record(&Record::bare(now, id, "start"));
         self.out.push(Out::State);
         let steps = self.routine(id).map(|r| r.steps.clone()).unwrap_or_default();
-        self.steps(now, id, steps);
+        self.steps(now, id, steps, false);
+    }
+
+    /// Too many starts: what it held is already given back, and this start changes nothing.
+    /// It rests; or, if each start but the first was our own doing, it is stopped.
+    fn brake(&mut self, now: Now, id: &str) {
+        self.asks += 1;
+        let key = AskKey { n: self.asks };
+        let run = self.runs.get_mut(id).unwrap();
+        run.phase = Phase::Idle;
+        if run.starts.iter().skip(1).all(|(_, ours)| *ours) {
+            run.error = Some("loop");
+            run.said_loop = Some(key);
+            self.store.record(&Record { code: Some("loop".into()), ..Record::bare(now, id, "fail") });
+            self.out.push(Out::Loop { key, routine: id.into() });
+        } else {
+            if run.rested_at.is_none_or(|t| now.past(t, REST_FORGET)) {
+                run.rests = 0;
+            }
+            let rest = Rest { since: now, long: REST[run.rests.min(REST.len() - 1)], key };
+            run.rests += 1;
+            run.rested_at = Some(now);
+            run.rest = Some(rest);
+            run.error = None;
+            let until_ms = rest.until().ms;
+            self.store.record(&Record { to: Some(json!(until_ms)), ..Record::bare(now, id, "rest") });
+            self.out.push(Out::Rest { key, routine: id.into(), until_ms });
+        }
+        self.out.push(Out::State);
+    }
+
+    /// The rest is over (`why`: `over`, `resumed`, `off`, `stop_all`, `edited`, `deleted`, `quit`),
+    /// and the starts are counted from none.
+    fn end_rest(&mut self, now: Now, id: &str, why: &str) {
+        let Some(run) = self.runs.get_mut(id) else { return };
+        let Some(rest) = run.rest.take() else { return };
+        run.starts.clear();
+        self.out.push(Out::CloseAsk { key: rest.key });
+        self.store.record(&Record { why: Some(why.into()), ..Record::bare(now, id, "rested") });
+        self.out.push(Out::State);
+    }
+
+    /// No error any more, and its notice goes.
+    fn end_loop(&mut self, id: &str) {
+        let Some(run) = self.runs.get_mut(id) else { return };
+        run.error = None;
+        run.starts.clear();
+        if let Some(key) = run.said_loop.take() {
+            self.out.push(Out::CloseAsk { key });
+        }
+    }
+
+    /// Turned off, changed or gone: as if it had never started too often.
+    fn release(&mut self, now: Now, id: &str, why: &str) {
+        self.end_rest(now, id, why);
+        self.end_loop(id);
+        if let Some(run) = self.runs.get_mut(id) {
+            run.rests = 0;
+            run.rested_at = None;
+        }
     }
 
     /// Ends a run: closes its question, drops its waits, gives back what it holds.
@@ -795,7 +944,8 @@ impl<H: Hands, S: Store> Engine<H, S> {
     }
 
     /// Runs a list of steps in order; a `wait` holds the rest of its own list.
-    fn steps(&mut self, now: Now, id: &str, list: Vec<Step>) {
+    /// `clicked`: he has just asked for them, so what they do is his doing.
+    fn steps(&mut self, now: Now, id: &str, list: Vec<Step>, clicked: bool) {
         let mut list = list.into_iter();
         while let Some(s) = list.next() {
             if !self.running(id) {
@@ -819,6 +969,9 @@ impl<H: Hands, S: Store> Engine<H, S> {
                     if !self.trials.contains_key(id)
                         && let Some(window) = self.runs.get(id).and_then(|r| r.window.clone()) {
                         self.out.push(Out::Minimize { window });
+                        if !clicked {
+                            self.moved_at = Some(now.at);
+                        }
                     }
                 }
                 "screen.gray" | "sound.volume" | "screen.brightness" => self.act(now, id, &s),
@@ -832,8 +985,10 @@ impl<H: Hands, S: Store> Engine<H, S> {
         let again_after = self.catalog.value(ask, s, "again_after_ms").and_then(Value::as_u64).unwrap_or(0);
         let timeout_ms = self.catalog.value(ask, s, "no_answer_after_ms").and_then(Value::as_u64).unwrap_or(60_000);
         let run = self.runs.get_mut(id).unwrap();
-        // Out for less than again_after: the gray comes, the question does not.
-        if !again && run.left_at.is_some_and(|t| now.at.duration_since(t) < Duration::from_millis(again_after)) {
+        // Out for less than again_after: the gray comes, the question does not. Out until he came
+        // back, not until now: he may have been in the app while the routine rested.
+        let came = run.came_at.unwrap_or(now.at);
+        if !again && run.left_at.is_some_and(|t| came.saturating_duration_since(t) < Duration::from_millis(again_after)) {
             return;
         }
         if let Some(old) = run.ask.take() {

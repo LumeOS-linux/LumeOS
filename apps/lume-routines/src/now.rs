@@ -14,11 +14,14 @@ pub struct Pc {
     pub paused: bool,
     #[serde(default)]
     pub routines: Vec<Now>,
+    /// Whether the bar's clock counts to 24: read as the rest comes, not written there.
+    #[serde(skip, default = "yes")]
+    pub h24: bool,
 }
 
 impl Default for Pc {
     fn default() -> Pc {
-        Pc { v: 0, available: true, paused: false, routines: Vec::new() }
+        Pc { v: 0, available: true, paused: false, routines: Vec::new(), h24: true }
     }
 }
 
@@ -36,6 +39,9 @@ pub struct Now {
     /// A code of the engine's.
     #[serde(default)]
     pub error: Option<String>,
+    /// It started too often: until then it does nothing.
+    #[serde(default)]
+    pub resting_until_ms: Option<u64>,
 }
 
 impl Pc {

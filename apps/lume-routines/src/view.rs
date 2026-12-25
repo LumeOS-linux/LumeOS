@@ -8,6 +8,7 @@ use cosmic::widget::{self, container, icon};
 use lume_routines::pick;
 use lume_routines::routine::Routine;
 use lume_routines::state::{Device, Routine as Theirs};
+use lume_routines::texts;
 use lume_routines::words::{self, Icon, Press, Tone};
 use lume_ui::lights::{self, Light};
 use lume_ui::palette::{Palette, READS};
@@ -296,6 +297,15 @@ impl App {
                 end = end.push(self.doing(time, p.on_row(p.success, READS), None));
             }
             end = end.push(button("Stop", p).size(ButtonSize::Small).on_press(Message::Stop(routine.id.clone())).view());
+        } else if let Some(until) = now.and_then(|now| now.resting_until_ms).filter(|_| on) {
+            let time = texts::resting(until, self.pc.h24);
+            if self.narrow() {
+                says = format!("{time}. {says}");
+            } else {
+                end = end.push(self.doing(time, p.on_row(p.warn, READS), Some("clock")));
+            }
+            // Turned on, though it is on already: that ends the rest.
+            end = end.push(button("Resume Now", p).size(ButtonSize::Small).on_press(Message::Switch(routine.id.clone(), true)).view());
         }
         let id = routine.id.clone();
         let knob = switch(on, move |on| Message::Switch(id.clone(), on), p);

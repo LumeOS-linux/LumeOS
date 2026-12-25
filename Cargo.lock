@@ -5951,7 +5951,9 @@ dependencies = [
 name = "lume-routines"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "log",
+ "lume-settings-core",
  "lume-shell-core",
  "serde",
  "serde_json",

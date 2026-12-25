@@ -384,24 +384,6 @@ fn brightness_all_is_one_debt_per_display() {
 }
 
 #[test]
-fn more_than_six_starts_a_minute_stops_with_loop_and_gives_back() {
-    let mut r = youtube();
-    r.end.after_ms = Some(0);
-    let mut t = T::new(Fake::with_filter("none"), vec![r]);
-    t.go(S);
-    for _ in 0..7 {
-        t.front(yt());
-        t.front(term());
-        t.go(S);
-    }
-    t.front(yt());
-    assert_eq!(t.filter(), "none");
-    assert_eq!(t.e.state(t.now, 1, 1)["routines"][0]["error"], "loop");
-    t.e.resume(t.now).unwrap();
-    assert_eq!(t.filter(), "greyscale", "resume clears it");
-}
-
-#[test]
 fn stop_all_gives_everything_back_and_pauses() {
     let mut t = T::new(Fake::with_filter("none"), vec![youtube()]);
     t.go(S);
@@ -909,4 +891,521 @@ fn an_unreadable_file_is_never_written_over_by_any_request() {
         same("on leaving, not told yet");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- too many starts in a minute: it rests (freio-CRITERIOS.md, by number) ----
+
+const MIN: Duration = Duration::from_secs(60);
+
+/// Gives back as soon as he leaves, so the rounds may be quick.
+fn quick() -> Routine {
+    let mut r = youtube();
+    r.end.after_ms = Some(0);
+    r
+}
+
+/// On the terminal, with the old debts looked at.
+fn on_term(rs: Vec<Routine>) -> T {
+    let mut t = T::new(Fake::with_filter("none"), rs);
+    t.go(S);
+    t.front(term());
+    t.outs();
+    t
+}
+
+impl T {
+    /// Seven times to YouTube and back to the terminal, a second apart: the last is the one too many.
+    fn seven(&mut self) {
+        for _ in 0..7 {
+            self.front(yt());
+            self.go(S / 2);
+            self.front(term());
+            self.go(S / 2);
+        }
+    }
+    fn of(&self, i: usize) -> Value {
+        self.e.state(self.now, 1, 1)["routines"][i].clone()
+    }
+    /// Until when the first routine rests.
+    fn until(&self) -> Option<u64> {
+        self.of(0)["resting_until_ms"].as_u64()
+    }
+    fn whats(&mut self) -> Vec<(String, Option<String>)> {
+        self.e.store().records.iter().filter(|r| r.what.starts_with("rest")).map(|r| (r.what.clone(), r.why.clone())).collect()
+    }
+}
+
+fn rests(outs: &[Out]) -> Vec<(AskKey, u64)> {
+    outs.iter().filter_map(|o| if let Out::Rest { key, until_ms, .. } = o { Some((*key, *until_ms)) } else { None }).collect()
+}
+
+fn asked(outs: &[Out]) -> usize {
+    outs.iter().filter(|o| matches!(o, Out::Ask { .. })).count()
+}
+
+#[test]
+fn c01_the_seventh_start_in_a_minute_rests_and_changes_nothing() {
+    let mut t = on_term(vec![quick()]);
+    for i in 0..6 {
+        t.front(yt());
+        assert_eq!(t.filter(), "greyscale", "start {i}");
+        t.front(term());
+        t.go(S);
+    }
+    t.outs();
+    let writes = t.e.hands().writes.len();
+    t.front(yt());
+    let outs = t.outs();
+    assert_eq!(t.e.hands().writes.len(), writes, "nothing written");
+    assert_eq!(asked(&outs), 0);
+    assert_eq!(t.until(), Some(t.now.ms + 60_000));
+    assert_eq!(rests(&outs).len(), 1);
+    assert_eq!(rests(&outs)[0].1, t.now.ms + 60_000, "the notice says the same time");
+    let of = t.of(0);
+    assert_eq!((&of["error"], &of["active"], &of["enabled"]), (&Value::Null, &json!(false), &json!(true)));
+}
+
+#[test]
+fn c02_the_gray_is_never_left_behind_by_a_rest() {
+    let mut t = on_term(vec![quick()]);
+    t.seven();
+    assert!(t.until().is_some());
+    assert_eq!(t.filter(), "none");
+    assert!(t.e.owed().owed.is_empty() && t.e.store().owed.owed.is_empty());
+
+    // The last give-back fails: it is tried again while the routine rests.
+    let mut t = on_term(vec![quick()]);
+    for _ in 0..5 {
+        t.front(yt());
+        t.front(term());
+    }
+    t.front(yt());
+    t.e.hands().stuck = true;
+    t.front(term());
+    t.front(yt());
+    assert!(t.until().is_some());
+    assert_eq!((t.filter().as_str(), t.e.owed().owed.len()), ("greyscale", 1), "still owed");
+    t.e.hands().stuck = false;
+    t.go(RETRY * 2);
+    assert!(t.until().is_some(), "still resting");
+    assert_eq!(t.filter(), "none");
+    assert!(t.e.store().owed.owed.is_empty());
+}
+
+#[test]
+fn c03_coming_and_going_while_it_rests_does_not_move_the_end() {
+    let mut t = on_term(vec![quick()]);
+    t.seven();
+    let until = t.until();
+    t.outs();
+    for _ in 0..20 {
+        t.front(yt());
+        assert_eq!(t.filter(), "none");
+        t.go(S);
+        t.front(term());
+        t.go(S);
+        assert_eq!(t.until(), until);
+    }
+    assert!(rests(&t.outs()).is_empty(), "nor is there another notice");
+}
+
+#[test]
+fn c04_each_rest_is_longer_and_half_an_hour_without_one_starts_over() {
+    let mut t = on_term(vec![quick()]);
+    for minutes in [1, 2, 4, 8, 10, 10] {
+        t.seven();
+        assert_eq!(t.until(), Some(t.now.ms - 1000 + minutes * 60_000), "{minutes} min from when it began");
+        t.go(MIN * minutes as u32);
+        assert_eq!(t.until(), None);
+    }
+    // The last one began ten minutes and a second ago. The seventh start comes six seconds after
+    // the first: a second short of the half hour...
+    t.go(REST_FORGET - (MIN * 10 + S) - S * 7);
+    t.seven();
+    let until = t.until().unwrap();
+    assert!(until - t.now.ms > 9 * 60_000, "not half an hour yet: still ten minutes");
+    // ...and half an hour after that one, the first again.
+    t.go(REST_FORGET);
+    t.seven();
+    assert!(t.until().unwrap() - t.now.ms <= 60_000);
+}
+
+#[test]
+fn c05_at_the_end_in_front_it_comes_back_and_asks_only_after_five_minutes_out() {
+    // He was away for less than `again_after_ms`: gray, and no question.
+    let mut t = on_term(vec![quick()]);
+    t.seven();
+    t.go(S);
+    t.front(yt());
+    t.outs();
+    t.go(MIN);
+    assert_eq!(t.filter(), "greyscale");
+    assert_eq!(asked(&t.outs()), 0);
+
+    // In the app for all of a long rest: the rest is no time away.
+    let mut t = on_term(vec![quick()]);
+    for _ in 0..4 {
+        t.seven();
+        t.go(MIN * 8);
+    }
+    t.seven();
+    t.go(S);
+    t.front(yt());
+    t.outs();
+    t.go(MIN * 11);
+    assert_eq!(t.filter(), "greyscale");
+    assert_eq!(asked(&t.outs()), 0);
+
+    // Away for over five minutes of it, and back before its end: asked.
+    let mut t = on_term(vec![quick()]);
+    for _ in 0..4 {
+        t.seven();
+        t.go(MIN * 8);
+    }
+    t.seven();
+    t.go(MIN * 6);
+    t.front(yt());
+    t.outs();
+    t.go(MIN * 5);
+    assert_eq!(t.filter(), "greyscale");
+    assert_eq!(asked(&t.outs()), 1);
+}
+
+#[test]
+fn c06_at_the_end_with_another_app_with_none_or_locked_nothing_happens() {
+    for (what, front, locked) in [("another app", term(), false), ("no window", None, false), ("locked", yt(), true)] {
+        let mut t = on_term(vec![quick()]);
+        t.seven();
+        t.e.front(t.now, front, locked);
+        let writes = t.e.hands().writes.len();
+        t.go(MIN * 2);
+        assert_eq!(t.until(), None, "{what}");
+        assert_eq!(t.e.hands().writes.len(), writes, "{what}");
+        for i in 0..6 {
+            t.front(term());
+            t.go(S);
+            t.front(yt());
+            assert_eq!(t.filter(), "greyscale", "{what}: start {i} after it");
+        }
+    }
+}
+
+#[test]
+fn c07_the_button_ends_its_own_rest_and_no_other() {
+    let mut t = on_term(vec![quick()]);
+    t.seven();
+    let first = rests(&t.outs())[0].0;
+    t.front(yt());
+    t.e.resumed(t.now, first);
+    assert_eq!((t.until(), t.filter().as_str()), (None, "greyscale"));
+    assert!(t.outs().contains(&Out::CloseAsk { key: first }));
+
+    // The next rest is as long as it would have been; the first one's button is not its.
+    t.front(term());
+    t.seven();
+    let until = t.until();
+    assert!(until.unwrap() > t.now.ms + 60_000, "two minutes");
+    t.e.resumed(t.now, first);
+    assert_eq!(t.until(), until, "a button of the rest before");
+
+    // Late: over, turned off, stopped, deleted.
+    let id = quick().id;
+    type Do = fn(&mut T, &str);
+    let ways: [(&str, Do); 3] = [
+        ("off", |t, id| t.e.set(t.now, id, false).unwrap()),
+        ("stop all", |t, _| t.e.stop_all(t.now).unwrap()),
+        ("deleted", |t, id| {
+            let rev = t.e.routines().routines[0].rev;
+            t.e.delete(t.now, id, rev).unwrap()
+        }),
+    ];
+    for (what, end) in ways {
+        let mut t = on_term(vec![quick()]);
+        t.seven();
+        let key = rests(&t.outs())[0].0;
+        end(&mut t, &id);
+        t.front(yt());
+        let before = t.e.routines().clone();
+        t.e.resumed(t.now, key);
+        assert_eq!(t.filter(), "none", "{what}");
+        assert_eq!(*t.e.routines(), before, "{what}: nothing is turned on");
+    }
+
+    // `set` on the socket ends it as well.
+    let mut t = on_term(vec![quick()]);
+    t.seven();
+    t.front(yt());
+    t.e.set(t.now, &id, true).unwrap();
+    assert_eq!((t.until(), t.filter().as_str()), (None, "greyscale"));
+}
+
+#[test]
+fn c08_off_changed_deleted_or_stopped_it_stays_as_it_was_and_starts_over() {
+    let id = quick().id;
+    type Do = fn(&mut T, &str);
+    let ways: [(&str, Do); 5] = [
+        ("off", |t, id| t.e.set(t.now, id, false).unwrap()),
+        ("stop_all", |t, _| t.e.stop_all(t.now).unwrap()),
+        ("deleted", |t, id| {
+            let rev = t.e.routines().routines[0].rev;
+            t.e.delete(t.now, id, rev).unwrap()
+        }),
+        ("edited", |t, _| {
+            let mut r = quick();
+            r.enabled = false;
+            t.e.reload(t.now, Some(list(vec![r])));
+        }),
+        ("quit", |t, _| t.e.quit(t.now)),
+    ];
+    for (why, end) in ways {
+        let mut t = on_term(vec![quick()]);
+        t.seven();
+        let key = rests(&t.outs())[0].0;
+        end(&mut t, &id);
+        assert!(t.outs().contains(&Out::CloseAsk { key }), "{why}: the notice goes");
+        assert_eq!(t.filter(), "none", "{why}");
+        assert_eq!(t.whats().last().unwrap(), &("rested".to_string(), Some(why.to_string())));
+        if why != "quit" {
+            t.front(yt());
+            t.go(MIN * 2);
+            assert_eq!(t.filter(), "none", "{why}: nor when it would have ended");
+        }
+    }
+
+    // On again, or saved: from the first rest.
+    for save in [false, true] {
+        let mut t = on_term(vec![quick()]);
+        t.seven();
+        t.go(MIN);
+        t.seven();
+        if save {
+            let rev = t.e.routines().routines[0].rev;
+            t.e.save(t.now, quick(), rev).unwrap();
+        } else {
+            t.e.set(t.now, &id, false).unwrap();
+            t.e.set(t.now, &id, true).unwrap();
+        }
+        assert_eq!(t.until(), None);
+        t.seven();
+        assert!(t.until().unwrap() - t.now.ms <= 60_000, "save {save}");
+    }
+
+    // `stop`: there is nothing to give back, and it goes on resting.
+    let mut t = on_term(vec![quick()]);
+    t.seven();
+    let until = t.until();
+    t.e.stop(t.now, &id).unwrap();
+    assert_eq!(t.until(), until);
+    t.front(yt());
+    t.go(MIN);
+    assert_eq!(t.filter(), "greyscale", "and comes back at the end");
+}
+
+#[test]
+fn c08b_started_again_it_gives_back_first_and_then_goes_by_the_app_in_front() {
+    let mut t = on_term(vec![quick()]);
+    t.seven();
+    let mut disk = t.e.store().clone();
+    let mut t2 = T::with(Fake::with_filter("none"), disk.clone(), Some(list(vec![quick()])));
+    t2.front(yt());
+    t2.go(S);
+    assert_eq!((t2.until(), t2.filter().as_str()), (None, "greyscale"), "no rest outlives it");
+
+    // It died with the gray on.
+    disk.owed = Owed {
+        v: 1,
+        owed: vec![Debt {
+            resource: FILTER.into(),
+            by: None,
+            action: "screen.gray".into(),
+            before: json!("none"),
+            set: json!("greyscale"),
+            was: None,
+            routine: quick().id,
+            at_ms: 0,
+        }],
+    };
+    let mut t3 = T::with(Fake::with_filter("greyscale"), disk, Some(list(vec![quick()])));
+    t3.front(yt());
+    t3.go(S);
+    let writes: Vec<Value> = t3.e.hands().writes.iter().map(|(_, v)| v.clone()).collect();
+    assert_eq!(writes, [json!("none"), json!("greyscale")], "his colour first");
+}
+
+#[test]
+fn c09_one_notice_a_rest_and_it_goes_as_the_rest_ends() {
+    let mut t = on_term(vec![quick()]);
+    t.seven();
+    t.front(yt());
+    t.front(term());
+    let there = rests(&t.outs());
+    assert_eq!(there.len(), 1);
+    t.go(MIN);
+    assert!(t.outs().contains(&Out::CloseAsk { key: there[0].0 }));
+}
+
+#[test]
+fn c10_asleep_the_time_of_day_ends_it_too() {
+    let mut t = on_term(vec![quick()]);
+    t.seven();
+    // The computer slept for an hour: only the wall clock went on.
+    t.now.ms += 3_600_000;
+    t.front(yt());
+    assert_eq!((t.until(), t.filter().as_str()), (None, "greyscale"));
+    // And the half hour without a rest is by the same rule.
+    t.front(term());
+    t.seven();
+    assert!(t.until().unwrap() - t.now.ms <= 60_000, "the first again");
+}
+
+/// Asks each time; its answer waits a second and then leaves the app by itself.
+fn leaves_by_itself() -> Routine {
+    let mut r = quick();
+    r.steps[0].params.insert("again_after_ms".into(), json!(0));
+    r.steps[0].params.insert("answers".into(), json!([
+        { "text": "A moment", "do": [ { "id": "wait", "params": { "for_ms": 1000 } }, { "id": "app.leave", "params": {} } ] },
+        { "text": "Leave", "do": [ { "id": "app.leave", "params": {} } ] },
+    ]));
+    r
+}
+
+impl T {
+    /// Seven starts, each but the first `after` the window was minimized by answer `i`.
+    fn minimized(&mut self, i: usize, after: Duration) -> Vec<Out> {
+        let mut all = Vec::new();
+        for n in 0..7 {
+            self.front(yt());
+            let outs = self.outs();
+            let key = outs.iter().find_map(|o| if let Out::Ask { key, .. } = o { Some(*key) } else { None });
+            all.extend(outs);
+            if n == 6 {
+                break;
+            }
+            self.e.answered(self.now, key.expect("asked"), i);
+            if i == 0 {
+                self.go(S);
+            }
+            assert!(self.outs().contains(&Out::Minimize { window: "w1".into() }), "minimized {n}");
+            self.front(term());
+            self.go(after);
+        }
+        all
+    }
+}
+
+#[test]
+fn c11_only_our_own_doing_is_a_loop_and_it_stays_stopped() {
+    let id = quick().id;
+    let mut t = on_term(vec![leaves_by_itself()]);
+    let outs = t.minimized(0, S);
+    assert_eq!((t.of(0)["error"].as_str(), t.until()), (Some("loop"), None));
+    assert_eq!(t.filter(), "none");
+    assert!(rests(&outs).is_empty());
+    t.front(term());
+    t.go(MIN * 60);
+    t.front(yt());
+    assert_eq!(t.filter(), "none", "an hour later it is stopped still");
+    t.e.set(t.now, &id, true).unwrap();
+    assert_eq!((t.of(0)["error"].as_str(), t.filter().as_str()), (None, "greyscale"), "by hand");
+
+    // Another routine's windows count: both are pushed by the one that minimizes.
+    let mut t = on_term(vec![leaves_by_itself(), on_firefox("b", "screen.gray", json!({"on": true}))]);
+    t.minimized(0, S);
+    assert_eq!(t.of(1)["error"], "loop");
+
+    // One of them more than two seconds later was his.
+    let mut t = on_term(vec![leaves_by_itself()]);
+    t.minimized(0, Duration::from_millis(2100));
+    assert!(t.of(0)["error"].is_null() && t.until().is_some());
+}
+
+#[test]
+fn c11b_nothing_leave_seven_times_is_his_doing_and_rests() {
+    let mut t = on_term(vec![leaves_by_itself()]);
+    let outs = t.minimized(1, S / 2);
+    assert!(t.of(0)["error"].is_null() && t.until().is_some());
+    assert!(!outs.iter().any(|o| matches!(o, Out::Loop { .. })));
+}
+
+#[test]
+fn c11c_a_loop_is_told_once_and_the_notice_goes_with_it() {
+    let id = quick().id;
+    type Do = fn(&mut T, &str);
+    let ways: [(&str, Do); 5] = [
+        ("off", |t, id| t.e.set(t.now, id, false).unwrap()),
+        ("stop all", |t, _| t.e.stop_all(t.now).unwrap()),
+        ("resume", |t, _| t.e.resume(t.now).unwrap()),
+        ("deleted", |t, id| {
+            let rev = t.e.routines().routines[0].rev;
+            t.e.delete(t.now, id, rev).unwrap()
+        }),
+        ("saved", |t, _| {
+            let rev = t.e.routines().routines[0].rev;
+            t.e.save(t.now, leaves_by_itself(), rev).unwrap();
+        }),
+    ];
+    for (what, end) in ways {
+        let mut t = on_term(vec![leaves_by_itself()]);
+        let mut outs = t.minimized(0, S);
+        t.front(term());
+        t.front(yt());
+        t.front(term());
+        outs.extend(t.outs());
+        let told: Vec<AskKey> = outs.iter().filter_map(|o| if let Out::Loop { key, .. } = o { Some(*key) } else { None }).collect();
+        assert_eq!(told.len(), 1, "{what}");
+        end(&mut t, &id);
+        assert!(t.outs().contains(&Out::CloseAsk { key: told[0] }), "{what}");
+        if !t.e.routines().routines.is_empty() {
+            assert!(t.of(0)["error"].is_null(), "{what}");
+        }
+    }
+}
+
+#[test]
+fn c12_one_routine_resting_leaves_the_other_alone() {
+    // «b» is on for all of Firefox, «a» only for YouTube in it: he goes from tab to tab.
+    let mail = || Some(Front { title: "Mail — Mozilla Firefox".into(), ..yt().unwrap() });
+    let mut t = on_term(vec![quick(), on_firefox("b", "sound.volume", json!({"level": 40}))]);
+    t.front(mail());
+    for _ in 0..7 {
+        t.front(yt());
+        t.go(S);
+        t.front(mail());
+        t.go(S);
+    }
+    assert!(t.until().is_some());
+    assert_eq!(t.of(1)["active"], true);
+    assert_eq!(t.e.hands().values[&Key::by(VOLUME, "speakers")], json!(40), "what «b» holds stays");
+    assert_eq!(t.filter(), "none");
+    t.front(term());
+    assert_eq!(t.e.hands().values[&Key::by(VOLUME, "speakers")], json!(70));
+}
+
+#[test]
+fn c13b_with_no_time_out_asked_for_it_asks_once_at_the_end() {
+    let mut r = quick();
+    r.steps[0].params.insert("again_after_ms".into(), json!(0));
+    let mut t = on_term(vec![r]);
+    t.seven();
+    t.front(yt());
+    t.outs();
+    t.go(MIN);
+    assert_eq!(asked(&t.outs()), 1);
+    t.go(MIN);
+    assert_eq!(asked(&t.outs()), 0);
+}
+
+#[test]
+fn c13c_the_history_has_the_rest_its_end_and_why_and_no_name() {
+    let mut t = on_term(vec![quick()]);
+    t.seven();
+    let until = t.until().unwrap();
+    t.go(MIN);
+    let of: Vec<Record> = t.e.store().records.iter().filter(|r| r.what.starts_with("rest")).cloned().collect();
+    assert_eq!((of[0].what.as_str(), &of[0].to), ("rest", &Some(json!(until))));
+    assert_eq!((of[1].what.as_str(), of[1].why.as_deref()), ("rested", Some("over")));
+    let all = serde_json::to_string(&t.e.store().records).unwrap();
+    for secret in ["purpose", "Why are you", "Lofi", "Mozilla", "Nothing"] {
+        assert!(!all.contains(secret), "{secret}");
+    }
 }

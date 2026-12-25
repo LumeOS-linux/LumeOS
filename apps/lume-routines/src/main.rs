@@ -29,6 +29,7 @@ use lume_routines::catalog::Catalog;
 use lume_routines::pick::{self, Asks};
 use lume_routines::routine::{Routine, Routines};
 use lume_routines::state::{self, State};
+use lume_routines::texts;
 use lume_ui::lights::{self, Light};
 use lume_ui::palette::Palette;
 use serde_json::{Value, json};
@@ -181,7 +182,7 @@ impl App {
                 // What the maker asked ends by itself, with no answer.
                 self.going.clear();
             }
-            News::Now(pc) => self.pc = pc,
+            News::Now(pc) => self.pc = now::Pc { h24: texts::h24(), ..pc },
             News::Routines(routines) => {
                 (self.routines, self.listed, self.unread) = (routines, true, false);
                 self.settle();
@@ -940,6 +941,29 @@ mod tests {
         tell(&mut app, Message::News(News::Now(now::Pc { v: 1, ..now::Pc::default() })));
         let says = page(&app);
         assert!(says.contains("No Routines Yet") && !says.contains("couldn’t be read"), "{says}");
+    }
+
+    #[test]
+    fn a_routine_that_rests_says_until_when_and_can_go_on_at_once() {
+        let mut state: Value = serde_json::from_str(include_str!("../tests/contrato/state-pc.json")).unwrap();
+        state["routines"][0]["active"] = json!(false);
+        state["routines"][0]["resting_until_ms"] = json!(1_798_145_520_000_u64);
+        let mut app = app();
+        tell(&mut app, Message::News(News::Now(serde_json::from_value(state).unwrap())));
+        let page = |app: &App, size| {
+            let laid = App { size, ..copy(app) };
+            lume_ui::shell::window::words(laid.window(), size).into_iter().map(|(word, _)| word).collect::<Vec<_>>().join("|")
+        };
+        let time = texts::resting(1_798_145_520_000, app.pc.h24);
+        assert!(page(&app, SIZE).contains(&time), "{}", page(&app, SIZE));
+        for size in [SIZE, LEAST] {
+            let says = page(&app, size);
+            assert!(says.contains("Resting until") && says.contains("Resume Now"), "{says}");
+            assert!(!says.contains("On now") && !says.contains("kept starting itself"), "{says}");
+        }
+        // Turned off a moment ago, and the engine has not said so yet.
+        app.going.insert("r-7f3a90c2".into(), false);
+        assert!(!page(&app, SIZE).contains("Resume Now"));
     }
 
     #[test]
