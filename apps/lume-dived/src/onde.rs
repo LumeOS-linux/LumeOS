@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Where the Dive may do more than look. A machine that nobody let it act on is looked at and talked about, and nothing else, whatever
+//! the window, the settings, a program or a model ask for. No setting opens it: `dive.json` says what the user would like, and not what
+//! this machine allows.
+
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use lume_dive_core::config::DiveConfig;
+use lume_dive_core::safety::{default_blocked_app_ids, is_window_blocked};
+use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend, Serves};
+use lume_wm::{DiveMode, WmState, WmWindow};
+use serde_json::Value;
+use zbus::zvariant::OwnedObjectPath;
+
+/// Why an act does not go out.
+pub(crate) const ONLY_LOOKS: &str = "refused: on this computer Lume Dive only looks and talks, and nothing asked of it here changes that. \
+     Tell the user what to do instead of doing it";
+/// The same for the user, who asked for something to be done.
+pub(crate) const ONLY_LOOKED: &str = "Neste computador o Dive só olha e conversa, então não fez nada na tela. Peça que ele explique como fazer.";
+/// The same, when a private window was in sight.
+pub(crate) const SENT_NOTHING: &str = "Há à vista uma janela que eu nunca envio (gerenciador de senhas, pedido de senha, ou a tela do celular ou do tablet), então não enviei nada: nem imagem, nem textos, nem títulos de janelas. Minimize-a e pergunte de novo.";
+/// The same for who asks to change it.
+pub(crate) const NOT_HERE: &str = "Neste computador o Dive só olha e conversa: ele não pode clicar nem escrever.";
+/// Why the Dive does not come on.
+pub(crate) const TELL_FIRST: &str = "O Dive continua desligado: antes de ligar, leia na janela dele o que ele envia para a IA e clique em «Entendi, ligar».";
+/// The same, for a private window.
+pub(crate) const PRIVATE_IN_SIGHT: &str = "nothing of the screen was taken: a private window is in sight";
+pub(crate) const MAY_BE_LOCKED: &str = "nothing of the screen was taken, for it may be locked";
+pub(crate) const NOBODY_TOLD: &str = "nothing of the screen was taken: lume-comp did not say which windows there are";
+/// Why no picture is taken.
+const NOT_TOLD: &str = "no picture: the user has not been told yet that it goes to the AI";
+
+/// Each of the places that hold the Dive back is enough by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lock {
+    /// `brake.rs`, which every act goes by.
+    Brake,
+    /// What the Dive may do now.
+    Mode,
+    /// The mode that is kept, written down and shown.
+    Kept,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The locks that a test finds shut. Without any it is of a machine where the Dive may act.
+    pub(crate) static SHUT: std::cell::RefCell<Vec<Lock>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Another terminal is in sight, or the session is locked.
+    pub(crate) static AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `lock` lets it act. Only a test opens one and not the others, to see that one is enough.
+pub(crate) fn lets(lock: Lock) -> bool {
+    #[cfg(test)]
+    return !SHUT.with_borrow(|shut| shut.contains(&lock));
+    #[cfg(not(test))]
+    {
+        let _ = lock;
+        acts_here()
+    }
+}
+
+/// Whether the Dive may act on this machine: only a virtual machine marked for it, for now. Read anew each time, for the mark may be
+/// gone, and what cannot be read is a no. After one no it stays so until the daemon starts again: what lume-comp must be able to do was
+/// not asked for meanwhile, and a request that the Dive began by one rule does not go on by another.
+pub(crate) fn acts_here() -> bool {
+    #[cfg(test)]
+    return SHUT.with_borrow(Vec::is_empty);
+    #[cfg(not(test))]
+    {
+        static WAS_SHUT: AtomicBool = AtomicBool::new(false);
+        stays(&WAS_SHUT, crate::direct::Allowed::here().is_some())
+    }
+}
+
+/// Whether it may act `now`, and never was told that it may not.
+fn stays(was_shut: &AtomicBool, now: bool) -> bool {
+    if !now {
+        was_shut.store(true, Ordering::Release);
+    }
+    now && !was_shut.load(Ordering::Acquire)
+}
+
+/// What `lume-comp` can do for the Dive. All that it needs is for acts: where it only looks, one of any age will do.
+pub(crate) async fn serves(socket: &Path) -> io::Result<Serves> {
+    match DiveLeaseClient::serves_at(socket).await? {
+        Serves::TooOld if !acts_here() => Ok(Serves::Listens),
+        serves => Ok(serves),
+    }
+}
+
+/// Why the mode of now lets nothing out: `why`, or that there is no other mode here.
+pub(crate) fn why_not(why: &'static str) -> &'static str {
+    if acts_here() { why } else { ONLY_LOOKS }
+}
+
+/// What the Dive does here when the user would like `mode`.
+pub(crate) fn mode(lock: Lock, mode: DiveMode) -> DiveMode {
+    if lets(lock) { mode } else { DiveMode::Guide }
+}
+
+/// Whether the user still has to read what goes to the AI. In a machine marked for tests nobody is there to read it.
+pub(crate) fn has_to_tell(config: &DiveConfig) -> bool {
+    !config.is_told() && !acts_here()
+}
+
+/// Whether a window, or a tab, is one that the user keeps private. Where the Dive only looks the names that the user reads of are always
+/// among them, whatever `dive.json` lists, and a title is enough: the vault of a browser is a page of it.
+pub(crate) fn is_private(app_id: &str, title: &str, config: &DiveConfig) -> bool {
+    const VAULTS: [&str; 10] = ["scrcpy", "bitwarden", "keepass", ".kdbx", "1password", "enpass", "seahorse", "senhas e chaves", "passwords and keys", "gnome-keyring"];
+    /// The whole title that the commands of this system give to the screen of a phone or of a tablet. A page about one is not that.
+    const MIRRORED: [&str; 2] = ["galaxy s22 ultra", "tab s7 lite"];
+    if is_window_blocked(app_id, title, config) {
+        return true;
+    }
+    if acts_here() {
+        return false;
+    }
+    let made_with = default_blocked_app_ids();
+    let added = config.blocked_app_ids.iter().map(|name| name.trim().to_lowercase()).filter(|name| !name.is_empty() && !made_with.contains(name));
+    let title_says = VAULTS.into_iter().map(String::from).chain(added).any(|name| title.to_lowercase().contains(&name));
+    title_says || MIRRORED.contains(&title.trim().to_lowercase().as_str()) || is_window_blocked(app_id, title, &DiveConfig { blocked_app_ids: made_with, ..DiveConfig::default() })
+}
+
+/// The same for a window, where the program behind it counts too: one that chose its own title and `app_id` is still told by the file that
+/// runs. lume-comp may not say which process that is, and it may not be read: then only what the window says counts.
+pub(crate) fn is_private_window(w: &WmWindow, config: &DiveConfig) -> bool {
+    let runs = || std::fs::read_link(format!("/proc/{}/exe", w.pid)).ok()?.file_name().map(|name| name.to_string_lossy().into_owned());
+    is_private(&w.app_id, &w.title, config) || !acts_here() && w.pid != 0 && runs().is_some_and(|program| is_private(&program, "", config))
+}
+
+/// Asked right before anything of the screen is put together for a model, be it the picture, a text or the title of a window: when one
+/// may not go, none does. In a machine of tests what lies behind the window in
+/// front does not count, and a private window in front is for `capture.rs` everywhere.
+pub(crate) fn may_show(wm: &WmState, config: &DiveConfig) -> Result<(), String> {
+    if has_to_tell(config) {
+        return Err(NOT_TOLD.into());
+    }
+    if acts_here() {
+        return Ok(());
+    }
+    if wm.windows.is_empty() && wm.outputs.is_empty() {
+        return Err(NOBODY_TOLD.into());
+    }
+    // Whether another window covers it is not asked: a window may be translucent.
+    let on_top: Vec<i32> = wm.workspaces.iter().filter(|desktop| desktop.active).map(|desktop| desktop.id).collect();
+    let is_shown = |w: &&WmWindow| !w.minimized && (on_top.is_empty() || on_top.contains(&w.workspace_id));
+    match wm.windows.iter().filter(is_shown).find(|w| is_private_window(w, config)) {
+        Some(w) => Err(format!("{PRIVATE_IN_SIGHT}: '{}'. The user has to minimize it first", w.app_id)),
+        None => Ok(()),
+    }
+}
+
+/// The windows that a model may hear of: a private one that is away is not told of either. Where the Dive may act all of them are, for
+/// it may have to leave one alone.
+pub(crate) fn told_of(mut wm: WmState, config: &DiveConfig) -> WmState {
+    if !acts_here() {
+        wm.windows.retain(|w| !is_private_window(w, config));
+    }
+    wm
+}
+
+/// Asked with everything ready, right before it is written to a model: the user may have locked the screen or brought up a vault while the
+/// AI was waited for. Whoever was given no `lume-comp` to ask sends nothing.
+pub(crate) async fn may_send(comp: Option<&LumeCompBackend>, config: &DiveConfig) -> Result<(), String> {
+    match comp {
+        _ if acts_here() => Ok(()),
+        Some(comp) => may_tell(comp, config).await,
+        None => Err(ONLY_LOOKS.into()),
+    }
+}
+
+/// Asked by the models that only serve what acts or speaks: their questions have parts of the screen in them, and nobody holds those back.
+pub(crate) fn may_help() -> Result<(), String> {
+    if acts_here() { Ok(()) } else { Err(ONLY_LOOKS.into()) }
+}
+
+/// What the user reads when a request ends in the middle for `why`. `None`: it is another reason.
+pub(crate) fn held_back(why: &str) -> Option<&'static str> {
+    [(PRIVATE_IN_SIGHT, "Parei: apareceu uma janela que eu nunca envio (gerenciador de senhas, pedido de senha, ou a tela do celular ou do tablet), e daí em diante não enviei mais nada. Minimize-a e pergunte de novo."), (MAY_BE_LOCKED, "Parei: a tela foi bloqueada ou deixou de estar à vista, e daí em diante não enviei mais nada."), (NOBODY_TOLD, "Parei: o sistema deixou de dizer quais janelas estão abertas, e daí em diante não enviei mais nada.")]
+        .into_iter()
+        .find_map(|(what, says)| why.starts_with(what).then_some(says))
+}
+
+/// Whether anything of the screen may go to a model right now: lume-comp says which windows there are, none in sight is private, and the
+/// screen is open.
+pub(crate) async fn may_tell(comp: &LumeCompBackend, config: &DiveConfig) -> Result<(), String> {
+    if acts_here() {
+        return Ok(());
+    }
+    is_open(comp.socket_path()).await?;
+    may_show(&comp.snapshot().await.map_err(|_| NOBODY_TOLD)?, config)
+}
+
+/// Whether the screen is open, asked before and after a picture: lume-comp says whether it is locked.
+/// Without an answer there is no picture.
+pub(crate) async fn is_open(socket: &Path) -> Result<(), String> {
+    if acts_here() {
+        return Ok(());
+    }
+    // The session last: lume-comp may take its time.
+    DiveLeaseClient::is_open_at(socket).await.map_err(|err| format!("{MAY_BE_LOCKED}: {err}"))?;
+    let seen = tokio::time::timeout(SEEN_IN, is_seen(socket)).await.unwrap_or_else(|_| Err("logind does not answer".into()));
+    seen.map_err(|err| format!("{MAY_BE_LOCKED}: {err}"))
+}
+
+/// No answer about the session is waited for longer.
+const SEEN_IN: Duration = Duration::from_secs(1);
+
+/// What logind says of the session that the process of `lume-comp` is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Session {
+    /// Where logind has it.
+    path: String,
+    /// The same of the session that it takes for the one with the screen of the user.
+    shown: String,
+    active: bool,
+    state: String,
+    kind: String,
+    locked: bool,
+}
+
+impl Session {
+    /// Whether the screen shows it and nobody locked it. All of it has to be said, and the same by both: beside it a user may have an old
+    /// one that closes, and one without a screen that is active too.
+    fn is_in_sight(&self) -> Result<(), String> {
+        let why = match self {
+            _ if self.path != self.shown => "lume-comp is in another session than the one of the screen",
+            _ if !self.active || self.state != "active" => "another terminal is in sight",
+            _ if self.kind != "wayland" => "the session of lume-comp has no screen",
+            _ if self.locked => "the session is locked",
+            _ => return Ok(()),
+        };
+        Err(why.into())
+    }
+}
+
+/// Whether the session of `lume-comp` is the one that the screen shows, and nobody locked it: on another terminal (Ctrl+Alt+F3) lume-comp
+/// goes on and says nothing of that. logind knows, by the process that answers on the socket. In no session is a no.
+async fn is_seen(socket: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    if true {
+        let _ = socket;
+        return if AWAY.get() { Err("not the session in sight".into()) } else { Ok(()) };
+    }
+    const LOGIND: &str = "org.freedesktop.login1";
+    crate::session::reach("logind")?;
+    static BUS: tokio::sync::OnceCell<zbus::Connection> = tokio::sync::OnceCell::const_new();
+    let fails = |err: zbus::Error| err.to_string();
+    let bus = BUS.get_or_try_init(zbus::Connection::system).await.map_err(fails)?;
+    let manager = zbus::Proxy::new(bus, LOGIND, "/org/freedesktop/login1", "org.freedesktop.login1.Manager").await.map_err(fails)?;
+    let peer = tokio::net::UnixStream::connect(socket).await.and_then(|comp| comp.peer_cred()).map_err(|err| err.to_string())?;
+    let pid = peer.pid().and_then(|pid| u32::try_from(pid).ok()).ok_or("nobody knows the process of lume-comp")?;
+    let path: OwnedObjectPath = manager.call("GetSessionByPID", &(pid,)).await.map_err(fails)?;
+    let user: OwnedObjectPath = manager.call("GetUser", &(peer.uid(),)).await.map_err(fails)?;
+    // Asked anew each time, and not as it was told last.
+    let of = async |path: &OwnedObjectPath, what: &'static str| {
+        let proxy = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(bus).destination(LOGIND)?.path(path.clone())?.interface(what)?;
+        proxy.cache_properties(zbus::proxy::CacheProperties::No).build().await
+    };
+    let user = of(&user, "org.freedesktop.login1.User").await.map_err(fails)?;
+    let session = of(&path, "org.freedesktop.login1.Session").await.map_err(fails)?;
+    let (_, shown): (String, OwnedObjectPath) = user.get_property("Display").await.map_err(fails)?;
+    let told = Session {
+        path: path.to_string(),
+        shown: shown.to_string(),
+        active: session.get_property("Active").await.map_err(fails)?,
+        state: session.get_property("State").await.map_err(fails)?,
+        kind: session.get_property("Type").await.map_err(fails)?,
+        locked: session.get_property("LockedHint").await.map_err(fails)?,
+    };
+    told.is_in_sight()
+}
+
+/// Whether the pictures that went out stay on this computer for a while.
+pub(crate) fn keeps_pictures(config: &DiveConfig) -> bool {
+    config.keep_pictures && acts_here()
+}
+
+/// Why the Dive does not come on with the AI that the settings ask for: the user reads the name of the one that gets what they send, and
+/// no other may answer in its place.
+pub(crate) fn other_ai(config: &DiveConfig) -> Option<&'static str> {
+    (!acts_here() && config.engine.answering().1.is_some()).then_some("O Dive continua desligado: neste computador ele só usa o Claude, e as configurações pedem outra IA. Escolha Claude nelas.")
+}
+
+/// What of an event goes to the record on the disk where the Dive only looks: numbers, yes and no, and why something failed, in the fixed
+/// words of the Dive. No text of the user, of the AI or of the screen is any of these. A field that comes later is left out too.
+pub(crate) fn recorded(fields: &Value) -> Value {
+    fn of(key: &str, value: &Value) -> Option<Value> {
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => Some(value.clone()),
+            Value::String(text) => said(key, text).map(Value::from),
+            Value::Array(all) => Some(all.iter().filter_map(|one| of(key, one)).collect::<Vec<_>>().into()),
+            Value::Object(all) => Some(all.iter().filter_map(|(key, one)| Some((key.clone(), of(key, one)?))).collect::<serde_json::Map<_, _>>().into()),
+        }
+    }
+    fn said(key: &str, text: &str) -> Option<String> {
+        const CODES: [&str; 9] = ["op", "peer", "end", "outcome", "origin", "worker", "backend", "thinks", "version"];
+        let is_code = text.len() <= 24 && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.- ".contains(&b));
+        match key {
+            "error" | "errors" | "why" => Some(crate::daemon::in_plain_words(text).into()),
+            _ if CODES.contains(&key) && is_code => Some(text.into()),
+            _ => None,
+        }
+    }
+    of("", fields).unwrap_or_default()
+}
+
+/// A line for the journal of the system: where the Dive only looks it says where in the program it is from, and not what it says, for that
+/// may have words of the user, of the AI or of the screen in it.
+pub(crate) fn logged(out: &mut impl io::Write, record: &log::Record<'_>) -> io::Result<()> {
+    let (level, target) = (record.level(), record.target());
+    if acts_here() {
+        writeln!(out, "[{level} {target}] {}", record.args())
+    } else {
+        writeln!(out, "[{level} {target}] {}:{}", record.file().unwrap_or_default(), record.line().unwrap_or_default())
+    }
+}
+
+/// The same for a panic, whose message may quote the text that it was about.
+pub(crate) fn hush_panics() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        if acts_here() {
+            before(panic);
+        } else if let Some(at) = panic.location() {
+            eprintln!("lume-dived: a part of it broke off at {}:{}", at.file(), at.line());
+        }
+    }));
+}
+
+/// Asked right before the microphone opens.
+pub(crate) fn may_hear() -> Result<(), String> {
+    if acts_here() { Ok(()) } else { Err("refused: on this computer Lume Dive has no voice, and does not listen".into()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the session of lume-comp counts, and only with all of it in order.
+    #[test]
+    fn the_session_in_sight_is_the_one_of_lume_comp_open_and_with_a_screen() {
+        let own = Session { path: "/s/20".into(), shown: "/s/20".into(), active: true, state: "active".into(), kind: "wayland".into(), locked: false };
+        assert_eq!(own.is_in_sight(), Ok(()));
+        for (name, other) in [
+            ("an old one", Session { state: "closing".into(), ..own.clone() }),
+            ("an old one that is not active", Session { state: "closing".into(), active: false, ..own.clone() }),
+            ("one without a screen", Session { path: "/s/3".into(), shown: "/s/3".into(), kind: "unspecified".into(), ..own.clone() }),
+            ("two that do not agree", Session { shown: "/s/7".into(), ..own.clone() }),
+            ("the user has none with a screen", Session { shown: "/".into(), ..own.clone() }),
+            ("another terminal", Session { active: false, state: "online".into(), ..own.clone() }),
+            ("on a terminal", Session { kind: "tty".into(), ..own.clone() }),
+            ("locked", Session { locked: true, ..own.clone() }),
+        ] {
+            assert!(other.is_in_sight().is_err(), "{name}");
+        }
+    }
+
+    /// The mark goes and comes back, or could not be read once: what began by one rule does not go on by another.
+    #[test]
+    fn once_shut_it_stays_shut_until_the_next_start() {
+        for (reads, last) in [(&[true, true][..], true), (&[true, false, true], false), (&[false, true], false)] {
+            let was_shut = AtomicBool::new(false);
+            assert_eq!(reads.iter().map(|now| stays(&was_shut, *now)).last(), Some(last), "{reads:?}");
+        }
+    }
+}

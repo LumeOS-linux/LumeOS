@@ -88,6 +88,10 @@ pub struct Screen {
     pub list: String,
     /// The kind of the picture, and the picture in base64.
     pub picture: Option<(String, String)>,
+    /// Why there is no picture.
+    pub refused: Option<String>,
+    /// Who says whether it may still go out.
+    pub(crate) comp: Option<lume_wm::lume_comp::LumeCompBackend>,
 }
 
 /// The program, the model, the effort and the key of a process.
@@ -272,6 +276,11 @@ fn build_prompt_envelope(
     };
 
     let mode_rules = match mode {
+        DiveMode::Guide if !crate::onde::acts_here() => {
+            "CURRENT MODE: GUIDE (read-only), and on this computer there is no other: nobody can turn on a mode that acts here. Do NOT call \
+             `dive_act_batch`, `dive_open` or `dive_window_action`. Use `dive_see` + `dive_guide` to highlight targets on screen, and tell the \
+             user in words what to do themselves."
+        }
         DiveMode::Guide => {
             "CURRENT MODE: GUIDE (read-only). Do NOT call `dive_act_batch` or `dive_open`. \
              Use `dive_see` + `dive_guide` to highlight targets on screen, or briefly ask the user to toggle Act mode."
@@ -387,6 +396,11 @@ pub async fn run_subscription_turn(
     trips.asked(full_prompt.len(), picture, usize::from(picture > 0));
     let mut payload = serde_json::to_string(&input_msg).unwrap_or_default();
     payload.push('\n');
+    if let Err(summary) = crate::onde::may_send(screen.comp.as_ref(), &config).await {
+        let _ = child.kill().await;
+        let _ = tx.send(TurnEvent::Finished { ok: false, summary }).await;
+        return;
+    }
     let ends_at = tokio::time::Instant::now() + LONGEST;
     let sent = tokio::time::timeout(SILENCE, async {
         stdin.write_all(payload.as_bytes()).await?;
@@ -664,7 +678,7 @@ mod tests {
         warm.prewarm(&config).await;
         let first = warm.ready.lock().await.as_ref().unwrap().1.id().unwrap();
         assert_eq!(crate::peer::turn_of(first), None, "while it waits it may not act");
-        let screen = Screen { list: "1042 button \"Salvar\" @5,5".into(), picture: Some(("image/jpeg".into(), "QUJD".into())) };
+        let screen = Screen { list: "1042 button \"Salvar\" @5,5".into(), picture: Some(("image/jpeg".into(), "QUJD".into())), refused: None, comp: None };
         asks(&warm, &config, screen, 7).await;
         assert_eq!(crate::peer::turn_of(first), None, "and not once the request is over");
         assert!(warm.ready.lock().await.is_none(), "one for each request");

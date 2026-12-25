@@ -12,6 +12,9 @@ use serde_json::{Map, Value, json};
 use crate::paths::config_path;
 use crate::safety::default_blocked_app_ids;
 
+/// Which text about what goes to the AI the window shows. A text that tells of more gets a higher one, and the user is asked again.
+pub const TOLD: u32 = 1;
+
 /// Who listens, talks and decides what to do on screen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -188,6 +191,9 @@ pub struct DiveConfig {
     /// The [`SAFETY_VERSION`] the user turned it on in. `enabled` counts only for that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled_for: Option<u32>,
+    /// The [`TOLD`] that the user read and agreed to, before the first picture of the screen went out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<u32>,
     /// The file is there and could not be read whole: the Dive stays off, and nothing is written over it.
     #[serde(skip)]
     pub unreadable: bool,
@@ -281,6 +287,7 @@ impl Default for DiveConfig {
             keep_pictures: true,
             enabled: false,
             enabled_for: None,
+            told: None,
             unreadable: false,
             off_since_update: false,
         }
@@ -408,13 +415,22 @@ impl DiveConfig {
         if let Some(version) = self.enabled_for {
             file.insert("enabled_for".into(), json!(version));
         }
+        if let Some(version) = self.told {
+            file.insert("told".into(), json!(version));
+        }
         write_whole(path, &serde_json::to_vec_pretty(&file)?)
     }
 
-    /// Settings that come from elsewhere may turn the Dive off, never on.
+    /// Whether the user agreed to what goes to the AI, as it is told now.
+    pub fn is_told(&self) -> bool {
+        self.told == Some(TOLD)
+    }
+
+    /// Settings that come from elsewhere may turn the Dive off, never on, and nobody else says what the user has read.
     pub fn keep_switch_of(&mut self, own: &Self) {
         self.enabled &= own.enabled;
         self.enabled_for = own.enabled_for;
+        self.told = own.told;
         self.off_since_update = own.off_since_update;
         self.unreadable = own.unreadable;
     }

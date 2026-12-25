@@ -93,6 +93,7 @@ async fn judge_once(config: &DiveConfig, model: &str, turn: &str) -> Result<Valu
         .spawn()
         .map_err(|e| format!("cannot start claude: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("claude has no stdin")?;
+    crate::onde::may_help()?;
     stdin.write_all(turn.as_bytes()).await.map_err(|e| e.to_string())?;
     drop(stdin);
     let out = tokio::time::timeout(std::time::Duration::from_secs(90), child.wait_with_output())

@@ -18,16 +18,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use lume_dive_core::config::{
-    DiveConfig, DiveEngine, VoiceProvider,
+    DiveConfig, DiveEngine, TOLD, VoiceProvider,
 };
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::protocol::{
-    Beside,
+    Accessibility, Beside,
     ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, StepEntry,
 };
 use lume_dive_core::safety::{
     AGENTS_OFF, SETTINGS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_own_window, is_settings_file, is_terminal,
-    is_window_blocked, shows_settings_file, shows_settings_folder,
+    shows_settings_file, shows_settings_folder,
 };
 use lume_wm::lume_comp::{
     DIVE_IS_OFF, DiveFailure, DiveLeaseClient, DiveStreamEvent, DiveTurnClient, InputRefused, LumeCompBackend, Serves, classify_dive_error,
@@ -57,6 +57,7 @@ use crate::{porta, trava};
 use crate::look::{self, Marks};
 use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt};
 use crate::scene::{About, Element, Rect, Scene, SceneClient};
+use crate::onde::{self, Lock};
 use crate::session;
 use crate::trace;
 use crate::usage::credits;
@@ -370,7 +371,9 @@ impl SharedState {
         self.typed.starts_with(self.title_of_the_editor());
     }
 
-    pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
+    pub(crate) fn new(mut config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
+        // Also what is written down from here on: should this machine let the Dive act one day, that takes a click of the user.
+        config.default_mode = onde::mode(Lock::Kept, config.default_mode);
         let status = DiveStatus {
             phase: DivePhase::Idle,
             engine: config.engine.answering().0,
@@ -388,6 +391,8 @@ impl SharedState {
             one_escape: false,
             outside_shut: false,
             accessibility: None,
+            only_looks_here: !onde::acts_here(),
+            has_to_tell: onde::has_to_tell(&config),
             turn: 0,
         };
         let switch = Switch::new(config.enabled);
@@ -576,7 +581,9 @@ impl SharedState {
     /// A turn that only looks goes on, unless the Dive is turned off.
     fn allow(&mut self, mode: DiveMode, enabled: bool) {
         let ends = self.turn_open && if enabled { self.acts_on_windows() } else { self.config.enabled };
+        let mode = onde::mode(Lock::Kept, mode);
         self.status.mode = mode;
+        self.knows_where();
         self.config.enabled = enabled;
         self.switch.set(enabled);
         if mode == DiveMode::Act && enabled {
@@ -595,6 +602,15 @@ impl SharedState {
         if !enabled {
             self.go_dark();
         }
+    }
+
+    fn turn_open_now(&self) -> Option<u64> {
+        self.turn_open.then_some(self.turns)
+    }
+
+    /// What the window has to know of this machine.
+    fn knows_where(&mut self) {
+        (self.status.only_looks_here, self.status.has_to_tell) = (!onde::acts_here(), onde::has_to_tell(&self.config));
     }
 
     /// Where it stands what the accessibility of the session was like before the Dive.
@@ -643,6 +659,7 @@ impl SharedState {
         self.allow(mode, config.enabled);
         self.awake.send_replace(!config.enabled);
         self.config = config.clone();
+        self.knows_where();
         self.status.off_notice = notice;
         self.note_coming_on();
         self.broadcast_status();
@@ -1203,7 +1220,7 @@ impl SharedState {
 
     /// What Dive may do now: what the HUD says, or less when the turn asked for less.
     pub(crate) fn mode(&self) -> DiveMode {
-        if self.only_looks.is_some() { DiveMode::Guide } else { self.status.mode }
+        if self.only_looks.is_some() { DiveMode::Guide } else { onde::mode(Lock::Mode, self.status.mode) }
     }
 
     /// Whether the last text of the turn may not be whole where it went.
@@ -1434,7 +1451,15 @@ async fn get_ready(shared: &Arc<Mutex<SharedState>>) {
 /// Asks the user about the accessibility that a Dive that is off left on. Nobody waits for it.
 fn offer_soon(shared: &Arc<Mutex<SharedState>>) {
     let shared = Arc::clone(shared);
-    tokio::spawn(async move { crate::a11y::offer(&shared).await });
+    tokio::spawn(async move {
+        crate::a11y::offer(&shared).await;
+        // Where it only looks nobody has to click for that: what is offered here is only what the Dive itself turned on, and no screen
+        // reader needs it. `give_back` asks for both again.
+        let is_ours = matches!(shared.lock().await.status.accessibility, Some(Accessibility::StillOn | Accessibility::SettingOn));
+        if is_ours && !onde::acts_here() {
+            let _ = crate::a11y::give_back(&shared).await;
+        }
+    });
 }
 
 /// Ends the models that wait for the next turn, once the Dive is off.
@@ -1454,8 +1479,18 @@ async fn rest(shared: &Arc<Mutex<SharedState>>) {
 /// safety rules. Then the file says so too, for `lume-comp`.
 fn come_up(settings: &Path) -> (DiveConfig, Option<String>) {
     let retired = DiveConfig::retire_switch(settings);
-    let config = DiveConfig::load_from(settings);
+    let mut config = DiveConfig::load_from(settings);
+    // It was on before the user could read what goes to the AI, or for another one than they read of.
+    let held = Some(onde::TELL_FIRST).filter(|_| onde::has_to_tell(&config)).or_else(|| onde::other_ai(&config)).filter(|_| config.enabled);
+    if held.is_some() {
+        // The file says off too, for lume-comp reads it.
+        config.enabled = false;
+        if let Err(err) = session::save_switch(&config, settings) {
+            log::warn!("lume-dived: off, and {} could not say so: {err}", settings.display());
+        }
+    }
     let notice = match retired {
+        _ if held.is_some() => held.map(String::from),
         _ if config.unreadable => Some(UNREADABLE.to_string()),
         Err(err) => {
             log::warn!("lume-dived: off, and {} could not say so: {err}", settings.display());
@@ -1569,7 +1604,7 @@ async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: DiveHearer) {
             (known, ask, off) = (false, None, None);
         } else if !known && (ask.is_some_and(|(at, _)| at <= Instant::now()) || ask.is_none() && event.is_some()) {
             let socket = shared.lock().await.comp.socket_path().to_path_buf();
-            let said = DiveLeaseClient::serves_at(&socket).await;
+            let said = onde::serves(&socket).await;
             let is_off = match &said {
                 Ok(serves) => *serves == Serves::Off,
                 Err(err) => err.to_string() == DIVE_IS_OFF,
@@ -2448,6 +2483,7 @@ fn takes_controls(req: &ClientRequest) -> bool {
         | R::GetConfig
         | R::UpdateConfig { .. }
         | R::SetControl { .. }
+        | R::Understood { .. }
         | R::GiveAccessibilityBack
         | R::SetMode { .. }
         | R::SetEngine { .. }
@@ -2724,6 +2760,19 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
             reading_ahead(&shared, &mut lines, &mut waiting, false, work).await
         };
         let Some(mut reply) = done else { return Ok(()) };
+        if !onde::acts_here() {
+            // By itself: in the condition it would hold the state for as long as `still_shows` waits for it, which is for ever.
+            let open = shared.lock().await.turn_open_now();
+            if peer == Peer::Model && let Some(of) = open && !still_shows(&shared, of).await {
+                // With an answer its model would send the whole conversation once more before it ends.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                return Ok(());
+            }
+            if peer != Peer::Hud && let Some(status) = &mut reply.status {
+                // What the Dive answered, and the title of a window.
+                (status.last_message, status.active_window_title) = (None, None);
+            }
+        }
         reply.turn = asked.turn();
         send_reply(&mut write_half, &reply).await?;
     }
@@ -2744,6 +2793,7 @@ fn begins_work(req: &ClientRequest, st: &SharedState) -> bool {
         | ClientRequest::GetConfig
         | ClientRequest::UpdateConfig { .. }
         | ClientRequest::SetControl { .. }
+        | ClientRequest::Understood { .. }
         | ClientRequest::GiveAccessibilityBack
         | ClientRequest::SetMode { .. }
         | ClientRequest::SetEngine { .. }
@@ -2769,7 +2819,8 @@ fn read_again(st: &mut SharedState) -> bool {
     if config.unreadable {
         return false;
     }
-    st.config = DiveConfig { enabled: false, ..config };
+    st.config = DiveConfig { enabled: false, default_mode: onde::mode(Lock::Kept, config.default_mode), ..config };
+    st.knows_where();
     st.status.mode = st.config.default_mode;
     st.status.engine = st.config.engine.answering().0;
     st.status.voice_reply = st.config.voice_reply;
@@ -2810,7 +2861,7 @@ fn on_not_saved(st: &mut SharedState) -> DaemonReply {
 async fn begins_to_listen(shared: &Arc<Mutex<SharedState>>, socket: &Path, click: u64) -> Result<(), &'static str> {
     let asks = async {
         loop {
-            match DiveLeaseClient::serves_at(socket).await {
+            match onde::serves(socket).await {
                 Ok(Serves::Listens) => {
                     tokio::time::sleep(HEARD_FROM).await;
                     return Ok(());
@@ -2826,6 +2877,28 @@ async fn begins_to_listen(shared: &Arc<Mutex<SharedState>>, socket: &Path, click
     tokio::time::timeout(LISTENS_IN, asks).await.unwrap_or(Err(NOT_LISTENING))
 }
 
+/// The user clicked in the window that they read what goes to the AI. It counts once it is written down, and turns nothing on.
+async fn understood(shared: &Arc<Mutex<SharedState>>, told: u32) -> DaemonReply {
+    let mut st = shared.lock().await;
+    if told != TOLD {
+        // A window of before or after an update shows another text.
+        return DaemonReply::err(onde::TELL_FIRST);
+    }
+    if st.config.unreadable {
+        return DaemonReply::err(UNREADABLE);
+    }
+    let config = DiveConfig { told: Some(told), ..st.config.clone() };
+    if st.save_control(&config).is_err() {
+        return DaemonReply::err(ON_NOT_SAVED);
+    }
+    st.config = config;
+    st.knows_where();
+    st.status.off_notice = st.status.off_notice.take().filter(|why| why != onde::TELL_FIRST);
+    st.broadcast_status();
+    let _ = st.events_tx.send(DaemonEvent::ConfigUpdated { config: st.config.clone() });
+    DaemonReply::ok_status(st.status.clone())
+}
+
 /// The user turned the Dive on or off. On only with that written down: `lume-comp` reads it there,
 /// and so does the next start.
 async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply {
@@ -2834,12 +2907,20 @@ async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply 
         // The button said what it knew before this. The click that counts is one on what it says now.
         return DaemonReply::err(if read_again(&mut st) { READ_AGAIN } else { UNREADABLE });
     }
+    if on && onde::has_to_tell(&st.config) {
+        st.knows_where();
+        st.broadcast_status();
+        return DaemonReply::err(onde::TELL_FIRST);
+    }
+    if on && let Some(why) = onde::other_ai(&st.config) {
+        return DaemonReply::err(why);
+    }
     st.clicks += 1;
     if on && !st.config.enabled {
         // The one that runs, and not the one on the disk: that one begins at the next login.
         let (click, socket) = (st.clicks, st.comp.socket_path().to_path_buf());
         drop(st);
-        let able = DiveLeaseClient::serves_at(&socket).await;
+        let able = onde::serves(&socket).await;
         st = shared.lock().await;
         if st.clicks != click {
             // The user clicked again meanwhile, and that one counts.
@@ -2981,7 +3062,8 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         // Taken in `handle_client`, which knows the process that answers.
         ClientRequest::Answer { .. } => DaemonReply::err(crate::peer::ONLY_THE_USER),
         ClientRequest::GetStatus => {
-            let st = shared.lock().await;
+            let mut st = shared.lock().await;
+            st.knows_where();
             DaemonReply::ok_status(st.status.clone())
         }
         ClientRequest::GetConfig => {
@@ -2993,6 +3075,17 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             if st.config.unreadable {
                 // What the HUD sends goes by settings nobody read, and it shows them as changed.
                 let why = if read_again(&mut st) { READ_AGAIN } else { UNREADABLE };
+                let _ = st.events_tx.send(DaemonEvent::ConfigUpdated { config: st.config.clone() });
+                return DaemonReply::err(why);
+            }
+            if config.default_mode == DiveMode::Act && !onde::lets(Lock::Kept) {
+                // The window shows what it asked for until it hears what there is.
+                let _ = st.events_tx.send(DaemonEvent::ConfigUpdated { config: st.config.clone() });
+                st.knows_where();
+                st.broadcast_status();
+                return DaemonReply::err(onde::NOT_HERE);
+            }
+            if let Some(why) = onde::other_ai(&config).filter(|_| st.config.enabled) {
                 let _ = st.events_tx.send(DaemonEvent::ConfigUpdated { config: st.config.clone() });
                 return DaemonReply::err(why);
             }
@@ -3013,6 +3106,8 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 let cache = st.screen_cache.clone();
                 tokio::spawn(async move { cache.invalidate().await });
             }
+            let other = onde::other_ai(&st.config).filter(|_| onde::other_ai(&config).is_none());
+            st.status.off_notice = st.status.off_notice.take().filter(|why| Some(why.as_str()) != other);
             st.config = config.clone();
             st.save_settings();
             if worker_changed {
@@ -3033,9 +3128,13 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             DaemonReply::ok_payload(serde_json::to_value(&config).unwrap_or_default())
         }
         ClientRequest::SetControl { on } => set_control(shared, on).await,
+        ClientRequest::Understood { told } => understood(shared, told).await,
         ClientRequest::GiveAccessibilityBack => crate::a11y::give_back(shared).await,
         ClientRequest::SetMode { mode } => {
             let mut st = shared.lock().await;
+            if mode == DiveMode::Act && !onde::lets(Lock::Kept) {
+                return DaemonReply::err(onde::NOT_HERE);
+            }
             let enabled = st.config.enabled;
             st.allow(mode, enabled);
             st.broadcast_status();
@@ -3043,6 +3142,9 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         }
         ClientRequest::SetEngine { engine } => {
             let mut st = shared.lock().await;
+            if let Some(why) = onde::other_ai(&DiveConfig { engine, ..st.config.clone() }).filter(|_| st.config.enabled) {
+                return DaemonReply::err(why);
+            }
             let (answers, why) = engine.answering();
             st.status.engine = answers;
             st.config.engine = engine;
@@ -3171,14 +3273,28 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         ClientRequest::McpContext { include_a11y } => {
             let _time = times::part(shared, Part::Tree).await;
             refresh_windows(shared).await;
-            let wm_state = shared.lock().await.wm_state.clone();
+            let (wm_state, config, comp) = {
+                let st = shared.lock().await;
+                (st.wm_state.clone(), st.config.clone(), st.comp.clone())
+            };
+            if let Err(why) = onde::may_tell(&comp, &config).await {
+                return DaemonReply::err(why);
+            }
+            let wm_state = onde::told_of(wm_state, &config);
 
             let a11y = if include_a11y {
                 let scene = refresh_scene(shared, "mcp_context").await;
+                if !onde::acts_here() && private_tab(&scene, &config) {
+                    return DaemonReply::err(format!("{}: a tab", onde::PRIVATE_IN_SIGHT));
+                }
                 Some(json!({ "text": scene.to_prompt(), "elements": scene.elements, "note": scene.note }))
             } else {
                 None
             };
+            // A private window may have come while it was read.
+            if let Err(why) = onde::may_tell(&comp, &config).await {
+                return DaemonReply::err(why);
+            }
 
             let mode = {
                 let mut st = shared.lock().await;
@@ -3311,7 +3427,7 @@ async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmActi
             return DaemonReply::err(DIVE_OFF);
         }
         if st.mode() != DiveMode::Act {
-            return DaemonReply::err("window actions need Act mode: Guide only looks");
+            return DaemonReply::err(onde::why_not("window actions need Act mode: Guide only looks"));
         }
     }
     if !is_allowed_window_action(&action) {
@@ -3436,9 +3552,7 @@ async fn execute_mcp_open(
     let config_snapshot = {
         let st = shared.lock().await;
         if st.mode() != DiveMode::Act {
-            return DaemonReply::err(
-                "dive_open denied: currently in Guide mode. Switch the HUD to Act mode to open apps or URLs.",
-            );
+            return DaemonReply::err(onde::why_not("dive_open denied: currently in Guide mode. Switch the HUD to Act mode to open apps or URLs."));
         }
         if !st.config.enabled {
             return DaemonReply::err(DIVE_OFF);
@@ -4099,7 +4213,7 @@ pub(crate) async fn spawn_tts_if_enabled(shared: &Arc<Mutex<SharedState>>, text:
 /// comes before the check, or finds the voice in `tts_cancel` and cuts it.
 fn speak(st: &mut SharedState, text: &str) {
     let clean = text.trim();
-    if !st.config.enabled || !st.voice_ready || !st.status.voice_reply || clean.is_empty() {
+    if onde::may_hear().is_err() || !st.config.enabled || !st.voice_ready || !st.status.voice_reply || clean.is_empty() {
         return;
     }
     #[cfg(test)]
@@ -4694,6 +4808,8 @@ pub(crate) async fn start_prompt_turn(
             // `spawn_turn` ends it, with why.
             return;
         }
+        let worker_pool = worker_pool.asking(shared_clone.lock().await.comp.clone());
+        let _watch = (!onde::acts_here()).then(|| Ends(tokio::spawn(holds_back_the_screen(Arc::clone(&shared_clone), turn))));
         // Fast: one plan per look at the screen, from the warm worker.
         if tier == ExecutionTier::Fast {
             let climb = run_claude_skydive_loop(
@@ -4727,6 +4843,18 @@ pub(crate) async fn start_prompt_turn(
         let prompt = format!("{before}{}{prompt}", unsettled(&shared_clone).await);
         // Stopped, it goes on with nothing, and is told as a stop below.
         let screen = unless_stopped(screen_for_a_long_request(Arc::clone(&shared_clone)), cancel_rx.clone()).await;
+        let comp = shared_clone.lock().await.comp.clone();
+        let may_tell = onde::may_tell(&comp, &config).await;
+        if may_tell.is_err() || !onde::acts_here() && screen.picture.is_none() {
+            // Nothing goes out, neither the titles nor what was asked for: an answer without the screen would be a guess.
+            drop(at_work.take());
+            let why = may_tell.err().or(screen.refused).unwrap_or_else(|| "screen capture failed".into());
+            let mut st = shared_clone.lock().await;
+            let told = if still_on(&st, turn, epoch, &cancel_rx) { not_done(&why, None) } else { not_done(STOPPED, None) };
+            end_turn(&mut st, turn, false, &told);
+            return;
+        }
+        let wm_state = onde::told_of(wm_state, &config);
         let deep = shared_clone.lock().await.warm_deep.clone();
         tokio::spawn(switch.while_on(long_request(config, mode, wm_state, prompt, screen, deep, cancel_rx.clone(), epoch, tx)));
 
@@ -4755,6 +4883,8 @@ pub(crate) async fn start_prompt_turn(
                     }
                     let summary = if ok {
                         summary
+                    } else if let Some(why) = onde::held_back(&summary) {
+                        why.into()
                     } else if on {
                         log::warn!("lume-dived: the Deep turn failed: {summary}");
                         long_failure(&summary, st.proof.what_went(st.sent()).is_some())
@@ -4774,6 +4904,50 @@ pub(crate) async fn start_prompt_turn(
 
     let st = shared.lock().await;
     DaemonReply::ok_status(st.status.clone())
+}
+
+/// A task that ends with who began it.
+struct Ends(tokio::task::JoinHandle<()>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How often a request looks whether the screen may still go out.
+const LOOKS_EACH: Duration = Duration::from_millis(250);
+
+/// Ends the request `turn` once the screen may not go out any more: a model that goes on sends all of the conversation again with each
+/// answer of a tool, and the pictures in it.
+async fn holds_back_the_screen(shared: Arc<Mutex<SharedState>>, turn: u64) {
+    loop {
+        tokio::time::sleep(LOOKS_EACH).await;
+        if !still_shows(&shared, turn).await {
+            return;
+        }
+    }
+}
+
+/// Whether the request `turn` goes on and the screen may still go out. If only the first, it ends here, and its model with it.
+async fn still_shows(shared: &Arc<Mutex<SharedState>>, turn: u64) -> bool {
+    let (comp, config) = {
+        let st = shared.lock().await;
+        if st.turns != turn || !st.turn_open {
+            return false;
+        }
+        (st.comp.clone(), st.config.clone())
+    };
+    let Err(why) = onde::may_tell(&comp, &config).await else { return true };
+    let mut st = shared.lock().await;
+    if st.turns != turn || !st.turn_open {
+        return false;
+    }
+    let why = onde::held_back(&why).unwrap_or(LOOKS_ONLY);
+    st.stopped_by.get_or_insert(why);
+    st.cancel_turn_and_drop_lease(DivePhase::Idle, Some(why.into()));
+    end_turn(&mut st, turn, false, why);
+    false
 }
 
 /// One request of the direct Dive. A stop drops all of it at once: the question to the model, and the lease, which lets go of what
@@ -4999,8 +5173,10 @@ fn screen_for_a_long_request(shared: Arc<Mutex<SharedState>>) -> std::pin::Pin<B
         let told = dispatch_request(ClientRequest::McpContext { include_a11y: true }, &shared).await;
         let seen = dispatch_request(ClientRequest::McpCapture { window_id: None, max_dim: None }, &shared).await;
         let list = told.payload.as_ref().and_then(|told| told["a11y"]["text"].as_str()).unwrap_or_default().to_string();
+        let refused = seen.error.clone();
         let picture = seen.payload.filter(|_| seen.ok).and_then(|seen| Some((seen["mime_type"].as_str()?.to_string(), seen["base64"].as_str().filter(|data| !data.is_empty())?.to_string())));
-        Screen { list, picture }
+        let comp = Some(shared.lock().await.comp.clone());
+        Screen { list, picture, refused, comp }
     })
 }
 
@@ -5130,8 +5306,12 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("lume-comp input batch rejected: ", "o sistema não confirmou o passo, que pode ter acontecido em parte"),
     ("lume-comp window action failed: ", "a janela não aceitou o comando"),
     ("a private ", "há um app ou uma aba privada na frente, e o Dive não mexe nem olha"),
+    (onde::PRIVATE_IN_SIGHT, onde::SENT_NOTHING),
+    (onde::MAY_BE_LOCKED, "não consegui confirmar que a tela está desbloqueada"),
+    (onde::NOBODY_TOLD, "o sistema não disse quais janelas estão abertas"),
     ("capture blocked: ", "há um app ou uma aba privada na frente, e o Dive não mexe nem olha"),
     ("looking at the screen is turned off", "olhar a tela está desligado no HUD (Picture)"),
+    ("refused: on this computer Lume Dive only looks", "neste computador o Dive só olha e conversa"),
     ("Guide mode is on", "o Dive está no modo que só olha"),
     ("dive_open denied: ", "o Dive está no modo que só olha"),
     ("dive_act_batch denied: ", "o Dive está no modo que só olha"),
@@ -5335,6 +5515,9 @@ pub(crate) fn not_done(error: &str, what: Option<&str>) -> String {
         return format!("Quem está na frente no Editor agora é {name}, e você não pediu esse arquivo, então não mexi nele. Volte ao seu ou, se é nesse, diga «neste».");
     }
     let why = in_plain_words(error);
+    if why == onde::SENT_NOTHING {
+        return why.into();
+    }
     if why == INTERRUPTED {
         return "O pedido foi interrompido.".into();
     }
@@ -7474,7 +7657,7 @@ async fn run_claude_skydive_loop(
                 Some(f) => still_shareable(&wm_now, config).map(|()| f),
                 None => picture_now(&comp, &arrivals, &wm_now, config, (mode == DiveMode::Act).then_some(aims_again), goes_on).await,
             };
-            (wm_now, fr)
+            (onde::told_of(wm_now, config), fr)
         };
 
         let scene: Arc<Scene> = match looked {
@@ -7487,6 +7670,12 @@ async fn run_claude_skydive_loop(
         let frame_res = frame_res.and_then(|f| {
             if private_tab(&scene, config) { Err("a private tab is open, so Dive does not look".to_string()) } else { Ok(f) }
         });
+        // The text of the window was read after the picture, and something private may have come since.
+        let comp = shared.lock().await.comp.clone();
+        let frame_res = match frame_res {
+            Ok(frame) => onde::may_tell(&comp, config).await.map(|()| frame),
+            refused => refused,
+        };
         // A stop makes the picture and the model fail too: it is told as a stop.
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
             stopped = true;
@@ -7574,7 +7763,7 @@ async fn run_claude_skydive_loop(
             // A question is answered all the same, whatever the model planned with it.
             let answers = plan.say.as_deref().is_some_and(|say| !say.trim().is_empty()) && !crate::proof::asks_to_act(prompt);
             if !answers {
-                end = Some((false, ONLY_LOOKED.into()));
+                end = Some((false, if onde::acts_here() { ONLY_LOOKED } else { onde::ONLY_LOOKED }.into()));
                 break;
             }
         }
@@ -7927,9 +8116,7 @@ async fn act_batch_now(
             return DaemonReply::err(DIVE_OFF);
         }
         if st.mode() != DiveMode::Act {
-            return DaemonReply::err(
-                "dive_act_batch denied: currently in Guide mode. Switch HUD to Act mode to allow desktop control.",
-            );
+            return DaemonReply::err(onde::why_not("dive_act_batch denied: currently in Guide mode. Switch HUD to Act mode to allow desktop control."));
         }
         if !st.may_act(epoch) {
             return DaemonReply::err(STOPPED);
@@ -8739,7 +8926,7 @@ pub(crate) fn only_scrolls(ops: &[DiveInputOp]) -> bool {
 
 /// Why `ops` may not go to `w`, whatever the point they are on.
 pub(crate) fn left_alone(w: &lume_wm::WmWindow, config: &DiveConfig, ops: &[DiveInputOp]) -> Option<String> {
-    if is_window_blocked(&w.app_id, &w.title, config) {
+    if onde::is_private_window(w, config) {
         return Some(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", w.app_id));
     }
     hands_off(w).filter(|why| !(only_scrolls(ops) && may_be_shown(why))).map(String::from)
@@ -8774,7 +8961,7 @@ pub(crate) fn input_lands(
         .as_deref()
         .and_then(|id| wm.windows.iter().find(|w| w.id == id))
         .or_else(|| wm.windows.iter().find(|w| w.focused));
-    let blocked = |w: &lume_wm::WmWindow| is_window_blocked(&w.app_id, &w.title, config);
+    let blocked = |w: &lume_wm::WmWindow| onde::is_private_window(w, config);
     let only_scrolls = only_scrolls(ops);
     let programs = std::cell::RefCell::new(BTreeSet::new());
     let gets_it = |w: &lume_wm::WmWindow| {
@@ -8883,7 +9070,7 @@ const VOICE_READY: bool = false;
 const VOICE_OFF: &str = "Voice is off for now: type to the Dive instead.";
 
 async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
-    if !VOICE_READY {
+    if !VOICE_READY || onde::may_hear().is_err() {
         return DaemonReply::err(VOICE_OFF);
     }
     let (config, mic_gate, stop_rx, realtime, switch) = {
@@ -9318,6 +9505,7 @@ pub(crate) mod tests {
     use crate::brake::Touch;
     use crate::model_cli::tests::FakeCli;
     use lume_dive_core::config::{GEMINI_OFF, SAFETY_VERSION};
+    use lume_dive_core::safety::is_window_blocked;
     use lume_wm::{WmWindow, WmWorkspace};
     use serde_json::Value;
 
@@ -9361,6 +9549,8 @@ pub(crate) mod tests {
     mod another_comp;
 
     mod comes_on;
+
+    mod only_looks;
 
     /// The fake lume-comps that turn the Dive down while its file says off. See `comes_on`.
     static BY_FILE: std::sync::Mutex<Vec<ByFile>> = std::sync::Mutex::new(Vec::new());
@@ -9529,6 +9719,10 @@ pub(crate) mod tests {
                             Some("dive_turn_check") => {
                                 let over = log.lock().unwrap().iter().any(|r| r["op"] == "esc_twice");
                                 if over { json!({ "ok": false, "error": STOPPED }) } else { json!({ "ok": true }) }
+                            }
+                            // It only asks whether the screen is open. One from before `dive_turn` gives it a lease.
+                            Some("dive_acquire") if req["turn"] == lume_wm::lume_comp::ONLY_ASKS && !["comp25", "refused", "invalid"].iter().any(|kind| acquire.starts_with(kind)) => {
+                                json!({ "ok": false, "error": lume_wm::lume_comp::NO_SUCH_TURN })
                             }
                             Some("dive_acquire") if log.lock().unwrap().iter().any(|r| r["op"] == "esc_twice") => {
                                 json!({ "ok": false, "error": STOPPED })
@@ -10406,6 +10600,18 @@ pub(crate) mod tests {
         // without a stop it arms, as before
         arm_kill_switch_soon(&shared).await.await.unwrap();
         assert!(shared.lock().await.lease.is_some());
+    }
+
+    /// A program that does nothing for a minute, once the file at `at` is what runs.
+    async fn idles(at: &Path) -> std::process::Child {
+        let runs = std::process::Command::new(at).arg("60").spawn().unwrap();
+        for _ in 0..400 {
+            if fs::read_link(format!("/proc/{}/exe", runs.id())).is_ok_and(|exe| exe == at) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        runs
     }
 
     async fn finished(events: &mut broadcast::Receiver<DaemonEvent>) -> (bool, String) {

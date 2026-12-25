@@ -28,6 +28,39 @@ pub enum Peer {
 pub const NOT_FROM_OUTSIDE: &str = "refused: in this version no program outside Lume Dive may act on the screen, and no setting changes that. \
      Trying again does not help. Reading the screen still works. Tell the user, who may ask for it in the Lume Dive window or by voice";
 
+/// The same where the Dive only looks: what it reads is for the user, in its window.
+pub const ONLY_ITS_WINDOW: &str = "refused: on this computer only the window of Lume Dive may ask it something, look at the screen through it or read \
+     what it says, and nothing changes that. Tell the user, who may ask there";
+
+/// Whether a program outside may ask for `req` where the Dive only looks: what stops it or brings up its window, and how it stands.
+/// Without a `_`: a new request has to say.
+pub fn is_for_all(req: &ClientRequest) -> bool {
+    use ClientRequest as R;
+    match req {
+        R::GetStatus | R::Stop | R::VoiceStop | R::HudToggle | R::HudShow | R::HudSettings | R::HudHide => true,
+        R::Prompt { .. }
+        | R::McpSteps { .. }
+        | R::McpWindowAction { .. }
+        | R::McpOpen { .. }
+        | R::McpContext { .. }
+        | R::McpCapture { .. }
+        | R::Answer { .. }
+        | R::VoiceStart
+        | R::VoiceToggle
+        | R::Subscribe
+        | R::GetConfig
+        | R::UpdateConfig { .. }
+        | R::SetControl { .. }
+        | R::Understood { .. }
+        | R::GiveAccessibilityBack
+        | R::SetMode { .. }
+        | R::SetEngine { .. }
+        | R::SetVoiceReply { .. }
+        | R::OverlayAdd { .. }
+        | R::OverlayClear => false,
+    }
+}
+
 /// The user reads it in the new window.
 pub const RESTART: &str = "O Dive foi atualizado e ainda roda a versão antiga. Reinicie-o para continuar: no terminal, \
      `systemctl --user restart lume-dived lume-dive`. Sair da sessão e entrar de novo também resolve.";
@@ -57,6 +90,7 @@ pub fn acts(req: &ClientRequest) -> bool {
         | R::GetConfig
         | R::UpdateConfig { .. }
         | R::SetControl { .. }
+        | R::Understood { .. }
         | R::GiveAccessibilityBack
         | R::SetMode { .. }
         | R::SetEngine { .. }
@@ -107,6 +141,9 @@ impl Peer {
     /// Why this peer may not ask for `req`, if it may not.
     pub fn refusal(self, req: &ClientRequest) -> Option<&'static str> {
         use ClientRequest as R;
+        if matches!(self, Self::Other | Self::NewHud) && !is_for_all(req) && !crate::onde::acts_here() {
+            return Some(if self == Self::NewHud { RESTART } else { ONLY_ITS_WINDOW });
+        }
         match (self, req) {
             (
                 Self::Model,
@@ -125,6 +162,7 @@ impl Peer {
                 Self::NewHud,
                 R::UpdateConfig { .. }
                 | R::SetControl { .. }
+                | R::Understood { .. }
                 | R::GiveAccessibilityBack
                 | R::SetMode { .. }
                 | R::SetEngine { .. }
@@ -138,7 +176,7 @@ impl Peer {
                 Self::Other,
                 R::UpdateConfig { .. } | R::SetControl { .. } | R::GiveAccessibilityBack | R::SetMode { .. } | R::SetEngine { .. } | R::SetVoiceReply { .. },
             ) => Some(ONLY_THE_HUD),
-            (Self::Other, R::Answer { .. }) => Some(ONLY_THE_USER),
+            (Self::Other, R::Answer { .. } | R::Understood { .. }) => Some(ONLY_THE_USER),
             _ => None,
         }
     }
