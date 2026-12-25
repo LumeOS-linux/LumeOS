@@ -1597,9 +1597,11 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
     }
     if let Act::Draw(part) = line.act {
         if !this.drew
+            && cena.is_some()
             && let Err(why) = trava::espera_a_foto(shared).await
         {
-            // It is no fault of the board.
+            // It is no fault of the board, but nothing is drawn all the same.
+            this.no_scene = true;
             this.broken = Some(why);
             return;
         }
