@@ -619,3 +619,17 @@ fn a_brightness_that_lands_near_what_was_asked_still_goes_back() {
     assert_eq!(t.e.hands().values[&k], json!(80));
     assert!(t.e.owed().owed.is_empty());
 }
+
+#[test]
+fn a_new_order_in_the_file_changes_who_wins() {
+    let a = on_firefox("a", "sound.volume", json!({"level": 20}));
+    let b = on_firefox("b", "sound.volume", json!({"level": 50}));
+    let mut t = T::new(Fake::with_filter("none"), vec![a.clone(), b.clone()]);
+    t.go(S);
+    t.front(yt());
+    assert_eq!(t.e.hands().values[&Key::of(VOLUME)], json!(20));
+    t.e.reload(t.now, Some(list(vec![b, a])));
+    assert_eq!(t.e.hands().values[&Key::of(VOLUME)], json!(50));
+    t.front(term());
+    assert_eq!(t.e.hands().values[&Key::of(VOLUME)], json!(70), "the value from before both");
+}

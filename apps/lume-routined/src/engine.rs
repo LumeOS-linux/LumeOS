@@ -511,17 +511,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
         let r = self.routines.routines.remove(at);
         let to = to.min(self.routines.routines.len());
         self.routines.routines.insert(to, r);
-        for c in self.claims.values_mut() {
-            for claim in c.iter_mut() {
-                if let Some(i) = self.routines.routines.iter().position(|r| r.id == claim.routine) {
-                    claim.rank = i as i64;
-                }
-            }
-        }
-        let keys: Vec<Key> = self.claims.keys().cloned().collect();
-        for k in keys {
-            self.settle(now, &k);
-        }
+        self.rank_again(now);
         self.save_routines()?;
         Ok(())
     }
@@ -593,6 +583,7 @@ impl<H: Hands, S: Store> Engine<H, S> {
                 self.runs.remove(&id);
             }
         }
+        self.rank_again(now);
         if self.routines.paused {
             self.quit(now);
         }
@@ -660,6 +651,22 @@ impl<H: Hands, S: Store> Engine<H, S> {
             return -1;
         }
         self.routines.routines.iter().position(|r| r.id == id).map_or(i64::MAX, |i| i as i64)
+    }
+
+    /// The list's order changed: who wins each resource may be another now.
+    fn rank_again(&mut self, now: Now) {
+        for c in self.claims.values_mut() {
+            for claim in c.iter_mut() {
+                if let Some(i) = self.routines.routines.iter().position(|r| r.id == claim.routine) {
+                    claim.rank = i as i64;
+                }
+            }
+            c.sort_by_key(|c| c.rank);
+        }
+        let keys: Vec<Key> = self.claims.keys().cloned().collect();
+        for k in keys {
+            self.settle(now, &k);
+        }
     }
 
     fn running(&self, id: &str) -> bool {
