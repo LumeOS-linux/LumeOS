@@ -608,21 +608,37 @@ async fn a_long_request_ends_when_the_screen_is_locked_between_two_tools() {
     let (sock, _) = fake_comp("only-looks-tools", "ok");
     let shared = acting(&sock);
     shared.lock().await.config.told = Some(TOLD);
-    let cli = FakeCli::mute("only-looks-tools");
+    // Each writes down what it was asked, and never answers. One more is started once a request is over, for the next one: it is there, and was
+    // asked nothing.
+    let cli = FakeCli::saying("only-looks-tools", "cat > $d/heard\nexec sleep 60");
+    let asked = || -> Vec<String> {
+        let all = fs::read_dir(&cli.calls).unwrap().flatten().filter(|call| fs::metadata(call.path().join("heard")).is_ok_and(|heard| heard.len() > 0));
+        all.map(|call| call.file_name().to_string_lossy().into_owned()).collect()
+    };
     shared.lock().await.config.claude_bin = Some(cli.bin.clone());
-    let at_work = async || {
+    let at_work = async |many: usize| {
         for _ in 0..400 {
-            if fs::read_dir(&cli.calls).is_ok_and(|mut calls| calls.next().is_some()) {
+            if asked().len() == many {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("the program of the AI never ran");
+        panic!("{:?} were asked, and not {many}", asked());
+    };
+    let gone = async || {
+        for _ in 0..80 {
+            if asked().iter().all(|pid| !Path::new("/proc").join(pid).exists()) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        false
     };
     crate::capture::PICTURE.set(Some(taken()));
     let mut events = shared.lock().await.events_tx.subscribe();
     assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
-    at_work().await;
+    at_work(1).await;
+    assert!(asked().iter().all(|pid| lives(pid)), "it is at work");
     let turn = shared.lock().await.turn_gen;
     let look = async |shared: &Arc<Mutex<SharedState>>| {
         let (client, server) = UnixStream::pair().unwrap();
@@ -639,15 +655,15 @@ async fn a_long_request_ends_when_the_screen_is_locked_between_two_tools() {
     let (ok, summary) = finished(&mut events).await;
     assert!(!ok && summary.contains("a tela foi bloqueada"), "{summary}");
     assert!(!shared.lock().await.turn_open);
-    assert!(cli.all_gone().await, "the program of the AI goes with it");
+    assert!(gone().await, "the program of the AI goes with it");
     AWAY.set(false);
     // And with no tool at all, by the look that each request has beside it.
     assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    at_work(2).await;
     AWAY.set(true);
     let (ok, summary) = tokio::time::timeout(Duration::from_secs(5), finished(&mut events)).await.expect("it does not wait for the model");
     assert!(!ok && summary.contains("não enviei mais nada"), "{summary}");
-    assert!(cli.all_gone().await, "and here too");
+    assert!(gone().await && asked().len() == 2, "and here too");
     AWAY.set(false);
     shut(&[]);
 }
