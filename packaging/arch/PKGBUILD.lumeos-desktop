@@ -168,6 +168,7 @@ _core_bin_scripts=(
 
 _optional_bin_scripts=(
   lume-lock-session
+  voltabloqueio
   lume-firstboot-setup
 )
 

@@ -375,6 +375,7 @@ if bash -c '
     usr/bin/lume-session-comp
     usr/bin/lume-doctor
     usr/bin/lume-lock-session
+    usr/bin/voltabloqueio
     usr/bin/lume-firstboot-setup
     usr/lib/lumeos/lume-update-helper
     usr/share/polkit-1/actions/org.lumeos.update.policy
