@@ -452,7 +452,8 @@ mod tests {
         let shows = Arc::clone(&tela);
         crate::scene::tests::OLHAR.set(Some(Box::new(move |_| shows.lock().unwrap().clone())));
         let win: WmWindow = janelas("1").windows[0].clone();
-        let cena = Scene { elements: vec![campo(), botao()], ..Scene::empty(1, Some(&win), "") };
+        let mut cena = Scene::empty(1, Some(&win), "");
+        cena.elements = vec![campo(), botao()];
         let antes = Antes::le(&shared).await;
         Visto::de(&shared, antes, Some(Arc::new(cena)), Some(CapturedFrame { base64: "a".into(), ..CapturedFrame::default() })).await;
         (shared, tela, sock, seen)
