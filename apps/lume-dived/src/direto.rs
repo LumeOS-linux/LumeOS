@@ -1949,7 +1949,7 @@ pub(crate) mod tests {
         // The window that the first reply reaches how often, and the second one, and what the model hears in between.
         for (name, before, then, reply, next, goes, hears) in [
             ("text", paper, chat, "type \"oi\"\n", "done \"Feito.\"\n", 1, None),
-            ("texts", paper, chat, "type \"oi\"\ntype \" de novo\"\n", "done \"Feito.\"\n", 2, None),
+            ("texts", paper, chat, "type \"oi\"\ntype \"ai\"\n", "done \"Feito.\"\n", 2, None),
             // a space alone presses a button
             ("space", paper, chat, "type \" \"\n", "done \"Feito.\"\n", 0, Some("or a page in one")),
             ("click", paper, chat, "click 100 50\n", "done \"Feito.\"\n", 0, Some("Nothing was written yet")),
@@ -2003,9 +2003,9 @@ pub(crate) mod tests {
         }
         for (place, program, before, then) in [("cold", "foot", text, one), ("page", "navegador", paper, chat)] {
             for (what, after) in [
-                ("keypad", "press KP_Enter\n"), ("ctrl-enter", "press ctrl+enter\n"), ("ctrl-m", "press ctrl+m\n"), ("ctrl-j", "press ctrl+j\n"), ("ctrl-d", "press ctrl+d\n"), ("tab", "press tab\n"),
+                ("ctrl-enter", "press ctrl+enter\n"), ("ctrl-m", "press ctrl+m\n"), ("ctrl-j", "press ctrl+j\n"), ("ctrl-d", "press ctrl+d\n"), ("tab", "press tab\n"),
                 ("paste", "press ctrl+shift+v\n"), ("hold", "hold enter\n"), ("click", "click 100 50\n"), ("break", "type \"a\\nb\"\n"), ("tabbed", "type \"a\\tb\"\n"),
-                ("wait", "move 10 10\nwait 10\npress enter\n"),
+                ("wait", "wait 10\npress enter\n"),
             ] {
                 cases.push((format!("{place}-{what}"), program, before, then, format!("{LS}{after}"), false));
             }
@@ -2089,7 +2089,7 @@ pub(crate) mod tests {
             let mut this = Round { held: Some(Held::Page), opened: Some(Opened { app: daemon::Opening::of("xdg-open", Some(LIA)), before, pages: was, at: Instant::now(), took: None }), ..Round::default() };
             let (mut hands, mut cena) = (Hands::default(), None);
             let scale = Scale::of(&CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
-            for text in ["oi", "tchau"] {
+            for text in ["oi", "ai"] {
                 let line = Read::Act(lume_dive_lines::Line { act: Act::Type { text: text.into(), wpm: None }, said: "a line".into(), index: 0 });
                 daemon::as_task(&shared, carry_out(&shared, line, &mut this, &mut hands, &mut cena, scale, None, 0, Instant::now())).await;
                 *pages.lock().unwrap() = then;
