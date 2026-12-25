@@ -857,6 +857,22 @@ impl DiveLeaseClient {
         Ok(Self::serves_at(path).await? != Serves::TooOld)
     }
 
+    /// Whether a lease that only looks is given right now, which it is not while the screen is locked. Any other answer, and none, is an
+    /// error.
+    pub async fn looks_at(path: &Path) -> io::Result<()> {
+        let asked = async {
+            let (_reader, writer, answer) = Self::ask_for(path, DiveMode::Guide, "lume-dived", None).await?;
+            let resp = read_response(&answer)?;
+            if !resp.ok {
+                return Err(io::Error::other(resp.error.unwrap_or_else(|| "lume-comp dive_acquire failed".into())));
+            }
+            let back = serde_json::to_string(&WmRequest::DiveRelease { lease_id: resp.lease_id.ok_or_else(no_lease_id)? }).map_err(io::Error::other)?;
+            let _ = writer.try_write(format!("{back}\n").as_bytes());
+            Ok(())
+        };
+        tokio::time::timeout(IO_TIMEOUT, asked).await.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "lume-comp did not answer")))
+    }
+
     /// The same, and whether it listens for the Dive already.
     pub async fn serves_at(path: &Path) -> io::Result<Serves> {
         let asked = tokio::time::timeout(IO_TIMEOUT, Self::ask_what_it_can(path)).await;

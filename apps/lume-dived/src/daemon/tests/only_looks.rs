@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::direct::tests::{STANDS_IN, writes};
-use crate::onde::{NOT_HERE, ONLY_LOOKS, SHUT, TELL_FIRST};
+use crate::onde::{NOT_HERE, ONLY_LOOKS, SENT_NOTHING, SHUT, TELL_FIRST};
+use lume_dive_core::protocol::Accessibility;
 
 const ALL: [Lock; 3] = [Lock::Brake, Lock::Mode, Lock::Kept];
 
@@ -198,6 +199,7 @@ async fn it_does_not_come_on_before_the_user_read_what_goes_to_the_ai() {
 #[tokio::test]
 async fn nothing_private_is_on_a_picture_where_it_only_looks() {
     let config = DiveConfig { told: Some(TOLD), ..DiveConfig::default() };
+    assert!(config.keep_pictures && crate::onde::keeps_pictures(&config));
     let mut wm = alone("1", "firefox", PLACE);
     let mut vault = window("2", "org.keepassxc.KeePassXC", (0, 0, 300, 200), false);
     wm.windows.push(vault.clone());
@@ -207,8 +209,11 @@ async fn nothing_private_is_on_a_picture_where_it_only_looks() {
     vault.minimized = true;
     wm.windows[1] = vault;
     assert!(still_shareable(&wm, &config).is_ok(), "away");
+    assert_eq!(crate::onde::told_of(wm.clone(), &config).windows.len(), 1, "and its title is not told either");
+    assert!(still_shareable(&WmState::default(), &config).is_err(), "nobody said which windows there are");
+    assert!(!crate::onde::keeps_pictures(&config), "whatever the file says");
     // the screen is locked, or nobody answers
-    for (kind, open) in [("ok", true), ("comp25", true), ("refused: session locked", false)] {
+    for (kind, open) in [("ok", true), ("comp25", true), ("refused: session locked", false), ("invalid request: unknown variant `dive_acquire`", false)] {
         let (sock, _) = fake_comp(&format!("only-looks-open-{}", kind.len()), kind);
         assert_eq!(crate::onde::is_open(&sock).await.is_ok(), open, "{kind}");
     }
@@ -267,5 +272,140 @@ async fn nobody_opens_the_microphone_where_it_only_looks() {
     let st = shared.lock().await;
     assert!(!st.status.voice_listening && st.voice_stop.is_none() && st.tts_cancel.is_none());
     assert_eq!(crate::onde::why_not("x"), ONLY_LOOKS);
+    shut(&[]);
+}
+
+/// Both ways to the model, with a vault behind the window in front, in sight or away: what it was asked is all that it got.
+#[tokio::test]
+async fn with_a_private_window_in_sight_nothing_goes_to_the_model() {
+    const TITLE: &str = "cofre-da-ana";
+    for (way, prompt) in [("short", "o que tem nessa tela?"), ("long", "compara os dois projetos")] {
+        for (place, locks, minimized, goes) in [("sight", &ALL[..], false, false), ("away", &ALL, true, true), ("open", &[], false, true)] {
+            shut(locks);
+            let name = format!("only-looks-vault-{way}-{place}");
+            let mut wm = alone("1", "firefox", PLACE);
+            wm.windows.push(WmWindow { title: TITLE.into(), minimized, ..window("2", "org.keepassxc.KeePassXC", (0, 0, 300, 200), false) });
+            let (sock, _) = fake_comp_showing(&name, "ok", vec![Some(wm.clone())]);
+            let shared = acting(&sock);
+            let (cli, heard) = listening(&name, r#"printf '%s\n' '{"type":"result","result":"{\"say\":\"Pronto.\",\"done\":true}"}'"#);
+            {
+                let mut st = shared.lock().await;
+                (st.wm_state, st.config.told, st.config.claude_bin) = (wm, Some(TOLD), Some(cli.bin.clone()));
+                st.status.mode = DiveMode::Guide;
+            }
+            crate::capture::PICTURE.set(Some(blank()));
+            let mut events = shared.lock().await.events_tx.subscribe();
+            assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok, "{name}");
+            let (_, summary) = finished(&mut events).await;
+            let got = fs::read_to_string(&heard).unwrap_or_default();
+            assert_eq!(!got.is_empty(), goes, "{name}: {got}");
+            assert_eq!(summary == SENT_NOTHING, !goes, "{name}: {summary}");
+            // Where the Dive may act it is told of it, to leave it alone.
+            assert_eq!(got.contains(TITLE), place == "open", "{name}");
+            // What the tools say to a model goes by the same rule.
+            let told = dispatch_request(ClientRequest::McpContext { include_a11y: false }, &shared).await;
+            assert_eq!(told.ok, goes, "{name}");
+            assert_eq!(serde_json::to_string(&told).unwrap().contains(TITLE), place == "open", "{name}");
+        }
+    }
+    shut(&[]);
+}
+
+#[tokio::test]
+async fn without_the_windows_of_before_and_after_there_is_no_picture() {
+    crate::capture::PICTURE.set(Some(blank()));
+    let config = DiveConfig { told: Some(TOLD), ..DiveConfig::default() };
+    let wm = alone("1", "firefox", PLACE);
+    for (locks, comes) in [(&[][..], true), (&ALL[..], false)] {
+        shut(locks);
+        let nobody = LumeCompBackend::with_socket("/dev/null/nobody");
+        assert_eq!(picture_of_now(&nobody, &Arrivals::default(), &wm, &config, None, None).await.is_ok(), comes);
+    }
+    let (sock, _) = fake_comp_showing("only-looks-both", "ok", vec![Some(wm.clone())]);
+    assert!(picture_of_now(&LumeCompBackend::with_socket(&sock), &Arrivals::default(), &wm, &config, None, None).await.is_ok());
+    shut(&[]);
+}
+
+/// The name in the notice is of the one AI that answers.
+#[tokio::test]
+async fn it_does_not_come_on_for_another_ai() {
+    shut(&ALL);
+    let on = json!({ "enabled": true, "enabled_for": SAFETY_VERSION, "told": TOLD, "engine": "gemini" }).to_string();
+    let (shared, _) = started_with("only-looks-ai", &on);
+    let why = shared.lock().await.status.off_notice.clone().unwrap();
+    assert!(!shared.lock().await.config.enabled && why.contains("Claude"), "{why}");
+    let click = || ClientRequest::SetControl { on: true };
+    assert_eq!(dispatch_request(click(), &shared).await.error.as_deref(), Some(why.as_str()));
+    assert!(dispatch_request(ClientRequest::SetEngine { engine: DiveEngine::Claude }, &shared).await.ok);
+    assert!(dispatch_request(click(), &shared).await.ok);
+    let config = DiveConfig { engine: DiveEngine::Gemini, ..shared.lock().await.config.clone() };
+    for ask in [ClientRequest::SetEngine { engine: DiveEngine::Gemini }, ClientRequest::UpdateConfig { config }] {
+        assert_eq!(dispatch_request(ask, &shared).await.error.as_deref(), Some(why.as_str()));
+        assert_eq!(shared.lock().await.config.engine, DiveEngine::Claude);
+    }
+    shut(&[]);
+}
+
+/// What the Dive turned on goes off with it, and what others need stays.
+#[tokio::test]
+async fn accessibility_goes_off_with_the_dive_that_turned_it_on() {
+    use crate::a11y::State;
+    use crate::a11y::tests::{NOW, READER};
+    let off = State { enabled: false, setting: Some(false) };
+    let on = State { enabled: true, setting: Some(true) };
+    shut(&ALL);
+    for (name, was, reader, then) in [("ours", off, false, off), ("theirs", on, false, on), ("reader", off, true, on)] {
+        (NOW.set(Some(was)), READER.set(Some(false)));
+        let (shared, _) = started_with(&format!("only-looks-a11y-{name}"), &json!({ "told": TOLD }).to_string());
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute(&format!("only-looks-a11y-{name}")).bin);
+        for turns_on in [true, false] {
+            assert!(dispatch_request(ClientRequest::SetControl { on: turns_on }, &shared).await.ok);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if turns_on {
+                assert_eq!(NOW.get(), Some(on), "{name}");
+                READER.set(Some(reader));
+            }
+        }
+        assert_eq!(NOW.get(), Some(then), "{name}");
+        assert!(!matches!(shared.lock().await.status.accessibility, Some(Accessibility::StillOn)), "{name}");
+    }
+    shut(&[]);
+}
+
+/// Killed with the Dive on, it left its note: the next start with the Dive off gives accessibility back, and no start in between takes what
+/// it finds on for what was there before.
+#[tokio::test]
+async fn accessibility_goes_off_at_the_next_start_after_a_crash() {
+    use crate::a11y::State;
+    use crate::a11y::tests::{NOW, READER};
+    let off = State { enabled: false, setting: Some(false) };
+    let on = State { enabled: true, setting: Some(true) };
+    shut(&ALL);
+    (NOW.set(Some(off)), READER.set(Some(false)));
+    let (shared, file) = started_with("only-looks-crash", &json!({ "told": TOLD }).to_string());
+    let note = crate::a11y::note_beside(&file);
+    shared.lock().await.config.claude_bin = Some(FakeCli::mute("only-looks-crash").bin);
+    assert!(dispatch_request(ClientRequest::SetControl { on: true }, &shared).await.ok);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let first = fs::read_to_string(&note).unwrap();
+    // It is up again twice, on, and dies each time.
+    for _ in 0..2 {
+        let shared = restarted(&file);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("only-looks-crash").bin);
+        wake_soon(&shared).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!((NOW.get(), fs::read_to_string(&note).unwrap()), (Some(on), first.clone()));
+    }
+    let mut text = saved(&file);
+    text["enabled"] = json!(false);
+    fs::write(&file, text.to_string()).unwrap();
+    let looks = file.clone();
+    let _shared = start_from(&file, || {}, |st| {
+        st.settings_file = looks;
+        st.comp = LumeCompBackend::with_socket(&fake_comp("only-looks-crash-off", "ok").0);
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((NOW.get(), note.exists()), (Some(off), false));
     shut(&[]);
 }

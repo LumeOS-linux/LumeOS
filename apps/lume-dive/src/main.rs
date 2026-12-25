@@ -1063,7 +1063,8 @@ impl DiveApp {
         let off = self.daemon_connected && self.turns_on();
         off.then(|| {
             // What it says ends with what to click, and any other notice would stand between the two.
-            let (off, why) = if self.status.has_to_tell { (TELLS, None) } else { (DIVE_OFF, self.status.off_notice.as_deref()) };
+            let tells = TELLS.replace("IA_NAME", self.config.engine.answering().0.label());
+            let (off, why) = if self.status.has_to_tell { (tells.as_str(), None) } else { (DIVE_OFF, self.status.off_notice.as_deref()) };
             [Some(off), why, self.status.accessibility.and_then(a11y_text)].into_iter().flatten().collect::<Vec<_>>().join("\n")
         })
     }
@@ -1215,15 +1216,16 @@ const COMING_ON: &str = "Dive is starting. It waits for LumeOS to listen for Esc
      If this stays, restart the computer.";
 
 /// What goes to the AI, before the first of it does. Whoever changes what it tells of counts `TOLD` up, and the user is asked again.
+/// `IA_NAME` stands for the AI that answers.
 const TELLS: &str = "O Dive está desligado. Antes de ligar, leia.\n\
      Neste computador ele só olha e conversa: não clica, não escreve e não abre programas.\n\
-     Quando você pede algo, ele envia pela internet, para a IA (Claude, da Anthropic):\n\
+     Quando você pede algo, ele envia pela internet, para a IA (IA_NAME), pelo Keyper:\n\
      • o que você escreveu para ele;\n\
      • uma imagem da tela, com tudo o que estiver visível nela, como mensagens, e-mails e documentos;\n\
      • os títulos das janelas abertas, também das que estão atrás;\n\
      • textos que ele lê dos programas.\n\
-     Com um gerenciador de senhas à vista, a imagem não vai; o resto pode ir.\n\
-     Ligar o Dive também liga a acessibilidade do sistema: os outros programas da sua conta passam a poder ler o texto das janelas.";
+     Gerenciadores de senhas que ele conhece (Bitwarden, KeePassXC, 1Password, Enpass, Senhas e Chaves): a janela deles nunca é enviada, e com um deles à vista ele não envia nada e avisa. Outros ele não reconhece.\n\
+     Ligar o Dive também liga a acessibilidade do sistema: os outros programas da sua conta passam a poder ler o texto das janelas. Ao desligar o Dive, ela volta ao que era.";
 const UNDERSTOOD: &str = "Entendi, ligar";
 /// In the place of the button that lets it act, where nobody let it.
 const ONLY_LOOKS_HERE: &str = "Neste computador ele só olha e conversa";
@@ -2494,8 +2496,9 @@ impl DiveApp {
         let pictures_row = row![
             section_label("Picture"),
             chip("Let it look", self.config.share_pictures, Msg::ToggleSharePictures),
-            chip("Keep 14 days", self.config.keep_pictures, Msg::ToggleKeepPictures),
         ]
+        // Where it only looks no picture is kept, whatever the settings say.
+        .push_maybe((!self.status.only_looks_here).then(|| chip("Keep 14 days", self.config.keep_pictures, Msg::ToggleKeepPictures)))
         .spacing(5)
         .align_y(Alignment::Center);
 
@@ -3612,19 +3615,20 @@ mod tests {
     #[test]
     fn before_the_first_picture_the_user_reads_where_it_goes() {
         let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+        let tells = TELLS.replace("IA_NAME", "Claude");
         let event = |event| Msg::Daemon(DaemonSignal::Event(event));
         let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
         let status = |has_to_tell| DaemonEvent::Status { status: DiveStatus { has_to_tell, only_looks_here: true, mode: DiveMode::Guide, off_notice: Some("why".into()), ..DiveStatus::default() } };
         let _ = hud.update(event(status(true)));
-        assert_eq!(hud.current_bubble().as_deref(), Some(TELLS));
+        assert_eq!(hud.current_bubble().as_deref(), Some(tells.as_str()));
         assert!(hud.offers_control() && hud.turn_on_label() == UNDERSTOOD);
-        for part in ["pela internet", "Claude", "o que você escreveu", "imagem da tela", "títulos das janelas", "textos que ele lê"] {
+        for part in ["pela internet", "Keyper", "o que você escreveu", "imagem da tela", "títulos das janelas", "textos que ele lê"] {
             assert!(TELLS.contains(part), "{part}");
         }
         // In the settings there is no room for it: the click leads to it, and turns nothing on.
         hud.settings_open = true;
         let _ = hud.update(Msg::ToggleEnabled);
-        assert!(!hud.settings_open && !hud.turned_on && hud.current_bubble().as_deref() == Some(TELLS));
+        assert!(!hud.settings_open && !hud.turned_on && hud.current_bubble().as_deref() == Some(tells.as_str()));
         let _ = hud.update(Msg::ToggleEnabled);
         assert!(hud.turned_on && !hud.config.enabled, "the daemon turns it on");
         let _ = hud.update(event(status(false)));

@@ -88,6 +88,8 @@ pub struct Screen {
     pub list: String,
     /// The kind of the picture, and the picture in base64.
     pub picture: Option<(String, String)>,
+    /// Why there is no picture.
+    pub refused: Option<String>,
 }
 
 /// The program, the model, the effort and the key of a process.
@@ -669,7 +671,7 @@ mod tests {
         warm.prewarm(&config).await;
         let first = warm.ready.lock().await.as_ref().unwrap().1.id().unwrap();
         assert_eq!(crate::peer::turn_of(first), None, "while it waits it may not act");
-        let screen = Screen { list: "1042 button \"Salvar\" @5,5".into(), picture: Some(("image/jpeg".into(), "QUJD".into())) };
+        let screen = Screen { list: "1042 button \"Salvar\" @5,5".into(), picture: Some(("image/jpeg".into(), "QUJD".into())), refused: None };
         asks(&warm, &config, screen, 7).await;
         assert_eq!(crate::peer::turn_of(first), None, "and not once the request is over");
         assert!(warm.ready.lock().await.is_none(), "one for each request");

@@ -22,7 +22,7 @@ use lume_dive_core::config::{
 };
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::protocol::{
-    Beside,
+    Accessibility, Beside,
     ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, StepEntry,
 };
 use lume_dive_core::safety::{
@@ -1440,7 +1440,15 @@ async fn get_ready(shared: &Arc<Mutex<SharedState>>) {
 /// Asks the user about the accessibility that a Dive that is off left on. Nobody waits for it.
 fn offer_soon(shared: &Arc<Mutex<SharedState>>) {
     let shared = Arc::clone(shared);
-    tokio::spawn(async move { crate::a11y::offer(&shared).await });
+    tokio::spawn(async move {
+        crate::a11y::offer(&shared).await;
+        // Where it only looks nobody has to click for that: what is offered here is only what the Dive itself turned on, and no screen
+        // reader needs it. `give_back` asks for both again.
+        let is_ours = matches!(shared.lock().await.status.accessibility, Some(Accessibility::StillOn | Accessibility::SettingOn));
+        if is_ours && !onde::acts_here() {
+            let _ = crate::a11y::give_back(&shared).await;
+        }
+    });
 }
 
 /// Ends the models that wait for the next turn, once the Dive is off.
@@ -1461,16 +1469,17 @@ async fn rest(shared: &Arc<Mutex<SharedState>>) {
 fn come_up(settings: &Path) -> (DiveConfig, Option<String>) {
     let retired = DiveConfig::retire_switch(settings);
     let mut config = DiveConfig::load_from(settings);
-    let untold = config.enabled && onde::has_to_tell(&config);
-    if untold {
-        // It was on before the user could read what goes to the AI. The file says off too, for lume-comp reads it.
+    // It was on before the user could read what goes to the AI, or for another one than they read of.
+    let held = Some(onde::TELL_FIRST).filter(|_| onde::has_to_tell(&config)).or_else(|| onde::other_ai(&config)).filter(|_| config.enabled);
+    if held.is_some() {
+        // The file says off too, for lume-comp reads it.
         config.enabled = false;
         if let Err(err) = session::save_switch(&config, settings) {
             log::warn!("lume-dived: off, and {} could not say so: {err}", settings.display());
         }
     }
     let notice = match retired {
-        _ if untold => Some(onde::TELL_FIRST.to_string()),
+        _ if held.is_some() => held.map(String::from),
         _ if config.unreadable => Some(UNREADABLE.to_string()),
         Err(err) => {
             log::warn!("lume-dived: off, and {} could not say so: {err}", settings.display());
@@ -2874,6 +2883,9 @@ async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply 
         st.broadcast_status();
         return DaemonReply::err(onde::TELL_FIRST);
     }
+    if on && let Some(why) = onde::other_ai(&st.config) {
+        return DaemonReply::err(why);
+    }
     st.clicks += 1;
     if on && !st.config.enabled {
         // The one that runs, and not the one on the disk: that one begins at the next login.
@@ -3044,6 +3056,10 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 st.broadcast_status();
                 return DaemonReply::err(onde::NOT_HERE);
             }
+            if let Some(why) = onde::other_ai(&config).filter(|_| st.config.enabled) {
+                let _ = st.events_tx.send(DaemonEvent::ConfigUpdated { config: st.config.clone() });
+                return DaemonReply::err(why);
+            }
             config.keep_switch_of(&st.config);
             let worker_changed = st.config.claude_model != config.claude_model || st.config.claude_bin != config.claude_bin;
             if st.config.engine != config.engine {
@@ -3095,6 +3111,9 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         }
         ClientRequest::SetEngine { engine } => {
             let mut st = shared.lock().await;
+            if let Some(why) = onde::other_ai(&DiveConfig { engine, ..st.config.clone() }).filter(|_| st.config.enabled) {
+                return DaemonReply::err(why);
+            }
             let (answers, why) = engine.answering();
             st.status.engine = answers;
             st.config.engine = engine;
@@ -3223,7 +3242,14 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         ClientRequest::McpContext { include_a11y } => {
             let _time = times::part(shared, Part::Tree).await;
             refresh_windows(shared).await;
-            let wm_state = shared.lock().await.wm_state.clone();
+            let (wm_state, config, comp) = {
+                let st = shared.lock().await;
+                (st.wm_state.clone(), st.config.clone(), st.comp.clone())
+            };
+            if let Err(why) = onde::may_tell(&comp, &config).await {
+                return DaemonReply::err(why);
+            }
+            let wm_state = onde::told_of(wm_state, &config);
 
             let a11y = if include_a11y {
                 let scene = refresh_scene(shared, "mcp_context").await;
@@ -3231,6 +3257,10 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             } else {
                 None
             };
+            // A private window may have come while it was read.
+            if let Err(why) = onde::may_tell(&comp, &config).await {
+                return DaemonReply::err(why);
+            }
 
             let mode = {
                 let mut st = shared.lock().await;
@@ -4775,6 +4805,18 @@ pub(crate) async fn start_prompt_turn(
         let prompt = format!("{before}{}{prompt}", unsettled(&shared_clone).await);
         // Stopped, it goes on with nothing, and is told as a stop below.
         let screen = unless_stopped(screen_for_a_long_request(Arc::clone(&shared_clone)), cancel_rx.clone()).await;
+        let comp = shared_clone.lock().await.comp.clone();
+        let may_tell = onde::may_tell(&comp, &config).await;
+        if may_tell.is_err() || !onde::acts_here() && screen.picture.is_none() {
+            // Nothing goes out, neither the titles nor what was asked for: an answer without the screen would be a guess.
+            drop(at_work.take());
+            let why = may_tell.err().or(screen.refused).unwrap_or_else(|| "screen capture failed".into());
+            let mut st = shared_clone.lock().await;
+            let told = if still_on(&st, turn, epoch, &cancel_rx) { not_done(&why, None) } else { not_done(STOPPED, None) };
+            end_turn(&mut st, turn, false, &told);
+            return;
+        }
+        let wm_state = onde::told_of(wm_state, &config);
         let deep = shared_clone.lock().await.warm_deep.clone();
         tokio::spawn(switch.while_on(long_request(config, mode, wm_state, prompt, screen, deep, cancel_rx.clone(), epoch, tx)));
 
@@ -5020,8 +5062,9 @@ fn screen_for_a_long_request(shared: Arc<Mutex<SharedState>>) -> std::pin::Pin<B
         let told = dispatch_request(ClientRequest::McpContext { include_a11y: true }, &shared).await;
         let seen = dispatch_request(ClientRequest::McpCapture { window_id: None, max_dim: None }, &shared).await;
         let list = told.payload.as_ref().and_then(|told| told["a11y"]["text"].as_str()).unwrap_or_default().to_string();
+        let refused = seen.error.clone();
         let picture = seen.payload.filter(|_| seen.ok).and_then(|seen| Some((seen["mime_type"].as_str()?.to_string(), seen["base64"].as_str().filter(|data| !data.is_empty())?.to_string())));
-        Screen { list, picture }
+        Screen { list, picture, refused }
     })
 }
 
@@ -5151,6 +5194,9 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("lume-comp input batch rejected: ", "o sistema não confirmou o passo, que pode ter acontecido em parte"),
     ("lume-comp window action failed: ", "a janela não aceitou o comando"),
     ("a private ", "há um app ou uma aba privada na frente, e o Dive não mexe nem olha"),
+    (onde::PRIVATE_IN_SIGHT, onde::SENT_NOTHING),
+    (onde::MAY_BE_LOCKED, "não consegui confirmar que a tela está desbloqueada"),
+    (onde::NOBODY_TOLD, "o sistema não disse quais janelas estão abertas"),
     ("capture blocked: ", "há um app ou uma aba privada na frente, e o Dive não mexe nem olha"),
     ("looking at the screen is turned off", "olhar a tela está desligado no HUD (Picture)"),
     ("refused: on this computer Lume Dive only looks", "neste computador o Dive só olha e conversa"),
@@ -5357,6 +5403,9 @@ pub(crate) fn not_done(error: &str, what: Option<&str>) -> String {
         return format!("Quem está na frente no Editor agora é {name}, e você não pediu esse arquivo, então não mexi nele. Volte ao seu ou, se é nesse, diga «neste».");
     }
     let why = in_plain_words(error);
+    if why == onde::SENT_NOTHING {
+        return why.into();
+    }
     if why == INTERRUPTED {
         return "O pedido foi interrompido.".into();
     }
@@ -7496,7 +7545,7 @@ async fn run_claude_skydive_loop(
                 Some(f) => still_shareable(&wm_now, config).map(|()| f),
                 None => picture_now(&comp, &arrivals, &wm_now, config, (mode == DiveMode::Act).then_some(aims_again), goes_on).await,
             };
-            (wm_now, fr)
+            (onde::told_of(wm_now, config), fr)
         };
 
         let scene: Arc<Scene> = match looked {
@@ -7509,6 +7558,12 @@ async fn run_claude_skydive_loop(
         let frame_res = frame_res.and_then(|f| {
             if private_tab(&scene, config) { Err("a private tab is open, so Dive does not look".to_string()) } else { Ok(f) }
         });
+        // The text of the window was read after the picture, and something private may have come since.
+        let comp = shared.lock().await.comp.clone();
+        let frame_res = match frame_res {
+            Ok(frame) => onde::may_tell(&comp, config).await.map(|()| frame),
+            refused => refused,
+        };
         // A stop makes the picture and the model fail too: it is told as a stop.
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
             stopped = true;

@@ -1002,7 +1002,7 @@ async fn keep_public(
         trace::emit("picture.failed", json!({ "error": "a private tab is open" }));
         return None;
     }
-    trace::picture(&frame, trigger, config.keep_pictures);
+    trace::picture(&frame, trigger, crate::onde::keeps_pictures(&config));
     Some(frame)
 }
 
