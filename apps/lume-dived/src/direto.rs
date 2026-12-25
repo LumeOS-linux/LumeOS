@@ -22,7 +22,7 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::capture::{CapturedFrame, capture_screen};
-use crate::cena::Cena;
+use crate::cena::{Cena, NoScene};
 use crate::daemon::{self, SharedState, refresh_windows};
 use crate::direct::{self, Allowed, Ended, Scale, aims, drag, open_eyed, send, send_to, windows_of};
 use crate::engine::NO_ANSWER;
@@ -797,6 +797,9 @@ fn is_full_screen(wm: &WmState) -> bool {
     daemon::in_front(wm).is_some_and(|window| window.fullscreen && crate::actions::is_browser(&window.app_id))
 }
 
+/// The model heard it too, and drew nothing next to what is there.
+const TAKEN: &str = "Não desenhei: o quadro já tem algo, e não consegui desenhar ao lado. Abra um quadro vazio e peça de novo.";
+
 /// Maximizes the window `id`. Once: the same double click takes a maximized one back. When it grew, it waits until the window and the
 /// screen are at rest, for the model takes its places from the picture that comes next.
 async fn gives_room(shared: &Arc<Mutex<SharedState>>, id: &str, at: (f64, f64)) {
@@ -851,6 +854,8 @@ struct Round {
     in_doubt: bool,
     /// The line that failed was of a scene, where none is taken: nothing of the drawing is there, whatever else ran.
     no_scene: bool,
+    /// None is taken because something is on the board already.
+    is_taken: bool,
     /// The lines of a scene that went to the hands.
     of_scene: Vec<String>,
     /// Those of the scene of this request that is on the board already, all of it: one that comes again is left out, and nothing failed.
@@ -904,6 +909,10 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     // Where the app in front takes one: a drawing, from the picture right before it.
     let mut cena: Option<Cena> = None;
     let mut takes_no_scene = false;
+    // Something is on the board already.
+    let mut is_taken = false;
+    // A scene was turned down for that, and nothing at all ran since.
+    let mut only_that = false;
     // Also when only the model says so, by a scene.
     let mut is_to_draw_now = is_to_draw(request);
     // How high the board of the last scene was, in its units. Of one that never was, any will do: its first line fails already.
@@ -956,7 +965,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         if is_full {
             cena = None;
         } else if !takes_no_scene && cena.as_ref().is_none_or(|cena| !cena.began()) {
-            cena = Cena::take(shared, &look.frame, look.scene.clone()).await;
+            let took = Cena::take(shared, &look.frame, look.scene.clone()).await;
+            is_taken = took.as_ref().is_err_and(|why| *why == NoScene::Taken);
+            cena = took.ok();
         }
         let takes = cena.as_ref().map(Cena::told).unwrap_or_default();
 
@@ -990,7 +1001,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             format!("{picture}Windows:\n{}{}{earlier}{before}{noted}{takes}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale))
         };
         let mut again = false;
-        let mut this = Round { drawn: drawn.clone(), ..Round::default() };
+        let mut this = Round { drawn: drawn.clone(), is_taken, ..Round::default() };
         let mut spent = Spent::default();
         // Told at once, and then it gets the few seconds that a tunnel takes to come back.
         if !crate::session::keyper_takes_calls().await {
@@ -1120,6 +1131,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         history.append(&mut this.ran.clone());
         of_scene.append(&mut this.of_scene);
         is_to_draw_now |= this.no_scene;
+        only_that = this.ran.is_empty() && if this.no_scene { is_taken } else { only_that };
         remember(&mut notes, &this.notes);
         undone = match (&this.broken, this.ran.is_empty() || this.no_scene) {
             (Some(_), false) => Some(Undone::InPart),
@@ -1131,6 +1143,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             // Nothing of it was drawn.
             unready.leaves(shared).await;
             takes_no_scene = true;
+            only_that |= unready.is_taken() && this.ran.is_empty();
         }
         let drawing = &mut cena;
         if let Some(cena) = drawing.as_mut().filter(|cena| cena.began()) {
@@ -1184,6 +1197,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             told.push_str("done does not count: nothing ran since the command that failed. Do what it was for in another way. If it cannot be done, say why with say \"...\" and stop.\n");
             undone = match which {
                 Undone::Nothing => Some(Undone::Insists),
+                Undone::Insists if only_that => return ended(false, TAKEN),
                 Undone::Insists => return ended(false, "Não terminei: o último passo não saiu."),
                 Undone::InPart => {
                     told.push_str("If the new picture shows all of the task there without it, write done again.\n");
@@ -1264,7 +1278,8 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
                 return;
             }
             this.no_scene = true;
-            this.broken = Some(format!("{:?} was not drawn: this board takes no scene now. Draw with the pointer and the keys instead", line.said));
+            let (why, at) = if this.is_taken { (", for something is on it already", ", in the empty space next to it") } else { ("", "") };
+            this.broken = Some(format!("{:?} was not drawn: this board takes no scene now{why}. Draw with the pointer and the keys instead{at}", line.said));
             return;
         };
         if !std::mem::replace(&mut this.drew, true) {

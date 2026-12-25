@@ -202,6 +202,15 @@ struct Line {
     at: Option<Rect>,
 }
 
+/// Why there is no scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoScene {
+    /// The hands do not know the app in front.
+    App,
+    /// Something is on its board already, and a scene fills all of it.
+    Taken,
+}
+
 /// One drawing, from the picture before it to the one at its end.
 pub(crate) struct Cena {
     hand: Hand,
@@ -229,25 +238,25 @@ pub(crate) struct Cena {
     acted: Option<Instant>,
     /// Shapes were taken back since the last picture.
     took_back: bool,
+    /// Something was on the board once its welcome was gone.
+    is_taken: bool,
 }
 
 impl Cena {
-    /// `None` where the hands do not know the app in front, and where something is on its board already: a scene fills all of it, and
-    /// would cover that.
-    pub(crate) async fn take(shared: &Arc<Mutex<SharedState>>, now: &CapturedFrame, scene: Option<Arc<Scene>>) -> Option<Self> {
-        let hand = Hand::sees(shared, scene).await?;
+    pub(crate) async fn take(shared: &Arc<Mutex<SharedState>>, now: &CapturedFrame, scene: Option<Arc<Scene>>) -> Result<Self, NoScene> {
+        let hand = Hand::sees(shared, scene).await.ok_or(NoScene::App)?;
         let area = under_the_pill(hand.area(shared).await, f64::from(now.logical_y));
         if area.w <= 0.0 || area.h <= 0.0 {
-            return None;
+            return Err(NoScene::App);
         }
         let before = Photo::of(now.clone()).await;
         let (is_empty, welcome) = (before.as_ref().is_some_and(|before| before.is_blank(&Area { y: area.y + HELP, h: area.h - HELP, ..area })), hand.welcomes(&area));
         trace::emit("direct.board", json!({ "empty": is_empty, "welcome": welcome }));
         if !is_empty && !welcome {
-            return None;
+            return Err(NoScene::Taken);
         }
-        Some(Self {
-            hand, area, before, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false, acted: None, took_back: false,
+        Ok(Self {
+            hand, area, before, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false, acted: None, took_back: false, is_taken: false,
         })
     }
 
@@ -258,6 +267,11 @@ impl Cena {
     /// Whether the model began to draw.
     pub(crate) fn began(&self) -> bool {
         self.kind.is_some()
+    }
+
+    /// Whether it did not begin because something was on the board.
+    pub(crate) fn is_taken(&self) -> bool {
+        self.is_taken
     }
 
     /// For the question to the model.
@@ -279,6 +293,7 @@ impl Cena {
                     self.hand.ready(shared).await.map_err(|missed| missed.why)?;
                     self.before = self.blank(shared).await;
                     if self.before.is_none() {
+                        self.is_taken = true;
                         return Err("something is on the board already, and it must stay in sight".into());
                     }
                 }
@@ -1405,7 +1420,7 @@ pub(crate) mod tests {
     #[test]
     fn the_name_of_an_arrow_is_beside_its_middle() {
         let cena = Cena {
-            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false, acted: None, took_back: false,
+            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false, acted: None, took_back: false, is_taken: false,
         };
         for (from, to) in [((200.0, 300.0), (600.0, 300.0)), ((600.0, 300.0), (200.0, 300.0)), ((400.0, 100.0), (400.0, 600.0)), ((400.0, 600.0), (400.0, 100.0)), ((200.0, 200.0), (600.0, 500.0)), ((200.0, 500.0), (600.0, 200.0))] {
             let shapes = cena.shapes(Part::Arrow { from, to, text: Some("sobe devagar".into()) }, Kind::Illustration).unwrap();
@@ -1727,7 +1742,7 @@ pub(crate) mod tests {
         let dot = Shape::Ellipse { at: Rect { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }, paint: Paint::plain(INK) };
         let large = Shape::Ellipse { at: Rect { x: 10.0, y: 10.0, w: 90.0, h: 90.0 }, paint: Paint::plain(INK) };
         let mut cena = Cena {
-            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false, acted: None, took_back: false,
+            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false, acted: None, took_back: false, is_taken: false,
         };
         assert_eq!(cena.fitting(vec![large.clone(), dot.clone()], "sol", true), Some(vec![large.clone()]));
         assert_eq!(cena.skipped, [("sol".to_string(), 1)]);
@@ -1787,6 +1802,29 @@ pub(crate) mod tests {
             assert!(!ok && summary == "Não consigo desenhar com o navegador em tela cheia. Saia dela e peça de novo.", "{name}: {summary}");
             assert!(DREW.take().is_empty() && crate::daemon::tests::inputs(&seen) == 0, "{name}");
             assert_eq!(std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap_or_default().lines().count(), asked, "{name}");
+        }
+    }
+
+    /// The model hears why, for it may draw with the pointer next to it. When it does nothing at all, the user hears it.
+    #[tokio::test]
+    async fn on_a_board_that_has_something_the_model_and_the_user_hear_so() {
+        let done: &[&str] = &["done \"Desenhei.\"\n"];
+        let stroke = Shape::Line { points: vec![(960.0, 700.0), (985.0, 720.0)], color: INK, smooth: false };
+        for (name, then, says) in [
+            ("taken-does-nothing", done, (false, "Não desenhei: o quadro já tem algo, e não consegui desenhar ao lado. Abra um quadro vazio e peça de novo.")),
+            ("taken-by-hand", &["press a\n"], (true, "Desenhei.")),
+        ] {
+            let (cli, mind) = crate::direct::tests::writes(name, &[&[PLACE, THINGS, END], then, done], false);
+            let (shared, _seen, task) = crate::direct::tests::turn_of(name, "desenha", mind).await;
+            DREW.take();
+            let fake = Fake::new(&[]).with(std::slice::from_ref(&stroke));
+            fake.shows();
+            FAKE.set(Some(fake));
+            let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+            assert_eq!((ok, summary.as_str()), says, "{name}");
+            assert!(DREW.take().is_empty(), "{name}");
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert!(asked.lines().nth(1).unwrap().contains("something is on it already"), "{name}: {asked}");
         }
     }
 
