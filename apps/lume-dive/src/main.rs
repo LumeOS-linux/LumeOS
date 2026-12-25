@@ -3591,7 +3591,7 @@ mod tests {
         assert_eq!(hud.how_to_stop(), None);
         (hud.status.one_escape, hud.status.esc_ends_the_look) = (false, true);
         assert_eq!((hud.current_bubble().as_deref(), hud.footer_text()), (Some("Esc duas vezes para"), "Esc 2x or the Stop button ends the answer"));
-        hud.status.esc_ends_the_look = false;
+        (hud.status.only_looks_here, hud.status.esc_ends_the_look) = (true, false);
         assert_eq!((hud.how_to_stop(), hud.footer_text()), (None, "Stop button ends the answer"), "not promised where nobody listens");
         let _ = hud.update(in_window(DivePhase::Idle, "Notas"));
         assert_eq!(hud.how_to_stop(), None);
