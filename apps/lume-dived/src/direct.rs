@@ -1156,8 +1156,12 @@ pub(crate) mod tests {
             // it left that step alone, and the task came out in another way
             ("lines-says-redone", vec![refused, &["type \"oi\""], says], 1, true, "Pronto.".to_string()),
             ("lines-says-redone-in-part", vec![in_part, &["click 30 40"], says], 2, true, "Pronto.".to_string()),
-            // nothing failed
-            ("lines-says-only", vec![says], 0, true, "Pronto.".to_string()),
+            // nothing failed, and nothing was drawn
+            ("lines-says-only", vec![says], 0, false, "Não desenhei nada.".to_string()),
+            ("lines-done-only", vec![&["done \"Desenhei.\""]], 0, false, "Não desenhei nada. Desenhei.".to_string()),
+            ("lines-done-bare", vec![&["done \"Pronto.\""]], 0, false, "Não desenhei nada.".to_string()),
+            ("lines-says-asks", vec![&["say \"Que cor?\""]], 0, true, "Que cor?".to_string()),
+            ("lines-done-acted", vec![&["click 30 40"], &["done \"Desenhei.\""]], 1, true, "Desenhei.".to_string()),
         ] {
             let (_cli, mind) = writes(name, &replies, false);
             let (shared, seen, task) = turn_of(name, "desenha", mind).await;

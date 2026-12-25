@@ -1432,7 +1432,7 @@ pub(crate) mod tests {
             FAKE.set(Some(fake));
             let (_, ok, _) = crate::direto::tests::ends(&shared, task).await;
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
-            assert!(ok && asked.contains("This app takes a scene") == takes, "{name}");
+            assert!(!ok && asked.contains("This app takes a scene") == takes, "{name}: nothing was drawn");
         }
         // The welcome is gone when the app is ready, and only then is it sure what the board has.
         let (_cli, mind) = crate::direct::tests::writes("board-both", &[&[PLACE, THINGS, END], &["press a"], &["done \"Feito à mão.\"\n"]], false);

@@ -699,9 +699,18 @@ enum Undone {
 /// What the user reads when the model ends with `said` and nothing went out since a line that failed. A bare «Pronto.» would tell them
 /// that all is there; a reason or a question is for them to read, whole.
 fn not_ended(said: &str) -> String {
-    const FAILED: &str = "Não terminei: o último passo falhou.";
+    after_what_is_so("Não terminei: o último passo falhou.", said)
+}
+
+/// What the user reads when they asked for a drawing and the model ends with `said`, but not one thing went out.
+fn drew_nothing(said: &str) -> String {
+    after_what_is_so("Não desenhei nada.", said)
+}
+
+/// `so`, which the Dive knows, and then what the model says, unless that is only that all is done.
+fn after_what_is_so(so: &str, said: &str) -> String {
     const BARE: &[&str] = &["pronto", "tudo pronto", "esta pronto", "prontinho", "feito", "tudo feito", "esta feito", "terminei", "conclui", "concluido", "tarefa concluida", "finalizado", "tudo certo", "ok", "fim", "done", "all done", "finished"];
-    if BARE.contains(&normalize_pt(said).as_str()) { FAILED.into() } else { format!("{FAILED} {}", said.trim()) }
+    if said.trim().is_empty() || BARE.contains(&normalize_pt(said).as_str()) { so.into() } else { format!("{so} {}", said.trim()) }
 }
 
 /// Keeps what the model wanted to remember, for a conversation that begins anew. The first stays, for it is most often the plan, and so do
@@ -876,6 +885,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let mut enlarged: Vec<String> = Vec::new();
     // An act of this request of which nobody knows whether it went out: from then on no question is asked twice.
     let mut in_doubt = false;
+    // Whether anything at all went out for this request, or may have.
+    let mut acted = false;
     // Where the app in front takes one: a drawing, from the picture right before it.
     let mut cena: Option<Cena> = None;
     let mut takes_no_scene = false;
@@ -1067,6 +1078,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             break answer;
         };
         in_doubt |= this.in_doubt;
+        acted |= this.in_doubt || !this.ran.is_empty() || cena.as_ref().is_some_and(Cena::began);
         // Whatever way it ended: nothing is held while the model thinks.
         this.let_go = hands.let_go(shared).await.or(this.let_go.take());
         shared.lock().await.times.model(epoch, spent);
@@ -1120,6 +1132,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             return ended(end.0, &end.1);
         }
         if let Some(done) = this.done.as_ref().filter(|_| undone.is_none() && this.is_over()) {
+            if !acted && is_to_draw(request) {
+                return ended(false, &drew_nothing(done));
+            }
             // What the model says of an act of the system it wrote before it was done.
             let of_the_system = sistema::in_one_line(&this.of_the_system);
             let say = [of_the_system.as_str(), done.trim(), "Pronto."].into_iter().find(|say| !say.is_empty());
@@ -1151,7 +1166,11 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         } else if this.ran.is_empty() && this.broken.is_none() {
             if let Some(said) = this.said.filter(|said| !said.trim().is_empty()) {
                 // An answer, or a question to the user.
-                return if undone.is_none() { ended(true, &said) } else { ended(false, &not_ended(&said)) };
+                return match undone {
+                    Some(_) => ended(false, &not_ended(&said)),
+                    None if !acted && is_to_draw(request) && !said.trim_end().ends_with('?') => ended(false, &drew_nothing(&said)),
+                    None => ended(true, &said),
+                };
             }
             told.push_str("Your last reply had no command that can be read.\n");
         }
