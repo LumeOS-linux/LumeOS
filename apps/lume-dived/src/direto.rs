@@ -832,6 +832,52 @@ async fn gives_room(shared: &Arc<Mutex<SharedState>>, id: &str, at: (f64, f64)) 
     trace::emit("direct.room", json!({ "sent": sent.is_ok(), "grew": grew, "rests": rests, "ms": began.elapsed().as_millis() as u64 }));
 }
 
+/// An app that a line opened, for the lines after it.
+struct Opened {
+    app: daemon::Opening,
+    /// The windows right before, and the one in front.
+    before: WmState,
+    at: Instant,
+}
+
+async fn windows_now(shared: &Arc<Mutex<SharedState>>) -> WmState {
+    refresh_windows(shared).await;
+    shared.lock().await.wm_state.clone()
+}
+
+impl Opened {
+    /// Whether `w`, which is in front, shows it. What was in front before may be a talk with somebody, or a terminal, that takes the text and its
+    /// Enter. So of an app it is another window than that one, whatever its title says: a terminal changes it by itself. A page may come up in
+    /// a window that was there, also in one that was behind, and shows by another title, where a counter is none.
+    fn is_in(&self, w: &lume_wm::WmWindow) -> bool {
+        let letters = |title: &str| title.chars().filter(|c| c.is_alphabetic()).collect::<String>();
+        let is_another = match self.before.windows.iter().find(|was| was.id == w.id) {
+            Some(was) if self.app.is_a_page() => letters(&was.title) != letters(&w.title),
+            _ => daemon::in_front(&self.before).is_none_or(|front| front.id != w.id),
+        };
+        self.app.is_its(w) && is_another
+    }
+
+    /// To open an app only starts it, and what the model writes next is for its window. So that waits until the app is in front, in a new
+    /// window or in one that it had. No time that went by lets anything out. An `Err` begins as in [`surely_nothing`].
+    async fn comes(&self, shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+        /// Not measured. After about this long the model has a new picture for the same price.
+        const COMES: Duration = Duration::from_millis(if cfg!(test) { 2500 } else { 5000 });
+        /// Nor is this: how long another window of an app that was in front takes. Most apps bring none.
+        const COMES_AGAIN: Duration = Duration::from_millis(2000);
+        let was_there = !self.app.is_a_page() && daemon::in_front(&self.before).is_some_and(|w| self.app.is_its(w));
+        let (most, why) = if was_there { (COMES_AGAIN, "was in front already and nothing new came of it") } else { (COMES, "is not in front yet") };
+        loop {
+            let is_there = daemon::in_front(&windows_now(shared).await).is_some_and(|w| self.is_in(w));
+            if is_there || self.at.elapsed() >= most {
+                trace::emit("direct.opened", json!({ "came": is_there, "ms": self.at.elapsed().as_millis() as u64 }));
+                return if is_there { Ok(()) } else { Err(format!("não foi feito: the app that you opened {why}, so nothing went out. Look at the new picture, and write without opening it again")) };
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+}
+
 /// What one reply came to.
 #[derive(Default)]
 struct Round {
@@ -852,6 +898,8 @@ struct Round {
     drew: bool,
     /// The line that failed may have gone out all the same, whole or in part.
     in_doubt: bool,
+    /// Nothing went to the window of this app yet.
+    opened: Option<Opened>,
     /// The line that failed was of a scene, where none is taken: nothing of the drawing is there, whatever else ran.
     no_scene: bool,
     /// None is taken because something is on the board already.
@@ -863,6 +911,13 @@ struct Round {
 }
 
 impl Round {
+    /// The lines after this one are for what was opened since `at`, if anything was.
+    async fn waits_for(&mut self, shared: &Arc<Mutex<SharedState>>, before: WmState, at: Instant) {
+        if let Some(app) = shared.lock().await.opened_since(at) {
+            self.opened = Some(Opened { app, before, at });
+        }
+    }
+
     /// Whether `done` counts. Alone it does, and after nothing but acts of the system too: it told how each of them came out, and
     /// the screen has nothing to add.
     fn is_over(&self) -> bool {
@@ -1387,6 +1442,11 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         Act::Open { .. } => Did::Leads,
         _ => Did::Nothing,
     });
+    if !matches!(act, Act::Move { .. } | Act::Wait { .. } | Act::Open { .. } | Act::Sys { .. } | Act::Release { .. } | Act::ReleaseMouse { .. } | Act::ReleaseAll)
+        && let Some(opened) = this.opened.take()
+    {
+        opened.comes(shared).await?;
+    }
     match act {
         Act::Move { x, y } => hands.go(shared, place(*x, *y)?).await,
         Act::Click { x, y, button, count } => hands.click(shared, place(*x, *y)?, mouse(*button), (*count).clamp(1, 3)).await,
@@ -1462,12 +1522,18 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             hands.let_go(shared).await;
             let url = address(what);
             let app = if url.is_some() { None } else { Some(what.trim().to_string()) };
-            daemon::open_direct(shared, url, app).await
+            let (before, at) = (windows_now(shared).await, Instant::now());
+            daemon::open_direct(shared, url, app).await?;
+            this.waits_for(shared, before, at).await;
+            Ok(())
         }
         Act::Sys { name, fields } => {
             hands.let_go(shared).await;
             let ato = sistema::Ato::of(name, fields)?;
+            let (before, at) = (windows_now(shared).await, Instant::now());
             this.of_the_system.push(Box::pin(sistema::faz(shared, epoch, &ato)).await?);
+            // It says whether any window came, and not whether that one is of the app and in front.
+            this.waits_for(shared, before, at).await;
             Ok(())
         }
         Act::Say { .. } | Act::Note { .. } | Act::Done { .. } | Act::Draw(_) => Ok(()),
@@ -1519,6 +1585,103 @@ pub(crate) mod tests {
             assert_eq!(keys, goes.iter().map(|key| key.to_lowercase()).collect::<Vec<_>>(), "{id} {title}: {sent:?}");
             assert_eq!((this.ran.len(), this.broken.is_some()), if id == "half" { (0, true) } else { (1, false) }, "{:?}", this.broken);
             assert!(!this.in_doubt && this.broken.is_none_or(|why| why.contains("still open")));
+        }
+    }
+
+    /// The browser has a talk with somebody in it, and the page that the Dive opened is slow. No letter and no Enter is for the talk.
+    #[tokio::test]
+    async fn what_is_for_a_page_never_goes_to_the_one_that_was_there() {
+        let shows = |front: &str, talk: &str| {
+            let window = |id: &str, app: &str, title: &str| lume_wm::WmWindow { title: title.into(), ..daemon::tests::window(id, app, (0, 0, 800, 600), id == front) };
+            lume_wm::WmState { windows: vec![window("talk", "firefox", talk), window("text", "editor", "Texto")], focused_window: Some(front.into()), ..lume_wm::WmState::default() }
+        };
+        const TALK: &str = "(3) Conversa com Ana";
+        for (name, before, then, goes) in [
+            ("slow", "talk", ("talk", TALK), false),
+            // one more message is no other page
+            ("counts", "talk", ("talk", "(4) Conversa com Ana"), false),
+            ("begins-to-count", "talk", ("talk", "Conversa com Ana"), false),
+            // the browser comes to the front, and the page is not in it yet
+            ("raised", "text", ("talk", TALK), false),
+            ("comes", "talk", ("talk", "Exemplo"), true),
+            ("comes-raised", "text", ("talk", "Exemplo"), true),
+        ] {
+            let (sock, seen) = daemon::tests::fake_comp(&format!("page-{name}"), "ok");
+            let shared = daemon::tests::acting(&sock);
+            shared.lock().await.wm_state = shows(before, TALK);
+            daemon::tests::after_inputs(&sock, 0, shows(before, TALK));
+            let mut this = Round { opened: Some(Opened { app: daemon::Opening::of("firefox", Some("exemplo.com")), before: shows(before, TALK), at: Instant::now() }), ..Round::default() };
+            let (mut hands, mut cena) = (Hands::default(), None);
+            let scale = Scale::of(&CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
+            let (at, title) = then;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                daemon::tests::after_inputs(&sock, 0, shows(at, title));
+            });
+            for act in [Act::Type { text: "oi".into(), wpm: None }, Act::Press { keys: vec!["enter".into()] }] {
+                let line = Read::Act(lume_dive_lines::Line { act, said: "a line".into(), index: 0 });
+                daemon::as_task(&shared, carry_out(&shared, line, &mut this, &mut hands, &mut cena, scale, None, 0, Instant::now())).await;
+            }
+            assert_eq!((daemon::tests::inputs(&seen), this.broken.is_some()), if goes { (2, false) } else { (0, true) }, "{name}: {:?}", this.broken);
+        }
+    }
+
+    /// To open an app only starts it. What came next in the same reply went to the window that was in front, with its Enter.
+    #[tokio::test]
+    async fn what_comes_after_an_open_waits_for_the_window_of_that_app() {
+        let shows = |all: &[(&str, &str)]| {
+            let windows: Vec<_> = all.iter().enumerate().map(|(i, (id, app))| daemon::tests::window(id, app, (0, 0, 800, 600), i == 0)).collect();
+            lume_wm::WmState { focused_window: windows.first().map(|w| w.id.clone()), windows, ..lume_wm::WmState::default() }
+        };
+        let (old, app, other, second) = (("1", "firefox"), ("2", "prova"), ("3", "estranho"), ("4", "prova"));
+        // The first one is in front. What the text and the Enter go to, when they go at all.
+        let cases = [
+            ("late", vec![old], Some(vec![app, old]), Some("2")),
+            ("never", vec![old], None, None),
+            ("had-one", vec![old, app], Some(vec![app, old]), Some("2")),
+            // it is in front already: a second window may be late, or never come, and what is in the first one is not for this
+            ("in-front", vec![app, old], None, None),
+            ("in-front-late", vec![app, old], Some(vec![second, app, old]), Some("4")),
+            // its title changes at 100 ms, and at 400 ms the second window comes
+            ("in-front-titled", vec![app, old], Some(vec![second, app, old]), Some("4")),
+            ("in-front-titled-only", vec![app, old], None, None),
+            ("other-box", vec![old], Some(vec![other, old]), None),
+        ];
+        for (opens, (name, before, then, goes)) in ["open", "sys abrir"].into_iter().flat_map(|opens| cases.clone().map(|case| (opens, case))) {
+            let name = format!("opens-{}-{name}", opens.len());
+            let dir = std::env::temp_dir().join(format!("lume-dived-opens-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (bin, ran) = (dir.join("prova"), dir.join("ran"));
+            crate::model_cli::tests::script_at(&bin, &format!("#!/bin/sh\ntouch {}\nexec sleep 20\n", ran.display()));
+            let (cli, mind) = direct::tests::writes(&name, &[&[&format!("{opens} \"prova\"\ntype \"oi\"\npress enter\n")], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "prova".into(), command: bin.to_string_lossy().into_owned() }];
+            let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
+            daemon::tests::after_inputs(&sock, 0, shows(&before));
+            let then = then.map(|then| shows(&then));
+            let titled = name.contains("titled").then(|| {
+                let mut titled = shows(&before);
+                titled.windows[0].title = "compila tudo".into();
+                titled
+            });
+            tokio::spawn(async move {
+                while !ran.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Some(titled) = titled {
+                    daemon::tests::after_inputs(&sock, 0, titled);
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if let Some(then) = then {
+                    daemon::tests::after_inputs(&sock, 0, then);
+                }
+            });
+            let (_, ok, summary) = ends(&shared, task).await;
+            let to: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap_or_default().into()).collect();
+            assert_eq!((to, ok), (goes.map_or(Vec::new(), |id| vec![id.to_string(); 2]), goes.is_some()), "{name}: {summary}");
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!(asked.lines().nth(1).unwrap().contains("the app that you opened"), goes.is_none(), "{name}: {asked}");
         }
     }
 

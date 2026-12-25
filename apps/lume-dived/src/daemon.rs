@@ -800,6 +800,11 @@ impl SharedState {
         }
     }
 
+    /// What the Dive opened last, unless that was before `at`.
+    pub(crate) fn opened_since(&self, at: Instant) -> Option<Opening> {
+        self.front.opening.clone().filter(|opening| opening.at >= at)
+    }
+
     /// The process that began for it.
     fn opened_as(&mut self, pid: Option<u32>) {
         if let Some(opening) = &mut self.front.opening {
@@ -1698,7 +1703,7 @@ struct Front {
 }
 
 #[derive(Debug, Clone)]
-struct Opening {
+pub(crate) struct Opening {
     at: Instant,
     bin: String,
     /// The host, when it is a page.
@@ -1709,7 +1714,17 @@ struct Opening {
 }
 
 impl Opening {
-    fn is_its(&self, w: &lume_wm::WmWindow) -> bool {
+    #[cfg(test)]
+    pub(crate) fn of(bin: &str, site: Option<&str>) -> Self {
+        Self { at: Instant::now(), bin: bin.into(), site: site.map(String::from), pid: None, came: None }
+    }
+
+    /// Whether it shows a page, which may come up in a window that was there.
+    pub(crate) fn is_a_page(&self) -> bool {
+        self.site.is_some()
+    }
+
+    pub(crate) fn is_its(&self, w: &lume_wm::WmWindow) -> bool {
         if self.site.is_some() { may_show_site(&w.app_id, &self.bin) } else { is_window_of(&w.app_id, &self.bin) || self.pid.is_some_and(|pid| descends(w.pid, pid)) }
     }
 
