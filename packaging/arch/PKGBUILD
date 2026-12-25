@@ -80,6 +80,7 @@ _binaries=(
   lume-viewer
   lume-calc
   lume-routines
+  lume-routined
   lume-cosmic-theme
   lume-lock
   lume-idle

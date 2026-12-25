@@ -51,6 +51,7 @@ BINARIES=(
   lume-viewer
   lume-calc
   lume-routines
+  lume-routined
   lume-cosmic-theme
   lume-greeter
   lume-lock
@@ -101,6 +102,7 @@ SYSTEMD_UNITS=(
   lume-lock.service
   lume-update-check.service
   lume-update-check.timer
+  lume-routined.service
 )
 
 # Units enabled by default; Hyprland mode also enables lume-bar.service and
@@ -111,6 +113,7 @@ SYSTEMD_UNITS=(
 ENABLE_UNITS=(
   lume-accent-sync.path
   lume-cosmic-theme.path
+  lume-routined.service
 )
 
 # --- Terminal formatting ----------------------------------------------------
@@ -314,11 +317,24 @@ fi
 
 # --- Uninstall mode ---------------------------------------------------------
 
+# Lume Routines' engine gives back what it changed (the screen filter, the volume, the
+# brightness) as it stops, with its program: stopped after the program is gone, nobody does.
+stop_routines_of_everyone() {
+  local dir uid user
+  for dir in /run/user/*; do
+    uid="${dir##*/}"
+    [[ "$uid" =~ ^[0-9]+$ && -S "${dir}/bus" ]] || continue
+    user="$(id -nu "$uid" 2>/dev/null)" || continue
+    timeout 45 systemctl --user --machine="${user}@.host" stop lume-routined.service >/dev/null 2>&1 || true
+  done
+}
+
 uninstall_lumeos() {
   step "Uninstalling LumeOS (prefix: ${PREFIX})"
 
   # Stop and disable user systemd units first
   if [[ "$IS_SYSTEM_PREFIX" -eq 1 && $EUID -eq 0 ]] && has_cmd systemctl; then
+    stop_routines_of_everyone
     for unit in "${SYSTEMD_UNITS[@]}" xdg-desktop-portal-lume-files.service; do
       systemctl --global disable "$unit" 2>/dev/null || true
     done

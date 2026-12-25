@@ -318,6 +318,8 @@ LUME_BINARIES=(
   lume-mirror
   lume-player
   lume-calc
+  lume-routines
+  lume-routined
   lume-cosmic-theme
 )
 

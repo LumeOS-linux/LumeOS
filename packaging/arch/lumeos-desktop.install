@@ -7,6 +7,7 @@
 _LUME_PRESET_UNITS=(
   lume-accent-sync.path
   lume-cosmic-theme.path
+  lume-routined.service
   lume-update-check.timer
 )
 
@@ -14,6 +15,7 @@ _LUME_PRESET_UNITS=(
 _LUME_DISABLE_UNITS=(
   lume-accent-sync.path
   lume-cosmic-theme.path
+  lume-routined.service
   lume-lock.service
   lume-update-check.timer
 )
@@ -34,6 +36,19 @@ _preset_user_units() {
   if (( ${#units[@]} > 0 )); then
     systemctl --global preset "${units[@]}" >/dev/null 2>&1 || true
   fi
+}
+
+# Lume Routines' engine gives back what it changed (the screen filter, the volume, the
+# brightness) as it stops, with its program: stopped after the program is gone, nobody does.
+_stop_routines() {
+  command -v systemctl >/dev/null 2>&1 || return 0
+  local dir uid user
+  for dir in /run/user/*; do
+    uid="${dir##*/}"
+    [[ "${uid}" =~ ^[0-9]+$ && -S "${dir}/bus" ]] || continue
+    user="$(id -nu "${uid}" 2>/dev/null)" || continue
+    timeout 45 systemctl --user --machine="${user}@.host" stop lume-routined.service >/dev/null 2>&1 || true
+  done
 }
 
 _disable_user_units() {
@@ -83,6 +98,7 @@ post_upgrade() {
 }
 
 pre_remove() {
+  _stop_routines
   _disable_user_units
 }
 

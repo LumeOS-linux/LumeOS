@@ -14,7 +14,7 @@ mod tests {
     /// Under lume-comp graphical-session.target never comes up (systemd/lume-comp-session.target).
     #[test]
     fn the_unit_comes_up_and_goes_down_with_either_session() {
-        let unit = include_str!("../systemd/lume-routined.service");
+        let unit = include_str!("../../../systemd/lume-routined.service");
         for what in ["PartOf=", "After=", "WantedBy="] {
             let line = unit.lines().find_map(|l| l.strip_prefix(what)).unwrap_or_else(|| panic!("no {what}"));
             for target in ["graphical-session.target", "lume-comp-session.target"] {

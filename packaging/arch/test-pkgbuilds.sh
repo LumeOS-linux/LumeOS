@@ -192,7 +192,7 @@ assert_grep 'pkgdir.*/usr/bin/lume-comp' "${PKG_COMP}" "PKGBUILD.lume-comp insta
 
 # Verify all expected binaries and launchers are listed in PKGBUILD.lumeos-desktop
 expected_bins=(
-  lume-viewer lume-bar lume-files lume-settings lume-term lume-edit lume-calc lume-routines
+  lume-viewer lume-bar lume-files lume-settings lume-term lume-edit lume-calc lume-routines lume-routined
   lume-player lume-mirror lume-monitor lume-launcher-ui lume-launcherd lume-launchpad
   lume-cosmic-theme lume-greeter lume-desktop lume-hints lume-lock lume-idle
   lume-polkit-agent
@@ -224,6 +224,13 @@ if awk '/^_LUME_PRESET_UNITS=\(/,/^\)/' "${INSTALL_HOOK}" | grep -Ev '^[[:space:
   fail "_LUME_PRESET_UNITS must not preset lume-lock.service"
 else
   ok "_LUME_PRESET_UNITS excludes opt-in lume-lock.service"
+fi
+
+# lume-routined gives back what it changed as it stops: before its program is removed
+if awk '/^pre_remove\(\)/,/^}/' "${INSTALL_HOOK}" | grep -Eq '^[[:space:]]*_stop_routines$'; then
+  ok "pre_remove() stops lume-routined while its program is there"
+else
+  fail "pre_remove() must stop lume-routined before its program is removed"
 fi
 
 # Ensure post_upgrade does not re-enable/preset user units (preserves admin overrides)
@@ -278,6 +285,8 @@ if bash -c '
     "base preset enables lume-accent-sync.path"
   assert_grep '^enable lume-cosmic-theme\.path$' "${desk_base_pkg}/usr/lib/systemd/user-preset/90-lumeos.preset" \
     "base preset enables lume-cosmic-theme.path"
+  assert_grep '^enable lume-routined\.service$' "${desk_base_pkg}/usr/lib/systemd/user-preset/90-lumeos.preset" \
+    "base preset enables lume-routined.service"
   assert_not_grep 'enable lume-lock\.service' "${desk_base_pkg}/usr/lib/systemd/user-preset/90-lumeos.preset" \
     "base preset refuses enable lume-lock.service"
   if [[ -f "${REPO_ROOT}/data/xdg/lumeos-mimeapps.list" ]]; then
@@ -385,6 +394,8 @@ if bash -c '
     usr/lib/systemd/user/lume-accent-sync.path
     usr/lib/systemd/user/lume-cosmic-theme.service
     usr/lib/systemd/user/lume-cosmic-theme.path
+    usr/lib/systemd/user/lume-routined.service
+    usr/bin/lume-routined
     usr/lib/systemd/user/lume-lock.service
     usr/lib/systemd/user/lume-update-check.service
     usr/lib/systemd/user/lume-update-check.timer
@@ -445,6 +456,10 @@ if bash -c '
     "packaged lumeos-comp.desktop invokes /usr/bin/lume-session-comp"
   assert_grep '^ExecStart=/usr/bin/lume-files --portal$' "${desk_full_pkg}/usr/lib/systemd/user/xdg-desktop-portal-lume-files.service" \
     "packaged portal systemd service invokes /usr/bin/lume-files --portal"
+  assert_grep '^ExecStart=/usr/bin/lume-routined$' "${desk_full_pkg}/usr/lib/systemd/user/lume-routined.service" \
+    "packaged lume-routined.service invokes /usr/bin/lume-routined"
+  assert_grep '^ExecStopPost=-/usr/bin/lume-routined pay$' "${desk_full_pkg}/usr/lib/systemd/user/lume-routined.service" \
+    "packaged lume-routined.service gives back with /usr/bin/lume-routined pay"
   assert_grep '^ExecStart=/usr/bin/lume-lock-session$' "${desk_full_pkg}/usr/lib/systemd/user/lume-lock.service" \
     "packaged lume-lock.service invokes /usr/bin/lume-lock-session"
   assert_grep '^ExecStart=/usr/lib/lumeos/lume-update-helper --check$' "${desk_full_pkg}/usr/lib/systemd/user/lume-update-check.service" \

@@ -139,6 +139,7 @@ _required_binaries=(
   lume-bar
   lume-calc
   lume-routines
+  lume-routined
   lume-cosmic-theme
   lume-desktop
   lume-edit
@@ -180,6 +181,7 @@ _systemd_units=(
   lume-accent-sync.path
   lume-cosmic-theme.service
   lume-cosmic-theme.path
+  lume-routined.service
 )
 
 _optional_systemd_units=(
@@ -352,6 +354,7 @@ package() {
   {
     printf 'enable lume-accent-sync.path\n'
     printf 'enable lume-cosmic-theme.path\n'
+    printf 'enable lume-routined.service\n'
     if [[ -f "${unitdir}/lume-update-check.timer" ]]; then
       printf 'enable lume-update-check.timer\n'
     fi
