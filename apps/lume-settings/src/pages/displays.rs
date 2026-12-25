@@ -836,6 +836,9 @@ impl Page {
                     return Task::none();
                 }
                 if let Some(name) = self.sel().map(|m| m.name.clone()) {
+                    if on {
+                        monitors::unshift(&mut self.pending);
+                    }
                     monitors::set_enabled(&mut self.pending, &name, on);
                     self.pending = monitors::pack_layout(&self.pending, Some(self.selected));
                     self.sync_options();

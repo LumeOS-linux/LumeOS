@@ -1433,7 +1433,18 @@ fn settled(current: &[Monitor], specs: &[Spec]) -> Vec<Spec> {
     let Some(first) = specs.iter().position(|s| lit(s) && homes.contains_key(&s.name)) else {
         return at_home;
     };
-    if pack_specs(current, at_home.clone()) != specs {
+    // The Displays page packs them around the one that is chosen in it.
+    let page: Vec<Monitor> = at_home
+        .iter()
+        .filter_map(|s| {
+            let m = with_mode(current.iter().find(|m| m.name == s.name)?, &s.mode);
+            Some(Monitor { x: s.x, y: s.y, scale: s.scale, transform: s.transform, disabled: s.disabled, mirror: s.mirror.clone(), ..m })
+        })
+        .collect();
+    let is_asked = |packed: &[Monitor]| {
+        packed.len() == specs.len() && packed.iter().zip(specs).all(|(m, s)| !lit(s) || (m.x, m.y) == (s.x, s.y))
+    };
+    if pack_specs(current, at_home.clone()) != specs && !(0..page.len()).any(|i| is_asked(&pack_layout(&page, Some(i)))) {
         let (dx, dy) = (at_home[first].x - specs[first].x, at_home[first].y - specs[first].y);
         for (home, s) in at_home.iter_mut().zip(specs).filter(|(_, s)| lit(s)) {
             (home.x, home.y) = (s.x + dx, s.y + dy);
@@ -1841,6 +1852,15 @@ pub fn set_mirror_source(pending: &mut [Monitor], name: &str, source: Option<&st
     }
     if let Some(m) = pending.iter_mut().find(|m| m.name == name) {
         m.mirror = Some(src.to_string());
+    }
+}
+
+/// Those of the page go to their homes before one of them is turned on: while
+/// it was off they may have moved. What was dragged meanwhile stays dragged.
+pub fn unshift(pending: &mut [Monitor]) {
+    let specs: Vec<Spec> = pending.iter().map(Monitor::to_spec).collect();
+    for (m, s) in pending.iter_mut().zip(settled(pending, &specs)) {
+        (m.x, m.y) = (s.x, s.y);
     }
 }
 
@@ -2869,6 +2889,39 @@ mod tests {
         let written: Vec<Spec> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(at(&written), at(&three_put()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The panel is turned on in the Displays page, whichever of them is chosen
+    /// there, and with the panel between the others too.
+    #[test]
+    fn one_turned_on_in_the_page_brings_the_others_home() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for put in [three_put().iter().map(|s| (s.x, s.y)).collect::<Vec<_>>(), vec![(1920, 0), (0, 0), (3840, 0)]] {
+            let (dir, path) = layout_dir("on");
+            let mut all = three_put();
+            for (s, &(x, y)) in all.iter_mut().zip(&put) {
+                (s.x, s.y) = (x, y);
+            }
+            keep(&path, &all).unwrap();
+            let lit = three_read(&three_told(&all), &path);
+            for off_at in 0..3 {
+                // Turned off in the page, or before it was opened.
+                let mut page = lit.clone();
+                set_enabled(&mut page, "eDP-7", false);
+                let page = pack_layout(&page, Some(off_at));
+                let specs: Vec<Spec> = page.iter().map(Monitor::to_spec).collect();
+                assert_eq!(at(&settled(&lit, &specs)).to_vec(), put, "saved, chosen {off_at}");
+                for mut pending in [page, three_read(&three_told(&specs), &path)] {
+                    unshift(&mut pending);
+                    set_enabled(&mut pending, "eDP-7", true);
+                    for on_at in 0..3 {
+                        let back: Vec<Spec> = pack_layout(&pending, Some(on_at)).iter().map(Monitor::to_spec).collect();
+                        assert_eq!(at(&back).to_vec(), put, "chosen {off_at}, {on_at}");
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// The Displays page, with the panel off: a new rate moves nobody's home, and
