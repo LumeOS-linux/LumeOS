@@ -168,7 +168,7 @@ async fn act(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato) -> Result<
         "matar" => by.force(&ato.alvo).await,
         "focar" => by.window(&ato.alvo, "em frente", |id| WmAction::FocusWindow { id }, |w| w.focused).await,
         "minimizar" => by.window(&ato.alvo, "minimizada", |id| WmAction::MinimizeWindow { id }, |w| w.minimized).await,
-        "restaurar" => by.window(&ato.alvo, "de volta na tela", |id| WmAction::RestoreWindow { id }, |w| !w.minimized).await,
+        "restaurar" => by.restore(&ato.alvo).await,
         "telacheia" => by.window(&ato.alvo, "em tela cheia", |id| WmAction::ToggleFullscreen { id }, |w| w.fullscreen).await,
         "mover" => by.move_to(ato).await,
         "monitor" => by.to_monitor(ato).await,
@@ -374,6 +374,14 @@ impl Hands<'_> {
         self.send(action(window.id.clone())).await?;
         let there = self.until(TOGGLED_WITHIN, |wm| wm.windows.iter().any(|w| w.id == window.id && is(w))).await?;
         if there { Ok(format!("«{title}» agora está {state}")) } else { Err(format!("pedi, mas «{title}» não ficou {state}")) }
+    }
+
+    /// The minimized one of them, and else whichever it is: lume-comp brings that to the front as well. What comes next is for this window,
+    /// so to be on the screen, behind another one, is not enough.
+    async fn restore(self, said: &str) -> Result<String, String> {
+        let (_, found) = self.meant(said).await?;
+        let which = found.iter().find(|w| w.minimized).map_or(said, |w| &w.id);
+        self.window(which, "de volta na tela, em frente", |id| WmAction::RestoreWindow { id }, |w| !w.minimized && w.focused).await
     }
 
     async fn close(self, said: &str) -> Result<String, String> {

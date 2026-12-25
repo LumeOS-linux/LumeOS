@@ -1791,6 +1791,47 @@ pub(crate) mod tests {
         }
     }
 
+    /// It said that the window was there, and what came next went to the one in front.
+    #[tokio::test]
+    async fn what_comes_after_a_restore_goes_to_that_window_or_nowhere() {
+        // The window in front, and those of the app: whether each is minimized.
+        let shows = |front: &str, all: &[(&str, &str, bool)]| {
+            let window = |&(id, app, minimized): &(&str, &str, bool)| lume_wm::WmWindow { minimized, ..daemon::tests::window(id, app, (0, 0, 800, 600), id == front) };
+            lume_wm::WmState { windows: all.iter().map(window).collect(), focused_window: Some(front.into()), ..lume_wm::WmState::default() }
+        };
+        for (name, all, comes, goes) in [
+            ("minimized", vec![("1", "firefox", false), ("2", "prova", true)], true, Some("2")),
+            ("behind", vec![("1", "firefox", false), ("2", "prova", false)], true, Some("2")),
+            ("never", vec![("1", "firefox", false), ("2", "prova", false)], false, None),
+            // of two the minimized one, whichever comes first
+            ("both", vec![("1", "firefox", false), ("2", "prova", false), ("3", "prova", true)], true, Some("3")),
+        ] {
+            let name = format!("restores-{name}");
+            let (_cli, mind) = direct::tests::writes(&name, &[&["sys restaurar \"prova\"\ntype \"oi\"\n"], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
+            daemon::tests::after_inputs(&sock, 0, shows("1", &all));
+            if comes {
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let id = loop {
+                        let asked = seen.lock().unwrap().iter().find(|r| r["op"] == "action").map(|r| r["action"].clone());
+                        if let Some(action) = asked {
+                            assert_eq!(action["type"], "restore_window");
+                            break action["id"].as_str().unwrap().to_string();
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    };
+                    let back: Vec<_> = all.iter().map(|&(of, app, minimized)| (of, app, minimized && of != id)).collect();
+                    daemon::tests::after_inputs(&sock, 0, shows(&id, &back));
+                });
+            }
+            let (_, ok, summary) = ends(&shared, task).await;
+            let to: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap_or_default().into()).collect();
+            assert_eq!((to, ok), (goes.map_or(Vec::new(), |id| vec![id.to_string()]), goes.is_some()), "{name}: {summary}");
+        }
+    }
+
     /// To open an app only starts it. What came next in the same reply went to the window that was in front, with its Enter.
     #[tokio::test]
     async fn what_comes_after_an_open_waits_for_the_window_of_that_app() {

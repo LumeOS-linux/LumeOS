@@ -1650,7 +1650,7 @@ pub(crate) mod tests {
             lume_dive_core::protocol::DaemonEvent::TurnFinished { ok, summary } => Some((ok, summary)),
             _ => None,
         });
-        assert_eq!(ended, Some((true, "«firefox» já estava em frente. «firefox» já estava de volta na tela".into())));
+        assert_eq!(ended, Some((true, "«firefox» já estava em frente. «firefox» já estava de volta na tela, em frente".into())));
         assert!(sent(&seen).is_empty());
     }
 
@@ -1665,7 +1665,7 @@ pub(crate) mod tests {
             lume_dive_core::protocol::DaemonEvent::TurnFinished { ok, summary } => Some((ok, summary)),
             _ => None,
         });
-        assert_eq!(ended, Some((true, "«firefox» já estava em frente. «firefox» já estava de volta na tela".into())));
+        assert_eq!(ended, Some((true, "«firefox» já estava em frente. «firefox» já estava de volta na tela, em frente".into())));
         assert!(sent(&seen).is_empty());
     }
 
