@@ -23,9 +23,8 @@ use crate::trace;
 const KEY: Duration = Duration::from_millis(40);
 /// The app shows a tool or a colour within this, or it is not chosen.
 const SHOWS: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 600 });
-/// The app closes the panel within this when a key gave the tool up. Longer only makes the first shape late: who is told too early that it
-/// stays open finds it closed before the first shape. (24/12/2026: the page took 25 to 41 ms to open one. How long the tree takes nobody measured.)
-const CLOSES: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 150 });
+/// Readings that have to say the same when it is by what is not there: one that came in part would say it too.
+const TWICE: usize = 2;
 /// A shape that two points make: nothing between them, and a frame on each side.
 const FORM: Pace = Pace { before: Duration::from_millis(17), after: Duration::from_millis(17), every: Duration::from_millis(12), rests: Duration::from_millis(20), stride: f64::INFINITY };
 /// Clicks in one batch. A stop comes between two of them.
@@ -163,41 +162,46 @@ impl Lapis {
     async fn gets_ready(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
         self.keys(shared, "escape").await?;
         shared.lock().await.open_line.take_if(|open| open.window == self.window);
-        for _ in 0..2 {
-            self.takes(shared, Tool::Rectangle).await?;
-            self.stays(shared).await?;
-            for names in self.board.plain {
-                self.presses(shared, names).await?;
-            }
-            if self.holds(shared, Tool::Rectangle, 1).await {
-                self.told = true;
-                return Ok(());
-            }
-            // The panel closed late, so the tools stayed before. Or the user was at it.
-            if self.locked {
-                self.locks(shared).await?;
-            }
-            self.tool = None;
-        }
-        Err(before("the tools do not stay"))
-    }
-
-    /// Makes the tools stay after a shape. Whether they do no browser tells, but to take that off gives the tool up, and the panel closes.
-    async fn stays(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
-        self.locks(shared).await?;
-        if self.rests(shared, CLOSES).await {
-            self.locks(shared).await?;
+        self.takes(shared, Tool::Rectangle).await?;
+        if !self.locks(shared).await? {
+            // They stayed before, and the key took that off.
+            self.turns(shared).await?;
             self.tool = None;
             self.takes(shared, Tool::Rectangle).await?;
         }
-        Ok(())
+        for names in self.board.plain {
+            self.presses(shared, names).await?;
+        }
+        self.proves(shared, Tool::Rectangle).await
     }
 
-    async fn locks(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
+    async fn turns(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
+        self.told = false;
         self.keys(shared, self.board.lock.0).await?;
         self.locked = !self.locked;
-        self.told = false;
         Ok(())
+    }
+
+    /// With a tool in hand, presses the key that makes the tools stay, and tells whether they stay now. No browser tells that. But to take it
+    /// off gives the tool up, and with none in hand the key of the colours does nothing. As the page takes the keys one after the other,
+    /// colours that open tell that the tool outlived the first key, however slow the page is.
+    async fn locks(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<bool, Missed> {
+        self.turns(shared).await?;
+        let (key, names) = self.board.paints(Paints::Line);
+        self.keys(shared, key).await?;
+        let by = Instant::now() + SHOWS;
+        loop {
+            if self.is(shared, Sign::Open(names)).await == Some(true) {
+                self.keys(shared, "escape").await?;
+                return if self.becomes(shared, Sign::Open(names), false).await { Ok(true) } else { Err(before("the colours did not close")) };
+            }
+            if self.rests(shared, Duration::ZERO).await {
+                return Ok(false);
+            }
+            if Instant::now() >= by {
+                return Err(before("the app does not tell whether the tools stay"));
+            }
+        }
     }
 
     /// Leaves the tools as the user had them, and none in hand. Without a proof of the tool nothing goes out: the key could do the reverse.
@@ -205,8 +209,7 @@ impl Lapis {
         self.tool = None;
         self.takes(shared, Tool::Rectangle).await?;
         self.tool = None;
-        self.locks(shared).await?;
-        if !self.rests(shared, SHOWS).await {
+        if self.locks(shared).await? {
             // The user took it off meanwhile, and the key put it on again.
             self.keys(shared, self.board.lock.0).await?;
         }
@@ -404,7 +407,7 @@ impl Lapis {
                 self.fill = None;
                 self.colors(shared, Paints::Fill, fill).await?;
                 if !self.is_solid {
-                    if !self.sees(shared, SHOWS, |board, scene| board.has_a_fill(scene)).await {
+                    if !self.reads(shared, SHOWS, 1, |board, scene| board.has_a_fill(scene)).await {
                         return Err(before("the kinds of fill did not come"));
                     }
                     self.presses(shared, self.board.solid).await?;
@@ -430,16 +433,14 @@ impl Lapis {
     /// go. Any other goes by way of none, as nothing but a panel that opens after our key tells whose it is.
     async fn takes(&mut self, shared: &Arc<Mutex<SharedState>>, tool: Tool) -> Result<(), Missed> {
         let key = self.board.tool(tool).0;
-        let is_again = self.board.again.contains(&tool);
-        if self.tool == Some(tool) && (is_again || tool == Tool::Pencil) {
+        if self.tool == Some(tool) && self.board.again.contains(&tool) {
             self.told = false;
-            return if is_again { self.keys(shared, key).await } else { Ok(()) };
+            return self.keys(shared, key).await;
         }
         self.tool = None;
         self.lets_go(shared).await?;
         self.keys(shared, key).await?;
-        // The ellipse is known by what is not there.
-        if !self.holds(shared, tool, if tool == Tool::Ellipse { 2 } else { 1 }).await || !self.helps(shared, tool).await {
+        if !self.holds(shared, tool).await || !self.helps(shared, tool).await {
             return Err(no_sign(tool));
         }
         (self.tool, self.told) = (Some(tool), true);
@@ -448,7 +449,7 @@ impl Lapis {
 
     /// Nothing goes on before the app has told of the tool, with nothing chosen.
     async fn proves(&mut self, shared: &Arc<Mutex<SharedState>>, tool: Tool) -> Result<(), Missed> {
-        if !self.told && !self.holds(shared, tool, 1).await {
+        if !self.told && !self.holds(shared, tool).await {
             self.tool = None;
             return Err(no_sign(tool));
         }
@@ -495,15 +496,17 @@ impl Lapis {
 
     // ---- what the app says ----
 
-    /// Reads the app until it is so, and keeps what it read last. Another window in front is never so.
-    async fn sees(&mut self, shared: &Arc<Mutex<SharedState>>, within: Duration, is: impl Fn(&Board, &Scene) -> bool) -> bool {
+    /// Reads the app until so many readings one after the other say it, and keeps the last one. Another window in front never says it.
+    async fn reads(&mut self, shared: &Arc<Mutex<SharedState>>, within: Duration, times: usize, is: impl Fn(&Board, &Scene) -> bool) -> bool {
         let by = Instant::now() + within;
+        let mut said = 0;
         loop {
             self.scene = crate::actions::refresh_scene(shared, "lapis").await;
-            if (self.scene.window_id.is_empty() || self.scene.window_id == self.window) && is(self.board, &self.scene) {
+            said = if (self.scene.window_id.is_empty() || self.scene.window_id == self.window) && is(self.board, &self.scene) { said + 1 } else { 0 };
+            if said >= times {
                 return true;
             }
-            if Instant::now() >= by {
+            if said == 0 && Instant::now() >= by {
                 return false;
             }
             tokio::time::sleep(Duration::from_millis(4)).await;
@@ -511,17 +514,11 @@ impl Lapis {
     }
 
     async fn rests(&mut self, shared: &Arc<Mutex<SharedState>>, within: Duration) -> bool {
-        self.sees(shared, within, Board::rests).await
+        self.reads(shared, within, TWICE, Board::rests).await
     }
 
-    /// So many readings one after the other have to say it.
-    async fn holds(&mut self, shared: &Arc<Mutex<SharedState>>, tool: Tool, times: usize) -> bool {
-        for time in 0..times {
-            if !self.sees(shared, if time == 0 { SHOWS } else { Duration::ZERO }, |board, scene| board.holds(scene, tool)).await {
-                return false;
-            }
-        }
-        true
+    async fn holds(&mut self, shared: &Arc<Mutex<SharedState>>, tool: Tool) -> bool {
+        self.reads(shared, SHOWS, TWICE, |board, scene| board.holds(scene, tool)).await
     }
 
     /// The rectangle and the line differ only in the words of help.
@@ -835,16 +832,21 @@ pub(crate) mod tests {
             self.tool != "v" || self.selects
         }
 
+        /// Whose panel it is: that of the tool, or of the shape that is chosen.
+        fn shown(&self) -> &str {
+            self.drew.last().filter(|_| self.selects).unwrap_or(&self.tool)
+        }
+
         fn has_a_background(&self) -> bool {
-            ["r", "o", "l", "p"].contains(&self.tool.as_str())
+            ["r", "o", "l", "p"].contains(&self.shown())
         }
 
         fn scene(&self) -> Scene {
             const EXPANDED: u64 = 1 << 10;
             const FOCUSED: u64 = 1 << 12;
             let mut names = vec!["Keep selected tool active after drawing", "Hand (panning tool)", "Selection", "Rectangle", "Diamond", "Ellipse", "Arrow", "Line", "Draw", "Text", "Sticky note", "Eraser", "More tools", "Zoom: 100%", "Undo", "Redo", "Library", "Help"];
-            let has = |tools: &[&str]| tools.contains(&self.tool.as_str());
-            // `getShapeActionPredicates`, for a tool. What a selection adds is `Duplicate` and `Delete`.
+            let has = |tools: &[&str]| tools.contains(&self.shown());
+            // `getShapeActionPredicates`. What a selection adds is `Duplicate` and `Delete`.
             for (is, more) in [
                 (self.has_a_panel(), &["Stroke"][..]),
                 (self.has_a_background(), &["Background"]),
@@ -980,6 +982,37 @@ pub(crate) mod tests {
                 assert!(!now.repainted, "{case}");
             }
         }
+    }
+
+    /// With the tools that do not stay, a shape that is chosen still would get the colour of the next one.
+    #[tokio::test]
+    async fn one_reading_that_came_in_part_does_not_tell_that_nothing_is_chosen() {
+        let (sock, seen) = daemon::tests::fake_comp("lapis-in-part", "ok");
+        let shared = daemon::tests::acting(&sock);
+        let app = Browser::default();
+        app.will_lose("q", 0, &seen);
+        let mut lapis = app.opens(&shared, &seen).await;
+        daemon::as_task(&shared, async {
+            lapis.ready(&shared).await.unwrap();
+            lapis.draw(&shared, &box_at(300.0, BLUE), &AREA).await.unwrap();
+        })
+        .await;
+        // The key that would let go of the shape never comes, and every other reading is without the buttons for what is chosen.
+        let now = app.now(&seen);
+        assert!(now.selects && now.drew == ["r"]);
+        let kept = now.scene();
+        let mut part = kept.clone();
+        part.elements.retain(|e| !["Duplicate", "Delete"].contains(&e.name.as_str()));
+        assert!(lapis.board.holds(&part, Tool::Rectangle) && !lapis.board.holds(&kept, Tool::Rectangle));
+        let read = std::cell::Cell::new(0);
+        describe_app(move || {
+            read.set(read.get() + 1);
+            if read.get() % 2 == 1 { part.clone() } else { kept.clone() }
+        });
+        let from = ops(&seen).len();
+        let missed = daemon::as_task(&shared, lapis.draw(&shared, &box_at(500.0, Paint::plain(Color::new(Hue::Red, 3))), &AREA)).await.unwrap_err();
+        assert!(missed.nothing, "{missed:?}");
+        assert_eq!(told(&seen, from), ["r"], "no colour and no stroke");
     }
 
     /// The panel of the tool before stays, and nothing says that it is an old one.

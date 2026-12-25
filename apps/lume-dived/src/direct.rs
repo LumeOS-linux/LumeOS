@@ -1197,6 +1197,7 @@ pub(crate) mod tests {
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
             let second = asked.lines().nth(1).unwrap();
             assert!(second.contains(told), "{name}: {second}");
+            assert!(told != nobody || second.contains("Draw with the pointer"), "{name}: {second}");
         }
     }
 

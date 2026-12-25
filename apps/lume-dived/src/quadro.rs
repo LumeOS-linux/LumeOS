@@ -38,8 +38,8 @@ pub(crate) struct Board {
     /// What only the panel of some tools has. A browser that the Dive asks for its tree in the light mode never tells that a button is down
     /// (`AXObject::Serialize` goes back before `SetCheckedState`), so what is there is all that tells the tool. Measured on 24/12/2026.
     marks: Marks,
-    /// Tools whose key may go out again at once: it lets go of what is chosen and changes nothing else. With the arrow it would change the
-    /// kind of arrow, and what it does to the undos of the pencil nobody measured.
+    /// Tools whose key may go out again at once: it lets go of what is chosen and changes nothing else (measured on 24/12/2026). With the
+    /// arrow it would change the kind of arrow.
     pub(crate) again: &'static [Tool],
     /// What opens the colours, and the button that tells whether they are open.
     fill: (&'static str, Names),
@@ -100,7 +100,7 @@ const EXCALIDRAW: Board = Board {
         chosen: &["Duplicate", "Duplicar", "Delete", "Apagar", "Excluir"],
         line: &["Click to start multiple points, drag for single line", "Clique para iniciar vários pontos, arraste para uma única linha"],
     },
-    again: &[Tool::Rectangle, Tool::Ellipse, Tool::Line, Tool::Text],
+    again: &[Tool::Rectangle, Tool::Ellipse, Tool::Line, Tool::Pencil, Tool::Text],
     fill: ("g", &["Background", "Fundo", "Show background color picker", "Exibir seletor de cores do fundo"]),
     line: ("s", &["Stroke", "Contorno", "Show stroke color picker", "Exibir seletor de cores do traço"]),
     plain: &[&["Architect", "Arquiteto"], &["Sharp", "Pontudo"]],
@@ -130,8 +130,8 @@ impl Board {
     }
 
     /// Whether the panel is the one of `tool`, with nothing on the board chosen. Two things it cannot tell. The rectangle and the line have
-    /// the same one: see [`Self::is_help_of_line`]. And the ellipse is known only by what is not there, so it takes two readings that
-    /// are the same or a panel that was closed before.
+    /// the same one: see [`Self::is_help_of_line`]. And that nothing is chosen, as well as the ellipse, is known only by
+    /// what is not there: so one reading is not enough.
     pub(crate) fn holds(&self, scene: &Scene, tool: Tool) -> bool {
         let has = |names: Names| named(scene, names).is_some();
         let marks = &self.marks;
