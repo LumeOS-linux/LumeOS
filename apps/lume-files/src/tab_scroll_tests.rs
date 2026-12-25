@@ -818,7 +818,7 @@ fn nothing_in_the_bar_is_at_the_window_s_top() {
             sim.cache = ui.into_cache();
             let on_page: Vec<_> = bar.0.iter().filter(|at| at.x >= sim.app.content_x()).collect();
             // Back, forward and the search, at least: the rest goes where there is no room.
-            assert!(on_page.len() >= 3, "{open} {w}: {on_page:?}");
+            assert!(on_page.len() >= if w < 1000.0 { 3 } else { 5 }, "{open} {w}: {on_page:?}");
             for at in on_page {
                 assert!(at.y >= 8.0 && at.y + at.height <= high - 8.0, "{open} {w}: {at:?}");
                 assert!((at.center_y() - high / 2.0).abs() <= 1.0, "{open} {w}: {at:?} is off the line");
