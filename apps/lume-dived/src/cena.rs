@@ -22,9 +22,12 @@ use crate::trace;
 
 /// So many shapes in a row that do not go out: the hands do not work here.
 const GIVES_UP: usize = 4;
-/// A page has painted what it took within this. On 24/12/2026 a picture that began 2 ms after the last shape was without it, and it came
-/// twice. Nobody waits for this unless something seems to be missing.
-const PAINTED: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 500 });
+/// No picture of the board begins earlier after the last act. One that began at once was without a shape that was there in 15 of 20, and it
+/// was on the screen within 61 ms (24/12/2026). Slower are a large background (133 ms) and the pencil with a fill (155 ms).
+const SHOWN: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 100 });
+/// The picture that decides what is missing begins this long after the last act: twice the worst that was measured, 252 ms from the act to
+/// the first picture with it. Nobody waits for this unless something seems to be missing, or was taken back.
+const PAINTED: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 510 });
 /// Two colours that are nearer than this are taken for one. A picture comes as a JPEG.
 const ALIKE: f64 = 48.0;
 /// The line around a shape is this wide at most, in points of the screen, with what a picture blurs.
@@ -350,7 +353,9 @@ impl Cena {
 
     async fn takes_back(&mut self, shared: &Arc<Mutex<SharedState>>) -> bool {
         let went = self.hand.undo(shared).await.is_ok();
-        (self.acted, self.took_back) = (Some(Instant::now()), true);
+        if went {
+            (self.acted, self.took_back) = (Some(Instant::now()), true);
+        }
         went
     }
 
@@ -448,29 +453,30 @@ impl Cena {
     /// The page paints a shape some time after it took it, and a picture may be of the time between. So a shape that went out is only missing
     /// or odd when a second picture, which begins once all is painted, says it as well.
     async fn looks(&mut self, shared: &Arc<Mutex<SharedState>>) {
-        if std::mem::take(&mut self.took_back) {
-            // The picture before that shows what is gone as if it were there.
-            self.is_painted().await;
-        }
+        // An early picture would show what was taken back as if it were there.
+        self.rests(if std::mem::take(&mut self.took_back) { PAINTED } else { SHOWN }).await;
         self.looks_once(shared).await;
         if !self.plan.iter().any(|planned| planned.sight == Sight::Wrong && planned.went != Went::Nothing) {
             return;
         }
         let first: Vec<_> = self.plan.iter().map(|planned| (planned.sight, planned.there_is)).collect();
-        self.is_painted().await;
+        self.rests(PAINTED).await;
         self.looks_once(shared).await;
         for (planned, first) in self.plan.iter_mut().zip(first).filter(|(_, first)| first.0 == Sight::Right) {
             (planned.sight, planned.there_is) = first;
         }
     }
 
-    async fn is_painted(&self) {
+    /// Until it is so long since the last act.
+    async fn rests(&self, long: Duration) {
         if let Some(acted) = self.acted {
-            tokio::time::sleep_until((acted + PAINTED).into()).await;
+            tokio::time::sleep_until((acted + long).into()).await;
         }
     }
 
     async fn looks_once(&mut self, shared: &Arc<Mutex<SharedState>>) {
+        #[cfg(test)]
+        tests::LOOKS.set(tests::LOOKS.get() + 1);
         let began = Instant::now();
         let after = self.acted.map(|acted| acted.elapsed().as_millis() as u64);
         let photo = photo(shared).await;
@@ -1098,6 +1104,10 @@ pub(crate) mod tests {
         static THERE: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
         /// So long after a shape the screen shows it.
         static LATE: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+        /// Pictures that were held against the plan.
+        pub(super) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// The hands draw a polygon corner by corner, and no undo takes it back whole.
+        static CORNERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static COMING: std::cell::RefCell<Vec<(Instant, CapturedFrame)>> = const { std::cell::RefCell::new(Vec::new()) };
         pub(crate) static DREW: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -1118,6 +1128,7 @@ pub(crate) mod tests {
         paper: RgbImage,
         /// The paper before each shape that is on it.
         undos: Vec<RgbImage>,
+        since_a_polygon: usize,
         /// The app says that its board is empty. What it shows for that goes away when the app gets ready.
         pub(super) welcome: bool,
         /// What becomes of each shape that is drawn, from the first on. After these all is well.
@@ -1139,7 +1150,7 @@ pub(crate) mod tests {
 
     impl Fake {
         pub(crate) fn new(fate: &[Fate]) -> Self {
-            let fake = Self { paper: RgbImage::from_pixel(800, 600, image::Rgb([255; 3])), undos: Vec::new(), welcome: false, fate: fate.iter().copied().collect() };
+            let fake = Self { paper: RgbImage::from_pixel(800, 600, image::Rgb([255; 3])), undos: Vec::new(), since_a_polygon: 0, welcome: false, fate: fate.iter().copied().collect() };
             COMING.take();
             fake.shows();
             // It stands there before anybody asks for a drawing.
@@ -1189,6 +1200,7 @@ pub(crate) mod tests {
                 DREW.with_borrow_mut(|drew| drew.push(format!("no {word}")));
                 return Err(Missed { nothing: true, why: "a cor não apareceu".into() });
             }
+            self.since_a_polygon = if word == "polygon" { 0 } else { self.since_a_polygon + 1 };
             DREW.with_borrow_mut(|drew| drew.push(word));
             if fate != Fate::Lost {
                 self.undos.push(self.paper.clone());
@@ -1203,11 +1215,15 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        /// As `Lapis::takes_back`: a polygon that went corner by corner ends it.
         pub(super) fn takes_back(&self) -> usize {
-            self.undos.len()
+            if CORNERS.get() { self.since_a_polygon } else { self.undos.len() }
         }
 
         pub(super) fn undo(&mut self) -> Result<(), Missed> {
+            if CORNERS.get() {
+                self.since_a_polygon = self.since_a_polygon.checked_sub(1).ok_or_else(|| Missed { nothing: true, why: "the last thing is a polygon".into() })?;
+            }
             DREW.with_borrow_mut(|drew| drew.push("undo".into()));
             assert!(!self.undos.is_empty(), "an undo of what was there before this drawing");
             if let Some(last) = self.undos.pop() {
@@ -1391,6 +1407,36 @@ pub(crate) mod tests {
             assert_eq!(THERE.with_borrow(Vec::len), shapes, "{name}");
             assert!(paper() == clean, "{name}: all of it is there, and nothing else");
         }
+    }
+
+    /// Excalidraw takes a polygon back corner by corner, and the rest of it would stay open on the board.
+    #[tokio::test]
+    async fn a_polygon_by_corners_and_what_lies_under_one_are_told_and_not_taken_back() {
+        use Fate::{Fine, Lost, Odd};
+        CORNERS.set(true);
+        for (name, fate, begins) in [
+            // It is there, and not as it should be.
+            ("odd", &[Fine, Odd][..], &["polygon", "polygon", "polygon", "line"][..]),
+            // The ground covers it.
+            ("under", &[Lost], &["polygon", "polygon", "polygon", "line"]),
+        ] {
+            let (ok, says, drew, _) = drawn(&format!("corners-{name}"), &[&[PLACE, THINGS, END]], fate).await;
+            assert!(!ok && says.contains("faltou"), "{name}: {says}");
+            assert!(drew.starts_with(&begins.iter().map(|word| word.to_string()).collect::<Vec<_>>()) && !drew.contains(&"undo".to_string()), "{name}: {drew:?}");
+        }
+        // What lies on no polygon and under none is taken back still, and one that nothing covers is drawn again.
+        let (ok, says, drew, _) = drawn("corners-last", &[&[PLACE, END]], &[Fine, Lost]).await;
+        assert!(ok, "{says}");
+        assert_eq!(drew, ["polygon", "polygon", "polygon", "left"]);
+    }
+
+    /// Nothing is missing, and one picture tells it: after the background, and at the end.
+    #[tokio::test]
+    async fn a_page_that_paints_soon_costs_no_second_picture() {
+        LATE.set(Duration::from_millis(20));
+        let (ok, says, ..) = drawn("soon", &[&[PLACE, THINGS, END]], &[]).await;
+        assert!(ok, "{says}");
+        assert_eq!(LOOKS.get(), 2);
     }
 
     async fn comes_late(name: &str, things: &str, all: &[&str]) {
