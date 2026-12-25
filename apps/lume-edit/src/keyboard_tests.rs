@@ -607,3 +607,78 @@ fn a_press_changes_nothing_of_what_the_keyboard_does() {
     assert_eq!(window.keyboard(), search);
     assert_eq!(window.typed(), "a");
 }
+
+/// What the window would say to a screen reader, if it were asked for: each
+/// state of it, with all that is wrong with its tree.
+#[cfg(feature = "a11y")]
+mod spoken {
+    use super::*;
+    use cosmic::iced_accessibility::accesskit::{Node, NodeId, Role};
+    use std::collections::{BTreeMap, HashSet};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn tree(window: &mut Window) -> Result<(usize, Vec<(NodeId, Node)>), String> {
+        window.with(|ui, _| {
+            catch_unwind(AssertUnwindSafe(|| {
+                let tree = ui.a11y_nodes(mouse::Cursor::Available(TEXT));
+                (tree.root().len(), tree.into())
+            }))
+            .map_err(|why| why.downcast_ref::<String>().cloned().or_else(|| why.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default())
+        })
+    }
+
+    fn states() -> Vec<(&'static str, Result<(usize, Vec<(NodeId, Node)>), String>)> {
+        let mut window = Window::new("spoken");
+        let mut all = vec![("text", tree(&mut window))];
+        window.send(Message::Find(find::Message::OpenReplace));
+        window.rests();
+        all.push(("replace", tree(&mut window)));
+        window.press_sign(sym::SIDEBAR_LEFT);
+        all.push(("sidebar", tree(&mut window)));
+        all
+    }
+
+    #[test]
+    fn the_tree_would_take_nobody_down() {
+        let mut wrong = Vec::new();
+        for (state, said) in states() {
+            let (roots, nodes) = match said {
+                Ok(said) => said,
+                Err(why) => {
+                    println!("ÁRVORE {state}: panic {why}");
+                    wrong.push(format!("{state}: panic {why}"));
+                    continue;
+                }
+            };
+            let mut roles: BTreeMap<String, usize> = BTreeMap::new();
+            let (mut seen, mut twice, mut held) = (HashSet::new(), 0, 0);
+            for (id, node) in &nodes {
+                *roles.entry(format!("{:?}", node.role())).or_default() += 1;
+                twice += usize::from(!seen.insert(*id));
+            }
+            let mut children = HashSet::new();
+            let mut lost = 0;
+            for child in nodes.iter().flat_map(|(_, node)| node.children()) {
+                held += usize::from(!children.insert(*child));
+                lost += usize::from(!seen.contains(child));
+            }
+            println!("ÁRVORE {state}: {} nós, {roots} raízes, ids repetidos {twice}, filhos de dois {held}, filhos perdidos {lost}, papéis {roles:?}", nodes.len());
+            for (id, node) in &nodes {
+                println!("  {state} {id:?} {:?} {:?} {:?}", node.role(), node.label(), node.bounds());
+            }
+            if twice + held + lost > 0 {
+                wrong.push(format!("{state}: twice {twice}, held by two {held}, lost {lost}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Expected to fall today: the text box says nothing of itself.
+    #[test]
+    fn the_text_is_a_field_of_many_lines() {
+        for (state, said) in states() {
+            let (_, nodes) = said.unwrap();
+            assert!(nodes.iter().any(|(_, node)| node.role() == Role::MultilineTextInput), "{state}: no text among {} nodes", nodes.len());
+        }
+    }
+}
