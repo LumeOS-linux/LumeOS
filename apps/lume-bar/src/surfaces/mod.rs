@@ -2241,6 +2241,12 @@ impl Registry {
         Task::batch(motions)
     }
 
+    /// [`Registry::open`], from the tests of the bar itself.
+    #[cfg(test)]
+    pub fn open_now(&mut self, name: &'static str, shared: &Shared, env: Env) -> Task<Message> {
+        self.open(name, None, None, false, shared, env)
+    }
+
     /// The height of the layer the applets' cards share: the tallest one's.
     fn tallest_applet(&self, shared: &Shared, screen: &Screen) -> u32 {
         self.slots()
@@ -2678,6 +2684,17 @@ impl Registry {
     /// into the topbar's pill, or without animations goes once the bar has
     /// drawn it.
     pub fn close_all_smooth(&mut self, shared: &Shared) -> Task<Message> {
+        self.close_smooth(shared, |_| true)
+    }
+
+    /// Closes what hangs from the bar, which goes to another screen. Not what
+    /// is in the middle of one: the display-mode picker is what moves the bar,
+    /// and closed while it waits for a monitor it would call the change off.
+    pub fn close_hanging(&mut self, shared: &Shared) -> Task<Message> {
+        self.close_smooth(shared, |p| p != Placement::Center)
+    }
+
+    fn close_smooth(&mut self, shared: &Shared, which: impl Fn(Placement) -> bool) -> Task<Message> {
         let smooth_island = self.is_open("island");
         let mut tasks = Vec::new();
         if smooth_island {
@@ -2688,7 +2705,7 @@ impl Registry {
         let others: Vec<&'static str> = self
             .slots()
             .iter()
-            .filter(|s| s.modal() && (!smooth_island || s.name() != "island"))
+            .filter(|s| s.modal() && which(s.placement()) && (!smooth_island || s.name() != "island"))
             .map(|s| s.name())
             .collect();
         for n in others {
@@ -3895,6 +3912,21 @@ mod popover_tests {
             out._kept.push(action);
         }
         out
+    }
+
+    /// The bar goes to another screen: its cards close. The display-mode
+    /// picker stays: closed while it waits for a monitor, it gives the change up.
+    #[test]
+    fn what_hangs_from_the_bar_closes_and_the_mode_picker_stays() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        for (name, stays) in [("wifi", false), ("cc", false), ("system_menu", false), ("projection_osd", true)] {
+            let mut reg = Registry::default();
+            let _ = asked(reg.open(name, None, None, false, &b.shared(), b.env()));
+            assert!(reg.is_open(name), "{name}");
+            let _ = asked(reg.close_hanging(&b.shared()));
+            assert_eq!(reg.is_open(name), stays, "{name}");
+        }
     }
 
     /// `open logout` from the socket is `leave log-out`: opened at once, after
