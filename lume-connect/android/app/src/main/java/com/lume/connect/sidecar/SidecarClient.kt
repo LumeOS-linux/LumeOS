@@ -634,7 +634,7 @@ class SidecarClient(
                         connect(InetSocketAddress(where(host), port), if (host == SidecarTargets.USB_HOST) 600 else 2500)
                     }
                 } catch (e: Exception) {
-                    Log.d(TAG, "Candidate $host:$port unreachable: ${e.message}")
+                    if (!quiet) Log.d(TAG, "Candidate $host:$port unreachable: ${e.message}")
                     null
                 }
                 lock.withLock {
