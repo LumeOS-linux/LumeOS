@@ -1,6 +1,7 @@
 package com.lume.mirror;
 
 import android.content.AttributionSource;
+import android.content.pm.ProviderInfo;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
@@ -807,8 +808,9 @@ public final class MirrorServer {
         private static final String AUTHORITY = PACKAGE + ".mirror";
         private static final String INTERFACE = "com.lume.mirror.IMirror";
         private static final int OFF = IBinder.FIRST_CALL_TRANSACTION;
-        /** The app may be killed: it is told anew, but not for ever. */
+        /** The app may be killed: it is told anew, but not for ever, unless it had lived a while. */
         private static final int TIMES = 3;
+        private static final long LIVED_MS = 60_000;
         private static final long AGAIN_MS = 2_000;
         /** The PC is told, if there is a network; and then it is over all the same. */
         private static final long LAST_MS = 400;
@@ -882,12 +884,14 @@ public final class MirrorServer {
                         IBinder app = call(said);
                         if (app == null) return;
                         CountDownLatch gone = new CountDownLatch(1);
+                        long from = SystemClock.elapsedRealtime();
                         try {
                             app.linkToDeath(gone::countDown, 0);
                             gone.await();
                         } catch (RemoteException e) {
                             // Already.
                         }
+                        if (SystemClock.elapsedRealtime() - from >= LIVED_MS) i = 0;
                     }
                 } catch (InterruptedException e) {
                     // Then it is not told again.
@@ -906,6 +910,9 @@ public final class MirrorServer {
                     String.class, int.class, IBinder.class, String.class).invoke(manager, AUTHORITY, 0, ours, "*mirror*");
             if (holder == null) return null;
             try {
+                // The name is anybody's to take, where the app has none of it.
+                ProviderInfo whose = (ProviderInfo) holder.getClass().getField("info").get(holder);
+                if (whose == null || !PACKAGE.equals(whose.packageName)) return null;
                 Object provider = holder.getClass().getField("provider").get(holder);
                 Bundle back = (Bundle) provider.getClass().getMethod("call", AttributionSource.class,
                         String.class, String.class, String.class, Bundle.class).invoke(provider,
