@@ -1182,7 +1182,7 @@ impl DiveApp {
     /// Whether the HUD has a field to type in now. While the Dive works only its question has one: what it types is for the
     /// window in front.
     fn takes_keyboard(&self) -> bool {
-        self.hud_visible && (self.offers_field() && !self.stays_out || self.question.is_some())
+        self.hud_visible && (self.offers_field() || self.question.is_some())
     }
 
     /// Ends the question on the HUD at once, since it may be over what Dive is about to click, and gives the
