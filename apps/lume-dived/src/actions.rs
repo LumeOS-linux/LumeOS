@@ -7233,7 +7233,8 @@ pub(crate) mod tests {
                 let cli = crate::model_cli::tests::FakeCli::saying("box-gone", &script);
                 let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
                 crate::direct::tests::STANDS_IN.set(true);
-                crate::capture::PICTURE.set(Some(CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() }));
+                // where the second one stands
+                crate::capture::PICTURE.set(Some(CapturedFrame { width: 800, height: 600, logical_x: 2000, logical_width: 800, logical_height: 600, ..CapturedFrame::default() }));
                 // the Dive read the first box once, and the second has the front when the request comes
                 refresh_scene(&shared, "test").await;
                 {

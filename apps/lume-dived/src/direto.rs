@@ -1890,8 +1890,8 @@ pub(crate) mod tests {
             });
             let (_, ok, summary) = ends(&shared, task).await;
             let to: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap_or_default().into()).collect();
-            assert_eq!((to, ok), (goes.map_or(Vec::new(), |id| vec![id.to_string(); 2]), goes.is_some()), "{name}: {summary}");
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!((to, ok), (goes.map_or(Vec::new(), |id| vec![id.to_string(); 2]), goes.is_some()), "{name}: {summary}: {asked}");
             assert_eq!(asked.lines().nth(1).unwrap().contains("não foi feito"), goes.is_none(), "{name}: {asked}");
         }
     }
