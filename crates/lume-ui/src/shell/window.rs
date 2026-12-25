@@ -7,9 +7,9 @@
 //! bar knows how wide it is from [`sidebar::declare`].
 //!
 //! The window's buttons are in one place in every window, ours and those the
-//! compositor makes the bar of: their centres `bar_h / 2` from the top. A bar
+//! compositor makes the bar of: their centres [`buttons_y`] from the top. A bar
 //! with controls of the app's is taller (`bar_h_tools`), for there to be as much
-//! over them as under, and all that is in it is in its middle.
+//! over them as under: they and the title are in its middle.
 //!
 //! ```ignore
 //! window::bar(self.lights, palette, Message::Frame).title("Calculator").end(history).view()
@@ -92,7 +92,7 @@ pub fn own_frame(window: &mut cosmic::core::Window) {
 }
 
 /// How tall a bar with controls of the app's is, for what an app puts by it:
-/// they, the title and the window's buttons are in its middle.
+/// they and the title are in its middle.
 pub fn height() -> f32 {
     tokens::now().window.bar_h_tools
 }
@@ -100,6 +100,16 @@ pub fn height() -> f32 {
 /// How tall a control of the app's is there.
 pub fn tool_h() -> f32 {
     tokens::now().window.tool_h
+}
+
+/// From the top of the window to the middle of its three buttons, the same in
+/// every window, however tall its bar is. Whatever places them asks here.
+pub fn buttons_y() -> f32 {
+    buttons_y_of(&tokens::now().window)
+}
+
+fn buttons_y_of(t: &lume_tokens::set::Window) -> f32 {
+    t.bar_h / 2.0
 }
 
 /// What the window's three buttons have of the bar, from its right end.
@@ -432,12 +442,13 @@ struct Shape {
 }
 
 impl Shape {
-    /// Of one of the window's own, as tall as the `line` they are in. `edge`:
-    /// what it takes of the bar past its end.
+    /// Of one of the window's own, pressed from the whole of the `line` they are
+    /// in and seen [`buttons_y`] from its top. `edge`: what it takes of the bar
+    /// past its end.
     fn of_window(t: &lume_tokens::set::Window, line: f32, edge: f32) -> Shape {
         Shape {
             reach: Size::new(t.button + edge, line),
-            at: Some(Point::new(t.button / 2.0, line / 2.0)),
+            at: Some(Point::new(t.button / 2.0, buttons_y_of(t))),
             plate: Size::new(t.disc, t.disc),
             radius: t.disc / 2.0,
         }
@@ -818,12 +829,48 @@ mod tests {
         for high in [t.bar_h, t.bar_h_tools] {
             for (edge, wide) in [(0.0, 32.0), (t.pad_x, 33.0)] {
                 let shape = Shape::of_window(t, high, edge);
-                assert_eq!((shape.reach, shape.at), (Size::new(wide, high), Some(Point::new(16.0, high / 2.0))));
+                assert_eq!((shape.reach, shape.at), (Size::new(wide, high), Some(Point::new(16.0, 17.0))));
             }
         }
         // As much over a control as under it.
         for tool in [t.tool_h, set.tab.track_h, set.segmented.small_height] {
             assert!((t.bar_h_tools - tool) / 2.0 >= 8.0, "{tool}");
+        }
+    }
+
+    /// Drawn 17 from the top and as far from the end, with controls in the bar
+    /// or without: found by what is told apart under the pointer.
+    #[test]
+    fn the_buttons_are_drawn_where_the_compositor_has_them() {
+        use cosmic::iced::advanced::renderer::Headless;
+        let set = tokens::now();
+        if !set.nevoa() {
+            return;
+        }
+        let _alone = sidebar::DECLARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
+        let p = Palette::of(set, true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
+        let state = lights::State { active: true, ..lights::State::default() };
+        for (plain, maximized) in [(true, false), (true, true), (false, false), (false, true)] {
+            let bar = super::bar(state, p, |e: Event| e).maximized(maximized);
+            let (mut bar, all) = (if plain { bar.plain() } else { bar }.view(), Size::new(300.0, 60.0));
+            let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+            let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+            let mut tree = Tree::new(&bar);
+            tree.diff(&mut bar);
+            let node = bar.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, all));
+            let style = renderer::Style { icon_color: p.fg, text_color: p.fg, scale_factor: 1.0 };
+            let seen = Rectangle::with_size(all);
+            bar.as_widget().draw(&tree, &mut renderer, &cosmic::theme::Theme::dark(), &style, Layout::new(&node), mouse::Cursor::Unavailable, &seen);
+            let shot = renderer.screenshot(Size::new(300, 60), 1.0, Color::BLACK);
+            let page = p.window.page.into_rgba8();
+            let drawn = |x: usize, y: usize| (0..3).any(|c| shot[4 * (y * 300 + x) + c].abs_diff(page[c]) > 8);
+            for middle in [283_usize, 251, 219] {
+                let rows: Vec<_> = (0..34).filter(|&y| (middle - 13..middle + 13).any(|x| drawn(x, y))).collect();
+                let columns: Vec<_> = (middle - 16..middle + 16).filter(|&x| (0..34).any(|y| drawn(x, y))).collect();
+                let ends = |of: &[usize]| [of[0], of[of.len() - 1] + 1];
+                assert_eq!((ends(&rows), ends(&columns)), ([5, 29], [middle - 12, middle + 12]), "plain {plain}, maximized {maximized}");
+            }
         }
     }
 

@@ -789,9 +789,9 @@ between = 2.0
 # with the lights, and only its height is of here.
 [window]
 bar_h = 52.0
-# One with controls of the app's in it, and how tall they are: they, the title
-# and the window's buttons are in the middle of it. One with nothing but a title
-# is `bar_h`, as the compositor's own.
+# One with controls of the app's in it, and how tall they are: they and the
+# title are in the middle of it. One with nothing but a title is `bar_h`, as the
+# compositor's own; the window's buttons are in the middle of that in both.
 bar_h_tools = 52.0
 tool_h = 28.0
 # The header bar of an app of COSMIC's, which lays it out itself.
