@@ -43,6 +43,8 @@ pub enum Trouble {
     Choose(Vec<There>),
     /// Closed by the person, here.
     Stopped,
+    /// The relay's allowance ran out while it was live: it goes on, but lighter.
+    Spent,
     /// Anything else, for the log.
     Failed(String),
 }

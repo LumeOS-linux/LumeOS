@@ -6,7 +6,8 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
@@ -255,6 +256,8 @@ pub struct Link {
     pub video: Video,
     pub control: Control,
     pub hangup: Hangup,
+    /// It ended because the relay's allowance did, and may be had again, lighter.
+    pub spent: Arc<AtomicBool>,
 }
 
 impl Link {
@@ -264,6 +267,7 @@ impl Link {
             video: Video(Opener::new(video, keys, "video")),
             control: Control { to: Sealer::new(control, keys, "control"), since: clock() },
             hangup,
+            spent: Arc::default(),
         })
     }
 }
@@ -447,13 +451,16 @@ fn over_relay(phone: &Phone, quality: Quality, wakes: bool) -> Result<Link, Trou
     let (ours, theirs) = UnixStream::pair()?;
     theirs.set_nonblocking(true)?;
     let (met, meets) = std::sync::mpsc::channel();
+    let spent = Arc::new(AtomicBool::new(false));
+    // One that is as light as it gets goes on.
+    let ends = (!is_spent).then(|| spent.clone());
     std::thread::Builder::new().name("lume-mirror-relay".into()).spawn(move || {
         #[allow(deprecated)] // The one the rest of LumeOS has.
         let provider = rustls::crypto::ring::default_provider();
         let _ = provider.install_default();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
         let ended = match rt {
-            Ok(rt) => rt.block_on(carry(url, join.to_string(), theirs, &met, relay_use)),
+            Ok(rt) => rt.block_on(carry(url, join.to_string(), theirs, &met, relay_use, ends)),
             Err(e) => Err(e.to_string()),
         };
         // Who waits hears why; who doesn't anymore has seen the pair close.
@@ -465,7 +472,7 @@ fn over_relay(phone: &Phone, quality: Quality, wakes: bool) -> Result<Link, Trou
         .map_err(|e| Trouble::Failed(format!("the relay: {e}")))?;
     log::info!("{} over the relay", phone.name);
     let video = Pipe::Unix(ours.try_clone()?);
-    Ok(Link::new(&keys, (video, Pipe::Unix(ours)), None)?)
+    Ok(Link { spent, ..Link::new(&keys, (video, Pipe::Unix(ours)), None)? })
 }
 
 fn ring_random() -> Result<[u8; 24], Trouble> {
@@ -482,6 +489,7 @@ async fn carry(
     local: UnixStream,
     met: &std::sync::mpsc::Sender<Result<(), String>>,
     relay_use: Option<RelayUse>,
+    ends: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut ws, _) = tokio_tungstenite::connect_async_with_config(&url, None, true).await.map_err(|e| e.to_string())?;
@@ -529,8 +537,11 @@ async fn carry(
     let count = async {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            if let Some(u) = &relay_use {
-                used(u, carried.swap(0, Ordering::Relaxed));
+            let is_spent = relay_use.as_ref().is_some_and(|u| used(u, carried.swap(0, Ordering::Relaxed)));
+            if let Some(ends) = ends.as_ref().filter(|_| is_spent) {
+                log::info!("the relay's allowance is spent: again, lighter");
+                ends.store(true, Ordering::Release);
+                break;
             }
         }
     };
@@ -644,7 +655,7 @@ mod tests {
         let wakes = env("LUME_PROOF_WAKES").as_deref() != Some("0");
         let names = env("LUME_PROOF_NAMES").as_deref() == Some("1");
         let quality = Quality { size: 1280, fps: 30, mbps: 4, ..QUALITY };
-        let Link { mut video, mut control, hangup } = connect(&phone, quality, wakes).unwrap();
+        let Link { mut video, mut control, hangup, .. } = connect(&phone, quality, wakes).unwrap();
         println!("{} CONNECTED", at());
         std::thread::spawn(move || {
             let mut pictures = 0;
@@ -712,16 +723,19 @@ mod tests {
         let phone = found.unwrap();
         assert_eq!(phone.way, Way::Connect(id));
         let since = Instant::now();
-        let Link { mut video, control: _control, hangup } =
+        let Link { mut video, control: _control, hangup, spent } =
             connect(&phone, Quality { size: 1280, fps: 30, mbps: 4, ..QUALITY }, true).unwrap();
         println!("CONNECTED after {} ms", since.elapsed().as_millis());
+        let connected = Instant::now();
         // Nothing may wait for ever.
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(20));
             drop(hangup);
         });
         let (mut all, mut pictures, mut keys, mut size) = (Vec::new(), 0, 0, None);
-        while pictures < 30 {
+        // To see the relay's allowance run out, more of them are asked for.
+        let wanted = std::env::var("LUME_PROOF_PICTURES").map_or(30, |n| n.parse().unwrap());
+        while pictures < wanted {
             match video.next() {
                 Ok(Seen::Size(width, height)) => size = Some((width, height)),
                 Ok(Seen::Config(data)) => all.extend(data),
@@ -741,6 +755,7 @@ mod tests {
             }
         }
         println!("PICTURES {pictures}, of them whole {keys}, {size:?}, {} bytes", all.len());
+        println!("SPENT {} {} ms", spent.load(Ordering::Acquire), connected.elapsed().as_millis());
         std::fs::write(out, all).unwrap();
         assert!(keys > 0 && size.is_some());
     }

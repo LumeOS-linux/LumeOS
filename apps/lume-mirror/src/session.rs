@@ -239,6 +239,9 @@ fn run(
     if stopped() {
         return Err(Trouble::Stopped);
     }
+    if link.spent.load(Ordering::Acquire) {
+        return Err(Trouble::Spent);
+    }
     let failure = shared.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
     let Err(trouble) = ended else { return Ok(()) };
     Err(ended_by(failure, trouble, shared.seen.load(Ordering::Relaxed)))
