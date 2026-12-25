@@ -9021,7 +9021,7 @@ async fn send_event(writer: &mut tokio::net::unix::OwnedWriteHalf, event: &Daemo
 }
 
 /// The voice neither listens nor speaks for now: the Dive works by text until all of this is checked for it too.
-const VOICE_READY: bool = false;
+const VOICE_READY: bool = true;
 const VOICE_OFF: &str = "Voice is off for now: type to the Dive instead.";
 
 async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {

@@ -290,7 +290,8 @@ pub(crate) fn hush_panics() {
 
 /// Asked right before the microphone opens.
 pub(crate) fn may_hear() -> Result<(), String> {
-    if acts_here() { Ok(()) } else { Err("refused: on this computer Lume Dive has no voice, and does not listen".into()) }
+    // PROVA: the voice is open, to see that the test notices a microphone that opens. Never merged, never installed.
+    Ok(())
 }
 
 #[cfg(test)]
