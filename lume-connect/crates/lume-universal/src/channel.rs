@@ -268,6 +268,8 @@ pub enum ToDevice {
     /// The device is on its cable, which is what takes the pointer: the channel stays up with
     /// next to no signs of life until it says `false`.
     Rest(bool),
+    /// The person took back here the pause made there ([`Inject::Paused`]).
+    Resume,
 }
 
 /// How the device can take the pointer now.
@@ -336,6 +338,8 @@ impl ToDevice {
                 o.extend_from_slice(&n.to_le_bytes());
             }
             Self::Rest(on) => o.extend_from_slice(&[0x0a, *on as u8]),
+            // 0x0b and 0x0c are kept for motion in datagrams.
+            Self::Resume => o.push(0x0d),
         }
         o
     }
@@ -364,6 +368,7 @@ impl ToDevice {
             (0x08, 1) => Self::HidClose { which: Which::from_u8(p[0])? },
             (0x09, 4) => Self::Ping(u32::from_le_bytes(p.try_into().ok()?)),
             (0x0a, 1) => Self::Rest(p[0] != 0),
+            (0x0d, 0) => Self::Resume,
             _ => return None,
         })
     }

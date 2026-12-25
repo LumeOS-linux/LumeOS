@@ -31,4 +31,4 @@ pub mod session;
 pub mod typist;
 pub mod wire;
 
-pub use daemon::{Options, run};
+pub use daemon::{Options, resume, run};

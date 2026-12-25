@@ -21,6 +21,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
@@ -38,6 +39,13 @@ class InUse(private val context: Context) {
 
     /** For the service, whose notification it goes in. */
     val universal: StateFlow<Turn?> = _universal.asStateFlow()
+
+    private val _now = MutableStateFlow<Set<Use>>(emptySet())
+
+    /** What the computer uses at this moment: of Universal Control the visits only. */
+    val now: StateFlow<Set<Use>> = _now.asStateFlow()
+
+    private fun now(use: Use, on: Boolean) = _now.update { if (on) it + use else it - use }
 
     init {
         // Of a process that ended: nothing it told of is on.
@@ -69,6 +77,7 @@ class InUse(private val context: Context) {
         val turn = turns.at(SystemClock.elapsedRealtime(), active, paused)?.let { Turn(it, desktop(), road, paused) }
         uses.set(Use.UNIVERSAL, turn)
         _universal.value = turn
+        now(Use.UNIVERSAL, s.visited)
     }
 
     fun sidecar(turn: Turn?) = put(Use.SIDECAR, turn)
@@ -94,6 +103,7 @@ class InUse(private val context: Context) {
 
     private fun put(use: Use, turn: Turn?) {
         uses.set(use, turn)
+        now(use, turn != null)
         if (turn == null) {
             nm.cancel(use.id)
         } else if (uses.shown(use)) {

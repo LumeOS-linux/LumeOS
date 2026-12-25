@@ -441,6 +441,8 @@ struct Daemon {
     pause_check: Option<Instant>,
     /// The configured devices and their modes, for the state file.
     cfg_devs: Vec<(String, crate::config::Mode, Option<String>)>,
+    /// Pairing ids whose pause is to be taken back, until when, and who waits to hear of it.
+    resume: HashMap<String, (Instant, Vec<Asked>)>,
     state: pause::StateFile,
     state_dirty: bool,
     /// The latest Sidecar check: an older one's answer is stale.
@@ -472,10 +474,38 @@ const SPEED_CHECK: Duration = Duration::from_millis(400);
 /// How long the first question about a device may take.
 const FIRST_QUERY_WAIT: Duration = Duration::from_secs(30);
 
+/// In `state.json`, of a device the person paused on itself. The desktop's own notice and Settings
+/// go by these words.
+const PAUSED_THERE: &str = "paused on the device";
+/// What was asked of a device that is not there waits so long for it.
+const RESUME_WAIT: Duration = Duration::from_secs(15);
+/// Turned on here while it was away: its pause is taken back if it comes within this long.
+const RESUME_LATER: Duration = Duration::from_secs(600);
+
+/// Who asked, and gets the answer.
+type Asked = oneshot::Sender<Result<(), String>>;
+
+/// The way to the one that runs ([`run`]).
+static RESUME: std::sync::OnceLock<mpsc::Sender<(String, Asked)>> = std::sync::OnceLock::new();
+
+/// Takes back the pause the person made on the device `serial` (of the configuration). `Ok` once
+/// the device says that it takes the pointer again.
+pub async fn resume(serial: &str) -> Result<(), String> {
+    let (tx, rx) = oneshot::channel();
+    let to = RESUME.get().ok_or("Universal Control is not running")?;
+    to.send((serial.to_string(), tx)).await.map_err(|_| "Universal Control is not running")?;
+    match tokio::time::timeout(RESUME_WAIT, rx).await {
+        Ok(Ok(said)) => said,
+        _ => Err("the device did not answer".into()),
+    }
+}
+
 /// Runs until the process ends. Until a device is linked in the
 /// configuration it only waits for SIGHUP (nothing else runs, adb included).
 pub async fn run(opts: Options) -> std::io::Result<()> {
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let (ask_tx, mut asks) = mpsc::channel(8);
+    let _ = RESUME.set(ask_tx);
     while !Config::load(&opts.config).is_ok_and(|c| !c.universal_links().is_empty()) {
         info!(config = %opts.config.display(), "no device linked: waiting for SIGHUP");
         hup.recv().await;
@@ -526,6 +556,7 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
             Some(_) = poked => d.check_sidecar().await,
             Some(ev) = rx.recv() => d.internal(ev).await,
             Some(ev) = net_rx.recv() => d.net_event(ev).await,
+            Some((serial, asked)) = asks.recv() => d.resume(&serial, asked),
             Some((serial, token, ev)) = apk_rx.recv() => d.apk_event(&serial, &token, ev).await,
             _ = sleep => d.tick().await,
             _ = hup.recv() => d.reload().await,
@@ -590,6 +621,7 @@ impl Daemon {
             paused: Default::default(),
             pause_check: None,
             cfg_devs: Vec::new(),
+            resume: HashMap::new(),
             state: pause::StateFile::default(),
             state_dirty: true,
             sidecar_gen: 0,
@@ -819,7 +851,7 @@ impl Daemon {
                         Some(d) if d.ctl.is_some() => ("active", String::new()),
                         Some(_) => ("idle", "linking".to_string()),
                         None if net.and_then(|n| n.status).is_some_and(|s| s.inject == Inject::Paused) => {
-                            ("idle", "paused on the device".to_string())
+                            ("idle", PAUSED_THERE.to_string())
                         }
                         None if via == "wifi" && net.is_some_and(|n| n.status.is_none_or(|s| s.inject == Inject::None)) => {
                             ("idle", "not allowed in the app".to_string())
@@ -846,7 +878,11 @@ impl Daemon {
             warn!(error = %e, "cannot read the configuration");
             Config::default()
         });
-        self.cfg_devs = cfg.devices.iter().map(|d| (d.serial.clone(), d.mode, d.peer().map(str::to_string))).collect();
+        let before = std::mem::replace(
+            &mut self.cfg_devs,
+            cfg.devices.iter().map(|d| (d.serial.clone(), d.mode, d.peer().map(str::to_string))).collect(),
+        );
+        self.turned_on(&before);
         self.state_dirty = true;
         let mut wanted: HashMap<String, (DeviceLink, Vec<(u8, EdgeLink)>)> = HashMap::new();
         let mut vias: HashMap<String, Via> = HashMap::new();
@@ -1031,6 +1067,56 @@ impl Daemon {
         d.question = Some(task.abort_handle());
     }
 
+    /// The person wants the device `serial` on, whatever it was told there.
+    fn resume(&mut self, serial: &str, asked: Asked) {
+        let peer = match self.cfg_devs.iter().find(|(s, ..)| s == serial) {
+            None => Err("no such device"),
+            Some((_, _, None)) => Err("the device is not paired"),
+            Some((_, _, Some(p))) => Ok(p.clone()),
+        };
+        match peer {
+            Err(why) => drop(asked.send(Err(why.into()))),
+            Ok(p) => {
+                self.resume.entry(p.clone()).or_insert_with(|| (Instant::now(), Vec::new())).1.push(asked);
+                self.want_on(p, RESUME_WAIT);
+            }
+        }
+    }
+
+    /// Turned on in the configuration, a device is to be on.
+    fn turned_on(&mut self, before: &[(String, crate::config::Mode, Option<String>)]) {
+        use crate::config::Mode;
+        let on: Vec<String> = self
+            .cfg_devs
+            .iter()
+            .filter(|(s, m, _)| *m == Mode::Universal && before.iter().any(|(b, was, _)| b == s && *was == Mode::Off))
+            .filter_map(|(.., p)| p.clone())
+            .collect();
+        for p in on {
+            self.want_on(p, RESUME_LATER);
+        }
+    }
+
+    fn want_on(&mut self, peer: String, wait: Duration) {
+        let until = Instant::now() + wait;
+        let e = self.resume.entry(peer.clone()).or_insert_with(|| (until, Vec::new()));
+        e.0 = e.0.max(until);
+        self.resume_of(&peer);
+    }
+
+    /// Asks it of a device that says it is paused; one that is not has done it.
+    fn resume_of(&mut self, peer: &str) {
+        let Some(n) = self.nets.get(peer) else { return };
+        let (Some(s), Some((until, _))) = (n.status, self.resume.get(peer)) else { return };
+        if s.inject == Inject::Paused && Instant::now() < *until {
+            let _ = n.tx.try_send(ToDevice::Resume);
+        } else if let Some((_, asked)) = self.resume.remove(peer)
+            && s.inject != Inject::Paused
+        {
+            asked.into_iter().for_each(|a| drop(a.send(Ok(()))));
+        }
+    }
+
     /// The person paused it on the device, which said so on the sealed channel.
     fn paused_there(&self, cfg: &DeviceLink) -> bool {
         let net = cfg.peer().and_then(|p| self.nets.get(p));
@@ -1187,6 +1273,7 @@ impl Daemon {
                     return;
                 };
                 n.status = Some(status);
+                self.resume_of(&peer);
                 let serials: Vec<String> = self
                     .devs
                     .values()
@@ -2964,6 +3051,10 @@ mod tests {
         settle(d).await;
     }
 
+    fn drain(phone: &mut mpsc::Receiver<ToDevice>) -> Vec<ToDevice> {
+        std::iter::from_fn(|| phone.try_recv().ok()).collect()
+    }
+
     /// The size as the device said it; the keyboard layout comes from a thread
     /// of its own, before it or after.
     async fn size_asked(rx: &mut mpsc::Receiver<Internal>) -> (String, Option<(u32, u32)>, Option<i32>) {
@@ -3038,10 +3129,10 @@ mod tests {
     /// Paused on the device, nothing crosses to it: not under a visit, nor by its cable.
     #[tokio::test]
     async fn paused_on_the_device_it_is_not_reached_by_the_cable_either() {
-        let (mut d, _path, mut rx) = unit_daemon("paused-there", PHONE);
+        let (mut d, path, mut rx) = unit_daemon("paused-there", PHONE);
         d.opts.net.keys = Some(net::tests::Ring::new(&[("s22", 1)]));
         d.devices_changed(Vec::new()).await;
-        let _phone = phone_up(&mut d, 1, Inject::Touch).await;
+        let mut phone = phone_up(&mut d, 1, Inject::Touch).await;
         let (serial, size, speed) = size_asked(&mut rx).await;
         d.size_known(&serial, size, speed).await;
         d.from_comp(FromComp::Enter { link: 1, frac: 0.5 }).await;
@@ -3052,8 +3143,27 @@ mod tests {
         d.devices_changed(cable(&["RXCT"])).await;
         assert!(d.devs.is_empty());
         assert_eq!(state_of(&mut d), ("idle".into(), "usb".into(), "paused on the device".into()));
+        // Taken back here: answered once the device says so.
+        let (tx, mut done) = oneshot::channel();
+        d.resume("RXCT", tx);
+        assert_eq!(drain(&mut phone).last(), Some(&ToDevice::Resume));
+        assert!(done.try_recv().is_err());
         phone_says(&mut d, 1, Inject::Touch).await;
+        assert_eq!(done.try_recv(), Ok(Ok(())));
         assert_eq!(d.devs["RXCT"].via, Via::Usb);
+        // Paused again there, that one is not undone.
+        phone_says(&mut d, 1, Inject::Paused).await;
+        assert!(!drain(&mut phone).contains(&ToDevice::Resume));
+        // Off and on again here: it is wanted on.
+        std::fs::write(&path, PHONE.replace("\"edge\"", "\"mode\":\"off\",\"edge\"")).unwrap();
+        d.reload().await;
+        std::fs::write(&path, PHONE).unwrap();
+        d.reload().await;
+        assert!(drain(&mut phone).contains(&ToDevice::Resume));
+        phone_says(&mut d, 1, Inject::Touch).await;
+        let (tx, mut done) = oneshot::channel();
+        d.resume("other", tx);
+        assert_eq!(done.try_recv(), Ok(Err("no such device".into())));
         d.devices_changed(Vec::new()).await;
         assert!(matches!(d.devs["RXCT"].via, Via::Wifi { id: 1, .. }));
     }
