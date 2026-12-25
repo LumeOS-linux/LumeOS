@@ -1256,7 +1256,6 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
         this.in_doubt = true;
         this.of_scene.push(line.said.clone());
         if let Err(why) = cena.part(shared, &line.said, part).await {
-            this.no_scene = !cena.began();
             this.broken = Some(if cena.began() { why } else { format!("this app takes no scene now ({why}). Draw with the pointer and the keys instead") });
         }
         return;
