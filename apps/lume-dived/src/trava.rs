@@ -4,7 +4,7 @@
 //! Right before each act three things have to be as in the picture: the window in front, the page in it with its address, and what the act
 //! lands on. What cannot be read any more counts as changed. An act that often changes the screen holds back all that comes after it until the
 //! next picture, for a look right after it may be too early, and no time that went by ends that. One thing does: the click was on a field, and
-//! that one has the keyboard now, and nothing else.
+//! that one has the keyboard now, and nothing else. A few keys that only move or erase in a field go the same way, see [`edita`].
 //!
 //! Not seen: an app that takes a key only after it went on to something else, a talk that is another one under the same address and with the
 //! same field, and in an app that tells nothing of itself whatever a picture of it does not show.
@@ -174,7 +174,9 @@ pub(crate) fn sai(st: &mut SharedState, vai: &Vai<'_>, de: De<'_>) {
             None => return,
             // A line break in a text, where the field takes more than one.
             Some(_) if matches!(de, De::Texto(_)) && is_a_break(ops) && visto.olhar.as_ref().is_some_and(Olhar::tem_linhas) => return,
-            Some(at) => at.and_then(|at| visto.campo_em(at)),
+            Some(Some(at)) => visto.campo_em(at),
+            Some(None) if edita(ops, presas) => visto.olhar.as_ref().and_then(Olhar::campo),
+            Some(None) => None,
         },
         Vai::Arrasto { .. } | Vai::Janela(_) | Vai::Programa { .. } | Vai::Mata { .. } => None,
         // The brightness is no matter of a window, and a text goes out by its parts.
@@ -204,6 +206,27 @@ fn muda(ops: &[DiveInputOp], presas: &Presas) -> Option<Option<(f64, f64)>> {
         _ => false,
     };
     ops.iter().any(changes).then_some(None)
+}
+
+/// Whether `ops` are only keys that select, move or erase inside of the field that has the keyboard. No others are: up and down choose the
+/// message before in many a talk, and to paste puts in what nobody looked at.
+fn edita(ops: &[DiveInputOp], presas: &Presas) -> bool {
+    let is_one = |keys: &[String]| {
+        let keys: Vec<String> = keys.iter().map(|key| key.to_lowercase()).collect();
+        let Some((key, with)) = keys.split_last() else { return false };
+        let ctrl = with.iter().any(|key| ["ctrl", "control", "control_l"].contains(&key.as_str()));
+        let shift = with.iter().any(|key| ["shift", "shift_l"].contains(&key.as_str()));
+        if with.len() != usize::from(ctrl) + usize::from(shift) {
+            return false;
+        }
+        match key.as_str() {
+            "a" | "c" | "x" | "z" | "y" => ctrl && !shift,
+            "home" | "end" | "left" | "right" => true,
+            "backspace" | "delete" => !shift,
+            _ => false,
+        }
+    };
+    presas.teclas.is_empty() && !ops.is_empty() && ops.iter().all(|op| matches!(op, DiveInputOp::KeyCombo { keys } if is_one(keys)))
 }
 
 fn is_a_break(ops: &[DiveInputOp]) -> bool {
@@ -493,7 +516,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_follows_an_act_that_may_change_the_screen() {
         let still = || mostra("1", SITE, Some(&campo()), &[]);
-        for (name, act) in [("click", click(&botao())), ("enter", tecla(&["Return"])), ("ctrl-l", tecla(&["ctrl", "l"])), ("ctrl-tab", tecla(&["ctrl", "Tab"])), ("select", tecla(&["ctrl", "a"]))] {
+        for (name, act) in [("click", click(&botao())), ("enter", tecla(&["Return"])), ("ctrl-l", tecla(&["ctrl", "l"])), ("ctrl-tab", tecla(&["ctrl", "Tab"])), ("save", tecla(&["ctrl", "s"])), ("paste", tecla(&["ctrl", "v"])), ("up", tecla(&["Up"]))] {
             for ms in [0, 50, 700] {
                 let (shared, ..) = vista(&format!("{name}-{ms}"), Some(still())).await;
                 assert!(vai(&shared, &act).await.is_ok(), "{name}");
@@ -558,6 +581,45 @@ mod tests {
                 assert!(vai(&shared, &tecla(&["Return"])).await.is_ok(), "{name}: the Enter for that text");
                 assert!(vai(&shared, &texto()).await.is_err(), "{name}: and nothing after it");
             }
+        }
+    }
+
+    /// To select, to move and to erase in a field holds back nothing that goes on in the same one.
+    #[tokio::test]
+    async fn the_keys_that_edit_a_field_go_on_only_in_that_field() {
+        let on = |campo: Option<&Element>, page: Option<&str>, caixas: &[&str]| Some(mostra("1", page, campo, caixas));
+        let anew = Element { name: "Senha".into(), ..campo() };
+        let was = || on(Some(&campo()), SITE, &[]);
+        let keys = [&["ctrl", "a"][..], &["ctrl", "End"], &["shift", "Home"], &["ctrl", "shift", "Left"], &["BackSpace"], &["ctrl", "z"]];
+        for (i, key) in keys.iter().enumerate() {
+            let (shared, ..) = vista(&format!("edit-{i}"), was()).await;
+            assert!(vai(&shared, &tecla(key)).await.is_ok(), "{key:?}");
+            assert!(vai(&shared, &tecla(&["ctrl", "a"])).await.is_ok(), "{key:?}: another one");
+            assert!(vai(&shared, &texto()).await.is_ok(), "{key:?}: the text");
+            assert!(vai(&shared, &tecla(&["ctrl", "s"])).await.is_ok(), "{key:?}: the one that ends it");
+            assert!(vai(&shared, &texto()).await.is_err(), "{key:?}: and nothing after that");
+        }
+        for (name, was, then) in [
+            ("page", was(), on(Some(&campo()), Some("https://site.com/b"), &[])),
+            ("box", was(), on(Some(&campo()), SITE, &["/box"])),
+            ("lost", was(), on(None, SITE, &[])),
+            ("other-name", was(), on(Some(&anew), SITE, &[])),
+            ("silent", was(), None),
+            // the keyboard is in no field: there Backspace goes back a page
+            ("no-field", on(Some(&botao()), SITE, &[]), on(Some(&botao()), SITE, &[])),
+            ("untold", None, None),
+        ] {
+            let (shared, tela, ..) = vista(&format!("edit-{name}"), was).await;
+            sai(&mut *shared.lock().await, &Vai::Entrada { ops: &tecla(&["BackSpace"]), presas: &Presas::default(), janela: "1" }, De::Ia);
+            *tela.lock().unwrap() = then;
+            for next in [texto(), tecla(&["ctrl", "a"]), tecla(&["Return"])] {
+                assert!(vai(&shared, &next).await.is_err(), "{name}: {next:?}");
+            }
+        }
+        // With a key that is held all of them are something else.
+        assert!(!edita(&tecla(&["Left"]), &Presas { teclas: vec!["Alt_L".into()], ..Presas::default() }) && edita(&tecla(&["Left"]), &Presas::default()));
+        for keys in [&["ctrl", "shift", "a"][..], &["alt", "Left"], &["a"], &["Down"], &["ctrl", "v"], &["shift", "Delete"], &["super", "a"]] {
+            assert!(!edita(&tecla(keys), &Presas::default()), "{keys:?}");
         }
     }
 

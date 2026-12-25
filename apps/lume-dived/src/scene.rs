@@ -2143,13 +2143,17 @@ impl Olhar {
         matches!(&self.foco[..], [Foco { is_field: true, .. }])
     }
 
+    /// That field, and what it is called.
+    pub(crate) fn campo(&self) -> Option<(ObjRef, String)> {
+        match &self.foco[..] {
+            [field @ Foco { is_field: true, .. }] => Some((field.obj.clone(), field.name.clone())),
+            _ => None,
+        }
+    }
+
     /// The same for one that says that it takes more than one line: a line break is a part of the text there.
     pub(crate) fn tem_linhas(&self) -> bool {
         matches!(&self.foco[..], [Foco { is_field: true, has_lines: true, .. }])
-    }
-
-    pub(crate) fn has_the_keyboard(&self, obj: &ObjRef) -> bool {
-        self.foco.iter().any(|has| has.obj == *obj)
     }
 
     /// Whether the field `obj` has it, still with this name, and nothing else has.
