@@ -164,7 +164,7 @@ mod tests {
     fn there_is_no_other_way_out() {
         let ways: &[(&str, &[(&str, usize)])] = &[
             // how often each file of the direct Dive may say it
-            ("daemon::send_direct(", &[("direct.rs", 1)]),
+            ("daemon::send_direct(", &[("direct.rs", 2)]),
             ("daemon::drag_direct(", &[("direct.rs", 1), ("lapis.rs", 1)]),
             ("Passe {", &[("porta.rs", 3)]),
             (".window_to_output(", &[("sistema.rs", 1)]),

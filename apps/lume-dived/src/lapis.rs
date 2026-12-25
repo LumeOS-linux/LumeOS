@@ -1245,6 +1245,7 @@ pub(crate) mod tests {
                 names.extend(is.then_some(more).into_iter().flatten().copied());
             }
             let mut scene = Scene::empty(1, None, "");
+            scene.window_id = "1".into();
             scene.title = "Sem título - Excalidraw".into();
             scene.elements = names.iter().enumerate().map(|(i, name)| crate::scene::tests::element(name, place(i).0 - 20.0, place(i).1 - 10.0, false)).collect();
             scene.elements.iter_mut().filter(|e| self.open.is_some_and(|open| open == e.name)).for_each(|e| e.states |= EXPANDED);
@@ -1987,7 +1988,7 @@ pub(crate) mod tests {
             ("chosen", Browser { locked: true, chosen: true, ..Browser::default() }, true),
             ("line", Browser { locked: true, corners: 2, ..Browser::default() }, false),
         ] {
-            for (replies, mut says) in [("one", vec![&[R, DRAG][..]]), ("two", vec![&[R][..], &[DRAG][..]])] {
+            for (replies, mut says) in [("one", vec![&[R, DRAG][..], &[DRAG]]), ("two", vec![&[R][..], &[DRAG][..]])] {
                 let name = format!("lapis-between-{name}-{replies}");
                 says.push(DONE);
                 let (cli, mind) = direct::tests::writes(&name, &says, false);
