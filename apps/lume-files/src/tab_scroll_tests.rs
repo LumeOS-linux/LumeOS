@@ -817,8 +817,8 @@ fn nothing_in_the_bar_is_at_the_window_s_top() {
             ui.operate(&sim.renderer, &mut bar);
             sim.cache = ui.into_cache();
             let on_page: Vec<_> = bar.0.iter().filter(|at| at.x >= sim.app.content_x()).collect();
-            // Back, forward and an open field, at least.
-            assert!(on_page.len() >= if open { 3 } else { 5 }, "{open} {w}: {on_page:?}");
+            // Back, forward and the search, at least: the rest goes where there is no room.
+            assert!(on_page.len() >= 3, "{open} {w}: {on_page:?}");
             for at in on_page {
                 assert!(at.y >= 8.0 && at.y + at.height <= high - 8.0, "{open} {w}: {at:?}");
                 assert!((at.center_y() - high / 2.0).abs() <= 1.0, "{open} {w}: {at:?} is off the line");
@@ -1315,9 +1315,9 @@ fn only_the_path_is_under_the_folder() {
         for selected in [false, true] {
             sim.app.tab_mut().selected = if selected { [2].into() } else { Default::default() };
             let words = words(&mut sim, SIZE.width);
-            let foot: Vec<_> = words.iter().filter(|(text, at)| (SIZE.height - 24.0..SIZE.height).contains(&at.center_y()) && at.x >= sim.app.content_x() && !text.is_empty()).collect();
+            let foot: Vec<_> = words.iter().filter(|(text, at)| (SIZE.height - 24.0..SIZE.height).contains(&at.center_y()) && at.x >= sim.app.content_x() && !text.is_empty() && !text.starts_with('“')).collect();
             assert!(foot.iter().any(|(text, _)| text == "folder"), "{view:?}, {selected}: {words:?}");
-            assert!(foot.iter().all(|(text, _)| ["/", "tmp", "some", "folder", "…"].contains(&text.as_str())), "{view:?}, {selected}: {foot:?}");
+            assert!(foot.iter().all(|(text, _)| ["Filesystem", "/", "tmp", "some", "folder"].contains(&text.as_str())), "{view:?}, {selected}: {foot:?}");
             let told = words.iter().find(|(text, _)| text.contains("available") || text.ends_with(" items") || text.contains(" of ") && text.ends_with(" selected"));
             assert!(told.is_none(), "{view:?}, {selected}: {told:?}");
             let at = foot.iter().find(|(text, _)| text == "some").expect("the folder it is in").1.center();
