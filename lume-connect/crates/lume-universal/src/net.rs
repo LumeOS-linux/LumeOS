@@ -618,6 +618,8 @@ async fn talk(
                     ToDevice::Leave => {
                         if let Some((motion, _)) = &mut motion {
                             debug!(peer, ms = motion.slowest(Instant::now()).as_millis(), waiting = motion.waiting(), "slowest step of the visit");
+                            let ([quick, plain, slow], takes) = motion.paces();
+                            debug!(peer, quick, plain, slow, takes_ms = takes.as_secs_f32() * 1000.0, "motion of the visit");
                         }
                         visit = None;
                         next_ping = Instant::now() + idle_ping(resting);

@@ -138,6 +138,8 @@ pub struct Motion {
     same: u32,
     /// How long an answer takes, smoothed.
     takes: Duration,
+    /// Datagrams with something new, by the gap they kept: quick, plain and slow.
+    paces: [u32; 3],
     sent: Instant,
     by_channel: Instant,
     heard: Option<Instant>,
@@ -168,6 +170,7 @@ impl Motion {
             dirty: false,
             same: 0,
             takes: Duration::ZERO,
+            paces: [0; 3],
             sent: now,
             by_channel: now,
             heard: None,
@@ -242,12 +245,7 @@ impl Motion {
     pub fn due(&self) -> Option<Instant> {
         let soon = self.same < AGAINS;
         let gap = if self.dirty {
-            match self.takes {
-                _ if self.heard.is_none() => GAP,
-                t if t > SLOW => SLOW_GAP,
-                t if t > QUICK => GAP,
-                _ => QUICK_GAP,
-            }
+            [QUICK_GAP, GAP, SLOW_GAP][self.pace()]
         } else if !self.waiting.is_empty() && (self.visit || soon) {
             if soon { AGAIN_STEP } else { AGAIN }
         } else if self.visit {
@@ -256,6 +254,20 @@ impl Motion {
             return None;
         };
         Some(self.sent + gap)
+    }
+
+    fn pace(&self) -> usize {
+        match self.takes {
+            _ if self.heard.is_none() => 1,
+            t if t > SLOW => 2,
+            t if t > QUICK => 1,
+            _ => 0,
+        }
+    }
+
+    /// How many went at each pace since last asked, and what an answer takes.
+    pub fn paces(&mut self) -> ([u32; 3], Duration) {
+        (std::mem::take(&mut self.paces), self.takes)
     }
 
     fn gets_there(&self, now: Instant) -> bool {
@@ -286,6 +298,9 @@ impl Motion {
         self.seal.skip_to(n);
         self.seal.seal(&n.to_be_bytes(), &mut o, 8)?;
 
+        if self.dirty {
+            self.paces[self.pace()] += 1;
+        }
         self.same = if self.dirty { 0 } else { self.same.saturating_add(1) };
         let late = self.dirty || now.saturating_duration_since(self.by_channel) >= DEAF;
         let by_channel = (!self.gets_there(now) && channel_free && late).then(|| {
