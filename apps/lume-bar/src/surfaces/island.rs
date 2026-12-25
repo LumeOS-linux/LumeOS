@@ -2479,13 +2479,7 @@ impl Island {
         } else {
             // Calm idle session summary when no MPRIS media is running.
             let app_name = focused_app_label(shared);
-            let wifi_txt = if shared.net.wifi_connected && !shared.net.ssid.is_empty() {
-                truncate_chars(&shared.net.ssid, 16)
-            } else if shared.net.wifi_enabled {
-                "Not connected".to_string()
-            } else {
-                "Wi-Fi Off".to_string()
-            };
+            let net_txt = shared.net.link_name().map_or_else(|| "Offline".to_string(), |name| truncate_chars(&name, 16));
             let unread = shared.notifications.count();
             let notif_txt = if shared.notifications.dnd {
                 "DND On".to_string()
@@ -2514,7 +2508,7 @@ impl Island {
                     .width(Length::Fill),
                     column![
                         ui_text::footnote("NETWORK").class(cosmic::style::Text::Color(t.ter)),
-                        ui_text::headline(wifi_txt).class(cosmic::style::Text::Color(t.fg)),
+                        ui_text::headline(net_txt).class(cosmic::style::Text::Color(t.fg)),
                     ]
                     .spacing(2)
                     .width(Length::Fill),
