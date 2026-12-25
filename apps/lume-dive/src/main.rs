@@ -1083,7 +1083,7 @@ impl DiveApp {
 
     /// What the user reads while the Dive is on and something about it is not as it should be.
     fn on_text(&self) -> Option<&'static str> {
-        self.outside_text().or(self.comes_on().then_some(COMING_ON)).or(self.no_way_back())
+        self.outside_text().or(self.comes_on().then_some(self.coming_on())).or(self.no_way_back())
     }
 
     fn no_way_back(&self) -> Option<&'static str> {
@@ -1116,13 +1116,18 @@ impl DiveApp {
         (self.off_text().is_some() || waits) && self.current_bubble().is_some()
     }
 
+    /// What the user reads until it is on.
+    fn coming_on(&self) -> &'static str {
+        if self.status.only_looks_here { COMING_ON_TO_LOOK } else { COMING_ON }
+    }
+
     /// The bubble says that the Dive comes on once the user clicked, and not at every login; and no longer than it is so.
     fn tell_coming_on(&mut self, was: bool) {
         if self.comes_on() {
             if !was && !self.config.enabled && !self.greeted {
-                self.say(COMING_ON.into());
+                self.say(self.coming_on().into());
             }
-        } else if self.bubble_text == COMING_ON {
+        } else if [COMING_ON, COMING_ON_TO_LOOK].contains(&self.bubble_text.as_str()) {
             self.bubble_text.clear();
             self.tell_off();
         }
@@ -1220,6 +1225,9 @@ const NOT_SENT: &str = "Nothing was sent.";
 
 const COMING_ON: &str = "Dive is starting. It waits for LumeOS to listen for Esc twice, which stops it, and does nothing in your windows until then.\n\
      If this stays, restart the computer.";
+/// The same where it only looks: lume-comp follows no such request, so no Esc in another window stops it.
+const COMING_ON_TO_LOOK: &str = "O Dive está ligando e ainda não responde. Para parar uma resposta: Esc com o teclado na janela do Dive, ou o botão de parar.\n\
+     Se isto não sair daqui, reinicie o computador.";
 
 /// What goes to the AI, before the first of it does. Whoever changes what it tells of counts `TOLD` up, and the user is asked again.
 /// `IA_NAME` stands for the AI that answers.
@@ -1231,6 +1239,7 @@ const TELLS: &str = "O Dive está desligado. Antes de ligar, leia.\n\
      • os títulos das janelas abertas, também das que estão atrás;\n\
      • textos que ele lê dos programas.\n\
      Gerenciadores de senhas que ele conhece (Bitwarden, KeePassXC, 1Password, Enpass, Senhas e Chaves): a janela deles nunca é enviada, e com um deles à vista ele não envia nada e avisa. Outros ele não reconhece, e talvez nem a extensão deles no navegador.\n\
+     Para parar uma resposta: Esc com o teclado na janela do Dive, ou o botão de parar. Esc em outra janela não o para.\n\
      Ligar o Dive também liga a acessibilidade do sistema: os outros programas da sua conta passam a poder ler o texto das janelas. Ao desligar o Dive, ela volta ao que era.";
 const UNDERSTOOD: &str = "Entendi, ligar";
 /// In the place of the button that lets it act, where nobody let it.
@@ -1517,7 +1526,7 @@ impl Application for DiveApp {
             }
             Msg::Daemon(DaemonSignal::Disconnected) => {
                 self.daemon_connected = false;
-                if self.bubble_text == COMING_ON {
+                if [COMING_ON, COMING_ON_TO_LOOK].contains(&self.bubble_text.as_str()) {
                     self.bubble_text.clear();
                 }
                 self.question = None;
@@ -1649,7 +1658,7 @@ impl Application for DiveApp {
                     if visible {
                         self.tell_off();
                         if self.comes_on() && self.outside_text().is_none() && !greeted {
-                            self.say(COMING_ON.into());
+                            self.say(self.coming_on().into());
                         }
                         self.snap_hud_to_focused_output();
                     } else {
@@ -3639,6 +3648,14 @@ mod tests {
         assert!(hud.turned_on && !hud.config.enabled, "the daemon turns it on");
         let _ = hud.update(event(status(false)));
         assert!(hud.turn_on_label().contains("only looks") && hud.off_text().unwrap().starts_with(DIVE_OFF));
+        // How to stop it is said as it is here: no Esc in another window does.
+        let coming = |coming_on| DaemonEvent::Status { status: DiveStatus { coming_on, only_looks_here: true, mode: DiveMode::Guide, ..DiveStatus::default() } };
+        let _ = hud.update(event(DaemonEvent::HudVisibility { visible: true, toggled: false }));
+        let _ = hud.update(event(coming(true)));
+        assert_eq!((hud.current_bubble().as_deref(), hud.on_text()), (Some(COMING_ON_TO_LOOK), Some(COMING_ON_TO_LOOK)));
+        assert!([TELLS, COMING_ON_TO_LOOK].iter().all(|text| text.contains("Esc com o teclado na janela do Dive")) && !COMING_ON_TO_LOOK.contains("Esc twice"));
+        let _ = hud.update(event(coming(false)));
+        assert_ne!(hud.current_bubble().as_deref(), Some(COMING_ON_TO_LOOK), "it goes once it is on");
     }
 
     #[test]

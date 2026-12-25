@@ -12,6 +12,11 @@ fn shut(locks: &[Lock]) {
     SHUT.set(locks.to_vec());
 }
 
+/// A picture with something in it: without one a long request says nothing to the model.
+fn taken() -> crate::capture::CapturedFrame {
+    crate::capture::CapturedFrame { mime_type: "image/jpeg".into(), base64: "Rm90bw==".into(), ..blank() }
+}
+
 fn sent(seen: &std::sync::Mutex<Vec<Value>>, what: &str) -> usize {
     seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input" && r["ops"].to_string().contains(what)).count()
 }
@@ -333,7 +338,7 @@ async fn with_a_private_window_in_sight_nothing_goes_to_the_model() {
                 // An old file lists none.
                 st.config.blocked_app_ids.clear();
             }
-            crate::capture::PICTURE.set(Some(blank()));
+            crate::capture::PICTURE.set(Some(taken()));
             let mut events = shared.lock().await.events_tx.subscribe();
             assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok, "{name}");
             let (_, summary) = finished(&mut events).await;
@@ -352,9 +357,31 @@ async fn with_a_private_window_in_sight_nothing_goes_to_the_model() {
     shut(&[]);
 }
 
+/// An answer about a screen that nobody saw would be a guess.
+#[tokio::test]
+async fn without_a_picture_nothing_is_asked() {
+    shut(&ALL);
+    for (way, prompt) in [("short", "o que tem nessa tela?"), ("long", "compara os dois projetos")] {
+        let name = format!("only-looks-unseen-{way}");
+        let (sock, _) = fake_comp(&name, "ok");
+        let shared = acting(&sock);
+        let (cli, heard) = listening(&name, r#"printf '%s\n' '{"type":"result","result":"{\"say\":\"Pronto.\",\"done\":true}"}'"#);
+        {
+            let mut st = shared.lock().await;
+            (st.config.told, st.config.claude_bin, st.status.mode) = (Some(TOLD), Some(cli.bin.clone()), DiveMode::Guide);
+        }
+        crate::capture::PICTURE.set(None);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok, "{name}");
+        let (ok, summary) = finished(&mut events).await;
+        assert!(!ok && !heard.exists() && !summary.is_empty(), "{name}: {summary}");
+    }
+    shut(&[]);
+}
+
 #[tokio::test]
 async fn without_the_windows_of_before_and_after_there_is_no_picture() {
-    crate::capture::PICTURE.set(Some(blank()));
+    crate::capture::PICTURE.set(Some(taken()));
     let config = DiveConfig { told: Some(TOLD), ..DiveConfig::default() };
     let wm = alone("1", "firefox", PLACE);
     for (locks, comes) in [(&[][..], true), (&ALL[..], false)] {
@@ -465,7 +492,7 @@ async fn what_changes_while_the_ai_is_waited_for_holds_the_question_back() {
                 let mut st = shared.lock().await;
                 (st.config.told, st.config.claude_bin, st.status.mode) = (Some(TOLD), Some(cli.bin.clone()), DiveMode::Guide);
             }
-            crate::capture::PICTURE.set(Some(blank()));
+            crate::capture::PICTURE.set(Some(taken()));
             // The tunnel is down for a second.
             crate::session::KEYPER_MISSES.set(4);
             let mut events = shared.lock().await.events_tx.subscribe();
@@ -506,7 +533,7 @@ async fn a_long_request_ends_when_the_screen_is_locked_between_two_tools() {
         }
         panic!("the program of the AI never ran");
     };
-    crate::capture::PICTURE.set(Some(blank()));
+    crate::capture::PICTURE.set(Some(taken()));
     let mut events = shared.lock().await.events_tx.subscribe();
     assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
     at_work().await;
@@ -585,7 +612,7 @@ async fn nothing_that_was_said_or_seen_is_written_down_where_it_only_looks() {
                     (st.config.told, st.config.claude_bin, st.status.mode) = (Some(TOLD), Some(cli.bin.clone()), DiveMode::Guide);
                     st.wm_state.windows[0].title = "abacaxi-do-titulo".into();
                 }
-                crate::capture::PICTURE.set(Some(blank()));
+                crate::capture::PICTURE.set(Some(taken()));
                 let mut events = shared.lock().await.events_tx.subscribe();
                 assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok, "{name}");
                 let _ = finished(&mut events).await;
