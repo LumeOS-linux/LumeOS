@@ -454,7 +454,8 @@ impl Cena {
     /// or odd when a second picture, which begins once all is painted, says it as well.
     async fn looks(&mut self, shared: &Arc<Mutex<SharedState>>) {
         // An early picture would show what was taken back as if it were there.
-        self.rests(if std::mem::take(&mut self.took_back) { PAINTED } else { SHOWN }).await;
+        let long = if std::mem::take(&mut self.took_back) { PAINTED } else { SHOWN };
+        self.rests(long).await;
         self.looks_once(shared).await;
         if !self.plan.iter().any(|planned| planned.sight == Sight::Wrong && planned.went != Went::Nothing) {
             return;
