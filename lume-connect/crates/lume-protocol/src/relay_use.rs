@@ -5,8 +5,8 @@
 //! `$XDG_STATE_HOME/lume-connect/relay-use.json` has the month and its bytes;
 //! `~/.config/lume-connect/relay.json`, `{"gb_per_month": 300}`, the allowance.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -92,13 +92,16 @@ impl RelayUse {
         if let Some(dir) = self.file.parent() {
             fs::create_dir_all(dir)?;
         }
-        let mut file: File =
-            OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&self.file)?;
-        // Let go when it closes.
-        file.lock()?;
-        let mut raw = String::new();
-        file.read_to_string(&mut raw)?;
-        let mut kept: Kept = serde_json::from_str(&raw).unwrap_or_default();
+        // Held by one at a time, and let go when it closes. The count itself is written beside and
+        // put in place whole: a power cut leaves the one of before, never half of one.
+        let lock = File::create(self.file.with_extension("lock"))?;
+        lock.lock()?;
+        let mut kept: Kept = match fs::read(&self.file) {
+            Ok(raw) => serde_json::from_slice(&raw).unwrap_or_default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Kept::default(),
+            // It may say more than what would be written over it.
+            Err(e) => return Err(e),
+        };
         if kept.month != month {
             kept = Kept { month: month.into(), ..Kept::default() };
         }
@@ -114,9 +117,11 @@ impl RelayUse {
         let tell = (part > kept.told).then_some(part);
         kept.told = kept.told.max(part);
         let raw = serde_json::to_vec(&kept).map_err(io::Error::other)?;
-        file.seek(SeekFrom::Start(0))?;
+        let next = self.file.with_extension("next");
+        let mut file = File::create(&next)?;
         file.write_all(&raw)?;
-        file.set_len(raw.len() as u64)?;
+        file.sync_all()?;
+        fs::rename(&next, &self.file)?;
         Ok(Month { bytes: kept.bytes, allowance, tell })
     }
 }
@@ -159,6 +164,18 @@ mod tests {
         assert_eq!(at(951_868_800), "2000-03");
         assert_eq!(at(1_798_761_599), "2026-12");
         assert_eq!(at(1_798_761_600), "2027-01");
+    }
+
+    /// As after the computer starts again: nothing is kept but the file.
+    #[test]
+    fn the_count_goes_on_from_the_file() {
+        let (dir, u) = here("again");
+        u.add("2026-12", 150 * GB).unwrap();
+        drop(u);
+        let again = RelayUse::at(&dir.join("state"), &dir);
+        let m = again.add("2026-12", 0).unwrap();
+        assert!(m.spent() && m.bytes == 300 * GB && m.tell.is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

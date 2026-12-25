@@ -441,6 +441,8 @@ fn over_relay(phone: &Phone, quality: Quality, wakes: bool) -> Result<Link, Trou
 
     let join = serde_json::json!({
         "type": "stream_join", "token": token, "session": session, "peer_key": key,
+        // It counts what goes through (`used`): the relay takes no other.
+        "v": 2,
     });
     let (ours, theirs) = UnixStream::pair()?;
     theirs.set_nonblocking(true)?;
