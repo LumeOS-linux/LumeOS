@@ -114,10 +114,42 @@ impl Queue {
 
 /// Where a line that goes corner by corner may be open still.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OpenLine {
+pub(crate) struct Left {
     window: String,
     /// What the window was called then: a browser shows other pages in the same one.
     title: String,
+}
+
+impl Left {
+    /// The window, when it is in front with the board in it.
+    fn is_in_front(&self, wm: &lume_wm::WmState) -> Option<String> {
+        let front = daemon::in_front(wm).filter(|front| front.id == self.window)?;
+        (front.title == self.title || Board::is_titled(&front.title)).then(|| front.id.clone())
+    }
+}
+
+/// After a stop: whether a line of the drawing waits for more corners, as the app itself says. The user has to know, for their next click
+/// would be one. This only reads, and nothing goes out.
+pub(crate) async fn leaves_a_line(shared: &Arc<Mutex<SharedState>>) -> bool {
+    /// The page takes what it has of the line first.
+    const DRAINS: Duration = Duration::from_millis(2 * QUEUE.as_millis() as u64);
+    if shared.lock().await.open_line.is_none() {
+        return false;
+    }
+    tokio::time::sleep(DRAINS).await;
+    daemon::refresh_windows(shared).await;
+    let (client, wm) = {
+        let st = shared.lock().await;
+        if st.open_line.as_ref().and_then(|open| open.is_in_front(&st.wm_state)).is_none() {
+            return false;
+        }
+        (st.scene_client.clone(), st.wm_state.clone())
+    };
+    #[cfg(test)]
+    if let Some(words) = tests::PAGE_SAYS.with_borrow(Clone::clone) {
+        return Board::has_an_open_line(&words);
+    }
+    client.page_says(&wm).await.is_some_and(|words| Board::has_an_open_line(&words))
 }
 
 /// A stop lets nothing more go out, so a line that was in the middle of its corners stays open in the app. There no key chooses another
@@ -135,11 +167,8 @@ pub(crate) async fn closes_what_was_left(shared: &Arc<Mutex<SharedState>>) -> Re
     let window = {
         let st = shared.lock().await;
         let Some(open) = &st.open_line else { return Ok(()) };
-        let Some(front) = daemon::in_front(&st.wm_state).filter(|front| front.id == open.window) else { return Ok(()) };
-        if front.title != open.title && !Board::is_titled(&front.title) {
-            return Ok(());
-        }
-        front.id.clone()
+        let Some(window) = open.is_in_front(&st.wm_state) else { return Ok(()) };
+        window
     };
     if !is_fresh {
         return Err(format!("{STAYS_OPEN} (the windows do not answer)"));
@@ -806,7 +835,7 @@ impl Lapis {
         {
             let mut st = shared.lock().await;
             let title = st.wm_state.windows.iter().find(|w| w.id == self.window).map(|w| w.title.clone()).unwrap_or_default();
-            st.open_line = Some(OpenLine { window: self.window.clone(), title });
+            st.open_line = Some(Left { window: self.window.clone(), title });
         }
         let all: Vec<DiveInputOp> = corners.iter().chain(closes.iter()).map(|at| click(*at)).collect();
         for (i, some) in all.chunks(self.queue.together()).enumerate() {
@@ -872,6 +901,11 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::actions::tests::{describe_app, describe_screen};
+
+    thread_local! {
+        /// The words of the page after a stop.
+        pub(crate) static PAGE_SAYS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
 
     /// The middle of a button.
     fn place(i: usize) -> (f64, f64) {
@@ -1648,7 +1682,7 @@ pub(crate) mod tests {
     pub(crate) async fn left_open(shared: &Arc<Mutex<SharedState>>, window: &str) {
         let mut st = shared.lock().await;
         let title = st.wm_state.windows[0].title.clone();
-        st.open_line = Some(OpenLine { window: window.into(), title });
+        st.open_line = Some(Left { window: window.into(), title });
     }
 
     /// The board is not empty after a stop, so the next request draws with the lines of the model and never makes the app ready.

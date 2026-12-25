@@ -253,7 +253,7 @@ pub(crate) struct SharedState {
     /// The number of the lease a task has now (`HeldLease`), and the generation of that task: see `lent`.
     lent_to: Option<(u64, u64)>,
     /// See `lapis::closes_what_was_left`.
-    pub(crate) open_line: Option<crate::lapis::OpenLine>,
+    pub(crate) open_line: Option<crate::lapis::Left>,
     /// The last turn that had a lease: it gets no other.
     leased_turn: Option<u64>,
     /// The last turn that the direct Dive took: see `direct.rs`.
@@ -2073,6 +2073,8 @@ pub(crate) async fn known_front(shared: &Arc<Mutex<SharedState>>) {
 const ESCAPED: &str = "Parei: você apertou Esc duas vezes.";
 /// The same with a lume-comp that one Esc is enough for.
 const ESCAPED_ONCE: &str = "Parei: você apertou Esc.";
+/// After either of them, when the drawing was in the middle of a line that goes corner by corner.
+const LINE_LEFT: &str = "Parei. Ficou uma linha aberta no desenho: aperte Esc para fechar.";
 const LOCKED: &str = "Parei: a tela foi bloqueada.";
 const ASKED: &str = "Parei, como você pediu.";
 const LOST: &str = "Parei: perdi o controle da tela.";
@@ -4743,9 +4745,13 @@ pub(crate) fn direct_turn(
             mind.over().await;
             return;
         }
+        let mut stopped = false;
         let ended = tokio::select! {
             biased;
-            () = halted(&shared, epoch) => crate::direct::Ended { ok: false, say: not_done(STOPPED, None) },
+            () = halted(&shared, epoch) => {
+                stopped = true;
+                crate::direct::Ended { ok: false, say: not_done(STOPPED, None) }
+            }
             ended = async {
                 match &mind {
                     crate::direct::Mind::Lines { config } => Box::pin(crate::direto::run(&shared, config, &prompt, epoch, allowed)).await,
@@ -4766,6 +4772,13 @@ pub(crate) fn direct_turn(
         mind.over().await;
         // For the request after this one.
         mind.warm();
+        if stopped && crate::lapis::leaves_a_line(&shared).await {
+            let st = shared.lock().await;
+            // Not over what the user asked for since.
+            if st.turns == turn {
+                let _ = st.events_tx.send(DaemonEvent::Aborted { reason: LINE_LEFT.into() });
+            }
+        }
     })
 }
 

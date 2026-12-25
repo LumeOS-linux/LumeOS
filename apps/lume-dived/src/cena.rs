@@ -1860,6 +1860,40 @@ pub(crate) mod tests {
         assert!(!ok && says.contains("faltou uma figura") && asked.len() == 1, "{says}");
     }
 
+    /// Only when the app says so: the second Esc of the user may have closed it.
+    #[tokio::test]
+    async fn after_a_stop_the_user_reads_of_a_line_that_is_open_still_and_only_then() {
+        use lume_dive_core::protocol::DaemonEvent;
+        let waits = "Library\nClick on last point or press or to finish\nHelp";
+        for (name, left, words, other, tells) in [
+            ("line-open", true, waits, false, true),
+            ("line-closed", true, "Library\nClick to start multiple points, drag for single line", false, false),
+            ("line-none", false, waits, false, false),
+            ("line-elsewhere", true, waits, true, false),
+        ] {
+            let (_cli, mind) = crate::direct::tests::writes(name, &[&[PLACE]], true);
+            let (shared, seen, task) = crate::direct::tests::turn_of(name, "desenha", mind).await;
+            DREW.take();
+            FAKE.set(Some(Fake::new(&[])));
+            let mut events = shared.lock().await.events_tx.subscribe();
+            for _ in 0..200 {
+                if DREW.with_borrow(Vec::len) == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            if left {
+                crate::lapis::tests::left_open(&shared, if other { "another" } else { "1" }).await;
+            }
+            crate::lapis::tests::PAGE_SAYS.set(Some(words.into()));
+            shared.lock().await.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, None);
+            tokio::time::timeout(Duration::from_secs(5), task).await.expect("a stop ends it").unwrap();
+            let read: Vec<String> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| if let DaemonEvent::Aborted { reason } = event { Some(reason) } else { None }).collect();
+            assert_eq!(read, if tells { vec!["Parei. Ficou uma linha aberta no desenho: aperte Esc para fechar."] } else { vec![] }, "{name}");
+            assert_eq!(crate::daemon::tests::inputs(&seen), 0, "{name}: nothing goes out after a stop");
+        }
+    }
+
     #[tokio::test]
     async fn a_stop_ends_a_drawing_at_once() {
         let (_cli, mind) = crate::direct::tests::writes("scene-stop", &[&[PLACE]], true);

@@ -169,6 +169,11 @@ impl Board {
         words.lines().any(|line| self.marks.open_line.iter().any(|begins| line.trim().starts_with(begins)))
     }
 
+    /// The same for whichever of them the page has.
+    pub(crate) fn has_an_open_line(words: &str) -> bool {
+        [&EXCALIDRAW].into_iter().any(|board| board.is_help_of_open_line(words))
+    }
+
     /// Whether a window of this title shows one of them, by the title alone.
     pub(crate) fn is_titled(title: &str) -> bool {
         let title = title.to_lowercase();
