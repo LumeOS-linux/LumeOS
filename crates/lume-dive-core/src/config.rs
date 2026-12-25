@@ -116,6 +116,9 @@ pub const SAFETY_VERSION: u32 = 1;
 /// User configuration stored at `~/.config/lumeos/dive.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiveConfig {
+    /// When the direct Dive asks before it acts.
+    #[serde(default, deserialize_with = "asks_or_always")]
+    pub asks: Asks,
     #[serde(default)]
     pub engine: DiveEngine,
     #[serde(default = "default_mode")]
@@ -196,6 +199,23 @@ pub struct DiveConfig {
     pub off_since_update: bool,
 }
 
+/// Before what the direct Dive asks the user: to erase, to send, to buy, a line in a terminal, and what nobody can tell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Asks {
+    #[default]
+    Always,
+    /// As always, but not about what it writes and runs in a terminal.
+    AlwaysButTerminals,
+    Never,
+}
+
+/// A word that nobody knows here, or no word at all, does not turn the questions off.
+fn asks_or_always<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Asks, D::Error> {
+    let word = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(word).unwrap_or_default())
+}
+
 const fn yes() -> bool {
     true
 }
@@ -256,6 +276,7 @@ const fn default_jpeg_quality() -> u8 {
 impl Default for DiveConfig {
     fn default() -> Self {
         Self {
+            asks: Asks::default(),
             engine: DiveEngine::default(),
             default_mode: default_mode(),
             gemini_model: default_gemini_model(),

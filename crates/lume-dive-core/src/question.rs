@@ -64,6 +64,19 @@ pub enum InApp {
     Confirm,
     /// A file that may run, `what`, of the folder `near`.
     OpenProgram,
+    /// In the terminal `what`: `keys`, with `text` as what the Dive wrote in the line, or `text` with a line break in it. No text: nobody
+    /// knows what is there.
+    RunLine,
+    /// `text`, of `near` lines, goes to `what`, where a line break may send.
+    WriteLines,
+    /// `text` goes to `what`, which does not say that a field has the keyboard.
+    WriteBlind,
+    /// A click or `keys` in `what`, which tells nothing of what it does.
+    PressBlind,
+    /// What is dragged is let go over `what`.
+    DropOn,
+    /// The program of the windows `what` is ended by force.
+    Kill,
 }
 
 /// What a payment takes and who gets it, as the screen tells it: nothing where it could not be read, and
@@ -181,6 +194,7 @@ pub mod pt {
     pub const NOT_ASKED: &str = "Não fiz: isso precisa do seu sim.";
     pub const NO_HUD: &str = "Não fiz: abra o Lume Dive para eu poder perguntar.";
     pub const ENOUGH: &str = "Parei: já perguntei duas vezes neste pedido. O resto fica com você.";
+    pub const ENOUGH_OF_THE_DIRECT: &str = "Parei: já perguntei dez vezes neste pedido. O resto fica com você.";
     pub const TOO_LONG: &str = "Não fiz: é comprido demais para mostrar inteiro.";
     pub const PAGE_SILENT: &str = "Não fiz: a página não disse de que site é.";
     pub const TEXT_STAYS: &str = "O texto ficou escrito.";
@@ -314,12 +328,56 @@ pub mod pt {
             InApp::ChangeAll => format!("Você quer que eu apague ou troque o texto todo de {}?", named("um arquivo sem nome")),
             InApp::Paste => format!("Colo em {} o que foi copiado ou recortado? Não consigo ver o que é nem o caminho.", named("um lugar sem nome")),
             InApp::Confirm => format!("Confirmo a janela {}? Não consigo ver o arquivo nem a pasta.", named("que está na frente")),
+            InApp::RunLine => {
+                let place = named("que está na frente");
+                match (keys_of(question), question.text.as_deref().filter(|text| !text.trim().is_empty()).map(both_ends)) {
+                    (None, Some(text)) => format!("Escrevo e rodo no terminal {place}: «{text}»? Confira na tela o que já está lá."),
+                    (Some(keys), Some(text)) => format!("Aperto {keys} no terminal {place}? Eu escrevi ali: «{text}». Confira na tela o que vai rodar."),
+                    (keys, None) => format!("Aperto {} no terminal {place}? Não sei o que está escrito na linha: confira na tela.", keys.unwrap_or_else(|| "uma tecla".into())),
+                }
+            }
+            InApp::WriteLines => {
+                let lines = match question.near.as_str() {
+                    "1" => "1 linha e a quebra dela".to_string(),
+                    many => format!("{} linhas", quoted(many, TITLE_MAX)),
+                };
+                format!("Escrevo {lines} em {}? Ali a quebra de linha pode enviar. O texto: «{}».{}", named("um campo sem nome"), both_ends(question.text.as_deref().unwrap_or_default()), site_of(question))
+            }
+            InApp::WriteBlind => format!("Escrevo «{}» em {}? Não vejo um campo ali, e uma letra solta pode ser um atalho.{}", both_ends(question.text.as_deref().unwrap_or_default()), named("um lugar sem nome"), site_of(question)),
+            InApp::PressBlind => match keys_of(question) {
+                Some(keys) => format!("Aperto {keys} em {}? Não sei o que isso faz ali.", named("algo que não é uma janela")),
+                None => format!("Clico num ponto de {}? Não sei o que há ali.", named("algo que não é uma janela, como a barra")),
+            },
+            InApp::DropOn if what.is_empty() => "Solto o que arrastei num lugar que não sei o que é?".into(),
+            InApp::DropOn => format!("Solto o que arrastei em {}?", named("")),
+            InApp::Kill => format!("Encerro à força {}? {LOSES}", named("um programa sem nome")),
             InApp::OpenProgram => {
                 let folder = quoted(&question.near, usize::MAX);
                 let folder = if folder.is_empty() { "uma pasta que não consegui ler".into() } else { format!("«{folder}»") };
                 format!("Abro {}, de {folder}? Ele pode rodar como programa.", named("um arquivo sem nome"))
             }
         }
+    }
+
+    fn keys_of(question: &Question) -> Option<String> {
+        question.keys.as_deref().map(|keys| quoted(keys, TITLE_MAX))
+    }
+
+    /// The host is never cut, as in [`line`].
+    fn site_of(question: &Question) -> String {
+        question.site.last().map(|site| format!(" · {}", quoted(site, usize::MAX))).unwrap_or_default()
+    }
+
+    /// A text as one line, and of a long one how it begins and how it ends: what a line does may stand at its end.
+    fn both_ends(text: &str) -> String {
+        const EACH: usize = FORM_MAX / 2;
+        let whole = quoted(text, usize::MAX);
+        let count = whole.chars().count();
+        if count <= FORM_MAX {
+            return whole;
+        }
+        let (first, last): (String, String) = (whole.chars().take(EACH).collect(), whole.chars().skip(count - EACH).collect());
+        format!("{} [… mais {} letras …] {}", first.trim_end(), count - 2 * EACH, last.trim_start())
     }
 
     /// "Pago R$ 142,30 para «Energia Sul»". It never says a number that nobody read.

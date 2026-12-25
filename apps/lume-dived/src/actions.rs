@@ -3321,12 +3321,12 @@ pub(crate) fn only_moves(ops: &[DiveInputOp]) -> bool {
     ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }))
 }
 
-fn as_target(e: &Element, in_page: bool) -> risk::Target<'_> {
+pub(crate) fn as_target(e: &Element, in_page: bool) -> risk::Target<'_> {
     risk::Target { opens: e.opens(), link: Link::Unknown, name: &e.name, role: e.role, editable: e.is_editable(), one_line: takes_one_line(e), in_page }
 }
 
 /// Whether a field stands in the row of a button, as the one for a message does.
-fn is_beside(field: &Element, button: &Element) -> bool {
+pub(crate) fn is_beside(field: &Element, button: &Element) -> bool {
     const APART: f64 = 240.0;
     let (field, button) = (field.rect, button.rect);
     let row = field.y < button.y + button.h && button.y < field.y + field.h;
@@ -3344,7 +3344,7 @@ fn is_close(field: &Element, button: &Element) -> bool {
 
 /// Whether a text waits in a field close to `button`. A search and a filter have one too: they take one line, say what
 /// they are for, and hold little. A field that does not say how much it holds may hold a text.
-async fn has_draft(client: &SceneClient, scene: &Scene, button: &Element) -> bool {
+pub(crate) async fn has_draft(client: &SceneClient, scene: &Scene, button: &Element) -> bool {
     const LITTLE: i32 = 20;
     let fields = scene.elements.iter().filter(|e| e.is_editable() && !e.offscreen && e.role != "password" && is_close(e, button));
     let look = futures_util::future::join_all(fields.map(async |field| {

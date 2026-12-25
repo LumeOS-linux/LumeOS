@@ -33,6 +33,8 @@ mod model_cli;
 mod named;
 mod open;
 mod peer;
+#[allow(dead_code)] // `porta.rs` comes with its own branch, and calls it
+mod pergunta;
 mod proof;
 mod quadro;
 mod refusal;

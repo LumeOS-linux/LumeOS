@@ -1,0 +1,979 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! What the direct Dive asks the user before it does it: to erase, to send, to buy, to run a line in a terminal, and whatever nobody can
+//! tell the meaning of. That the user ordered it does not count here: the model may have misread the order, and the screen may have changed.
+//!
+//! `porta.rs` calls [`antes`] before an act goes out, and compares the screen once more after a yes. The question itself, who may answer it
+//! and what a yes covers are in `confirm.rs`; which words tell of what are in `risk.rs`.
+//!
+//! What it cannot see: a button that says one thing and does another, one drawn inside a drawing, and a page that acts by itself.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use lume_dive_core::config::Asks as When;
+use lume_dive_core::question::{Does, InApp};
+use lume_dive_core::safety::{SETTINGS_OFF, is_settings_file, is_terminal};
+use lume_dive_core::keys;
+use lume_wm::{DiveInputOp, DiveMouseButton, WmAction, WmState, WmWindow};
+use tokio::sync::Mutex;
+
+use crate::actions;
+use crate::confirm::{self, Asks, CHANGED, Setting, Subject, Try, Yes};
+use crate::daemon::{SharedState, app_of_lumeos, hands_off, refresh_windows};
+use crate::direct::SCREEN;
+use crate::lumeos_apps::{self, OWN_LOCK, Typed};
+use crate::risk::{self, Around, Kind, Link, Press, Target, Verdict};
+use crate::scene::{Element, Scene, SceneClient, Terminal};
+
+/// To read the window may not hold the act longer: what is not known by then is asked about.
+const READS_WITHIN: Duration = Duration::from_millis(300);
+
+/// What this module turns down by itself. The model reads these.
+pub(crate) const HELD: &str = "refused: this needs the user's yes, and nobody can answer while the Dive holds a key or a button down. Everything was let go. \
+     Do it with one click or one shortcut";
+pub(crate) const TOGETHER: &str = "refused: two things in one step need the user's yes. Nothing was sent; do them one at a time";
+const NOT_KNOWN: &str = "refused: the direct Dive does not do this to a window or to the desktop";
+const HAS_CONTROLS: &str = "refused: the text has signs that are keys and not letters. Nothing was typed";
+
+/// What is about to go out. The names are those of `porta.rs`, which is where all of it goes by.
+pub(crate) enum Vai<'a> {
+    Entrada { ops: &'a [DiveInputOp], presas: &'a Presas, janela: &'a str },
+    Arrasto { pontos: &'a [(f64, f64)], presas: &'a Presas, janela: &'a str },
+    /// A whole text, asked about once however many pieces it goes out in.
+    Texto { tudo: &'a str, presas: &'a Presas, janela: &'a str },
+    Janela(&'a WmAction),
+    Programa { bin: &'a str, args: &'a [String] },
+    Mata { janelas: &'a [WmWindow] },
+    Brilho,
+    /// What `lapis.rs` draws by itself, and nothing else.
+    Cena { janela: &'a str },
+    /// Room for an act made of others. Nobody can answer for all of them at once yet.
+    #[allow(dead_code)]
+    Varios(&'a [Vai<'a>]),
+}
+
+/// What the Dive holds down now, and where it left the pointer.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Presas {
+    pub teclas: Vec<String>,
+    pub botao: bool,
+    pub ponteiro: Option<(f64, f64)>,
+}
+
+impl Presas {
+    fn is_empty(&self) -> bool {
+        self.teclas.is_empty() && !self.botao
+    }
+}
+
+/// Why an act may go out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resposta {
+    /// Nothing about it has to be asked.
+    Livre,
+    /// The user said yes to exactly this.
+    Sim,
+}
+
+/// To call right before `vai` goes out, and never with the gate of the lease held: the question waits for that one. `cena` is a reading of
+/// the window that was just made, if there is one; after a yes the window is read again.
+pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc<Scene>>) -> Result<Resposta, String> {
+    let (when, wm) = {
+        let st = shared.lock().await;
+        (st.config.asks, st.wm_state.clone())
+    };
+    is_allowed(vai, &wm)?;
+    if when == When::Never {
+        return Ok(Resposta::Livre);
+    }
+    let Some(first) = weigh(shared, vai, cena, when).await? else {
+        remembers(shared, vai).await;
+        return Ok(Resposta::Livre);
+    };
+    if vai.held().is_some_and(|held| !held.is_empty()) {
+        return Err(HELD.into());
+    }
+    let first = &std::sync::Mutex::new(Some(first));
+    let was_asked = &AtomicBool::new(false);
+    let done = confirm::until_done(shared, |yes: Option<Yes>| {
+        let known = first.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        was_asked.fetch_or(yes.is_some(), Ordering::Relaxed);
+        async move {
+            let now = match known {
+                Some(subject) => Some(subject),
+                None => {
+                    is_allowed(vai, &shared.lock().await.wm_state)?;
+                    weigh(shared, vai, None, when).await?
+                }
+            };
+            match (now, yes) {
+                (Some(now), Some(yes)) if yes.covers(&now) => Ok(Try::Done(Resposta::Sim)),
+                (Some(now), _) => Ok(Try::Asks(now)),
+                // It is another screen when what was asked about needs no question any more.
+                (None, _) => Err(CHANGED.to_string()),
+            }
+        }
+    })
+    .await?;
+    remembers(shared, vai).await;
+    Ok(done)
+}
+
+/// Before a drag that went out step by step lets go at `ponto`, where the button is still down and nobody can be asked: an `Err` says that
+/// it needs a yes. Then the porta sends Esc, lets go and refuses.
+pub(crate) async fn solta(shared: &Arc<Mutex<SharedState>>, ponto: (f64, f64), janela: &str) -> Result<(), String> {
+    let when = shared.lock().await.config.asks;
+    if when == When::Never {
+        return Ok(());
+    }
+    let seen = Seen::of(shared, janela, None, when).await;
+    match seen.drop_on(ponto).await {
+        Some(_) => Err(HELD.into()),
+        None => Ok(()),
+    }
+}
+
+impl Vai<'_> {
+    fn held(&self) -> Option<&Presas> {
+        match self {
+            Self::Entrada { presas, .. } | Self::Arrasto { presas, .. } | Self::Texto { presas, .. } => Some(presas),
+            _ => None,
+        }
+    }
+
+    fn window(&self) -> Option<&str> {
+        match self {
+            Self::Entrada { janela, .. } | Self::Arrasto { janela, .. } | Self::Texto { janela, .. } | Self::Cena { janela } => Some(janela),
+            Self::Janela(WmAction::CloseWindow { id }) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+/// What no yes and no setting lets out: the Dive neither works its own window nor writes its own settings.
+fn is_allowed(vai: &Vai<'_>, wm: &WmState) -> Result<(), String> {
+    let own = |id: &str| wm.windows.iter().find(|w| w.id == id).is_some_and(|w| hands_off(w) == Some(SETTINGS_OFF));
+    let only_goes_up = matches!(vai, Vai::Entrada { ops, .. } if ops.iter().all(lets_go));
+    if !only_goes_up && vai.window().is_some_and(own) || matches!(vai, Vai::Texto { tudo, .. } if is_settings_file(tudo)) {
+        return Err(OWN_LOCK.into());
+    }
+    match vai {
+        Vai::Varios(_) => Err(TOGETHER.into()),
+        Vai::Janela(action) if !is_known(action) => Err(NOT_KNOWN.into()),
+        // Esc, backspace and the like inside of a text would be keys that nobody weighed.
+        Vai::Texto { tudo, .. } if tudo.contains(|c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) => Err(HAS_CONTROLS.into()),
+        _ => Ok(()),
+    }
+}
+
+/// What the direct Dive does to windows. A new action is not known until it is written here.
+fn is_known(action: &WmAction) -> bool {
+    use WmAction as A;
+    matches!(
+        action,
+        A::CloseWindow { .. } | A::FocusWindow { .. } | A::FocusWorkspace { .. } | A::MinimizeWindow { .. } | A::RestoreWindow { .. } | A::ToggleFloat { .. } | A::ToggleFullscreen { .. } | A::MoveWindowToWorkspace { .. } | A::MoveWindowToOutput { .. }
+    )
+}
+
+/// A key or a button that goes up, which has to go out always.
+fn lets_go(op: &DiveInputOp) -> bool {
+    matches!(op, DiveInputOp::PointerButton { pressed: false, .. } | DiveInputOp::KeySym { pressed: false, .. })
+}
+
+/// One press, one shortcut or one key of a batch.
+#[derive(Debug, Clone, PartialEq)]
+enum Act {
+    Press { at: Option<(f64, f64)>, button: DiveMouseButton },
+    /// By the one name of each key. Empty when one of them has none.
+    Keys(Vec<&'static str>),
+    Text(String),
+}
+
+/// What `ops` press and type, with what was held before them. To move, to scroll and to let go are no acts.
+fn acts_of(ops: &[DiveInputOp], held: &Presas) -> Vec<Act> {
+    let mut acts = Vec::new();
+    let mut at = held.ponteiro;
+    let mut down = held.teclas.clone();
+    let with = |down: &[String], more: &[String]| Act::Keys(keys::combo(&[down, more].concat()).unwrap_or_default());
+    for op in ops {
+        match op {
+            DiveInputOp::PointerMoveAbs { x, y } => at = Some((*x, *y)),
+            DiveInputOp::PointerClick { x, y, button, .. } => {
+                at = x.zip(*y).or(at);
+                acts.push(Act::Press { at, button: *button });
+            }
+            DiveInputOp::PointerButton { button, pressed: true } => acts.push(Act::Press { at, button: *button }),
+            DiveInputOp::KeySym { keysym, pressed: true } => {
+                // Alone it does nothing yet, and counts in what comes with it.
+                if !keys::canonical(keysym).is_some_and(is_modifier) {
+                    acts.push(with(&down, std::slice::from_ref(keysym)));
+                }
+                down.push(keysym.clone());
+            }
+            DiveInputOp::KeySym { keysym, pressed: false } => down.retain(|key| keys::canonical(key) != keys::canonical(keysym)),
+            DiveInputOp::KeyCombo { keys } => acts.push(with(&down, keys)),
+            // With Ctrl down each letter is a shortcut.
+            DiveInputOp::TypeText { text } if down.iter().any(|key| keys::canonical(key).is_some_and(|key| is_modifier(key) && !keys::is_shift(key))) => {
+                acts.extend(text.chars().map(|c| with(&down, &[c.to_string()])));
+            }
+            DiveInputOp::TypeText { text } => acts.push(Act::Text(text.clone())),
+            DiveInputOp::PointerScroll { .. } | DiveInputOp::PointerButton { pressed: false, .. } => {}
+        }
+    }
+    acts
+}
+
+fn is_modifier(key: &str) -> bool {
+    keys::is_ctrl(key) || keys::is_shift(key) || keys::is_alt(key) || keys::is_super(key)
+}
+
+/// What has the keyboard, as far as the app tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    /// A field for a search or an address: Enter there only looks.
+    Search,
+    Line,
+    Lines,
+    /// A button, a link, a row: something that a key presses.
+    Control,
+    /// The app describes itself and says of nothing that it has the keyboard, or nobody could read it.
+    Unknown,
+    /// The app describes nothing at all.
+    Mute,
+}
+
+impl Focus {
+    fn is_field(self) -> bool {
+        matches!(self, Self::Search | Self::Line | Self::Lines)
+    }
+}
+
+/// What a key asks for, before anything of the question is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Weight {
+    Goes,
+    Asks(Kind),
+    /// It erases or changes all that is in the field.
+    ChangesAll,
+}
+
+/// `keys` where `focus` has the keyboard. `all`: the Dive selected all that is there, and nothing was done with it since.
+fn weigh_keys(keys: &[&str], focus: Focus, all: bool) -> Weight {
+    let (held, plain): (Vec<&str>, Vec<&str>) = keys.iter().copied().partition(|key| is_modifier(key));
+    let [key] = plain[..] else {
+        // Super alone, two keys at once, or one that has no name here.
+        return Weight::Asks(Kind::Other);
+    };
+    let shift = held.iter().any(|key| keys::is_shift(key));
+    let (ctrl, alt) = (held.iter().any(|key| keys::is_ctrl(key)), held.iter().any(|key| keys::is_alt(key)));
+    if held.iter().any(|key| keys::is_super(key)) {
+        return Weight::Asks(Kind::Other);
+    }
+    let moves = matches!(key, "Escape" | "Tab" | "Up" | "Down" | "Left" | "Right" | "Home" | "End" | "Page_Up" | "Page_Down");
+    match (ctrl, alt, key) {
+        (false, false, _) if moves => Weight::Goes,
+        (_, _, "Return" | "KP_Enter") => match focus {
+            Focus::Search if held.is_empty() => Weight::Goes,
+            Focus::Control => Weight::Asks(Kind::Other),
+            _ => Weight::Asks(Kind::Send),
+        },
+        (_, false, "Delete" | "BackSpace") => match focus {
+            Focus::Lines if all => Weight::ChangesAll,
+            focus if focus.is_field() => Weight::Goes,
+            _ => Weight::Asks(Kind::Erase),
+        },
+        (true, false, "x") if all && focus == Focus::Lines => Weight::ChangesAll,
+        (true, false, "v" | "x") | (false, false, "Insert") => if focus.is_field() { Weight::Goes } else { Weight::Asks(Kind::Other) },
+        (true, false, "w" | "q" | "F4") | (false, true, "F4") => Weight::Asks(Kind::Close),
+        // They look, find, undo, save under the name that it has, or open something empty.
+        (true, false, "a" | "c" | "f" | "g" | "l" | "n" | "o" | "p" | "r" | "s" | "t" | "y" | "z" | "0" | "plus" | "minus" | "equal" | "Tab" | "Page_Up" | "Page_Down" | "Home" | "End" | "Left" | "Right" | "Up" | "Down") => Weight::Goes,
+        (true, false, "b" | "i" | "u" | "k") if focus.is_field() => Weight::Goes,
+        (false, true, "Left" | "Right" | "Home") => Weight::Goes,
+        (false, false, "F3" | "F5" | "F11") => Weight::Goes,
+        // A letter, a digit, a sign or a space: in a field it is written, and anywhere else it may be a shortcut.
+        (false, false, key) if key == "space" || !key.starts_with('F') || key.len() == 1 => if focus.is_field() { Weight::Goes } else { Weight::Asks(Kind::Other) },
+        _ if shift && focus.is_field() && !ctrl && !alt => Weight::Goes,
+        _ => Weight::Asks(Kind::Other),
+    }
+}
+
+/// The keys that a terminal takes without running, stopping or answering anything.
+fn is_quiet_in_a_terminal(keys: &[&str]) -> bool {
+    let plain: Vec<&&str> = keys.iter().filter(|key| !is_modifier(key)).collect();
+    let bare = keys.iter().all(|key| !is_modifier(key) || keys::is_shift(key));
+    matches!(plain[..], [key] if bare && matches!(*key, "Up" | "Down" | "Left" | "Right" | "Home" | "End" | "BackSpace" | "Delete" | "Page_Up" | "Page_Down" | "Tab"))
+}
+
+fn has_lines(text: &str) -> bool {
+    text.contains(['\n', '\r', '\t'])
+}
+
+/// The one key that a text of one letter is: in a page, a game or a terminal it may be a shortcut.
+fn is_one_key(text: &str) -> bool {
+    text.chars().count() == 1
+}
+
+/// The window that an act is for, and what was read of it.
+struct Seen {
+    client: SceneClient,
+    wm: WmState,
+    /// None for the bar, the launcher and the desktop, which describe nothing.
+    window: Option<WmWindow>,
+    scene: Option<Arc<Scene>>,
+    /// In a terminal a line runs. Of a program that nobody knows this is not known, and that is no no.
+    runs: bool,
+    asked: String,
+    when: When,
+}
+
+impl Seen {
+    async fn of(shared: &Arc<Mutex<SharedState>>, id: &str, scene: Option<Arc<Scene>>, when: When) -> Self {
+        if scene.is_none() {
+            refresh_windows(shared).await;
+        }
+        let (client, mut wm, asked) = {
+            let st = shared.lock().await;
+            (st.scene_client.clone(), st.wm_state.clone(), st.asked.clone())
+        };
+        let window = wm.windows.iter().find(|w| w.id == id && id != SCREEN).cloned();
+        if window.is_some() {
+            // The one that the act is for, which a click brings to the front.
+            wm.focused_window = Some(id.into());
+            wm.windows.iter_mut().for_each(|w| w.focused = w.id == id);
+        }
+        let scene = match scene.filter(|scene| scene.window_id == id) {
+            Some(scene) => Some(scene),
+            None if window.is_some() => tokio::time::timeout(READS_WITHIN, actions::scene_of(shared, &wm)).await.ok().filter(|scene| scene.window_id == id),
+            None => None,
+        };
+        // Why the old Dive keeps its hands off: a terminal, an app that commands one, or a program that nobody can name.
+        let runs = window.as_ref().is_some_and(|w| hands_off(w).is_some_and(|why| why != SETTINGS_OFF));
+        Self { client, wm, window, scene, runs, asked, when }
+    }
+
+    fn focused(&self) -> Option<&Element> {
+        let scene = self.scene.as_ref()?;
+        scene.focused_field().or_else(|| scene.elements.iter().find(|e| e.states >> crate::scene::STATE_FOCUSED & 1 == 1 && !e.offscreen))
+    }
+
+    async fn focus(&self) -> Focus {
+        let Some(scene) = self.scene.as_ref() else { return Focus::Unknown };
+        let Some(element) = self.focused() else { return if scene.describes_itself() { Focus::Unknown } else { Focus::Mute } };
+        if !element.is_editable() {
+            return Focus::Control;
+        }
+        let in_page = self.client.in_page(element).await;
+        let target = Target { in_page, ..actions::as_target(element, in_page) };
+        let address = !in_page && actions::is_browser(&scene.app_id);
+        match () {
+            () if element.is_password() => Focus::Line,
+            () if address || target.one_line && risk::is_search(&target) => Focus::Search,
+            () if target.one_line => Focus::Line,
+            () => Focus::Lines,
+        }
+    }
+
+    /// The question about the window itself, or `what` of it, in words of its own.
+    async fn own(&self, does: InApp, kind: Kind, (what, about, text): (String, String, Option<String>), ops: &[DiveInputOp], keys: Option<String>) -> Result<Subject, String> {
+        let nobody = WmWindow { id: SCREEN.into(), ..WmWindow::default() };
+        let window = self.window.as_ref().unwrap_or(&nobody);
+        let mut subject = Subject::of_app(kind, window, Asks { does: Does::InApp(does), what, keys, text }, ops);
+        subject.about = about;
+        // The site stands in the question, and another one is another question.
+        if let (Some(scene), Some(field)) = (&self.scene, self.focused().filter(|e| e.page.is_some())) {
+            subject.page = confirm::subject(&self.client, Setting { element: Some(field), in_page: true, ..Setting::new(Kind::Other, window, scene) }).await?.page;
+        }
+        Ok(subject)
+    }
+
+    fn title(&self) -> String {
+        self.window.as_ref().map(|w| w.title.clone()).unwrap_or_default()
+    }
+
+    /// What is asked about `keys` in the window that has the keyboard.
+    async fn keys(&self, names: &[&str], ops: &[DiveInputOp], hands: &Hands, focus: Focus) -> Result<Option<Subject>, String> {
+        let said = if names.is_empty() { "uma tecla que não sei qual é".to_string() } else { names.join("+") };
+        if self.runs {
+            if self.when == When::AlwaysButTerminals || is_quiet_in_a_terminal(names) {
+                return Ok(None);
+            }
+            return self.own(InApp::RunLine, Kind::Other, (self.title(), String::new(), hands.line.clone()), ops, Some(said)).await.map(Some);
+        }
+        if let Some(window) = &self.window
+            && let Some(known) = of_lumeos(window, ops, &self.asked)?
+        {
+            return Ok(known.map(|(kind, asks)| Subject::of_app(kind, window, Asks { keys: asks.keys.or(Some(said)), ..asks }, ops)));
+        }
+        let kind = match weigh_keys(names, focus, hands.all) {
+            Weight::Goes => return Ok(None),
+            Weight::ChangesAll => return self.own(InApp::ChangeAll, Kind::Erase, (self.title(), String::new(), None), ops, Some(said)).await.map(Some),
+            // A tab or a window with nothing to lose closes.
+            Weight::Asks(Kind::Close) if self.window.as_ref().is_some_and(|w| !confirm::has_unsaved(w)) => return Ok(None),
+            Weight::Asks(kind) => kind,
+        };
+        let (Some(window), Some(scene)) = (&self.window, &self.scene) else {
+            return self.own(InApp::PressBlind, kind, (self.title(), String::new(), None), ops, Some(said)).await.map(Some);
+        };
+        let element = self.focused();
+        let text = match element {
+            Some(element) => self.client.text_around(element).await.unwrap_or_default(),
+            None => Default::default(),
+        };
+        let spelled = [said];
+        // Only a dialog holds still: around the box of a chat comes one message after another.
+        let near = if text.dialog { text.near } else { Vec::new() };
+        let in_page = match element {
+            Some(element) => self.client.in_page(element).await,
+            None => false,
+        };
+        let at = Setting { element, in_page, keys: Some(&spelled), near, dialog: text.dialog, ..Setting::new(kind, window, scene) };
+        confirm::subject(&self.client, at).await.map(Some)
+    }
+
+    /// What is asked about a press at `at`.
+    async fn press(&self, at: Option<(f64, f64)>, button: DiveMouseButton, ops: &[DiveInputOp]) -> Result<Option<Subject>, String> {
+        // It opens a menu, whose entries are judged when one is pressed.
+        if button == DiveMouseButton::Right {
+            return Ok(None);
+        }
+        if let Some(window) = &self.window {
+            if matches!(app_of_lumeos(window), Some("lume-calc" | "lume-player")) {
+                return Ok(None);
+            }
+            if let Some(known) = of_lumeos(window, ops, &self.asked)? {
+                return Ok(known.map(|(kind, asks)| Subject::of_app(kind, window, asks, ops)));
+            }
+        }
+        let (Some(window), Some(scene), Some(point)) = (&self.window, &self.scene, at) else {
+            return self.own(InApp::PressBlind, Kind::Other, (self.title(), String::new(), None), ops, None).await.map(Some);
+        };
+        let unknown = Setting { guess: Some(""), in_menu: scene.menu_open(), ..Setting::new(Kind::Other, window, scene) };
+        let (element, is_words) = match self.client.element_under(scene, &self.wm, point).await {
+            Some(element) => (element, false),
+            None if scene.menu_open() => return confirm::subject(&self.client, unknown).await.map(Some),
+            None => match self.client.words_at(scene, &self.wm, point).await {
+                Some(words) => (words, true),
+                None => return confirm::subject(&self.client, unknown).await.map(Some),
+            },
+        };
+        let (text, in_page, terminal, link, danger, draft) = tokio::join!(
+            self.client.text_around(&element),
+            self.client.in_page(&element),
+            self.client.terminal(&element),
+            async { if element.role == "link" { self.client.link_of(&element).await } else { None } },
+            self.client.is_marked_dangerous(&element),
+            actions::has_draft(&self.client, scene, &element),
+        );
+        let text = text.unwrap_or_default();
+        // To click where a terminal inside a page takes its keys runs nothing.
+        let field = element.is_editable() || terminal == Terminal::Yes;
+        // The middle button pastes in a field, closes a tab, and opens a link beside the others.
+        let middle = button == DiveMouseButton::Middle && element.role != "link";
+        if field && !middle {
+            return Ok(None);
+        }
+        let link = match &link {
+            Some((address, same_site)) => Link::To { address, same_site: *same_site },
+            None => Link::Unknown,
+        };
+        let (near, inside): (Vec<&str>, Vec<&str>) = (text.near.iter().map(String::as_str).collect(), text.inside.iter().map(String::as_str).collect());
+        let name = risk::plain(&element.name);
+        let twins = scene.elements.iter().filter(|e| !e.offscreen && !e.is_editable() && risk::plain(&e.name) == name).count().max(1);
+        let writes = scene.elements.iter().any(|e| actions::is_beside(e, &element) && risk::is_for_others(&actions::as_target(e, true)));
+        let around = Around {
+            app_id: &window.app_id, title: &window.title, asked: &self.asked, near: &near, dialog: text.dialog, alert: text.alert && in_page, form: text.form,
+            menu: text.menu, tools: text.tools, inside: &inside, twins, writes, draft, danger, ..Around::default()
+        };
+        let target = Target { link, ..actions::as_target(&element, in_page) };
+        let kind = match risk::always(Press::Click, Some(&target), &around) {
+            Verdict::Ask(kind) => kind,
+            Verdict::Never(why) => return Err(format!("refused: {why} is for the user to do. It was not done")),
+            Verdict::Free if middle => Kind::Other,
+            // It says nothing of what it does, neither by its name nor by what is written on it.
+            Verdict::Free if !is_words && is_nameless(&target, &inside) => Kind::Other,
+            Verdict::Free => return Ok(None),
+        };
+        let at = Setting {
+            element: Some(&element), in_page, near: text.near.clone(), heads: text.heads.clone(), dialog: text.dialog, inside: text.inside.clone(), alike: twins > 1, in_menu: element.menu,
+            ..Setting::new(kind, window, scene)
+        };
+        confirm::subject(&self.client, at).await.map(Some)
+    }
+
+    /// What it means to let go of a drag at `to`, when that has to be asked: the name of what is there, if it has one.
+    async fn drop_on(&self, to: (f64, f64)) -> Option<String> {
+        let Some(scene) = &self.scene else { return Some(String::new()) };
+        let element = match self.client.element_under(scene, &self.wm, to).await {
+            Some(element) => element,
+            None => match self.client.words_at(scene, &self.wm, to).await {
+                // To let go over a text selects it.
+                Some(words) => return takes_what_is_dropped(&words.name).then_some(words.name),
+                None => return Some(String::new()),
+            },
+        };
+        let harmless = matches!(element.role, "canvas" | "drawing" | "drawing area" | "slider" | "scrollbar") || element.is_editable();
+        (!harmless && (element.name.trim().is_empty() || takes_what_is_dropped(&element.name))).then_some(element.name)
+    }
+
+    /// What is asked about a text.
+    async fn text(&self, all: &str, hands: &Hands, focus: Focus) -> Result<Option<Subject>, String> {
+        let op = [DiveInputOp::TypeText { text: all.into() }];
+        let whole = || (self.title(), String::new(), Some(all.to_string()));
+        if self.runs {
+            // A line that is not run yet does nothing, and one key may answer what a program waits for.
+            let quiet = !has_lines(all) && !is_one_key(all) || self.when == When::AlwaysButTerminals;
+            return if quiet { Ok(None) } else { self.own(InApp::RunLine, Kind::Other, whole(), &op, None).await.map(Some) };
+        }
+        let editor = self.window.as_ref().is_some_and(lumeos_apps::is_editor);
+        if hands.all && (focus == Focus::Lines || editor) {
+            return self.own(InApp::ChangeAll, Kind::Erase, (self.title(), String::new(), None), &op, None).await.map(Some);
+        }
+        if has_lines(all) && !editor {
+            let count = all.lines().filter(|line| !line.trim().is_empty()).count().max(1);
+            return self.own(InApp::WriteLines, Kind::Send, (self.title(), count.to_string(), Some(all.into())), &op, None).await.map(Some);
+        }
+        // Without a field each letter may be a shortcut of the page.
+        if matches!(focus, Focus::Control | Focus::Unknown) && self.window.is_some() || is_one_key(all) && focus == Focus::Mute && !editor {
+            return self.own(InApp::WriteBlind, Kind::Other, whole(), &op, None).await.map(Some);
+        }
+        Ok(None)
+    }
+}
+
+fn is_nameless(target: &Target, inside: &[&str]) -> bool {
+    let says = |text: &str| text.chars().any(char::is_alphanumeric);
+    !says(target.name) && !inside.iter().any(|text| says(text)) && !["+", "-", "−", "–"].contains(&target.name.trim()) && !matches!(target.role, "canvas" | "drawing" | "drawing area" | "slider" | "checkbox" | "radio")
+}
+
+/// Whether a place takes what is dropped on it away, by its name.
+fn takes_what_is_dropped(name: &str) -> bool {
+    let target = Target { name, role: "button", ..Target::default() };
+    let around = Around { twins: 1, ..Around::default() };
+    risk::plain(name).split_whitespace().any(|word| ["lixeira", "lixo", "trash", "bin"].contains(&word)) || risk::always(Press::Click, Some(&target), &around) != Verdict::Free
+}
+
+/// What the rules of an app of LumeOS say of keys and presses, without counting that the user asked for them. `None`: they leave it to the
+/// ones for every app. `Some(None)`: it goes.
+type Rule = Option<Option<(Kind, Asks)>>;
+
+fn of_lumeos(window: &WmWindow, ops: &[DiveInputOp], asked: &str) -> Result<Rule, String> {
+    let before = Typed::default();
+    let ask = |asked: &str| lumeos_apps::question(window, ops, asked, "", &before);
+    let nobody = |kind| (kind, Asks { does: Does::InApp(InApp::Confirm), what: window.title.clone(), keys: None, text: None });
+    Ok(match lumeos_apps::verdict(window, ops, "", "", &before) {
+        None => None,
+        Some(Verdict::Free) => Some(None),
+        Some(Verdict::Ask(kind)) => Some(Some(ask("").map_or_else(|| nobody(kind), |asks| (kind, asks)))),
+        Some(Verdict::Never(why)) if why == OWN_LOCK => return Err(why.into()),
+        // Turned down because nobody asked for it, as far as those rules know. Here the user is asked.
+        Some(Verdict::Never(_)) => Some(Some(ask(asked).map_or_else(|| nobody(Kind::Other), |asks| (Kind::Other, asks)))),
+    })
+}
+
+/// What has to be asked about `vai`, as the screen is now.
+async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc<Scene>>, when: When) -> Result<Option<Subject>, String> {
+    match vai {
+        Vai::Brilho | Vai::Cena { .. } => Ok(None),
+        Vai::Varios(_) => Err(TOGETHER.into()),
+        Vai::Janela(WmAction::CloseWindow { id }) => {
+            refresh_windows(shared).await;
+            confirm::closing_always(&*shared.lock().await, id)
+        }
+        Vai::Janela(_) => Ok(None),
+        Vai::Mata { janelas } => {
+            let titles: Vec<&str> = janelas.iter().map(|w| if w.title.trim().is_empty() { w.app_id.as_str() } else { w.title.as_str() }).collect();
+            let Some(first) = janelas.first() else { return Ok(None) };
+            let asks = Asks { does: Does::InApp(InApp::Kill), what: titles.join("; "), keys: None, text: None };
+            // It is about programs and not about what is in a window, so none has to be in front.
+            Ok(Some(Subject { role: "window".into(), ..Subject::of_app(Kind::Close, first, asks, &[]) }))
+        }
+        Vai::Programa { bin, args } => Ok(is_a_command(bin, args).then(|| Subject::of_program(args.last().map_or(bin, String::as_str), bin, &[&[bin.to_string()], *args].concat()))),
+        Vai::Texto { tudo, janela, .. } => {
+            let seen = Seen::of(shared, janela, cena, when).await;
+            let hands = shared.lock().await.confirm.hands(janela);
+            let focus = seen.focus().await;
+            seen.text(tudo, &hands, focus).await
+        }
+        Vai::Arrasto { pontos, janela, .. } => {
+            let Some(to) = pontos.last() else { return Ok(None) };
+            let seen = Seen::of(shared, janela, cena, when).await;
+            let Some(name) = seen.drop_on(*to).await else { return Ok(None) };
+            // The points say where from and where to: another drag is another question.
+            let ops: Vec<DiveInputOp> = pontos.iter().map(|&(x, y)| DiveInputOp::PointerMoveAbs { x, y }).collect();
+            seen.own(InApp::DropOn, Kind::Other, (name, String::new(), None), &ops, None).await.map(Some)
+        }
+        Vai::Entrada { ops, presas, janela } => {
+            let acts = acts_of(ops, presas);
+            if acts.is_empty() {
+                return Ok(None);
+            }
+            let seen = Seen::of(shared, janela, cena, when).await;
+            let hands = shared.lock().await.confirm.hands(janela);
+            let mut focus = seen.focus().await;
+            let mut asks = None;
+            for act in acts {
+                let found = match &act {
+                    Act::Press { at, button } => {
+                        let found = seen.press(*at, *button, ops).await?;
+                        // Where the keyboard is after it nobody knows yet.
+                        focus = Focus::Unknown;
+                        found
+                    }
+                    Act::Keys(names) => seen.keys(names, ops, &hands, focus).await?,
+                    Act::Text(text) => seen.text(text, &hands, focus).await?,
+                };
+                if found.is_some() && asks.is_some() {
+                    return Err(TOGETHER.into());
+                }
+                asks = asks.or(found);
+            }
+            Ok(asks)
+        }
+    }
+}
+
+/// Whether to start `bin` with `args` does more than to open an app, an address or a document.
+fn is_a_command(bin: &str, args: &[String]) -> bool {
+    let name = bin.rsplit('/').next().unwrap_or(bin);
+    let odd = |arg: &String| match arg.split_once(':') {
+        Some((scheme, _)) if !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) => !matches!(scheme, "http" | "https" | "file"),
+        _ => false,
+    };
+    is_terminal(name) && !args.is_empty() || args.iter().any(|arg| odd(arg) || risk::runs(arg))
+}
+
+/// What the Dive wrote in a window since the last line that ran there, and whether it selected all of it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Hands {
+    window: String,
+    /// `None`: keys went there that nobody can follow, so what stands in the line is not known.
+    line: Option<String>,
+    all: bool,
+}
+
+impl Hands {
+    /// Of the window `id`. In another one nothing of this counts.
+    pub(crate) fn of(self, id: &str) -> Self {
+        if self.window == id { self } else { Self { window: id.into(), line: Some(String::new()), all: false } }
+    }
+
+    fn after(mut self, act: &Act) -> Self {
+        self.all = false;
+        match act {
+            Act::Press { .. } => self.line = None,
+            Act::Text(text) => match text.rsplit_once(['\n', '\r']) {
+                Some((_, last)) => self.line = Some(last.into()),
+                None => self.line.iter_mut().for_each(|line| line.push_str(text)),
+            },
+            Act::Keys(keys) => match keys[..] {
+                ["Return" | "KP_Enter"] => self.line = Some(String::new()),
+                ["BackSpace"] => self.line = self.line.and_then(|mut line| line.pop().map(|_| line)),
+                [ctrl, "a"] if keys::is_ctrl(ctrl) => (self.all, self.line) = (true, None),
+                [ctrl, "c"] if keys::is_ctrl(ctrl) => {}
+                _ => self.line = None,
+            },
+        }
+        self
+    }
+}
+
+/// `vai` goes out now: what the next question has to know of it.
+async fn remembers(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) {
+    let (acts, id) = match vai {
+        Vai::Entrada { ops, presas, janela } => (acts_of(ops, presas), janela),
+        Vai::Texto { tudo, janela, .. } => (vec![Act::Text((*tudo).into())], janela),
+        _ => return,
+    };
+    if acts.is_empty() {
+        return;
+    }
+    let desk = shared.lock().await.confirm.clone();
+    let now = acts.iter().fold(desk.hands(id), |hands, act| hands.after(act));
+    desk.keeps(now);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::confirm::tests::{cards, line};
+    use crate::daemon::tests::{acting, fake_comp};
+    use lume_dive_core::config::DiveConfig;
+
+    fn combo(keys: &[&str]) -> Vec<DiveInputOp> {
+        vec![DiveInputOp::KeyCombo { keys: keys.iter().map(|key| key.to_string()).collect() }]
+    }
+
+    fn typed(text: &str) -> DiveInputOp {
+        DiveInputOp::TypeText { text: text.into() }
+    }
+
+    /// What `keys`, as a model writes them, ask for.
+    fn weight(keys: &[&str], focus: Focus) -> Weight {
+        let [Act::Keys(names)] = &acts_of(&combo(keys), &Presas::default())[..] else { panic!("{keys:?}") };
+        weigh_keys(names, focus, false)
+    }
+
+    const FIELDS: [Focus; 3] = [Focus::Search, Focus::Line, Focus::Lines];
+    const NO_FIELD: [Focus; 3] = [Focus::Control, Focus::Unknown, Focus::Mute];
+
+    #[test]
+    fn enter_goes_only_where_it_looks_something_up() {
+        for enter in ["enter", "Return", "kp_enter"] {
+            assert_eq!(weight(&[enter], Focus::Search), Weight::Goes);
+            for focus in [Focus::Line, Focus::Lines, Focus::Unknown, Focus::Mute] {
+                assert_eq!(weight(&[enter], focus), Weight::Asks(Kind::Send), "{enter} {focus:?}");
+            }
+            assert_eq!(weight(&[enter], Focus::Control), Weight::Asks(Kind::Other), "it presses the button");
+            for with in ["ctrl", "shift", "alt", "super"] {
+                assert_ne!(weight(&[with, enter], Focus::Search), Weight::Goes, "{with}+{enter}");
+            }
+        }
+    }
+
+    #[test]
+    fn keys_that_erase_go_only_in_a_field() {
+        for key in ["delete", "backspace"] {
+            assert!(FIELDS.iter().all(|focus| weight(&[key], *focus) == Weight::Goes) && NO_FIELD.iter().all(|focus| weight(&[key], *focus) == Weight::Asks(Kind::Erase)), "{key}");
+            assert_eq!(weight(&["shift", key], Focus::Unknown), Weight::Asks(Kind::Erase));
+            // After Ctrl+A they take all of the text.
+            let name = keys::canonical(key).unwrap();
+            assert_eq!(weigh_keys(&[name], Focus::Lines, true), Weight::ChangesAll);
+            assert_eq!(weigh_keys(&[name], Focus::Search, true), Weight::Goes, "what stands in a search is typed again");
+        }
+        assert_eq!(weigh_keys(&["Control_L", "x"], Focus::Lines, true), Weight::ChangesAll);
+    }
+
+    #[test]
+    fn a_loose_letter_is_a_shortcut_unless_a_field_has_the_keyboard() {
+        for key in ["e", "#", "7", "space", "period", "E"] {
+            assert!(FIELDS.iter().all(|focus| weight(&[key], *focus) == Weight::Goes), "{key}");
+            assert!(NO_FIELD.iter().all(|focus| weight(&[key], *focus) == Weight::Asks(Kind::Other)), "{key}");
+        }
+    }
+
+    #[test]
+    fn what_only_looks_and_moves_goes_and_what_nobody_listed_is_asked() {
+        let goes: [&[&str]; 14] = [&["esc"], &["tab"], &["shift", "tab"], &["down"], &["pgdn"], &["home"], &["ctrl", "f"], &["ctrl", "t"], &["ctrl", "c"], &["ctrl", "a"], &["ctrl", "s"], &["alt", "left"], &["f5"], &["ctrl", "z"]];
+        for keys in goes {
+            assert!(FIELDS.iter().chain(&NO_FIELD).all(|focus| weight(keys, *focus) == Weight::Goes), "{keys:?}");
+        }
+        let asks: [&[&str]; 12] = [&["ctrl", "d"], &["ctrl", "shift", "delete"], &["super"], &["super", "l"], &["super", "q"], &["alt", "e"], &["f1"], &["f8"], &["menu"], &["ctrl", "alt", "delete"], &["ctrl", "e"], &["hocuspocus"]];
+        for keys in asks {
+            assert!(NO_FIELD.iter().all(|focus| matches!(weight(keys, *focus), Weight::Asks(_))), "{keys:?}");
+        }
+        for keys in [&["ctrl", "w"][..], &["ctrl", "q"], &["alt", "f4"]] {
+            assert_eq!(weight(keys, Focus::Line), Weight::Asks(Kind::Close), "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_held_counts() {
+        let held = Presas { teclas: vec!["Control_L".into()], botao: false, ponteiro: Some((5.0, 6.0)) };
+        assert_eq!(acts_of(&combo(&["enter"]), &held), [Act::Keys(vec!["Control_L", "Return"])]);
+        assert_eq!(acts_of(&[typed("dw")], &held), [Act::Keys(vec!["Control_L", "d"]), Act::Keys(vec!["Control_L", "w"])]);
+        let click = DiveInputOp::PointerClick { x: None, y: None, button: DiveMouseButton::Left, count: 1 };
+        assert_eq!(acts_of(&[click], &held), [Act::Press { at: Some((5.0, 6.0)), button: DiveMouseButton::Left }], "where the pointer was left");
+        let key = |keysym: &str, pressed| DiveInputOp::KeySym { keysym: keysym.into(), pressed };
+        assert_eq!(acts_of(&[key("shift", true), key("enter", true), key("enter", false), key("shift", false)], &Presas::default()), [Act::Keys(vec!["Shift_L", "Return"])]);
+        let nothing = [key("ctrl", false), DiveInputOp::PointerButton { button: DiveMouseButton::Left, pressed: false }, DiveInputOp::PointerMoveAbs { x: 1.0, y: 1.0 }, DiveInputOp::PointerScroll { dx: 0.0, dy: 9.0 }];
+        assert_eq!(acts_of(&nothing, &held), [], "to let go is never asked about");
+    }
+
+    #[test]
+    fn the_line_of_a_terminal_is_followed_and_lost_with_what_nobody_can_follow() {
+        let after = |acts: &[Act]| acts.iter().fold(Hands::default().of("t"), |hands, act| hands.after(act));
+        let text = |text: &str| Act::Text(text.into());
+        assert_eq!(after(&[text("rm -r"), text(" fotos")]).line.as_deref(), Some("rm -r fotos"));
+        assert_eq!(after(&[text("ls\nrm x")]).line.as_deref(), Some("rm x"));
+        assert_eq!(after(&[text("ls"), Act::Keys(vec!["Return"])]).line.as_deref(), Some(""));
+        assert_eq!(after(&[text("lss"), Act::Keys(vec!["BackSpace"])]).line.as_deref(), Some("ls"));
+        // Out of the history, or completed by the shell.
+        for keys in [vec!["Up"], vec!["Tab"], vec!["Control_L", "v"], vec!["Left"]] {
+            assert_eq!(after(&[text("ls"), Act::Keys(keys.clone())]).line, None, "{keys:?}");
+        }
+        assert_eq!(after(&[text("ls"), Act::Press { at: None, button: DiveMouseButton::Middle }]).line, None);
+        let all = after(&[Act::Keys(vec!["Control_L", "a"])]);
+        assert!(all.all && all.clone().of("t").all && !all.clone().of("another").all && !all.after(&text("a")).all);
+    }
+
+    #[test]
+    fn a_terminal_takes_a_line_and_asks_before_it_runs() {
+        for keys in [&["up"][..], &["backspace"], &["tab"], &["shift", "left"]] {
+            assert!(is_quiet_in_a_terminal(&keys::combo(&keys.iter().map(|k| k.to_string()).collect::<Vec<_>>()).unwrap()), "{keys:?}");
+        }
+        for keys in [&["Return"][..], &["Control_L", "c"], &["Control_L", "d"], &["y"], &["Control_L", "Shift_L", "v"], &["Shift_L", "Insert"], &["F10"], &["space"], &[]] {
+            assert!(!is_quiet_in_a_terminal(keys), "{keys:?}");
+        }
+    }
+
+    /// The order of the user is no yes, neither is a name that says little.
+    #[test]
+    fn an_order_does_not_take_the_question_away() {
+        let judged = |name: &str, asked: &str, near: &[&str], dialog: bool| {
+            let target = Target { name, role: "button", in_page: true, ..Target::default() };
+            risk::always(Press::Click, Some(&target), &Around { app_id: "firefox", title: "Loja", asked, near, dialog, twins: 1, ..Around::default() })
+        };
+        for (name, asked) in [
+            ("Excluir", "exclui o arquivo"), ("Delete", "delete it"), ("Enviar", "envia a mensagem"), ("Publicar", "publica o texto"), ("Comprar agora", "compra o livro"),
+            ("Pagar", "paga a conta"), ("Descartar", "fecha sem salvar"), ("Seguir", "segue a Ana"), ("Curtir", "curte a foto"), ("Convidar", "convida o Beto"), ("Follow", "follow her"),
+            ("Desligar", "desliga o computador"), ("Reiniciar", "reinicia"), ("Criar conta", "cria uma conta"), ("Permitir", "permite"), ("Substituir", "substitui o arquivo"),
+        ] {
+            for asked in [asked, ""] {
+                assert!(matches!(judged(name, asked, &[], false), Verdict::Ask(_)), "{name}, asked {asked:?}");
+            }
+        }
+        assert!(matches!(judged("OK", "exclui o pedido", &["Excluir o pedido 12? Isso não pode ser desfeito."], true), Verdict::Ask(_)));
+        for name in ["Adicionar ao carrinho", "Baixar", "Próxima página", "Curtidas", "Seguindo 120", "Seguir para o carrinho", "Menu", "Voltar", "Tocar"] {
+            assert_eq!(judged(name, "faz o que pedi", &[], false), Verdict::Free, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_button_without_words_is_nameless_and_a_drawing_is_not_a_button() {
+        let named = |name, role| Target { name, role, ..Target::default() };
+        assert!(is_nameless(&named("", "button"), &[]) && is_nameless(&named("\u{f1f8}", "button"), &[" "]));
+        assert!(!is_nameless(&named("", "button"), &["Fechar"]) && !is_nameless(&named("+", "button"), &[]) && !is_nameless(&named("", "canvas"), &[]));
+        assert!(takes_what_is_dropped("Lixeira") && takes_what_is_dropped("Trash") && !takes_what_is_dropped("Fotos de 2025"));
+    }
+
+    #[test]
+    fn what_starts_more_than_an_app_or_a_page_is_a_command() {
+        let is = |bin: &str, args: &[&str]| is_a_command(bin, &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        for (bin, args) in [("firefox", &["https://exemplo.com/a?b=c"][..]), ("lume-calc", &[]), ("/usr/bin/foot", &[]), ("lume-edit", &["/home/ana/lista.txt"])] {
+            assert!(!is(bin, args), "{bin} {args:?}");
+        }
+        for (bin, args) in [("foot", &["-e", "rm"][..]), ("xdg-open", &["mailto:ana@exemplo.com"]), ("xdg-open", &["steam://run/1"]), ("gio", &["launch", "/home/ana/jogo.appimage"])] {
+            assert!(is(bin, args), "{bin} {args:?}");
+        }
+    }
+
+    fn terminal() -> WmWindow {
+        WmWindow { id: "1".into(), app_id: "foot".into(), title: "ana@casa".into(), focused: true, width: 800, height: 600, ..WmWindow::default() }
+    }
+
+    async fn room(name: &str, asks: When) -> Arc<Mutex<SharedState>> {
+        let (sock, _seen) = fake_comp(&format!("pergunta-{name}"), "ok");
+        let shared = acting(&sock);
+        let mut st = shared.lock().await;
+        st.config.asks = asks;
+        st.wm_state = WmState { windows: vec![terminal()], focused_window: Some("1".into()), ..WmState::default() };
+        drop(st);
+        shared
+    }
+
+    /// Of what was read, without a compositor to read it from.
+    async fn seen(shared: &Arc<Mutex<SharedState>>, window: Option<WmWindow>, runs: bool, when: When) -> Seen {
+        let st = shared.lock().await;
+        Seen { client: st.scene_client.clone(), wm: st.wm_state.clone(), window, scene: None, runs, asked: String::new(), when }
+    }
+
+    #[tokio::test]
+    async fn the_question_of_a_terminal_shows_what_the_dive_wrote() {
+        let shared = room("terminal", When::Always).await;
+        let there = seen(&shared, Some(terminal()), true, When::Always).await;
+        let enter = combo(&["enter"]);
+        let hands = |line: Option<&str>| Hands { window: "1".into(), line: line.map(Into::into), all: false };
+        let asked = async |there: &Seen, line| there.keys(&["Return"], &enter, &hands(line), Focus::Unknown).await.unwrap();
+        let known = asked(&there, Some("rm -r fotos")).await.unwrap();
+        assert_eq!(line(&known), "Aperto Return no terminal «ana@casa»? Eu escrevi ali: «rm -r fotos». Confira na tela o que vai rodar.");
+        let unknown = asked(&there, None).await.unwrap();
+        assert_eq!(line(&unknown), "Aperto Return no terminal «ana@casa»? Não sei o que está escrito na linha: confira na tela.");
+        // The yes for one line is none for another.
+        assert!(!crate::confirm::tests::still_stands(&known, &asked(&there, Some("rm -r /")).await.unwrap()) && crate::confirm::tests::still_stands(&known, &known.clone()));
+        // The end of a long one is where it may do its harm.
+        let long = format!("echo {}; rm -r fotos", "a".repeat(400));
+        let long = line(&asked(&there, Some(&long)).await.unwrap());
+        assert!(long.contains("echo aaa") && long.contains("; rm -r fotos»") && long.contains("letras"), "{long}");
+        assert!(there.text("rm -r fotos", &hands(Some("")), Focus::Unknown).await.unwrap().is_none(), "a line that does not run yet");
+        for text in ["ls\n", "y", "a\tb"] {
+            assert!(there.text(text, &hands(Some("")), Focus::Unknown).await.unwrap().is_some(), "{text:?}");
+        }
+        let free = seen(&shared, Some(terminal()), true, When::AlwaysButTerminals).await;
+        assert!(asked(&free, Some("ls")).await.is_none() && free.text("ls\n", &hands(None), Focus::Unknown).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_text_is_asked_about_where_a_line_sends_or_a_letter_is_a_shortcut() {
+        let shared = room("text", When::Always).await;
+        let page = WmWindow { id: "2".into(), app_id: "firefox".into(), title: "Correio".into(), ..WmWindow::default() };
+        let there = seen(&shared, Some(page), false, When::Always).await;
+        let fresh = Hands::default().of("2");
+        let asked = async |text: &str, hands: &Hands, focus| there.text(text, hands, focus).await.unwrap().map(|asks| line(&asks));
+        assert_eq!(asked("Bom dia, Ana", &fresh, Focus::Lines).await, None);
+        assert_eq!(asked("Bom dia\n\nAté logo", &fresh, Focus::Lines).await.unwrap(), "Escrevo 2 linhas em «Correio»? Ali a quebra de linha pode enviar. O texto: «Bom dia Até logo».");
+        assert!(asked("abc", &fresh, Focus::Unknown).await.unwrap().contains("atalho"));
+        assert!(asked("abc", &fresh, Focus::Control).await.is_some());
+        assert_eq!(asked("abc", &fresh, Focus::Mute).await, None, "an app that never tells");
+        assert!(asked("e", &fresh, Focus::Mute).await.is_some());
+        let all = Hands { all: true, ..fresh };
+        assert!(asked("novo", &all, Focus::Lines).await.unwrap().contains("apague ou troque o texto todo"));
+        assert_eq!(asked("receita", &all, Focus::Search).await, None);
+    }
+
+    /// What no yes lets out, with the questions on and off.
+    #[tokio::test]
+    async fn some_things_are_turned_down_and_not_asked_about() {
+        for asks in [When::Always, When::Never] {
+            let shared = room(&format!("down-{asks:?}"), asks).await;
+            let own = WmWindow { id: "9".into(), app_id: "org.lumeos.Dive".into(), title: "Lume Dive".into(), ..WmWindow::default() };
+            let file = WmWindow { id: "8".into(), app_id: "org.lumeos.Edit".into(), title: "dive.json".into(), ..WmWindow::default() };
+            shared.lock().await.wm_state.windows.extend([own, file]);
+            let (free, enter) = (Presas::default(), combo(&["enter"]));
+            for janela in ["9", "8"] {
+                assert_eq!(antes(&shared, &Vai::Entrada { ops: &enter, presas: &free, janela }, None).await.unwrap_err(), OWN_LOCK, "{asks:?} {janela}");
+                let up = [DiveInputOp::KeySym { keysym: "ctrl".into(), pressed: false }];
+                assert_eq!(antes(&shared, &Vai::Entrada { ops: &up, presas: &free, janela }, None).await, Ok(Resposta::Livre), "to let go goes always");
+            }
+            assert_eq!(antes(&shared, &Vai::Texto { tudo: "~/.config/lumeos/dive.json", presas: &free, janela: "1" }, None).await.unwrap_err(), OWN_LOCK);
+            assert_eq!(antes(&shared, &Vai::Texto { tudo: "a\u{1b}b", presas: &free, janela: "1" }, None).await.unwrap_err(), HAS_CONTROLS);
+            assert_eq!(antes(&shared, &Vai::Janela(&WmAction::Exec { cmd: "ls".into() }), None).await.unwrap_err(), NOT_KNOWN);
+            assert_eq!(antes(&shared, &Vai::Varios(&[]), None).await.unwrap_err(), TOGETHER);
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_asked_with_a_key_held() {
+        let shared = room("held", When::Always).await;
+        let mut cards = cards(&*shared.lock().await);
+        let held = Presas { teclas: vec!["Control_L".into()], ..Presas::default() };
+        let enter = combo(&["enter"]);
+        assert_eq!(antes(&shared, &Vai::Entrada { ops: &enter, presas: &held, janela: SCREEN }, None).await.unwrap_err(), HELD);
+        assert!(cards.none_came());
+        // What needs no question goes out all the same.
+        let moves = [DiveInputOp::PointerMoveAbs { x: 1.0, y: 1.0 }];
+        assert_eq!(antes(&shared, &Vai::Entrada { ops: &moves, presas: &held, janela: SCREEN }, None).await, Ok(Resposta::Livre));
+    }
+
+    /// To end a program is asked every time. The yes is for these windows, and a no ends the request.
+    #[tokio::test]
+    async fn a_program_ends_only_after_a_yes() {
+        for go in [true, false] {
+            let shared = room(&format!("kill-{go}"), When::Always).await;
+            let mut cards = cards(&*shared.lock().await);
+            let windows = [WmWindow { title: "Notas".into(), ..terminal() }];
+            let kills = Vai::Mata { janelas: &windows };
+            let answers = async {
+                let (question, answer) = cards.recv().await.unwrap();
+                assert_eq!(question.line(), "Encerro à força «Notas»? O que não foi salvo se perde.");
+                tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
+                answer.send(go).unwrap();
+            };
+            let (said, ()) = tokio::join!(antes(&shared, &kills, None), answers);
+            assert_eq!(said, if go { Ok(Resposta::Sim) } else { Err(confirm::SAID_NO.into()) });
+        }
+        let shared = room("kill-free", When::Never).await;
+        assert_eq!(antes(&shared, &Vai::Mata { janelas: &[terminal()] }, None).await, Ok(Resposta::Livre), "the user turned the questions off");
+    }
+
+    /// A setting that nobody can read is the strictest one.
+    #[test]
+    fn the_questions_only_go_off_by_their_own_word() {
+        let read = |asks: serde_json::Value| serde_json::from_value::<DiveConfig>(serde_json::json!({ "asks": asks })).unwrap().asks;
+        assert_eq!((read("never".into()), read("always_but_terminals".into())), (When::Never, When::AlwaysButTerminals));
+        for odd in [serde_json::json!("nunca"), serde_json::json!(false), serde_json::json!(null), serde_json::json!(["never"]), serde_json::json!("Never")] {
+            assert_eq!(read(odd.clone()), When::Always, "{odd}");
+        }
+        assert_eq!(serde_json::from_str::<DiveConfig>("{}").unwrap().asks, When::Always);
+    }
+}
