@@ -59,9 +59,14 @@ impl Waking {
     }
 }
 
+/// How wide it is, asleep and awake; it is laid out awake.
+pub(crate) const fn widths(notch: bool) -> (f32, f32) {
+    if notch { (54.0, 94.0) } else { (48.0, 88.0) }
+}
+
 impl<M> IdlePill<'_, M> {
     fn width(&self) -> (f32, f32) {
-        if self.notch { (54.0, 94.0) } else { (48.0, 88.0) }
+        widths(self.notch)
     }
 
     /// The pill as it is drawn now, in the middle of its layout.

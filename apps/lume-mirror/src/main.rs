@@ -15,9 +15,10 @@
 //!   here, and the size is there again the next time.
 //! - Hidden (minimized, on another workspace), the phone stops sending and the
 //!   decoder goes; still hidden half a minute later, so does the connection.
-//!   So it is when this computer is locked ([`desk`]).
-//! - The phone's own panel is dark while its screen shows here, unless who has
-//!   it in hand, or a button of the capsules, lights it: then it stays so.
+//! - With `--dark` the phone's own panel is dark while its screen shows here,
+//!   unless who has it in hand, or a button of the capsules, lights it: then it
+//!   stays so. This computer locked ([`desk`]) is as good as hidden then.
+//!   Without it nothing here ever darkens a phone.
 //!
 //! `lume-mirror [device]` (a device of Lume Connect), or `--serial <serial>`
 //! for one of adb. A second one for the same phone brings the first forward.
@@ -119,11 +120,13 @@ struct Options {
     codec: Option<Codec>,
     fps: u32,
     mbps: u32,
+    /// The phone's own panel may be darkened, and is to begin with.
+    dark: bool,
 }
 
 impl Options {
     fn read(args: impl Iterator<Item = String>) -> Result<Options, String> {
-        let mut options = Options { wanted: Wanted::Any, codec: None, fps: 60, mbps: 14 };
+        let mut options = Options { wanted: Wanted::Any, codec: None, fps: 60, mbps: 14, dark: false };
         let mut args = args;
         while let Some(arg) = args.next() {
             let mut value = |least: u32, most: u32| {
@@ -131,6 +134,7 @@ impl Options {
                 value.filter(|v| (least..=most).contains(v)).ok_or(format!("{arg}: {least} to {most}"))
             };
             match arg.as_str() {
+                "--dark" => options.dark = true,
                 "--fps" => options.fps = value(10, 240)?,
                 "--mbps" => options.mbps = value(1, 80)?,
                 "--serial" => options.wanted = Wanted::Serial(args.next().ok_or("--serial: which?")?),
@@ -693,6 +697,8 @@ impl App {
                 self.tell(Told::Rotate);
                 return Task::none();
             }
+            // There is no button for it.
+            Tool::Panel if !self.options.dark => return Task::none(),
             Tool::Panel => {
                 self.dark = !self.dark;
                 self.tell(Told::Panel(!self.dark));
@@ -778,6 +784,7 @@ impl cosmic::Application for App {
             fine: 1600,
             settles: false,
             cramped: None,
+            dark: options.dark,
             options,
             focused: true,
             suspended: false,
@@ -791,7 +798,6 @@ impl cosmic::Application for App {
             lights: lume_ui::lights::State::default(),
             over: None,
             keys_down: HashSet::new(),
-            dark: true,
         };
         let title = app.retitle();
         (app, title)
@@ -972,7 +978,8 @@ impl cosmic::Application for App {
         if self.bar.is_some_and(|bar| bar != id) {
             return widget::Space::new().into();
         }
-        view::bar(&self.look, self.lights, self.over, self.phase == Phase::Live, self.dark, Message::Tool)
+        let dark = self.options.dark.then_some(self.dark);
+        view::bar(&self.look, self.lights, self.over, self.phase == Phase::Live, dark, Message::Tool)
     }
 
     fn style(&self) -> Option<cosmic::iced::theme::Style> {
@@ -989,7 +996,11 @@ impl cosmic::Application for App {
 
     fn subscription(&self) -> Subscription<Message> {
         let connecting = self.phase == Phase::Notice(Notice::Connecting) && !self.hidden;
-        let mut all = vec![lume_ui::theme::subscription().map(|look| Message::Look(Box::new(look))), event::listen_with(heard), Subscription::run(desk::locked).map(Message::Locked)];
+        let look = lume_ui::theme::subscription().map(|look| Message::Look(Box::new(look)));
+        let mut all = vec![look, event::listen_with(heard)];
+        if self.options.dark {
+            all.push(Subscription::run(desk::locked).map(Message::Locked));
+        }
         if self.before.is_some() || connecting {
             all.push(lume_ui::anim::frames().map(|_| Message::Frame));
         }
@@ -1178,8 +1189,23 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_s_panel_that_was_lit_by_hand_is_not_darkened_again() {
+    fn a_phone_is_darkened_only_where_it_was_asked_for() {
         let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        assert!(!app.dark);
+        for (message, what) in [
+            (Message::Tool(Tool::Panel), "a button that is not there"),
+            (Message::Session(app.number, session::Event::Panel(Panel::Dark)), "another window's doing"),
+            (Message::Session(app.number, session::Event::Panel(Panel::Kept)), "lit by hand"),
+        ] {
+            let _ = app.update(message);
+            assert!(!app.dark, "{what}");
+        }
+        assert!(App::init(Core::default(), options(&["nobody's", "--dark"]).unwrap()).0.dark);
+    }
+
+    #[test]
+    fn a_phone_s_panel_that_was_lit_by_hand_is_not_darkened_again() {
+        let mut app = App::init(Core::default(), options(&["nobody's", "--dark"]).unwrap()).0;
         assert!(app.dark);
         for (panel, dark) in [(Panel::Lit, true), (Panel::Dark, true), (Panel::Kept, false), (Panel::Lit, false)] {
             let _ = app.update(Message::Session(app.number, session::Event::Panel(panel)));

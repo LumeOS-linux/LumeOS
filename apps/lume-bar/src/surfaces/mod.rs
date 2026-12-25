@@ -20,6 +20,7 @@ pub mod overlay;
 pub use lume_ui::tone;
 use lume_ui::palette::is_popup_namespace as is_popup;
 mod applet_morph;
+mod plate;
 
 #[allow(unused_imports)]
 pub use overlay::{Geometry, Overlay, OverlayCx, Screen};
@@ -608,9 +609,20 @@ fn compositor_moves() -> bool {
     motion::is_supported()
 }
 
+/// Whether the applets' cards share one plate ([`plate`]): in the new look
+/// (tests of the way from one layer to another say no).
+fn one_plate() -> bool {
+    #[cfg(test)]
+    if TEST_APART.get() {
+        return false;
+    }
+    kit::nevoa()
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_MOVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Takes clicks off a card on its way out: the motion moves its picture, not
@@ -891,6 +903,10 @@ struct Host {
     /// How long it keeps its clicks once closed ([`Cx::close_holding`]).
     hold: Option<Duration>,
     popover_gen: u64,
+    /// The plate its card is on, in the layer the applets' cards share. Only
+    /// the open card (or the last one, on its way out) has it, and the window
+    /// with it.
+    plate: Option<std::rc::Rc<plate::Plate>>,
 }
 
 impl Host {
@@ -1025,6 +1041,25 @@ fn exit_towards(
     Task::batch([gone_after(first, out + EXIT_GRACE, vec![(name, close_gen)]), Task::batch(windows.map(|w| w.discard()))])
 }
 
+/// Where the left of a card `w` wide goes on a screen whose bar is `screen_w`
+/// wide, opened under `seg` if by a pill.
+fn card_x(placement: Placement, anchor: Option<Point>, seg: Option<Rectangle>, screen_w: f32, w: f32) -> f32 {
+    let corner = screen_w - w / 2.0 - 16.0;
+    let center = match placement {
+        Placement::UnderPill => seg.map(|s| s.center_x()).unwrap_or(corner),
+        Placement::TopLeft => seg.map(|s| s.x + w / 2.0).unwrap_or(EDGE + w / 2.0),
+        Placement::TopRight => corner,
+        Placement::TopCenter | Placement::TopEdge | Placement::Center | Placement::Spotlight => screen_w / 2.0,
+    };
+    anchor.map_or(center - w / 2.0, |p| p.x).clamp(EDGE, (screen_w - w - EDGE).max(EDGE))
+}
+
+/// The tallest a card on the applets' plate is, in a layer with room for `h`
+/// under `pad`: it ends on the screen.
+fn plate_height(h: f32, pad: f32, screen: &Screen) -> f32 {
+    h.min(screen.height - BAR_H - pad - EDGE).max(1.0)
+}
+
 fn chain(tasks: Vec<Task<Message>>) -> Task<Message> {
     tasks.into_iter().fold(Task::none(), Task::chain)
 }
@@ -1075,6 +1110,14 @@ impl<S: Surface> Slot<S> {
         let wrap = self.wrap;
         let width = screen.map_or(S::WIDTH, |s| self.surface.width(shared, s));
         let content = screen.map_or_else(|| self.surface.view(shared), |s| self.surface.view_for(shared, s)).map(move |m| Message::Surfaces(Event::Msg(wrap(m))));
+        if primary && let Some(on) = &self.host.plate {
+            let radius = S::corners(shared.look.glass.is_some());
+            let card = plate::plate(content, std::rc::Rc::clone(on), radius, &shared.look, card_id(self.name));
+            return match &self.host.popover_anim {
+                Some(anim) => Element::new(PopoverMotion { content: card, anim: std::rc::Rc::clone(anim) }),
+                None => card,
+            };
+        }
         let card: Element<'a, Message> = if S::FRAMELESS {
             container(content).width(width).into()
         } else {
@@ -1510,6 +1553,7 @@ impl Registry {
                 continue;
             }
             if s.host().reveal.is_none() {
+                s.host_mut().plate = None;
                 if let Some((id, _)) = s.host_mut().window.take() {
                     tasks.push(destroy_layer_surface(id));
                 }
@@ -1970,6 +2014,9 @@ impl Registry {
         if !opens {
             return readied;
         }
+        if let Some(over) = self.take_over(name, seg, screen_w, &screen, shared) {
+            return Task::batch([readied, over]);
+        }
         let Some(slot) = self.slot(name) else { return Task::none() };
         let modal = slot.modal();
         let dissolve = dissolve_ms(name, slot.placement(), modal, slot.menu());
@@ -2049,24 +2096,27 @@ impl Registry {
             self.island.surface.set_anchor_rect(seg, pill_dx);
         }
         let bare = self.bare;
+        let tallest = self.tallest_applet(shared, &screen);
         let Some(slot) = self.slot_mut(name) else { return Task::none() };
         let bare = bare && is_popup(slot.namespace());
         let w = slot.width(shared, &screen);
         slot.host_mut().screen = Some(screen.clone());
-        let corner = screen_w - w / 2.0 - 16.0;
-        let center = match slot.placement() {
-            Placement::UnderPill => seg.map(|s| s.center_x()).unwrap_or(corner),
-            Placement::TopLeft => seg.map(|s| s.x + w / 2.0).unwrap_or(EDGE + w / 2.0),
-            Placement::TopRight => corner,
-            Placement::TopCenter | Placement::TopEdge | Placement::Center | Placement::Spotlight => screen_w / 2.0,
-        };
         let anchor = slot.anchor(&screen);
-        let card_x = anchor.map_or(center - w / 2.0, |p| p.x).clamp(EDGE, (screen_w - w - EDGE).max(EDGE));
+        let card_x = card_x(slot.placement(), anchor, seg, screen_w, w);
         let (side, below) = bleed();
         let pad = top_pad(slot.placement());
-        let left = (card_x - side).max(0.0).round();
-        let inset = card_x - left;
         let (sw, sh) = slot.size(shared, Some(&screen));
+        // The layer the applets share is made for any of them; its card is as
+        // tall as in its own.
+        let shares = one_plate() && applet && anchor.is_none();
+        let own_h = sh;
+        let (left, (sw, sh)) = if shares {
+            let (left, width) = plate::room(card_x, side, screen_w);
+            (left, (width as u32, tallest.max(sh)))
+        } else {
+            ((card_x - side).max(0.0).round(), (sw, sh))
+        };
+        let inset = card_x - left;
         // Start bar-anchored popups strictly at `BAR_H` (below `lume_bar`) so
         // their layer surface and blur pass never overlap or glitch the topbar.
         let placed = match slot.placement() {
@@ -2089,7 +2139,15 @@ impl Registry {
             tasks.push(destroy_layer_surface(old));
         }
         let id = window::Id::unique();
-        tasks.push(get_layer_surface(slot.layer(id, output.clone(), Some((top, left, inset, (sw, sh))))));
+        let mut layer = slot.layer(id, output.clone(), Some((top, left, inset, (sw, sh))));
+        if shares {
+            layer.namespace = plate::NAMESPACE.to_string();
+            // Until it is measured, all it may be: what is under it is not to
+            // be clicked through a card that is there.
+            let h = if slot.host().card_h > 0.0 { slot.host().card_h } else { own_h as f32 - pad - below };
+            layer.input_zone = Some(vec![Rectangle::new(Point::new(inset, pad), Size::new(w, h.max(1.0)))]);
+        }
+        tasks.push(get_layer_surface(layer));
         tasks.extend(bare.then(|| no_glass(id)));
         slot.host_mut().window = Some((id, output_name.clone()));
         if !on_bar && monitor_policy == SurfaceMonitor::All {
@@ -2124,13 +2182,17 @@ impl Registry {
         host.drop = 0.0;
         host.origin = origin;
         host.pivot = Point::new(inset + w / 2.0, pad);
-        let card_h = if host.card_h > 0.0 { host.card_h } else { (sh as f32 - pad - below).max(1.0) };
+        let card_h = if host.card_h > 0.0 { host.card_h } else { (own_h as f32 - pad - below).max(1.0) };
         let rest = Rectangle { x: card_x, y: top + pad, width: w, height: card_h };
         host.card_at = applet.then_some(rest);
         host.track = None;
         host.waits = false;
         host.popover_gen = host.popover_gen.wrapping_add(1);
         let gen_id = host.popover_gen;
+        host.plate = shares.then(|| {
+            let max_h = plate_height(own_h as f32 - pad, pad, &screen);
+            std::rc::Rc::new(plate::Plate::new((name, gen_id), left, (sw, sh), Point::new(inset, pad), w, max_h))
+        });
         let by_compositor = compositor_moves();
         // In the place of another one it shows at once, as it replaces it.
         let fade_in = dissolve.map_or(0, |(fade_in, _)| {
@@ -2177,6 +2239,120 @@ impl Registry {
         motions.push(opened);
         motions.extend(keys);
         Task::batch(motions)
+    }
+
+    /// The height of the layer the applets' cards share: the tallest one's.
+    fn tallest_applet(&self, shared: &Shared, screen: &Screen) -> u32 {
+        self.slots()
+            .into_iter()
+            .filter(|s| is_applet(s.name(), s.placement(), s.modal(), s.menu()))
+            .map(|s| s.size(shared, Some(screen)).1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// `name` in the place of the applet's card open on `screen`, on the same
+    /// plate ([`plate`]): the window goes from the one to the other, so what
+    /// comes late for the old card finds nothing to act on, and the plate from
+    /// where it is seen to the new card's place. None when there is no such
+    /// card, or the new one has no room in that layer: it opens in its own.
+    fn take_over(
+        &mut self,
+        name: &'static str,
+        seg: Option<Rectangle>,
+        screen_w: f32,
+        screen: &Screen,
+        shared: &Shared,
+    ) -> Option<Task<Message>> {
+        let slot = self.slot(name)?;
+        if !one_plate() || !is_applet(name, slot.placement(), slot.modal(), slot.menu()) || slot.anchor(screen).is_some() {
+            return None;
+        }
+        let old = self.slots().into_iter().find(|s| {
+            let host = s.host();
+            // One not on screen yet, coming out of another layer's card, is
+            // still lume-comp's to move.
+            s.name() != name
+                && host.is_open()
+                && host.plate.is_some()
+                && host.extra_windows.is_empty()
+                && on_output(host, &screen.name)
+                && host.track.is_none_or(|t| !t.unseen())
+        })?;
+        let (side, below) = bleed();
+        let w = slot.width(shared, screen);
+        let pad = top_pad(slot.placement());
+        let own_h = slot.size(shared, Some(screen)).1 as f32;
+        let card_x = card_x(slot.placement(), None, seg, screen_w, w);
+        let on = std::rc::Rc::clone(old.host().plate.as_ref()?);
+        if !on.takes(card_x, w, side) || own_h > on.layer.1 as f32 {
+            return None;
+        }
+        let old = old.name();
+        // A card of another layer that waited for the old one's first frame
+        // has nothing to wait for.
+        let mut tasks = vec![self.waiting_away()];
+
+        let slot = self.slot_mut(old)?;
+        slot.closing();
+        let host = slot.host_mut();
+        let window = host.window.take()?;
+        let id = window.0;
+        let had_keys = std::mem::take(&mut host.keyboard_on);
+        host.plate = None;
+        host.reveal = None;
+        host.popover_anim = None;
+        host.track = None;
+        host.card_at = None;
+        host.waits = false;
+        host.quiet = false;
+        host.hold = None;
+
+        let feel = Some(applet_morph::Feel::now()).filter(|f| shared.animations && f.morphs());
+        let slot = self.slot_mut(name)?;
+        let dissolve = dissolve_ms(name, slot.placement(), slot.modal(), slot.menu());
+        let keyboard = slot.keyboard();
+        let own_keys = !matches!(keyboard, KeyboardInteractivity::None);
+        let host = slot.host_mut();
+        // Still fading in a layer of its own, from before.
+        if let Some((gone, _)) = host.window.take() {
+            tasks.push(destroy_layer_surface(gone));
+        }
+        tasks.extend(host.extra_windows.drain(..).map(|w| destroy_layer_surface(w.id)));
+        host.popover_gen = host.popover_gen.wrapping_add(1);
+        let gen_id = host.popover_gen;
+        let corner = Point::new(card_x - on.left, pad);
+        let max_h = plate_height(own_h - pad, pad, screen);
+        let card_h = if host.card_h > 0.0 { host.card_h } else { (own_h - pad - below).max(1.0) };
+        host.window = Some(window);
+        host.screen = Some(screen.clone());
+        host.plate = Some(std::rc::Rc::new(on.next((name, gen_id), corner, w, max_h, feel.as_ref())));
+        host.keyboard_on = own_keys;
+        host.inset = corner.x;
+        host.layer = on.layer;
+        host.drop = 0.0;
+        host.origin = Some(seg.map_or(w / 2.0, |s| s.center_x() - card_x).clamp(0.0, w));
+        host.pivot = Point::new(corner.x + w / 2.0, pad);
+        host.card_at = Some(Rectangle { x: card_x, y: BAR_H + pad, width: w, height: card_h });
+        host.track = None;
+        host.waits = false;
+        host.popover_anim = dissolve.map(|(_, fade_out)| {
+            PopoverAnim::open(compositor_moves(), 0, anim::exit_ms(fade_out, shared.animations), gen_id)
+        });
+        host.reveal_open(false, false, true);
+        // Its clicks are where it ends from the start; the bar's pills and the
+        // scrim are under none of it.
+        tasks.push(set_input_zone(id, Some(vec![Rectangle::new(corner, Size::new(w, card_h))])));
+        // Once, and as the new card has it: what is typed after the Wi-Fi's
+        // password is for the window behind.
+        if had_keys || own_keys {
+            tasks.push(set_keyboard_interactivity(id, keyboard));
+        }
+        // What it asks as it opens comes after.
+        tasks.push(slot.opened(shared, screen));
+        tasks.push(self.measure_soon(name));
+        log::debug!("{name}: on {old}'s plate, to {card_x} ({w} wide)");
+        Some(Task::batch(tasks))
     }
 
     /// Closes `name`: a popover dissolves where it is, any other surface is
@@ -2498,12 +2674,11 @@ impl Registry {
         Task::batch(names.into_iter().map(|n| self.close(n)).collect::<Vec<_>>())
     }
 
-    /// Closes every modal popup, letting the Dynamic Island spring-collapse smoothly
-    /// back into the topbar pill when animations are active.
+    /// Closes every modal popup. The Dynamic Island closes itself: it folds back
+    /// into the topbar's pill, or without animations goes once the bar has
+    /// drawn it.
     pub fn close_all_smooth(&mut self, shared: &Shared) -> Task<Message> {
-        let smooth_island = self.is_open("island")
-            && shared.animations
-            && shared.config.island_physics != crate::topbar::IslandPhysics::Reduced;
+        let smooth_island = self.is_open("island");
         let mut tasks = Vec::new();
         if smooth_island {
             let (_, t, fx) = self.dispatch(SurfaceMsg::island(island::Msg::Close), shared);
@@ -2804,6 +2979,7 @@ impl Registry {
         }
         let Some(slot) = self.slot_mut(name) else { return Task::none() };
         let mut tasks = Vec::new();
+        slot.host_mut().plate = None;
         if let Some((id, _)) = slot.host_mut().window.take() {
             tasks.push(destroy_layer_surface(id));
         }
@@ -3663,7 +3839,8 @@ mod popover_tests {
             assert!(reg.is_open(before));
             let made = made_at_once(reg.open("battery", None, None, false, &b.shared(), b.env()));
             assert!(reg.is_open("battery") && !reg.is_open(before));
-            assert!(made.iter().any(|n| n == "lume_battery_popover"), "after {before}, asked for at once: {made:?}");
+            let layer = if kit::nevoa() { plate::NAMESPACE } else { "lume_battery_popover" };
+            assert!(made.iter().any(|n| n == layer), "after {before}, asked for at once: {made:?}");
         }
     }
 
@@ -3769,12 +3946,65 @@ mod popover_tests {
         let mut reg = Registry::default();
         let _ = asked(reg.open("power_osd", None, None, false, &shared, b.env()));
         let on = |reg: &mut Registry, msg| asked(reg.handle(Event::Msg(SurfaceMsg::power_osd(msg)), &shared, b.env()));
-        // Restart is the third one.
-        assert!(!left(&on(&mut reg, power_osd::Msg::Press(2))) && reg.is_open("power_osd"));
-        assert!(!left(&on(&mut reg, power_osd::Msg::Release(3))) && reg.is_open("power_osd"), "its neighbour");
-        assert!(!left(&on(&mut reg, power_osd::Msg::Press(2))));
-        assert!(left(&on(&mut reg, power_osd::Msg::Release(2))), "it asks to restart");
+        // Restart is the fifth one.
+        assert!(!left(&on(&mut reg, power_osd::Msg::Press(4))) && reg.is_open("power_osd"));
+        assert!(!left(&on(&mut reg, power_osd::Msg::Release(5))) && reg.is_open("power_osd"), "its neighbour");
+        assert!(!left(&on(&mut reg, power_osd::Msg::Press(4))));
+        assert!(left(&on(&mut reg, power_osd::Msg::Release(4))), "it asks to restart");
         assert!(!reg.is_open("power_osd"));
+    }
+
+    /// Super+Shift+E, from lume-comp: Log Out is chosen, and Enter is all it takes. Opened by its own
+    /// shortcut, the menu is on Suspend, and Log Out there is asked like the others.
+    #[test]
+    fn the_power_menu_opened_to_leave_logs_out_with_enter() {
+        use cosmic::iced::runtime::Action as RtAction;
+        let said = |asked: &Asked| -> Vec<String> {
+            let way = |a: &RtAction<_>| match a {
+                RtAction::Output(cosmic::Action::App(Message::Surfaces(Event::Ipc(verb, way)))) => Some(format!("{verb} {way}")),
+                _ => None,
+            };
+            asked._kept.iter().filter_map(way).collect()
+        };
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let shared = b.shared();
+        let mut reg = Registry::default();
+        let on = |reg: &mut Registry, msg| asked(reg.handle(Event::Msg(SurfaceMsg::power_osd(msg)), &shared, b.env()));
+        reg.set_overlays_ready(false);
+        let _ = reg.handle(Event::Ipc("leave".into(), "menu".into()), &shared, b.env());
+        assert_eq!(reg.placing, Some("power_osd"));
+        let at = reg.place_gen;
+        placed(&mut reg, &b, at, "power_osd");
+        assert!(reg.is_open("power_osd"));
+        assert_eq!(said(&on(&mut reg, power_osd::Msg::Activate)), ["leave now"]);
+        assert!(!reg.is_open("power_osd"));
+
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("power_osd", None, None, false, &shared, b.env()));
+        let _ = on(&mut reg, power_osd::Msg::Press(3));
+        assert_eq!(said(&on(&mut reg, power_osd::Msg::Release(3))), ["leave log-out"]);
+        // Open already, on Suspend: the shortcut moves it to Log Out.
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("power_osd", None, None, false, &shared, b.env()));
+        let _ = on(&mut reg, power_osd::Msg::Leaving);
+        assert_eq!(said(&on(&mut reg, power_osd::Msg::Activate)), ["leave now"]);
+    }
+
+    /// From that menu with nothing unsaved there is no card; with something, there is.
+    #[test]
+    fn logging_out_from_the_menu_asks_only_over_unsaved_work() {
+        let unsaved = lume_shell_core::unsaved::Unsaved { app: "A".into(), what: "“a” couldn’t be saved.".into() };
+        for (read, card) in [(vec![], None), (vec![unsaved], Some("logout"))] {
+            let b = Bench::new();
+            let _runtime = b.rt.enter();
+            let shared = b.shared();
+            let mut reg = Registry::default();
+            reg.set_overlays_ready(false);
+            // The task that would ask the compositor is dropped, never run.
+            drop(reg.handle(Event::Msg(SurfaceMsg::logout(logout::Msg::Straight(read))), &shared, b.env()));
+            assert_eq!(reg.placing, card);
+        }
     }
 
     /// With nothing unsaved too: Restart and Shut Down did as told at once.
@@ -4051,6 +4281,150 @@ mod popover_tests {
         (reg, bt, snd, swap)
     }
 
+    /// Each applet's card in a layer of its own, as in today's look, while it
+    /// lives.
+    struct Apart;
+
+    impl Apart {
+        fn set() -> Self {
+            TEST_APART.set(true);
+            Self
+        }
+    }
+
+    impl Drop for Apart {
+        fn drop(&mut self) {
+            TEST_APART.set(false);
+        }
+    }
+
+    /// The bounds of a pill of the bar, its middle at `x`.
+    fn pill(x: f32) -> Option<Rectangle> {
+        Some(Rectangle { x: x - 14.0, y: 4.0, width: 28.0, height: 28.0 })
+    }
+
+    /// Everything told late of the applets' cards, of any of their openings.
+    fn late(reg: &mut Registry, b: &Bench) {
+        for &name in APPLETS {
+            let last = reg.slot(name).unwrap().host().popover_gen;
+            for gen_id in 0..last {
+                let _ = asked(reg.handle(Event::PopoverClosed(name, gen_id), &b.shared(), b.env()));
+                let _ = asked(reg.handle(Event::Morphed(name, gen_id), &b.shared(), b.env()));
+            }
+        }
+    }
+
+    /// From one applet to the next the layer stays: nothing is made, moved nor
+    /// faded, and one card alone is drawn in it.
+    #[test]
+    fn the_applets_share_one_plate() {
+        if !kit::nevoa() {
+            return;
+        }
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        TEST_MOVES.set(Some(true));
+        let mut reg = Registry::default();
+        assert_eq!(made_at_once(reg.open("wifi", pill(2100.0), None, true, &b.shared(), b.env()))[0], plate::NAMESPACE);
+        let id = reg.wifi.host.id().unwrap();
+        for (name, x) in [("bluetooth", 2060.0), ("sound", 2200.0), ("cc", 2300.0), ("battery", 2250.0), ("wifi", 2100.0)] {
+            let swap = asked(reg.open(name, pill(x), None, true, &b.shared(), b.env()));
+            assert!(swap.motions.is_empty() && swap.sized.is_empty() && swap.placed.is_empty(), "{name}: {:?}", swap.motions);
+            let on: Vec<_> = reg.slots().iter().filter(|s| s.host().id().is_some()).map(|s| (s.name(), s.host().id())).collect();
+            assert_eq!(on, [(name, Some(id))]);
+            assert_eq!(reg.open_names(), [name]);
+            // The clicks, where the card ends; never the layer's.
+            let [(at, Some(zone))] = &swap.zones[..] else { panic!("{name}: {:?}", swap.zones) };
+            let host = reg.slot(name).unwrap().host();
+            let rest = host.card_at.unwrap();
+            let left = host.plate.as_ref().unwrap().left;
+            assert_eq!(*at, id);
+            assert_eq!([zone[0].x + left, zone[0].width, zone[0].height], [rest.x, rest.width, rest.height]);
+            assert_eq!(zone.len(), 1);
+            assert!(rest.width < host.layer.0 as f32 / 2.0);
+        }
+        TEST_MOVES.set(None);
+    }
+
+    /// Wi-Fi, Bluetooth and Wi-Fi again, quicker than any of it takes: what
+    /// comes late for the ones before takes nothing from the one there now, and
+    /// closed, it leaves no layer behind.
+    #[test]
+    fn what_comes_late_for_a_card_leaves_the_plate_alone() {
+        if !kit::nevoa() {
+            return;
+        }
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        TEST_MOVES.set(Some(true));
+        let mut reg = Registry::default();
+        for name in ["wifi", "bluetooth", "wifi"] {
+            let _ = asked(reg.open(name, None, None, false, &b.shared(), b.env()));
+        }
+        let id = reg.wifi.host.id();
+        assert!(id.is_some());
+        late(&mut reg, &b);
+        assert!(reg.is_open("wifi") && reg.wifi.host.id() == id);
+        let _ = asked(reg.close("wifi"));
+        late(&mut reg, &b);
+        assert_eq!(reg.wifi.host.id(), id, "still fading");
+        let gen_id = reg.wifi.host.popover_gen;
+        let _ = asked(reg.handle(Event::PopoverClosed("wifi", gen_id), &b.shared(), b.env()));
+        assert!(reg.slots().iter().all(|s| s.host().id().is_none() && s.host().plate.is_none()));
+        TEST_MOVES.set(None);
+    }
+
+    /// The Wi-Fi's password being typed, then Sound: the plate gives the keys
+    /// back, told once.
+    #[test]
+    fn the_plate_gives_the_keys_back_once() {
+        if !kit::nevoa() {
+            return;
+        }
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        TEST_MOVES.set(Some(true));
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("wifi", None, None, false, &b.shared(), b.env()));
+        let id = reg.wifi.host.id().unwrap();
+        reg.wifi.host.keyboard_on = true;
+        let swap = asked(reg.open("sound", None, None, false, &b.shared(), b.env()));
+        assert_eq!(swap.keys, [(id, false)]);
+        assert!(!reg.wifi.host.keyboard_on && !reg.sound.host.keyboard_on);
+        let swap = asked(reg.open("wifi", None, None, false, &b.shared(), b.env()));
+        assert!(swap.keys.is_empty() && !reg.wifi.host.keyboard_on, "{:?}", swap.keys);
+        TEST_MOVES.set(None);
+    }
+
+    /// A pill the layer does not reach (on the left of the bar), another
+    /// screen, a menu or the notifications: each in a layer of its own.
+    #[test]
+    fn a_card_with_no_room_on_the_plate_has_its_own_layer() {
+        if !kit::nevoa() {
+            return;
+        }
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        TEST_MOVES.set(Some(true));
+        let open = || {
+            let mut reg = Registry::default();
+            let _ = asked(reg.open("wifi", pill(2100.0), None, true, &b.shared(), b.env()));
+            let id = reg.wifi.host.id().unwrap();
+            (reg, id)
+        };
+        let (mut reg, id) = open();
+        let _ = asked(reg.open("sound", pill(200.0), None, true, &b.shared(), b.env()));
+        assert!(reg.sound.host.id().is_some_and(|new| new != id) && reg.wifi.host.waits);
+        let (mut reg, id) = open();
+        reg.wifi.host.window.as_mut().unwrap().1 = "HDMI-1".into();
+        let _ = asked(reg.open("sound", pill(2200.0), None, true, &b.shared(), b.env()));
+        assert!(reg.sound.host.id().is_some_and(|new| new != id));
+        let (mut reg, id) = open();
+        let _ = asked(reg.open("notifications", None, None, false, &b.shared(), b.env()));
+        assert!(reg.notifications.host.id().is_some_and(|new| new != id) && reg.notifications.host.plate.is_none());
+        TEST_MOVES.set(None);
+    }
+
     fn gone_at_once(m: &Motion) -> bool {
         m.to.opacity == Some(0.0) && m.duration.is_zero()
     }
@@ -4065,6 +4439,7 @@ mod popover_tests {
     /// frame showed whole).
     #[test]
     fn closed_before_the_first_frame_nothing_stays_behind() {
+        let _apart = Apart::set();
         let b = Bench::new();
         let _runtime = b.rt.enter();
         let (mut reg, bt, snd, _) = bluetooth_then_sound(&b);
@@ -4085,6 +4460,7 @@ mod popover_tests {
     /// in, too.
     #[test]
     fn a_whole_card_is_always_there_from_one_to_the_next() {
+        let _apart = Apart::set();
         if !kit::nevoa() {
             return;
         }
@@ -4131,6 +4507,7 @@ mod popover_tests {
     /// one still seen, stays until the new Sound is there.
     #[test]
     fn a_card_never_seen_does_not_come_back_as_if_it_were() {
+        let _apart = Apart::set();
         if !kit::nevoa() {
             return;
         }
@@ -4151,6 +4528,7 @@ mod popover_tests {
     /// unseen instead of showing whole for a frame on its way.
     #[test]
     fn back_before_the_first_frame_the_unseen_card_goes_unseen() {
+        let _apart = Apart::set();
         let b = Bench::new();
         let _runtime = b.rt.enter();
         let (mut reg, bt, snd, _) = bluetooth_then_sound(&b);
@@ -4164,6 +4542,7 @@ mod popover_tests {
     /// takes no clicks; nor one still fading when another opens.
     #[test]
     fn a_closed_card_takes_no_clicks() {
+        let _apart = Apart::set();
         let b = Bench::new();
         let _runtime = b.rt.enter();
         TEST_MOVES.set(Some(true));
@@ -4242,6 +4621,7 @@ mod popover_tests {
     /// turned back from or closed.
     #[test]
     fn a_card_that_asked_for_the_keys_gives_them_back() {
+        let _apart = Apart::set();
         let b = Bench::new();
         let _runtime = b.rt.enter();
         TEST_MOVES.set(Some(true));
@@ -4275,6 +4655,7 @@ mod popover_tests {
     /// from.
     #[test]
     fn a_card_on_its_way_out_takes_no_clicks() {
+        let _apart = Apart::set();
         let b = Bench::new();
         let _runtime = b.rt.enter();
         let (mut reg, bt, snd, swap) = bluetooth_then_sound(&b);
@@ -4308,6 +4689,7 @@ mod popover_tests {
     /// of its way.
     #[test]
     fn turned_back_it_is_seen_from_where_it_was() {
+        let _apart = Apart::set();
         // In the new look a card that left does not turn back.
         if kit::nevoa() {
             return;

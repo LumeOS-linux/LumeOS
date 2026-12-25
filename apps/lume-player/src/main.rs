@@ -189,6 +189,8 @@ pub struct App {
     cursor_x: f32,
     preview: preview::Preview,
     menu: Option<Menu>,
+    /// The button that opened the menu, when the keyboard did.
+    before_menu: lume_ui::shell::focus::Kept,
     last_click: Option<Instant>,
     error: Option<String>,
     /// The shell's live palette; the local colours pick by its mode.
@@ -356,6 +358,10 @@ impl App {
         if mods.alt() {
             return if named(Named::Enter) { self.update(Message::ToggleFullscreen) } else { Task::none() };
         }
+        // Under a menu these are its own, or nothing: the film goes on.
+        if self.menu.is_some() && under_menu(&key) {
+            return Task::none();
+        }
         let message = if ch(" ") || ch("p") {
             Message::PlayPause
         } else if named(Named::ArrowLeft) {
@@ -467,6 +473,7 @@ impl Application for App {
             cursor_x: 0.0,
             preview: preview::Preview::default(),
             menu: None,
+            before_menu: Default::default(),
             last_click: None,
             error: None,
             look: lume_ui::theme::current(),
@@ -478,7 +485,7 @@ impl Application for App {
 
     fn on_escape(&mut self) -> Task<Message> {
         if self.menu.take().is_some() {
-            return Task::none();
+            return self.before_menu.back();
         }
         if self.fullscreen {
             return self.set_fullscreen(false);
@@ -710,10 +717,13 @@ impl App {
             Message::ToggleFullscreen => return self.set_fullscreen(!self.fullscreen),
             Message::Menu(menu) => {
                 self.menu = if self.menu == menu { None } else { menu };
-                if self.menu.is_some() {
+                let let_go = if self.menu.is_some() {
                     self.preview.exit();
-                }
-                return Task::batch([self.show_controls(), nevoa::show_chosen(self)]);
+                    self.before_menu.let_go()
+                } else {
+                    Task::none()
+                };
+                return Task::batch([self.show_controls(), let_go, nevoa::show_chosen(self)]);
             }
             Message::PointerEntered => return self.show_controls(),
             Message::PointerMoved(x) => {
@@ -839,6 +849,12 @@ impl App {
 
 }
 
+/// The keys that go about a menu: not the film's while one is open.
+fn under_menu(key: &Key) -> bool {
+    use Named::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, End, Enter, Home};
+    matches!(key, Key::Named(ArrowDown | ArrowLeft | ArrowRight | ArrowUp | End | Enter | Home))
+}
+
 /// What an event of the window is to the player.
 fn heard(event: Event, status: event::Status) -> Option<Message> {
     match event {
@@ -918,6 +934,16 @@ mod tests {
         let (mut app, _) = App::init(Core::default(), Flags { urls: Vec::new() });
         let _ = app.update(Message::PlaybackError("gst-stream-error-quark: Internal data stream error. (1)".into()));
         assert_eq!(app.error.as_deref(), Some(CANNOT_PLAY));
+    }
+
+    #[test]
+    fn the_arrows_under_a_menu_are_not_the_film_s() {
+        let (mut app, _) = App::init(Core::default(), Flags { urls: Vec::new() });
+        for key in [Named::ArrowDown, Named::ArrowUp, Named::ArrowLeft, Named::ArrowRight, Named::Enter] {
+            app.menu = Some(Menu::Speed);
+            let task = app.on_key(Modifiers::empty(), Key::Named(key));
+            assert!(task.units() == 0 && app.menu == Some(Menu::Speed), "{key:?}");
+        }
     }
 
     /// The pointer may come over the window in one step, and be still: the

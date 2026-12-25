@@ -307,7 +307,7 @@ impl App {
     /// on it. Nothing while the material is off (the popup closes with it).
     pub(crate) fn popup_view(&self, popup: &Popup) -> Element<'_, Message> {
         if self.look().nevoa.is_some() {
-            return widget::container(self.nevoa_popup(popup.kind).view()).padding(margin()).into();
+            return widget::container(self.nevoa_popup(popup.kind).keys().view()).padding(margin()).into();
         }
         let Some(g) = self.material else {
             return widget::Space::new().into();

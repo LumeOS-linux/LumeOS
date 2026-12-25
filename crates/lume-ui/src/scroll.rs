@@ -50,8 +50,11 @@ pub fn display_scale() -> f32 {
 /// current display scale so SVGs, raster icons, quads, and text keep an
 /// invariant sub-pixel alignment on every scroll frame.
 pub fn snap_offset(offset: f32) -> f32 {
-    let s = display_scale();
-    (offset * s).round() / s
+    snapped(offset, display_scale())
+}
+
+fn snapped(offset: f32, scale: f32) -> f32 {
+    (offset * scale).round() / scale
 }
 
 /// The scrollbars' colour in `set`, on the light theme and on the dark one, for
@@ -158,14 +161,13 @@ mod tests {
     #[test]
     fn snap_offset_lands_on_whole_physical_pixels_at_fractional_scales() {
         for scale in [1.0f32, 1.25, 1.5, 2.0] {
-            set_display_scale(scale);
+            // Not by the scale of the process, which the other tests read.
             for i in 0..100 {
-                let snapped = snap_offset(i as f32 * 0.37);
+                let snapped = snapped(i as f32 * 0.37, scale);
                 let phys = snapped * scale;
                 assert!((phys - phys.round()).abs() < 1e-4, "scale={scale} snapped={snapped} phys={phys}");
             }
         }
-        set_display_scale(1.0);
     }
 
     /// The drawing's third ink, as strong as shows at 3:1 on the page.

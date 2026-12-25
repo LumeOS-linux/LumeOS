@@ -37,10 +37,12 @@ enum Role {
 struct Held<'a, M> {
     content: Element<'a, M>,
     role: Role,
+    /// Of a stop: an arrow comes in to it, too, not just Tab.
+    open: bool,
 }
 
 fn held<'a, M: 'a>(content: impl Into<Element<'a, M>>, role: Role) -> Element<'a, M> {
-    Element::new(Held { content: content.into(), role })
+    Element::new(Held { content: content.into(), role, open: false })
 }
 
 /// Everything in `places` as one stop of Tab: it comes in on the one chosen
@@ -59,11 +61,24 @@ pub fn stop<'a, M: 'a>(places: impl Into<Element<'a, M>>, p: &Palette) -> Elemen
     along(places, Along::Rows, p)
 }
 
+/// The same, of what is open over the rest: with the keyboard on none of its
+/// places an arrow, Home, End or Tab brings it to one, the chosen or an end.
+pub(crate) fn open<'a, M: 'a>(places: impl Into<Element<'a, M>>, p: &Palette) -> Element<'a, M> {
+    let role = if p.nevoa { Role::Stop(Along::Rows) } else { Role::Nothing };
+    Element::new(Held { content: places.into(), role, open: true })
+}
+
 pub(crate) fn along<'a, M: 'a>(content: impl Into<Element<'a, M>>, along: Along, p: &Palette) -> Element<'a, M> {
     held(content, if p.nevoa { Role::Stop(along) } else { Role::Nothing })
 }
 
-pub(crate) fn chosen<'a, M: 'a>(content: impl Into<Element<'a, M>>, chosen: bool) -> Element<'a, M> {
+/// Marks where Tab comes in to the [`stop`] this is in; outside of one it does
+/// nothing. The first marked counts, and only while no place has the keyboard;
+/// with none marked it is the first place.
+///
+/// Round every place, with `true` for one, and not round the chosen alone: the
+/// tree keeps its shape when another is chosen.
+pub fn chosen<'a, M: 'a>(content: impl Into<Element<'a, M>>, chosen: bool) -> Element<'a, M> {
     held(content, if chosen { Role::Chosen } else { Role::Nothing })
 }
 
@@ -298,6 +313,21 @@ fn aimed(key: &Key, along: Along, at: usize, count: usize) -> Option<usize> {
     }
 }
 
+/// Where `key` comes in to `count` places, one of them maybe `chosen`; None: it
+/// is not one of these.
+fn entered(key: &Key, along: Along, chosen: Option<usize>, count: usize) -> Option<usize> {
+    if matches!(key, Key::Named(Named::Tab)) {
+        return (count > 0).then(|| chosen.unwrap_or(0));
+    }
+    let to = aimed(key, along, 0, count)?;
+    let last = count - 1;
+    Some(match key {
+        Key::Named(Named::Home | Named::End) => to,
+        Key::Named(Named::ArrowUp | Named::ArrowLeft) => chosen.unwrap_or(last),
+        _ => chosen.unwrap_or(0),
+    })
+}
+
 /// Which of how many had the keyboard, as last seen.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Had {
@@ -434,6 +464,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Held<'_, M> {
                     self.go(tree, layout, renderer, at);
                     shell.request_redraw();
                 }
+                shell.capture_event();
+                return;
+            }
+            if self.open
+                && survey.focused.is_none()
+                && let Some(at) = entered(key, along, survey.chosen, survey.count)
+            {
+                self.go(tree, layout, renderer, at);
+                shell.request_redraw();
                 shell.capture_event();
                 return;
             }
@@ -937,6 +976,94 @@ mod tests {
         bench.tab(false);
         assert!(bench.key(Named::ArrowDown).1);
         assert_eq!(bench.key(Named::Enter).0, vec![2], "not the one that is off");
+    }
+
+    /// A menu just opened takes the arrows, if it is told to, and then Enter.
+    #[test]
+    fn an_arrow_comes_in_to_a_menu_that_is_open() {
+        use crate::shell::menu;
+        let lines = |chosen: Option<u8>| (0..4).map(|i| menu::item("Line", i).enabled(i != 0).lit(Some(i) == chosen).into()).collect::<Vec<_>>();
+        for (key, chosen, want) in [
+            (Named::ArrowDown, None, 1),
+            (Named::ArrowUp, None, 3),
+            (Named::Home, None, 1),
+            (Named::End, None, 3),
+            (Named::ArrowDown, Some(2), 2),
+            (Named::ArrowUp, Some(2), 2),
+            (Named::End, Some(2), 3),
+        ] {
+            let mut bench = Bench::new(menu::menu(lines(chosen), look()).keys().into(), 600.0);
+            assert_eq!(bench.key(Named::Enter), (vec![], false), "nothing is lit yet");
+            assert!(bench.key(key).1, "{key:?}, {chosen:?}: it stops there");
+            assert_eq!(bench.key(Named::Enter).0, vec![want], "{key:?}, {chosen:?}");
+        }
+        let mut bench = Bench::new(menu::menu(lines(None), look()).keys().into(), 600.0);
+        bench.key(Named::ArrowDown);
+        bench.key(Named::ArrowDown);
+        assert_eq!(bench.key(Named::Enter).0, vec![2], "and goes on from there");
+        assert!(!bench.key(Named::ArrowLeft).1, "not one of these");
+        // One that is not told to leaves them to who is under it.
+        let mut bench = Bench::new(menu::menu(lines(None), look()).into(), 600.0);
+        assert!(!bench.key(Named::ArrowDown).1);
+    }
+
+    /// Opened by the keyboard, from its button: one of them has it, not both,
+    /// and Enter is the row's.
+    #[test]
+    fn a_menu_opened_from_a_button_has_the_keyboard_alone() {
+        use cosmic::iced::advanced::widget::operation::focusable::unfocus;
+
+        use crate::shell::menu;
+        for (key, want) in [(Named::ArrowDown, 10), (Named::ArrowUp, 12), (Named::Tab, 10)] {
+            let lines = (10..13).map(|i| menu::item("Line", i).into()).collect();
+            let menu = menu::menu(lines, look()).keys();
+            let window = cosmic::iced::widget::Stack::with_children(vec![press("More"), menu.into()]);
+            let mut bench = Bench::new(window.into(), 600.0);
+            bench.tab(false);
+            assert_eq!(bench.at().0, Some(0), "the button");
+            // What the program does as the menu opens (`focus::let_go`).
+            bench.operate(&mut unfocus::<()>());
+            assert!(bench.key(key).1, "{key:?}: it stops there");
+            let mut told = Where(Vec::new());
+            bench.operate(&mut told);
+            assert_eq!(told.0.iter().filter(|on| **on).count(), 1, "{key:?}: {:?}", told.0);
+            assert_eq!(bench.key(Named::Enter).0, vec![want], "{key:?}");
+        }
+    }
+
+    /// Escape gives the button of a menu the keyboard back, if it had it.
+    #[test]
+    fn the_button_of_a_menu_has_the_keyboard_back() {
+        use crate::shell::{focus::Kept, menu};
+        let window = |open: bool| {
+            let mut layers = vec![widget::row::with_children(vec![press("Back"), press("More")]).into()];
+            if open {
+                let lines = (10..13).map(|i| menu::item("Line", i).into()).collect();
+                layers.push(menu::menu(lines, look()).keys().into());
+            }
+            Element::from(cosmic::iced::widget::Stack::with_children(layers))
+        };
+        for by_keyboard in [true, false] {
+            let kept = Kept::default();
+            let mut bench = Bench::new(window(false), 600.0);
+            if by_keyboard {
+                bench.tab(false);
+                bench.tab(false);
+                assert_eq!(bench.at().0, Some(1));
+            }
+            bench.draw_again(window(true), 600.0);
+            bench.operate(&mut kept.taking());
+            assert_eq!(bench.at().0, None);
+            assert!(bench.key(Named::ArrowDown).1);
+            bench.draw_again(window(false), 600.0);
+            let given = kept.giving();
+            assert_eq!(given.is_some(), by_keyboard);
+            if let Some(mut give) = given {
+                bench.operate(&mut give);
+            }
+            assert_eq!(bench.at().0, by_keyboard.then_some(1));
+            assert!(kept.giving().is_none(), "once");
+        }
     }
 
     #[test]

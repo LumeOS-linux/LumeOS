@@ -66,11 +66,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
     };
     // Nothing under the bar: it would cover the glass there.
     let whole = widget::container(whole).width(Length::Fill).height(Length::Fill).class(fill_color(Color::TRANSPARENT, p.fg));
+    // Always in it: what is under the menu keeps its state, and the keyboard.
+    let mut layers = vec![whole.into()];
     if app.menu_open {
-        cosmic::iced::widget::Stack::with_children(vec![whole.into(), menu_view(app)]).into()
-    } else {
-        whole.into()
+        layers.push(menu_view(app));
     }
+    cosmic::iced::widget::Stack::with_children(layers).into()
 }
 
 fn framed(event: window::Event) -> Message {
@@ -308,7 +309,7 @@ fn menu_view(app: &App) -> Element<'_, Message> {
     let (top, right) = if app.fullscreen { (MENU_FULL, MENU_FULL) } else { (bar_h() + MENU_AT.0, MENU_AT.1) };
     let (wide, right) = menu_in(app.window.width, wide.get(), right);
     // A press on the card stays there; anywhere else closes the menu.
-    let card = widget::mouse_area(menu::menu(lines, app.look).width(wide)).on_press(Message::Nop);
+    let card = widget::mouse_area(menu::menu(lines, app.look).width(wide).keys()).on_press(Message::Nop);
     let at = widget::container(card).padding(Padding { top, right, ..Padding::ZERO }).width(Length::Fill).height(Length::Fill);
     widget::mouse_area(at.align_x(Alignment::End)).on_press(Message::MenuClose).into()
 }

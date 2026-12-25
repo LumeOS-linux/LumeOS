@@ -219,9 +219,18 @@ where
 }
 
 /// Lines a body gets with the stack count at `hint`: one while the pile is
-/// closed, two as soon as it starts to open.
-fn body_lines(hint: f32, nevoa: bool) -> usize {
-    if hint > if nevoa { 0.995 } else { 0.5 } { 1 } else { 2 }
+/// closed, two as soon as it starts to open. In the new look a pile that closes
+/// has one from its first frame: the words are then as they stay, and none
+/// changes when the pile has all but stopped.
+fn body_lines(hint: f32, closing: bool, nevoa: bool) -> usize {
+    if nevoa && closing || hint > if nevoa { 0.995 } else { 0.5 } { 1 } else { 2 }
+}
+
+/// The height kept for the body of a pile that closes, whose second line is
+/// gone and whose count grows in its place: the title stays put.
+fn closing_body_h(body_w: f32, room: f32, hint: f32) -> f32 {
+    let lines = if body_w > room { 2.0 - hint.clamp(0.0, 1.0) } else { 1.0 };
+    TextStyle::Callout.line_height() * lines
 }
 
 pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens, o: Opts, m: Msgs<M>) -> Element<'a, M> {
@@ -278,13 +287,14 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
             .class(cosmic::style::Text::Color(if shot_failed(n) && !kit::nevoa() { look.danger } else { look.fg }))
     };
 
+    let small_ink = if kit::nevoa() { nevoa::faint(look) } else { look.fg_subtle };
     let mut left_head: Vec<Element<'a, M>> = vec![title_el.into()];
     if show_app_sub {
         left_head.push(
             ui_text::subheadline(format!("· {app_label}"))
                 .wrapping(Wrapping::None)
                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
-                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .class(cosmic::style::Text::Color(small_ink))
                 .into(),
         );
     }
@@ -299,7 +309,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     head_items.push(
         ui_text::subheadline(time_text(n.received_at))
             .wrapping(Wrapping::None)
-            .class(cosmic::style::Text::Color(look.fg_subtle))
+            .class(cosmic::style::Text::Color(small_ink))
             .into(),
     );
     let head_row = widget::row::with_children(head_items)
@@ -325,19 +335,26 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
             .join(" · ")
     };
 
-    let body_ink = Color::from_rgba(look.fg.r, look.fg.g, look.fg.b, if kit::nevoa() { 0.84 } else { 0.82 });
+    let body_ink = if kit::nevoa() { nevoa::body(look) } else { Color::from_rgba(look.fg.r, look.fg.g, look.fg.b, 0.82) };
 
     let mut text_col: Vec<Element<'a, M>> = vec![head_row.into()];
 
     if !body_text_str.is_empty() {
         // Stacked cards also show "+N notifications" underneath, so cap body at 1 line.
-        let max_lines = body_lines(hint_factor, kit::nevoa());
+        let closing = kit::nevoa() && !expanded && slot_count && hint_factor < 0.995;
+        let max_lines = body_lines(hint_factor, closing, kit::nevoa());
+        let closing_h = closing.then(|| {
+            let wide = ui_text::width(&body_text_str, TextStyle::Callout.font(), TextStyle::Callout.size());
+            closing_body_h(wide, super::body_width(o.card_w) - media, hint_factor)
+        });
         let b = ui_text::callout(body_text_str)
             .wrapping(Wrapping::Word)
             .class(cosmic::style::Text::Color(body_ink));
         let b = if expanded { b } else { b.ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(max_lines))) };
         let b = b.width(Length::Fill);
-        if kit::nevoa() && !expanded && show_hint && max_lines > 1 {
+        if let Some(h) = closing_h {
+            text_col.push(container(b).height(h).clip(true).width(Length::Fill).into());
+        } else if kit::nevoa() && !expanded && show_hint && max_lines > 1 {
             // The second line takes the height the count releases: the title stays put.
             text_col.push(container(b).max_height(TextStyle::Callout.line_height() * (2.0 - hint_factor)).clip(true).width(Length::Fill).into());
         } else {
@@ -352,7 +369,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         } else {
             format!("+{extra} notifications")
         };
-        let hint_col = Color { a: look.fg_subtle.a * hint_factor * hint_factor, ..look.fg_subtle };
+        let hint_col = Color { a: small_ink.a * hint_factor * hint_factor, ..small_ink };
         let hint_text = ui_text::emphasized(hint, TextStyle::Footnote)
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(hint_col));
@@ -393,6 +410,17 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
             .into()
     };
 
+    // The new look's card under the pointer, where it has buttons on it, and
+    // the look they are drawn with.
+    let buttons = color.is_some() || is_shot || !btn_actions.is_empty();
+    let hot = o.hovered && o.hover_veil;
+    let (hot_card, keys) = if kit::nevoa() && o.hover_veil && buttons {
+        let (card, keys) = nevoa::pointed_with_buttons(look);
+        if hot { (Some(card), keys) } else { (None, nevoa::unpointed(look, &keys)) }
+    } else {
+        (None, *look)
+    };
+
     // ===== ZONE 4: Optional compact bottom action strip =====
     let footer_el: Option<Element<'a, M>> = if let Some((hex, (r, g, b))) = color {
         let rgb = color_rgb(r, g, b);
@@ -400,19 +428,19 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         let btns = vec![
             footer_pill_button(
                 if o.color_copied == Some("HEX") { "Copied ✓" } else { "HEX" }.to_string(),
-                look,
+                &keys,
                 if o.color_copied == Some("HEX") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("HEX", hex)),
             ),
             footer_pill_button(
                 if o.color_copied == Some("RGB") { "Copied ✓" } else { "RGB" }.to_string(),
-                look,
+                &keys,
                 if o.color_copied == Some("RGB") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("RGB", rgb)),
             ),
             footer_pill_button(
                 if o.color_copied == Some("HSL") { "Copied ✓" } else { "HSL" }.to_string(),
-                look,
+                &keys,
                 if o.color_copied == Some("HSL") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("HSL", hsl)),
             ),
@@ -421,20 +449,20 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     } else if is_shot {
         let mut btns: Vec<Element<'a, M>> = vec![footer_pill_button(
             "Open".to_string(),
-            look,
+            &keys,
             ActionTone::Primary,
             m.shot.as_deref().map(|f| f("open")),
         )];
         if n.shot_saved() {
             btns.push(footer_pill_button(
                 "Folder".to_string(),
-                look,
+                &keys,
                 ActionTone::Neutral,
                 m.shot.as_deref().map(|f| f("folder")),
             ));
             btns.push(footer_pill_button(
                 "Trash".to_string(),
-                look,
+                &keys,
                 ActionTone::Danger,
                 m.shot.as_deref().map(|f| f("trash")),
             ));
@@ -457,7 +485,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
                 let label = if kit::nevoa() { nevoa::short(label, o.card_w, shown) } else { (*label).to_string() };
                 footer_pill_button(
                     label,
-                    look,
+                    &keys,
                     tone,
                     m.invoke.as_deref().map(|f| f((*key).to_string())),
                 )
@@ -475,11 +503,12 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
 
     if kit::nevoa() {
         let press = if slot_count { m.slot.unwrap_or(m.activate) } else { m.activate };
-        let hot = o.hovered && o.hover_veil;
+        // One that is `hot` already is drawn as it is.
+        let (sheet, hot) = hot_card.as_ref().map_or((look, hot), |card| (card, false));
         let card = if o.loose {
-            nevoa::loose(look, card_body, nevoa::card_radius(), Length::Fill, hot)
+            nevoa::loose(sheet, card_body, nevoa::card_radius(), Length::Fill, hot)
         } else {
-            nevoa::card(look, card_body, nevoa::card_radius(), Length::Fill, hot)
+            nevoa::card(sheet, card_body, nevoa::card_radius(), Length::Fill, hot)
         };
         return with_close(card, look, o.hovered, press, m.dismiss, m.enter, m.exit);
     }
@@ -1613,7 +1642,7 @@ mod tests {
             });
             line.raw().min_bounds().height
         };
-        let cut = |hint: f32, nevoa: bool| Ellipsize::End(EllipsizeHeightLimit::Lines(body_lines(hint, nevoa)));
+        let cut = |hint: f32, nevoa: bool| Ellipsize::End(EllipsizeHeightLimit::Lines(body_lines(hint, false, nevoa)));
         for nevoa in [true, false] {
             let mut line = Line::default();
             assert_eq!(lay(&mut line, cut(1.0, nevoa)), line_h, "closed");
@@ -1623,6 +1652,20 @@ mod tests {
             assert_eq!(lay(&mut line, cut(0.0, nevoa)), 2.0 * line_h, "pressed again");
             assert_eq!(lay(&mut line, cut(1.0, nevoa)), line_h, "closed again");
         }
+    }
+
+    /// From the first frame of the way back the words are the closed pile's,
+    /// and what the second line leaves goes over to the count bit by bit.
+    #[test]
+    fn a_pile_that_closes_has_its_last_words_at_once() {
+        for hint in [0.0, 0.3, 0.9, 1.0] {
+            assert_eq!(body_lines(hint, true, true), body_lines(1.0, false, true), "{hint}");
+        }
+        let line = TextStyle::Callout.line_height();
+        let two = [0.0, 0.3, 0.9, 1.0].map(|hint| closing_body_h(700.0, 335.0, hint));
+        assert_eq!((two[0], two[3]), (2.0 * line, line));
+        assert!(two.windows(2).all(|h| h[0] > h[1]), "{two:?}");
+        assert_eq!(closing_body_h(200.0, 335.0, 0.0), line, "it never had a second one");
     }
 
     #[test]

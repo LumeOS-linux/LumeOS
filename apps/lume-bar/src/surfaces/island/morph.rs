@@ -482,6 +482,9 @@ pub struct Morph {
     stepped: f32,
 }
 
+/// How much wider or narrower the pill is with something else in it, at least.
+pub(super) const ANOTHER: f32 = 8.0;
+
 impl Morph {
     /// Out of `pill`, towards an island of width `w` at `y`.
     pub(super) fn open(pill: Pill, w: f32, y: f32, physics: IslandPhysics, feel: Feel, animated: bool) -> Self {
@@ -585,6 +588,40 @@ impl Morph {
         self.wait();
     }
 
+    /// The pill it goes back to is `w` wide now: what is in it changed (another
+    /// song) since it was measured.
+    pub(super) fn back_to_width(&mut self, w: f32) {
+        if matches!(self.stage, Stage::Closing(_)) && (self.w.s.target - w).abs() > 0.01 {
+            self.w.head(w);
+        }
+    }
+
+    /// The pill it goes back to is `dx` right of the middle now.
+    pub(super) fn back_to_place(&mut self, dx: f32) {
+        if matches!(self.stage, Stage::Closing(_)) && (self.dx.s.target - dx).abs() > 0.01 {
+            self.dx.head(dx);
+        }
+    }
+
+    /// Back in the pill, that is `w` wide now. Another second of a clock is a
+    /// pixel or two more or less, and it goes along; past [`ANOTHER`] what is in
+    /// the pill is another thing: `false`.
+    pub(super) fn stays_the_pill(&mut self, w: f32) -> bool {
+        let same = (self.w.s.val - w).abs() <= ANOTHER;
+        if same {
+            self.w.head(w);
+            self.w.land();
+        }
+        same
+    }
+
+    /// Back in the pill, that is `dx` right of the middle now: while the bar's
+    /// takes its place, one is over the other.
+    pub(super) fn stays_in_place(&mut self, dx: f32) {
+        self.dx.head(dx);
+        self.dx.land();
+    }
+
     /// Open or on its way there, not back.
     pub(super) fn is_open(&self) -> bool {
         self.stage == Stage::Open
@@ -682,6 +719,7 @@ impl Morph {
         near(&self.w, 0.6)
             && near(&self.h, 0.5)
             && near(&self.y, 0.5)
+            && near(&self.dx, 0.5)
             && self.w.s.vel.abs() < 5.0
             && self.h.s.vel.abs() < 5.0
             && self.p.val() < 0.02
@@ -750,6 +788,88 @@ mod tests {
 
     const PILL: Pill = Pill { w: 220.0, h: 32.0, r: 15.0, y: 0.0, dx: 12.0 };
     const CONTENT: f32 = 236.0;
+
+    /// Another second of a clock in the pill it is back in does not end what
+    /// the bar's takes over; another song does.
+    #[test]
+    fn back_in_the_pill_it_follows_a_clock_and_no_other_song() {
+        let mut morph = Morph::open(PILL, 468.0, 5.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
+        morph.close(PILL);
+        let mut now = Instant::now();
+        while morph.is_moving() {
+            now += Duration::from_millis(16);
+            morph.advance(now, CONTENT);
+        }
+        assert!(morph.is_closed());
+        for w in [PILL.w + 1.8, PILL.w - 3.0, PILL.w - 3.0] {
+            assert!(morph.stays_the_pill(w) && morph.is_closed() && !morph.is_moving());
+            assert_eq!(morph.shape(CONTENT).w, w);
+        }
+        assert!(!morph.stays_the_pill(PILL.w + 40.0));
+        assert_eq!(morph.shape(CONTENT).w, PILL.w - 3.0);
+    }
+
+    /// Out of the empty handle, or with another song since: it folds back into
+    /// the pill as it is now, wherever that is, though it changes on the way.
+    #[test]
+    fn it_folds_back_into_the_pill_as_it_is_now() {
+        for from in [PILL, Pill::DORMANT] {
+            for changes_at in [0, 5] {
+                let mut morph = Morph::open(from, 468.0, 5.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
+                let mut now = Instant::now();
+                run(&mut morph, &mut now, 60.0);
+                morph.close(Pill { h: 30.0, y: 4.0, ..PILL });
+                let mut frames = 0;
+                while morph.is_moving() {
+                    if frames >= changes_at {
+                        morph.back_to_width(131.0);
+                        morph.back_to_place(-20.0);
+                    }
+                    now += Duration::from_millis(16);
+                    morph.advance(now, CONTENT);
+                    frames += 1;
+                    assert!(frames < 600, "never at rest");
+                }
+                let shape = morph.shape(CONTENT);
+                assert_eq!((shape.w, shape.h, shape.dx), (131.0, 30.0, -20.0));
+            }
+        }
+    }
+
+    /// Something comes beside the pill as the island is all but back in it, or
+    /// once it is: it is where the bar's is on every frame it is told to be back.
+    #[test]
+    fn it_ends_where_the_pill_is_though_it_moves_at_the_last() {
+        let mut morph = Morph::open(PILL, 468.0, 5.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
+        let mut now = Instant::now();
+        run(&mut morph, &mut now, 60.0);
+        // How long it takes with nothing of the kind.
+        let mut plain = morph;
+        plain.close(PILL);
+        let mut then = now;
+        let frames = run(&mut plain, &mut then, 60.0).len();
+        morph.close(PILL);
+        let mut last = morph.shape(CONTENT).dx;
+        for n in 0.. {
+            assert!(n < 600, "never at rest");
+            if n >= frames - 2 {
+                morph.back_to_place(-20.0);
+            }
+            now += Duration::from_secs_f64(1.0 / 60.0);
+            let told = morph.advance(now, CONTENT);
+            let dx = morph.shape(CONTENT).dx;
+            if told == Some(Told::Collapsed) {
+                assert_eq!(dx, -20.0);
+                assert!((dx - last).abs() < 1.0, "it jumps there from {last}");
+                break;
+            }
+            last = dx;
+        }
+        assert!(morph.is_closed());
+        morph.stays_in_place(14.0);
+        assert!(morph.is_closed() && !morph.is_moving());
+        assert_eq!(morph.shape(CONTENT).dx, 14.0);
+    }
 
     /// The frames to rest at `hz`, each `(now, shape, told)`.
     fn run(morph: &mut Morph, now: &mut Instant, hz: f64) -> Vec<(Shape, Option<Told>)> {
@@ -1003,6 +1123,35 @@ mod tests {
         assert_eq!(leaving.shape(BAR_PILL.h), open);
         leaving.close(handle);
         assert_eq!(run_to(&mut leaving, &mut now, BAR_PILL.h), back);
+    }
+
+    /// Drawn whenever it can be, the pill is on the same curve: a frame that is
+    /// late finds it further along, by two refreshes of 60 Hz (33 ms) at most
+    /// however late it is, so that it does not jump, and nowhere else.
+    #[test]
+    fn frames_that_come_unevenly_leave_the_pill_on_its_curve() {
+        let handle = Pill { w: 54.0, h: 8.0, r: 7.0, y: 0.0, dx: 0.0 };
+        let feel = Feel::pill_tuned(IslandPhysics::Ios, &Section::of(Default::default(), "island"));
+        let period = lume_ui::pace::period();
+        let leaving = || {
+            let mut morph = Morph::grown(BAR_PILL, feel);
+            morph.close(handle);
+            morph
+        };
+        let mut now = Instant::now();
+        let even = run_to(&mut leaving(), &mut now, BAR_PILL.h);
+        let (mut morph, mut refreshes, mut late) = (leaving(), 0.0, [17_u64, 50, 33, 67].into_iter().cycle());
+        while morph.is_moving() {
+            now += Duration::from_millis(late.next().unwrap());
+            morph.advance(now, BAR_PILL.h);
+            let went = morph.stepped() / period;
+            assert!((went - went.round()).abs() < 1e-3 && (0.99..2.01).contains(&went), "{went} refreshes");
+            refreshes += went;
+            let on = even[(refreshes.round() as usize - 1).min(even.len() - 1)];
+            let at = morph.shape(BAR_PILL.h);
+            assert!((at.w - on.w).abs() < 0.5 && (at.h - on.h).abs() < 0.5, "after {refreshes}: {at:?}, not {on:?}");
+        }
+        assert!(morph.is_closed());
     }
 
     /// The shapes at 60 Hz to rest, `content` high.

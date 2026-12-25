@@ -331,6 +331,10 @@ pub struct Entry {
 pub const HISTORY_MAX: usize = 100;
 
 fn history_path() -> PathBuf {
+    if cfg!(test) {
+        // Not the one of who runs the tests.
+        return std::env::temp_dir().join(format!("lume-calc-test-{}/history.json", std::process::id()));
+    }
     let state = std::env::var_os("XDG_STATE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

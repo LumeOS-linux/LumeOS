@@ -114,6 +114,8 @@ pub(crate) struct WaylandSpecific {
     surface_subsurfaces: HashMap<window::Id, Vec<SubsurfaceInstance>>,
     popup_toplevels: HashMap<ObjectId, (window::Id, bool)>,
     pub(super) motions: HashMap<window::Id, motion::Motions>,
+    /// Two windows whose lenses go one for the other.
+    pub(super) trade: motion::Trade,
     pub(super) panes: glass::Panes,
 }
 
@@ -225,6 +227,7 @@ impl WaylandSpecific {
             surface_subsurfaces,
             popup_toplevels,
             motions,
+            trade,
             panes: _,
         } = self;
 
@@ -239,6 +242,7 @@ impl WaylandSpecific {
         } = &e
             && let Some(id) = surface_ids.get(&surface.id())
         {
+            trade.forget(id.inner());
             motion::window_taken(motions, id.inner(), surface);
         }
 

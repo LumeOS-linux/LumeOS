@@ -1491,6 +1491,88 @@ printf "%s\\n" "${{@: -1}}"
     assert (sd_rec / "env.out").read_text().strip() == ""
     print("[OK] LUMEOS_SCRIPTS_DIR exported for /usr/local installs and untouched when ~/.local scripts exist")
 
+    # 12. How the session ends, as the display manager sees it: never with 1, which SDDM takes for a
+    #     wrong password; and lume-comp, a child now, is told to stop, or goes away with the script.
+    ex_home = work / "exit_code" / "home"
+    ex_run = run_work / "exit_code"
+    ex_bin = work / "exit_code" / "bin"
+    ex_rec = work / "exit_code" / "rec"
+    for d in (ex_home, ex_run, ex_bin, ex_rec):
+        d.mkdir(parents=True)
+    ex_env = {
+        "HOME": str(ex_home),
+        "XDG_RUNTIME_DIR": str(ex_run),
+        "PATH": f"{ex_bin}:{sys_bin}",
+        "LUME_FIRSTBOOT_SETUP": "",
+    }
+    (ex_bin / "gsettings").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (ex_bin / "gsettings").chmod(0o755)
+
+    def ex_comp(body: str):
+        (ex_bin / "lume-comp").write_text(f"#!/usr/bin/env bash\n{body}\n")
+        (ex_bin / "lume-comp").chmod(0o755)
+
+    def ex_session():
+        return subprocess.Popen([str(script)], env=ex_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, preexec_fn=reset_signals)
+
+    r = subprocess.run([str(script)], env=ex_env, capture_output=True, text=True)
+    assert r.returncode == 70, f"no lume-comp: {r.returncode}"
+    r = subprocess.run([str(script)], env={**ex_env, "XDG_RUNTIME_DIR": "/nowhere"}, capture_output=True, text=True)
+    assert r.returncode == 70, f"no XDG_RUNTIME_DIR: {r.returncode}"
+    for ended, want in ((0, 0), (1, 70), (2, 2), (101, 101)):
+        ex_comp(f"exit {ended}")
+        got = subprocess.run([str(script)], env=ex_env, capture_output=True).returncode
+        assert got == want, f"lume-comp ended with {ended}: the session with {got}, not {want}"
+    ex_comp("kill -KILL $$")
+    got = subprocess.run([str(script)], env=ex_env, capture_output=True).returncode
+    assert got == 137, f"lume-comp killed: the session ended with {got}"
+
+    # HUP before lume-comp is there: signal 1, that the helper of SDDM would tell as a 1.
+    (ex_bin / "firstboot").write_text("#!/usr/bin/env bash\nkill -HUP $PPID\nsleep 0.1\n")
+    (ex_bin / "firstboot").chmod(0o755)
+    got = subprocess.run([str(script)], env={**ex_env, "LUME_FIRSTBOOT_SETUP": str(ex_bin / "firstboot")},
+                         capture_output=True, preexec_fn=reset_signals).returncode
+    assert got == 129, f"HUP before lume-comp: the session ended with {got}"
+
+    # The script written over while the session is open: what it read before is what ends it.
+    over = work / "exit_code" / "over"
+    over.write_text(script.read_text())
+    over.chmod(0o755)
+    ex_comp(f': > "{over}"; echo "exit 5" > "{over}"; exit 1')
+    got = subprocess.run([str(over)], env=ex_env, capture_output=True).returncode
+    assert got == 70, f"script written over: the session ended with {got}"
+
+    # What it is given: its own pid for the script, and INT and QUIT not ignored.
+    ex_comp(f'printf "%s\\n" "$$" "$@" > "{ex_rec}/args"; while read -r k v; do [[ $k == SigIgn: ]] && echo "$v"; done < /proc/$$/status > "{ex_rec}/ign"')
+    subprocess.run([str(script)], env=ex_env, capture_output=True, check=True, preexec_fn=reset_signals)
+    ex_args = (ex_rec / "args").read_text().splitlines()
+    assert f"_LUME_COMP_PID={ex_args[0]}" in ex_args[1:], f"not lume-comp's own pid: {ex_args}"
+    ign = int((ex_rec / "ign").read_text(), 16)
+    assert not ign & (1 << (signal.SIGINT - 1) | 1 << (signal.SIGQUIT - 1)), f"lume-comp ignores INT or QUIT: {ign:x}"
+
+    for sig in ("TERM", "HUP", "KILL"):
+        for body in ('trap "sleep 0.3; exit 0" TERM; while :; do sleep 0.05; done', "exec sleep 60"):
+            (ex_rec / "pid").unlink(missing_ok=True)
+            ex_comp(f'echo $$ > "{ex_rec}/pid.new"; mv "{ex_rec}/pid.new" "{ex_rec}/pid"; {body}')
+            ses = ex_session()
+            extra_procs.append(ses)
+            deadline = time.monotonic() + 5.0
+            while not (ex_rec / "pid").exists():
+                assert time.monotonic() < deadline, "lume-comp did not start"
+                time.sleep(0.02)
+            cpid = int((ex_rec / "pid").read_text())
+            extra_pids.append(cpid)
+            time.sleep(0.1)
+            ses.send_signal(getattr(signal, f"SIG{sig}"))
+            ses.wait(timeout=5)
+            if sig != "KILL":
+                # It waits for lume-comp: the login must not come back under one that is still leaving.
+                assert not is_alive(cpid), f"SIG{sig}: the session ended before lume-comp"
+                assert ses.returncode in (0, 143), f"SIG{sig}: {ses.returncode}"
+            assert_all_dead([(cpid, "lume-comp")], f"SIG{sig} to the session")
+    print("[OK] the session never ends with 1; lume-comp is told to stop, gone with the script, and ignores neither INT nor QUIT")
+
     print("ALL SESSION TESTS PASSED")
 finally:
     for p in extra_pids:

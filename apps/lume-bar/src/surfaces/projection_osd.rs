@@ -21,7 +21,7 @@ use lume_shell_core::lidswitch;
 use lume_ui::palette;
 
 use super::power_osd::{
-    CARD_H, CARD_W, KeyCmd, Picker, PickerColors, TILE_COUNT, Tile, after_exit, picker_card,
+    CARD_H, KeyCmd, Picker, PickerColors, Tile, after_exit, card_w, picker_card,
     subscription,
 };
 use super::{Cx, Placement, Screen, Shared, Surface};
@@ -35,6 +35,9 @@ struct ModeOption {
     mode: Projection,
     label: &'static str,
 }
+
+const TILE_COUNT: usize = 4;
+const CARD_W: f32 = card_w(TILE_COUNT);
 
 const MODES: [ModeOption; TILE_COUNT] = [
     ModeOption { mode: Projection::Internal, label: "Laptop Only" },

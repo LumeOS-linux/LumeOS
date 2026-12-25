@@ -789,7 +789,7 @@ fn row<'a>(
 }
 
 /// Rows of a sidebar bookmark's context menu.
-fn bookmark_menu_rows<'a>(menu: &BookmarkMenu, allow_new_window: bool) -> Vec<crate::menu_ui::Row<'a>> {
+pub fn bookmark_menu_rows<'a>(menu: &BookmarkMenu, allow_new_window: bool) -> Vec<crate::menu_ui::Row<'a>> {
     use crate::menu_ui::Row;
     use lume_ui::symbol::sym;
     let mut rows = vec![

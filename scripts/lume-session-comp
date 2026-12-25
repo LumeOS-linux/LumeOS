@@ -2,6 +2,12 @@
 # LumeOS native Wayland session powered by lume-comp (standalone, zero Hyprland).
 set -euo pipefail
 
+# SDDM takes an exit 1 for a wrong password and does not bring the login back: nothing here, nor
+# lume-comp, which runs as a child at the end, may end the session with it.
+trap '_rc=$?; [[ $_rc != 1 ]] || _rc=70; exit "$_rc"' EXIT
+# HUP is signal 1, and ended by it, it is told the same.
+trap 'exit 129' HUP
+
 export PATH="$HOME/.local/bin:$PATH"
 if [[ -z "${LUMEOS_SCRIPTS_DIR:-}" && ! -d "$HOME/.local/share/lumeos/scripts" ]]; then
     _usr_local_scripts="${LUME_USR_LOCAL_SCRIPTS_DIR:-/usr/local/share/lumeos/scripts}"
@@ -840,9 +846,32 @@ mv -f "$_inner_tmp" "$INNER"
 
 # Ended without a word (a crash, a signal), lume-comp left the script and what it runs behind,
 # for the next session to find. TERM has the script take it all down.
-# The script is given lume-comp's pid, this one, which exec keeps; lume-comp is not: every app it
-# starts would inherit it, and the script would refuse to run under another lume-comp among them.
+# The script is given lume-comp's pid, the one of the subshell, which exec keeps; lume-comp is not: every
+# app it starts would inherit it, and the script would refuse to run under another lume-comp among them.
 unset _LUME_COMP_PID
 SETPRIV="$(command -v setpriv 2>/dev/null || true)"
-[[ -n "$SETPRIV" ]] && exec "$COMP_BIN" "$SETPRIV" --pdeathsig=TERM -- /usr/bin/env "_LUME_COMP_PID=$$" "$INNER"
-exec "$COMP_BIN" /usr/bin/env "_LUME_COMP_PID=$$" "$INNER"
+# lume-comp is a child for the EXIT trap to see how it ended. Told to stop, this script tells it; gone
+# without a word, the kernel does. env gives it back INT and QUIT, which bash has a program in the
+# background ignore: every app would inherit that, and Ctrl+C be lost in them.
+# In braces, bash has read it all before lume-comp starts: an update may write over this file meanwhile.
+{
+_comp='' _told=''
+_stop() { _told=1; [[ -z "$_comp" ]] || kill -TERM "$_comp" 2>/dev/null || true; }
+trap _stop TERM HUP INT
+(
+    trap - EXIT TERM HUP INT
+    run=("$COMP_BIN")
+    [[ -z "$SETPRIV" ]] || run=("$SETPRIV" --pdeathsig=TERM -- "$COMP_BIN" "$SETPRIV" --pdeathsig=TERM --)
+    exec /usr/bin/env --default-signal=INT,QUIT "${run[@]}" /usr/bin/env "_LUME_COMP_PID=$BASHPID" "$INNER"
+) <&0 &
+_comp=$!
+# Told between the start above and _comp=, nobody told lume-comp.
+[[ -z "$_told" ]] || kill -TERM "$_comp" 2>/dev/null || true
+while :; do
+    _told='' _rc=0
+    wait "$_comp" || _rc=$?
+    # A signal ends the wait, not lume-comp.
+    [[ -n "$_told" ]] || break
+done
+exit "$_rc"
+}

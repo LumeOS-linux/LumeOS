@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cosmic::Element;
 use cosmic::app::Task;
@@ -39,6 +39,7 @@ use crate::{Look, Message, glyphs};
 pub(crate) mod glass;
 mod grow;
 mod morph;
+pub(crate) mod said;
 pub(crate) mod trace;
 
 pub use morph::Morph;
@@ -57,8 +58,13 @@ const HEADER_RADIUS: f32 = 15.0;
 const CTL_RADIUS: f32 = 999.0;
 
 /// How long the island's window stays over the bar once it is the pill again:
-/// the bar has drawn its own by then.
+/// the bar has drawn its own by then. With a glass pill to hand over, asked
+/// again as often until the bar's is all there is (`glass::handed_over`).
 const HANDOVER: Duration = Duration::from_millis(50);
+/// The bar draws nothing at all then (it is covered): the window goes.
+const HANDOVER_AT_MOST: Duration = Duration::from_millis(2000);
+/// Begun, it takes as many frames as it does, on a slow display too.
+const HANDING_AT_MOST: Duration = Duration::from_millis(8000);
 
 // Crisp monochrome vector SVGs matching `docs/dynamic-island-lume.html`.
 const PREV_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M11.6 11.15L19.15 6.35C19.82 5.92 20.7 6.4 20.7 7.2V16.8C20.7 17.6 19.82 18.08 19.15 17.65L11.6 12.85C10.97 12.45 10.97 11.55 11.6 11.15Z"/><path d="M3.6 11.15L11.15 6.35C11.82 5.92 12.7 6.4 12.7 7.2V16.8C12.7 17.6 11.82 18.08 11.15 17.65L3.6 12.85C2.97 12.45 2.97 11.55 3.6 11.15Z"/></svg>"#;
@@ -180,6 +186,11 @@ pub struct Island {
     /// Counts the collapses: an island opened again before the window went
     /// must not be closed by the one before.
     handover: u32,
+    /// When it was the bar's pill again.
+    folded_at: Option<Instant>,
+    /// Closing without folding back (no animations): the bar draws its pill
+    /// under it as it is, and then the window goes.
+    going: bool,
     // Media art cache & PipeWire output menu
     art_cache: HashMap<String, Option<PathBuf>>,
     art_inflight: Option<String>,
@@ -216,6 +227,8 @@ impl Default for Island {
             opened_from_idle_hover: false,
             covers: false,
             handover: 0,
+            folded_at: None,
+            going: false,
             art_cache: HashMap::new(),
             art_inflight: None,
             out_menu_open: false,
@@ -262,18 +275,23 @@ impl Island {
         } else if self.pill.h >= 16.0 && !self.opened_from_idle_hover {
             self.pill
         } else {
-            // It was empty when the island came out of it.
-            Pill::live(notch)
+            // It was empty when the island came out of it: how wide it is now,
+            // and where, the bar tells on the way (`MorphClip`). With none
+            // there, it is where the handle was.
+            let live = Pill::live(notch);
+            let h = said::pill_h(shared.config.island_style);
+            Pill { h, r: if notch { live.r } else { h / 2.0 }, y: if notch { 0.0 } else { (crate::BAR_H - h) / 2.0 }, dx: self.pill.dx, ..live }
         }
+    }
+
+    /// What the pill shows ([`said::Held::shown`]).
+    fn held(&self, shared: &Shared<'_>) -> said::Held {
+        said::Held::of(shared.sv, shared.media, self.pill_state(), said::of_the_bar().0).shown()
     }
 
     /// Something to show in the pill.
     fn is_live(&self, shared: &Shared<'_>) -> bool {
-        shared.media.current().is_some()
-            || self.recording
-            || shared.sys.transcribing
-            || self.pomo_running
-            || self.activity.is_some()
+        self.held(shared).has().said().is_some()
     }
 
     /// The open island's top: level with the pill's.
@@ -285,6 +303,12 @@ impl Island {
     fn head_open(&mut self, shared: &Shared<'_>) {
         self.handover = self.handover.wrapping_add(1);
         let width = self.target_width();
+        if self.going || self.morph.get().is_closed() {
+            self.going = false;
+            // Open again before its window went: the pill is all its again.
+            self.covers = true;
+            glass::opened();
+        }
         let morph = self.morph.get_mut();
         morph.set_feel(Feel::now(shared.config.island_physics));
         morph.reopen(width, Self::open_top(shared));
@@ -1331,6 +1355,8 @@ struct Coat {
     neutral: bool,
     /// The dormant handle it grows out of.
     handle: glass::Handle,
+    /// The bar's pill's shadow, where it is the look's own.
+    pill_shadow: Option<Shadow>,
 }
 
 impl Coat {
@@ -1363,6 +1389,7 @@ impl Coat {
         }
         let (pill_alpha, pill_y, pill_blur) = match () {
             _ if !self.live => (0.0, 0.0, 0.0),
+            _ if self.pill_shadow.is_some() => self.pill_shadow.map_or((0.0, 0.0, 0.0), |s| (s.color.a, s.offset.y, s.blur_radius)),
             _ if self.obsidian => (0.22, 0.5, 3.5),
             _ if self.dark => (0.18, 0.5, 3.5),
             _ => (0.12, 0.5, 3.5),
@@ -1419,6 +1446,11 @@ impl MorphClip<'_> {
     }
 }
 
+/// How wide the island's window is asked for (`Slot::size`).
+fn asked_width() -> f32 {
+    (WIDTH + 2.0 * super::bleed().0).ceil()
+}
+
 impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.children[0]), Tree::new(&self.children[1])]
@@ -1462,6 +1494,17 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         let open = layout.bounds();
         let mut morph = self.morph.get();
         let frame = if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            // As the bar has it now or, when it lays none out, as wide as this
+            // one, that says the same.
+            let own = || layout.children().nth(1).map(|pill| pill.bounds().width).filter(|w| *w >= 40.0);
+            let pill_w = glass::bar_pill_w().or_else(own).filter(|_| self.coat.live);
+            if let Some(w) = pill_w {
+                morph.back_to_width(w);
+            }
+            let pill_dx = glass::bar_pill_dx().filter(|_| self.coat.live).map(|dx| dx.clamp(-160.0, 160.0));
+            if let Some(dx) = pill_dx {
+                morph.back_to_place(dx);
+            }
             let told = morph.advance(*now, open.height);
             self.morph.set(morph);
             if trace::on() {
@@ -1487,9 +1530,22 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
                 }
                 shell.publish(Msg::Morph(told));
             }
-            // Back in the bar's pill, the glass stays on until the bar has
-            // drawn the pill (F73): a frame after that, it goes.
-            if morph.is_moving() || (self.coat.glass && morph.is_closed() && !glass::handed_over()) {
+            // While the bar's takes its place it is as wide as that is now. With
+            // something else in it, or gone, the two are no longer the same, and
+            // it is the bar's.
+            if self.coat.glass && morph.is_closed() {
+                let same = if self.coat.live { pill_w.is_none_or(|w| morph.stays_the_pill(w)) } else { morph.shape(open.height).h < 16.0 };
+                if let Some(dx) = pill_dx.filter(|_| same) {
+                    morph.stays_in_place(dx);
+                }
+                self.morph.set(morph);
+                if !same {
+                    glass::opened();
+                }
+            }
+            // Back in the bar's pill, it stays on screen until the bar's has
+            // taken its place.
+            if morph.is_moving() || (self.coat.glass && morph.is_closed() && glass::island_frame(*now)) {
                 shell.request_redraw();
             }
             true
@@ -1561,24 +1617,40 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         let shape = morph.shape(open.height);
         let (pill_shown, island_shown) = morph.fades();
         let bounds = self.capsule(open, &shape);
+        // The nearer it is to the pill, the more on the bar's pixels.
+        let off = glass::off_the_grid(asked_width(), viewport.width, style.scale_factor as f32) * (1.0 - shape.p.clamp(0.0, 1.0));
+        let bounds = Rectangle { x: bounds.x + off, ..bounds };
+        // What of the pill is still this window's, once back in it.
+        let share = if self.coat.glass && morph.is_closed() { glass::island_share() } else { 1.0 };
+        // On its way back it says what the bar's pill does, or nothing: for a
+        // frame one of the two may not have heard yet of another song, and two
+        // texts are not to be read one over the other. The same clock a second
+        // behind is no other text: gone for a frame, it would blink.
+        let said_w = layout.children().nth(1).map_or(0.0, |pill| pill.bounds().width);
+        let another = !morph.is_open() && self.coat.live && glass::bar_pill_w().is_some_and(|w| (w - said_w).abs() > morph::ANOTHER);
+        let pill_shown = if another { 0.0 } else { pill_shown * glass::ink_part_over(self.coat.bg.a, share) };
         if self.coat.glass {
             // This window is above the bar's: its lens would blur the bar's
-            // pill under it, and two cards would be twice as opaque. So the
-            // glass is the bar's pill's or this one's, never both, and the one
-            // that takes over is on screen first: this one is drawn from the
-            // frame that tells it is seen, the bar's pill goes after that
-            // (`Told::Seen`); back in the pill, this one stays until the bar
-            // has drawn its pill, and goes on the frame after (`handed_over`).
-            // At most a frame of both, never one of neither.
-            if !morph.is_seen() || (morph.is_closed() && glass::handed_over()) {
+            // pill under it, and two cards would be twice as opaque. This one
+            // is drawn from the frame that tells it is seen, the bar's pill
+            // goes after that (`Told::Seen`); back in the pill, the one fades
+            // into the other (`glass::island_share`).
+            if !morph.is_seen() || share <= 0.0 {
                 return;
             }
             // The lens under the capsule, where it is on this frame, in the
             // window, which stays as large while it is open.
-            glass::set_lens(glass::island_area(*viewport, open.y, self.coat.notch), bounds, shape.r, self.coat.notch);
+            if !morph.is_closed() || glass::island_has_lens() {
+                glass::set_lens(glass::island_area(*viewport, open.y, self.coat.notch), bounds, shape.r, self.coat.notch);
+            } else {
+                glass::trade();
+            }
         }
         let px = lume_ui::frame::physical_px(style.scale_factor as f32);
-        let (bg, border, shadow) = self.coat.at(&shape, island_shown, px);
+        let (bg, border, mut shadow) = self.coat.at(&shape, island_shown, px);
+        let bg = glass::part_of(bg, share);
+        let border = Border { color: glass::part_of(border.color, share), ..border };
+        shadow.color = glass::part_of(shadow.color, share);
         let rest = renderer::Quad::default();
         renderer.fill_quad(
             // On its way its edges fall between pixels: snapped, each would
@@ -1590,7 +1662,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
             let scale = style.scale_factor as f32;
             // Out of the dormant handle, which has none, it comes with the card.
             let grown = if self.coat.live { 1.0 } else { shape.p };
-            glass::draw_edge(renderer, bounds, shape.r, self.coat.notch, self.coat.tone, scale, morph.is_moving(), grown);
+            glass::draw_edge(renderer, bounds, shape.r, self.coat.notch, self.coat.tone, scale, morph.is_moving(), grown * share);
         }
         let Some(clip) = bounds.intersection(viewport).filter(|c| c.width > 1.0 && c.height > 1.0) else { return };
         let mut kids = layout.children();
@@ -1645,15 +1717,18 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
     }
 }
 
-/// What sits beside the pill, out of the island's way while it is open. Drawn
-/// with the island's shape, on the bar's own frames.
+/// What sits beside the pill: out of the island's way while it is open, drawn
+/// with the island's shape, and along with the pill's edge when that slides
+/// ([`glass::edges_off`]), on the bar's own frames.
 pub(crate) struct Beside<'a, M> {
     content: Element<'a, M>,
-    morph: &'a Cell<Morph>,
+    /// The island's, while it is there.
+    morph: Option<&'a Cell<Morph>>,
+    right: bool,
 }
 
-pub(crate) fn beside<'a, M: 'a>(content: impl Into<Element<'a, M>>, morph: &'a Cell<Morph>) -> Element<'a, M> {
-    Element::new(Beside { content: content.into(), morph })
+pub(crate) fn beside<'a, M: 'a>(content: impl Into<Element<'a, M>>, morph: Option<&'a Cell<Morph>>, right: bool) -> Element<'a, M> {
+    Element::new(Beside { content: content.into(), morph, right })
 }
 
 impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Beside<'_, M> {
@@ -1696,11 +1771,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Beside<'_, M> {
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
-        let morph = self.morph.get();
-        if matches!(event, Event::Window(window::Event::RedrawRequested(_))) && morph.is_moving() {
+        let morph = self.morph.map(Cell::get);
+        if matches!(event, Event::Window(window::Event::RedrawRequested(_))) && morph.is_some_and(|m| m.is_moving()) {
             shell.request_redraw();
         }
-        if morph.beside() > 0.5 {
+        if morph.is_none_or(|m| m.beside() > 0.5) {
             self.content.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
         }
     }
@@ -1726,14 +1801,28 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Beside<'_, M> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let opacity = self.morph.get().beside();
-        if self.morph.get().is_moving() {
+        let (left, right) = glass::edges_off();
+        let by = Vector::new(if self.right { right } else { left }, 0.0);
+        let seen = *viewport - by;
+        let draw = |renderer: &mut cosmic::Renderer| {
+            if by.x == 0.0 {
+                self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+            } else {
+                renderer::Renderer::with_translation(renderer, by, |renderer| {
+                    self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, &seen);
+                });
+            }
+        };
+        let Some(morph) = self.morph.map(Cell::get) else {
+            draw(renderer);
+            return;
+        };
+        let opacity = morph.beside();
+        if morph.is_moving() {
             trace::mark("bar-draw", format_args!(""));
         }
         if opacity > 0.005 {
-            renderer::Renderer::with_opacity(renderer, opacity, |renderer| {
-                self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
-            });
+            renderer::Renderer::with_opacity(renderer, opacity, draw);
         }
     }
 }
@@ -1884,7 +1973,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for ScrubBar {
 impl Island {
     /// The bar's pill as it is drawn there, for the capsule to leave from and
     /// come back to.
-    fn compact_preview<'a>(&self, shared: &Shared<'a>) -> Element<'a, Msg> {
+    pub(crate) fn compact_preview<'a>(&self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let obsidian = shared.config.island_skin == IslandSkin::Obsidian;
         let dark = obsidian || shared.look.dark;
         let fg = if dark {
@@ -1902,7 +1991,6 @@ impl Island {
         } else {
             Color::from_rgb(0.898, 0.224, 0.208)
         };
-        let amber = shared.look.mark.focus;
         // On the island's Liquid Glass (F73), in the colors of its tone.
         let glass = glass::IslandGlass::now(shared.config.island_glass, glass::ISLAND_LENS, shared.look.dark);
         let (dark, fg, fg_muted) = match glass {
@@ -1921,85 +2009,13 @@ impl Island {
             red
         };
 
-        let rec_since = shared.sys.screenrec.or(shared.sys.voice);
-        let inner: Element<'a, Msg> = if let Some(since) = rec_since {
-            let label = if shared.sys.screenrec.is_some() { "REC" } else { "Whisper" };
-            row![
-                dot(7.0, red),
-                ui_text::emphasized(label, TextStyle::Subheadline)
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-                ui_text::subheadline(format_elapsed(since))
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg_muted)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into()
-        } else if shared.sys.transcribing {
-            row![
-                // The accent written with: on the glass, its variant for the glass's tone
-                // (a black accent would be lost on the dark glass).
-                dot(7.0, glass.map_or(shared.look.accent, |g| g.accent_text(shared.look.accent))),
-                ui_text::emphasized("Transcribing…", TextStyle::Subheadline)
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into()
-        } else if let Some(p) = shared.media.current() {
-            let is_compact = shared.config.island_style == IslandStyle::Compact;
-            let raw = if p.title.trim().is_empty() { p.identity.trim() } else { p.title.trim() };
-            let title = truncate_chars(raw, if is_compact { 12 } else { 17 });
-            let artist = if is_compact { String::new() } else { truncate_chars(p.artist.trim(), 12) };
-            let art_side = if is_compact { 16.0 } else { 19.0 };
-            let art_note = if is_compact { 9.0 } else { 10.0 };
-            let art_bg = shared.look.mark.music;
-            let art = container(kit::icon("music_note", art_note, Color::WHITE))
-                .width(art_side)
-                .height(art_side)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(art_bg.into()),
-                    border: Border { radius: 5.5.into(), ..Default::default() },
-                    ..Default::default()
-                })));
-            let mut parts: Vec<Element<'a, Msg>> = vec![
-                ui_text::emphasized(title, TextStyle::Subheadline)
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg))
-                    .into(),
-            ];
-            if !artist.is_empty() {
-                parts.push(
-                    ui_text::subheadline(format!("· {artist}"))
-                        .wrapping(Wrapping::None)
-                        .class(cosmic::style::Text::Color(fg_muted))
-                        .into(),
-                );
-            }
-            let eq_color = media_ink(&shared.look, shared.config.island_skin, glass);
-            // Same phase-locked 60fps GPU Equalizer widget as `topbar.rs` — zero cut/jump!
-            let eq = crate::topbar::equalizer_bars(p.playing, shared.animations, eq_color, 11.0);
-            row![art, row(parts).spacing(5).align_y(Alignment::Center), eq]
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .into()
-        } else if self.pomo_running {
-            row![
-                dot(7.0, amber),
-                ui_text::emphasized("Focus", TextStyle::Subheadline)
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg)),
-                ui_text::emphasized(fmt_mmss(self.pomo_secs), TextStyle::Subheadline)
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(fg_muted)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into()
+        // What the bar says, as it says it: the two are the same pill.
+        let held = self.held(shared);
+        let has = held.has();
+        let inks = said::Inks::of(&shared.look, media_ink(&shared.look, shared.config.island_skin, glass), glass, dark, fg, fg_muted, red);
+        let how = said::How { compact: shared.config.island_style == IslandStyle::Compact, animated: shared.animations };
+        let inner: Element<'a, Msg> = if let Some(says) = has.said() {
+            said::drawn(says, inks, how)
         } else if self.opened_from_idle_hover && self.morph.get().is_open() {
             ui_text::emphasized("Open Hub", TextStyle::Subheadline)
                 .wrapping(Wrapping::None)
@@ -2009,11 +2025,7 @@ impl Island {
             widget::Space::new().width(0).height(0).into()
         };
 
-        let (pad_l, pad_r) = match shared.config.island_style {
-            IslandStyle::Notch => (13.0, 14.0),
-            IslandStyle::Compact => (8.0, 9.0),
-            _ => (9.0, 11.0),
-        };
+        let (pad_l, pad_r) = said::pads(shared.config.island_style);
         container(inner)
             .padding(Padding { top: 0.0, right: pad_r, bottom: 0.0, left: pad_l })
             .align_x(Alignment::Center)
@@ -2318,7 +2330,7 @@ impl Island {
             let pos_s = (pos_us / 1_000_000).max(0) as u32;
             let rem_s = ((dur_us - pos_us) / 1_000_000).max(0) as u32;
             let scrub = row![
-                ui_text::footnote(fmt_mmss(pos_s))
+                said::figures(fmt_mmss(pos_s), TextStyle::Footnote, false)
                     .class(cosmic::style::Text::Color(t.ter)),
                 Element::new(ScrubBar {
                     frac,
@@ -2327,8 +2339,10 @@ impl Island {
                     fill: t.fill,
                     rest: if t.drawn_anew { 5.0 } else { 4.0 },
                 }),
-                ui_text::footnote(
+                said::figures(
                     if dur_us > 0 { format!("-{}", fmt_mmss(rem_s)) } else { "--:--".to_string() },
+                    TextStyle::Footnote,
+                    false,
                 )
                 .class(cosmic::style::Text::Color(t.ter)),
             ]
@@ -2594,7 +2608,7 @@ impl Island {
                 column![
                     ui_text::emphasized("Screen Recording", TextStyle::Callout)
                         .class(cosmic::style::Text::Color(t.fg)),
-                    ui_text::subheadline(format!("{} · Active capture", format_elapsed(since)))
+                    said::figures(format!("{} · Active capture", format_elapsed(since)), TextStyle::Subheadline, false)
                         .class(cosmic::style::Text::Color(t.sec)),
                 ]
                 .spacing(1)
@@ -2654,7 +2668,7 @@ impl Island {
                 dot(7.0, t.p.mark.focus),
                 ui_text::emphasized("Focus Timer", TextStyle::Subheadline)
                     .class(cosmic::style::Text::Color(t.fg)),
-                ui_text::subheadline(format!("· {}", fmt_mmss(self.pomo_secs)))
+                said::figures(format!("· {}", fmt_mmss(self.pomo_secs)), TextStyle::Subheadline, false)
                     .class(cosmic::style::Text::Color(t.sec)),
                 widget::Space::new().width(Length::Fill),
                 lume_btn(
@@ -2994,7 +3008,7 @@ impl Island {
                 ]
                 .align_y(Alignment::Center),
                 container(
-                    ui_text::emphasized(fmt_mmss(self.pomo_secs), TextStyle::LargeTitle)
+                    said::figures(fmt_mmss(self.pomo_secs), TextStyle::LargeTitle, true)
                         .class(cosmic::style::Text::Color(t.fg)),
                 )
                 .width(Length::Fill)
@@ -3298,6 +3312,7 @@ impl Surface for Island {
         };
         self.opened_from_idle_hover = !live && self.pill.h >= 16.0;
         self.covers = false;
+        self.going = false;
         self.handover = self.handover.wrapping_add(1);
         glass::opened();
         self.morph.set(Morph::open(
@@ -3320,7 +3335,7 @@ impl Surface for Island {
 
     /// Folding back into its pill: it closes only once there (`HandedOver`).
     fn leaving(&self) -> bool {
-        !self.morph.get().is_open()
+        self.going || !self.morph.get().is_open()
     }
 
     fn on_close(&mut self) {
@@ -3328,7 +3343,10 @@ impl Surface for Island {
         // window is gone.
         self.out_menu_open = false;
         self.covers = false;
+        self.going = false;
         self.handover = self.handover.wrapping_add(1);
+        // Gone, whatever was handed over: the pill is the bar's.
+        glass::opened();
     }
 
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
@@ -3434,15 +3452,20 @@ impl Surface for Island {
                 let pill = self.pill_to_return_to(cx.shared);
                 let morph = self.morph.get_mut();
                 let reduced = cx.shared.config.island_physics == IslandPhysics::Reduced;
-                if !cx.shared.animations || reduced || !morph.is_open() {
-                    cx.close();
+                if morph.is_closed() {
+                    // The bar's pill is taking its place already.
+                } else if !cx.shared.animations || reduced || !morph.is_open() {
+                    // The window gone first, there was a frame of no pill.
+                    self.going = true;
+                    self.covers = false;
+                    return hand_over(self.handover);
                 } else {
                     morph.set_feel(Feel::now(cx.shared.config.island_physics));
                     morph.close(pill);
                 }
             }
             Msg::Morph(Told::Seen) => {
-                self.covers = self.morph.get().is_open();
+                self.covers = self.morph.get().is_open() && !self.going;
                 if !self.morph.get().is_moving() {
                     cx.remeasure();
                 }
@@ -3452,13 +3475,21 @@ impl Surface for Island {
                 // The bar draws its pill under this one, and then the window
                 // goes: the other way round it blinked.
                 self.covers = false;
-                let which = self.handover;
-                return cosmic::iced::Task::perform(tokio::time::sleep(HANDOVER), move |()| {
-                    cosmic::Action::App(Msg::HandedOver(which))
-                });
+                self.folded_at = Some(Instant::now());
+                return hand_over(self.handover);
             }
             Msg::HandedOver(which) => {
-                if which == self.handover && self.morph.get().is_closed() {
+                if which == self.handover && self.going {
+                    cx.close();
+                } else if which == self.handover && self.morph.get().is_closed() {
+                    // The dormant handle is opaque: the bar's under it is the same.
+                    let config = cx.shared.config.island_glass;
+                    let on_glass = glass::IslandGlass::now(config, glass::ISLAND_LENS, cx.shared.look.dark).is_some();
+                    let at_most = if glass::handing_over() { HANDING_AT_MOST } else { HANDOVER_AT_MOST };
+                    let late = self.folded_at.is_none_or(|at| at.elapsed() >= at_most);
+                    if on_glass && self.is_live(cx.shared) && !late && !glass::handed_over() {
+                        return hand_over(which);
+                    }
                     cx.close();
                 }
             }
@@ -3723,6 +3754,14 @@ impl Surface for Island {
                 tone: glass.map_or(0.0, |g| g.tone),
                 neutral: t.drawn_anew,
                 handle: glass::Handle::of(glass, t.dark),
+                pill_shadow: kit::nevoa().then(|| {
+                    let bar = &lume_ui::tokens::now().bar;
+                    Shadow {
+                        color: shared.look.bar.get(shared.look.dark).art_shadow,
+                        offset: Vector::new(0.0, bar.art_shadow_y),
+                        blur_radius: bar.art_shadow_blur,
+                    }
+                }),
             },
             morph: &self.morph,
         });
@@ -3750,6 +3789,11 @@ impl Surface for Island {
             Subscription::none()
         }
     }
+}
+
+/// Asks in a moment whether the bar's pill has taken over (`which` collapse).
+fn hand_over(which: u32) -> Task<Msg> {
+    cosmic::iced::Task::perform(tokio::time::sleep(HANDOVER), move |()| cosmic::Action::App(Msg::HandedOver(which)))
 }
 
 fn note_key_binding(press: text_editor::KeyPress) -> Option<Binding<Msg>> {
@@ -4220,6 +4264,110 @@ mod tests {
         assert!(st.pomo_running);
         assert_eq!(st.pomo_secs, 900);
         assert_eq!(st.activity.as_ref().unwrap().title, "Build");
+    }
+
+    /// The whole pill, as the bar draws it and as the island does while it opens
+    /// and folds back, is as wide whatever it says: one drawn anew on one side
+    /// only would jump as it takes the other's place (seen by the owner, 23/12).
+    #[test]
+    fn the_island_s_pill_is_as_wide_as_the_bar_s_whatever_it_says() {
+        use cosmic::iced::core::renderer::Headless;
+        use lume_shell_core::media::{Player, State};
+
+        fn laid<M>(mut e: Element<'_, M>, renderer: &cosmic::Renderer) -> f32 {
+            let mut tree = Tree::new(&e);
+            let limits = layout::Limits::new(Size::ZERO, Size::new(1280.0, PILL_CONTENT_H));
+            e.as_widget_mut().layout(&mut tree, renderer, &limits).size().width
+        }
+
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+        let look = Look::new(true, Color::from_rgb8(0x35, 0x84, 0xE4), 1.0);
+        // No second of it goes by in the middle of the test.
+        let later = chrono::Utc::now().timestamp() + 3600;
+        let song = |title: &str, artist: &str| Player { title: title.into(), artist: artist.into(), stopped: false, ..Player::default() };
+        let live = |badge: &str| LiveActivity { title: "Build".into(), subtitle: String::new(), badge: badge.into() };
+
+        type Set = fn(&mut Island, &mut crate::services::Services, i64);
+        let nothing: Set = |_, _, _| {};
+        let focus: Set = |island, _, _| island.pomo_running = true;
+        let cases: Vec<(&str, Set, Option<Player>, Option<LiveActivity>, Option<&'static str>)> = vec![
+            ("screen", |_, sv, since| sv.sys.screenrec = Some(since), None, None, None),
+            ("voice", |_, sv, since| sv.sys.voice = Some(since), None, None, None),
+            ("transcribing", |_, sv, _| sv.sys.transcribing = true, None, None, None),
+            ("activity", nothing, None, Some(live("")), None),
+            ("activity, badge", nothing, None, Some(live("3 of 9")), None),
+            ("song", nothing, Some(song("Ravel", "Argerich")), None, None),
+            ("long song", focus, Some(song("Gaspard de la nuit, Scarbo", "Martha Argerich")), None, None),
+            ("no artist", nothing, Some(song("Ravel", "")), None, None),
+            ("focus", focus, None, None, None),
+            ("wheel, focus", nothing, Some(song("Ravel", "Argerich")), None, Some("focus")),
+            ("wheel, shelf", nothing, None, None, Some("shelf")),
+            ("wheel, mirror", nothing, None, None, Some("mirror")),
+            ("wheel, live", nothing, None, None, Some("live")),
+        ];
+        for style in [IslandStyle::default(), IslandStyle::Compact, IslandStyle::Notch] {
+            for (name, set, player, activity, wheel) in &cases {
+                let mut island = Island { shelf: Vec::new(), activity: activity.clone(), ..Island::default() };
+                let mut sv = crate::services::Services::default();
+                set(&mut island, &mut sv, later);
+                let media = State { players: player.iter().cloned().collect(), active: player.as_ref().map(|_| 0) };
+                let config = crate::topbar::TopbarConfig { island_enabled: true, island_style: style, ..Default::default() };
+                sv.buds.connected = *name == "focus";
+                let bar = crate::topbar::Topbar::scrolled_to(*wheel);
+                let ctx = crate::topbar::Ctx {
+                    sv: &sv,
+                    media: &media,
+                    island: island.pill_state(),
+                    island_open: false,
+                    applet_open: false,
+                    open: Vec::new(),
+                    island_morph: None,
+                    look,
+                    off: look.fg_subtle,
+                    mark: look.accent,
+                    least: 0.0,
+                    base_look: look,
+                    config,
+                    now: chrono::Local::now(),
+                };
+                glass::bar_pill_is(None);
+                laid(bar.dynamic_island(&ctx), &renderer);
+                let there = glass::bar_pill_w().unwrap_or_else(|| panic!("{name}, {style:?}: no pill in the bar"));
+                let shared = Shared { look, animations: false, config, sv: &sv, media: &media };
+                let here = laid(island.compact_preview(&shared), &renderer);
+                assert!((there - here).abs() < 0.01, "{name}, {style:?}: {there} in the bar, {here} in the island");
+            }
+        }
+        // What it said was over as it slid: what stays beside the handle does
+        // not stay off its place, and a pill to come does not slide from there.
+        glass::edges_are_off((12.0, 12.0));
+        glass::slides_from(12.0, 240.0);
+        glass::pill_slides();
+        let mut sv = crate::services::Services::default();
+        sv.buds.connected = true;
+        let config = crate::topbar::TopbarConfig { island_enabled: true, ..Default::default() };
+        let ctx = crate::topbar::Ctx {
+            sv: &sv,
+            media: &State::default(),
+            island: PillState::default(),
+            island_open: false,
+            applet_open: false,
+            open: Vec::new(),
+            island_morph: None,
+            look,
+            off: look.fg_subtle,
+            mark: look.accent,
+            least: 0.0,
+            base_look: look,
+            config,
+            now: chrono::Local::now(),
+        };
+        laid(crate::topbar::Topbar::scrolled_to(None).dynamic_island(&ctx), &renderer);
+        assert_eq!((glass::edges_off(), glass::slides_from(0.0, 200.0)), ((0.0, 0.0), None));
+        // As it was, for the test after this one.
+        said::bar_has(None, 1.0);
+        glass::bar_pill_is(None);
     }
 
     #[test]
@@ -4715,6 +4863,7 @@ mod tests {
             tone: g.tone,
             neutral: false,
             handle: glass::Handle::TODAY,
+            pill_shadow: None,
         }
     }
 
@@ -4788,6 +4937,129 @@ mod tests {
         (2, [936, 472, 64, 2]), (1, [220, 30, 15, 1]), (2, [896, 472, 64, 2]),
         (1, [54, 8, 7, 1]), (38, [7635, 7972, 570, 33]), (25, [2074, 1195, 213, 19]),
     ];
+
+    /// The end of the way back, as it is seen: the island's window over the
+    /// bar's, whichever of them draws first and with either a frame late. The
+    /// pill is one card all along: no frame of two, nor of none (seen by the
+    /// owner as a blink, 23/12: with one card at once in the place of the other
+    /// there was a frame of both).
+    #[test]
+    fn the_pill_does_not_blink_as_the_bar_takes_it_back() {
+        use cosmic::iced::core::renderer::{Headless, Style};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        // Room for all of the open island: with less, what is over it goes.
+        const SIZE: Size = Size::new(504.0, 60.0);
+        const OPEN_H: f32 = 50.0;
+        const FRAMES: usize = 160;
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut r = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+        // How much a frame of a window hides at the place of the card alone,
+        // and at the place of what is written on it.
+        let mut frame = |view: Element<'_, Msg>, cache: Cache, now: Instant, said: &mut Vec<Msg>| {
+            let mut ui = UserInterface::build(view, SIZE, cache, &mut r);
+            let event = Event::Window(window::Event::RedrawRequested(now));
+            let _ = ui.update(&[event], mouse::Cursor::Unavailable, &mut r, &mut cosmic::iced::core::clipboard::Null, said);
+            let style = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: 1.0 };
+            let mut on = |ground: Color| {
+                ui.draw(&mut r, &cosmic::Theme::dark(), &style, mouse::Cursor::Unavailable);
+                let shot = r.screenshot(Size::new(SIZE.width as u32, SIZE.height as u32), 1.0, ground);
+                [190usize, 252].map(|x| f32::from(shot[(19 * SIZE.width as usize + x) * 4]) / 255.0)
+            };
+            let (black, white) = (on(Color::BLACK), on(Color::WHITE));
+            let hidden = [0, 1].map(|n| 1.0 - (white[n] - black[n]));
+            let hidden = [hidden[0], hidden[1], black[1]];
+            (hidden, ui.into_cache())
+        };
+        let ink = || -> Element<'static, Msg> {
+            let ink = container(widget::Space::new().width(40).height(10)).class(cosmic::style::Container::Custom(Box::new(|_| {
+                container::Style { background: Some(Color::BLACK.into()), ..Default::default() }
+            })));
+            container(ink).width(220).height(30).align_x(Alignment::Center).align_y(Alignment::Center).into()
+        };
+        let none = Shadow::default();
+        let cases = [0.2, 0.74, 1.0].into_iter().flat_map(|opacity| [(opacity, true), (opacity, false)]);
+        for (opacity, island_first) in cases {
+            let glass = glass::IslandGlass { opacity, tone: 0.0 };
+            let live = Pill::live(false);
+            let physics = IslandPhysics::Ios;
+            let mut now = Instant::now();
+            let mut morph = Morph::open(live, 468.0, 5.0, physics, Feel::of(physics), true);
+            while morph.is_moving() {
+                now += Duration::from_millis(16);
+                morph.advance(now, OPEN_H);
+            }
+            glass::opened();
+            morph.close(live);
+            let morph = Cell::new(morph);
+            let mut covers = true;
+            let (mut islands, mut bars) = (Cache::default(), Cache::default());
+            let (mut island_seen, mut bar_seen) = (Vec::new(), Vec::new());
+            let mut folded = None;
+            for n in 0..FRAMES {
+                now += Duration::from_millis(16);
+                let mut said = Vec::new();
+                let shown = covers;
+                for turn in [island_first, !island_first] {
+                    if turn {
+                        let coat = Coat { notch: false, bg: glass.card(0.0), edge: glass.card(0.0), shadow: Color::TRANSPARENT, tone: 0.0, ..glass_coat(true) };
+                        let open = widget::Space::new().width(468).height(OPEN_H).into();
+                        let clip = MorphClip { children: [open, ink()], width: 468.0, top: 5.0, coat, morph: &morph };
+                        let view = container(Element::new(clip)).width(Length::Fill).align_x(Alignment::Center).padding(Padding { top: 5.0, ..Padding::ZERO });
+                        let (hidden, cache) = frame(view.into(), std::mem::take(&mut islands), now, &mut said);
+                        islands = cache;
+                        island_seen.push(hidden);
+                    } else {
+                        let border = Border { radius: 15.0.into(), ..Default::default() };
+                        let pill = PillGrow {
+                            id: cosmic::iced::core::widget::Id::new("pill"),
+                            content: ink(),
+                            coat: PillCoat { bg: glass.card(0.0), border, shadow: none, hairline: false },
+                            lens: !shown,
+                            tone: 0.0,
+                            notch: false,
+                            grow_at: None,
+                            leaving: false,
+                            gone_w: 88.0,
+                            animated: true,
+                            physics,
+                            on_gone: Msg::Tick,
+                        };
+                        let pill: Element<'_, Msg> = if shown { widget::Space::new().width(220).height(30).into() } else { pill.into() };
+                        let view = container(pill).width(Length::Fill).align_x(Alignment::Center).padding(Padding { top: 4.0, ..Padding::ZERO });
+                        let (hidden, cache) = frame(view.into(), std::mem::take(&mut bars), now, &mut said);
+                        bars = cache;
+                        bar_seen.push(hidden);
+                    }
+                }
+                if said.iter().any(|m| matches!(m, Msg::Morph(Told::Collapsed))) {
+                    covers = false;
+                    folded = Some(n);
+                }
+            }
+            let folded = folded.expect("it folded back");
+            assert!(island_seen.last().unwrap()[0] < 0.01, "nothing is left of the island's");
+            for (late_island, late_bar) in [(0, 0), (1, 0), (0, 1)] {
+                let (mut last, mut going) = ([opacity, 1.0], 0.0);
+                for n in folded..FRAMES {
+                    let (island, bar) = (island_seen[n - late_island], bar_seen[n - late_bar]);
+                    let seen = [0, 1].map(|at| 1.0 - (1.0 - island[at]) * (1.0 - bar[at]));
+                    let told = format!("{opacity}, island first {island_first}, late {late_island} {late_bar}, frame {}: {last:?} {seen:?}", n - folded);
+                    assert!((seen[0] - opacity).abs() < 0.06, "the card: {told}");
+                    // Off the straight line from the frame before to the next:
+                    // two shades of 255, over a ground 160 away from the card.
+                    let goes = seen[0] - last[0];
+                    assert!((goes - going).abs() / 2.0 * 160.0 < 2.0, "the card steps: {told}");
+                    going = goes;
+                    // Black on a light card, over a white ground.
+                    let ink = island[2] + (1.0 - island[1]) * (bar[2] + (1.0 - bar[1]));
+                    assert!(ink < 0.2, "what is written: {ink} {told}");
+                    last = seen;
+                }
+            }
+            glass::opened();
+        }
+    }
 
     /// Today's colours, opaque and on the glass, with an accent of the shell's
     /// and a deep one: what they were on 651e1083, before any of `nevoa` was

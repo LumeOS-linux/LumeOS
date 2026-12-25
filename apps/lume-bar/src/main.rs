@@ -49,7 +49,7 @@ use cosmic::widget::{self, container, svg, text};
 use cosmic::{Application, Element};
 use lume_shell_core::monitors::lume_wm;
 use lume_shell_core::media;
-use lume_ui::backing::{self, BAR_H, FONT_PX, SCRIM_H};
+use lume_ui::backing::{self, BAR_H, FONT_PX};
 
 type WlOutput = cosmic::cctk::wayland_client::protocol::wl_output::WlOutput;
 
@@ -321,7 +321,7 @@ struct Bar {
     core: Core,
     /// The bar's layer, and the output it was made on.
     surface: Option<(window::Id, WlOutput)>,
-    /// Extended `Layer::Bottom` wallpaper scrim (88 px tall, click-through, behind windows)
+    /// Extended `Layer::Bottom` wallpaper scrim (`backing::scrim_h` px tall, click-through, behind windows)
     /// used in Tahoe `Transparent` mode so the scrim feathers smoothly past the 38 px bar.
     scrim_surface: Option<(window::Id, WlOutput)>,
     outputs: Vec<(Option<String>, WlOutput)>,
@@ -460,13 +460,13 @@ impl Bar {
         }
         let ask = backing::Ask {
             wall: self.wallpaper_top.map(|w| w.hard),
+            luminance: self.wallpaper_top.map(|w| w.luminance),
             ink: match self.config.topbar_tahoe_ink {
                 topbar::TahoeInk::Light => Some(true),
                 topbar::TahoeInk::Dark => Some(false),
                 topbar::TahoeInk::Auto => None,
             },
             floor: if self.config.topbar_tahoe_scrim { self.config.topbar_tahoe_scrim_opacity } else { 0.0 },
-            theme_dark: self.look.dark,
         };
         let last = self.backing.get();
         if let Some((was, tokens, b)) = last
@@ -475,7 +475,7 @@ impl Bar {
         {
             return Some(b);
         }
-        let b = ask.answer(&self.look.bar, last.map_or(self.look.dark, |(_, _, b)| b.light));
+        let b = ask.answer(&self.look.bar, last.is_none_or(|(_, _, b)| b.light));
         self.backing.set(Some((ask, self.look.tokens, b)));
         Some(b)
     }
@@ -669,7 +669,7 @@ impl Bar {
         Task::batch([sync, warm, launcher_warm, monitor, launchpad, settings, sample_wall])
     }
 
-    /// Mounts or removes the extended `Layer::Bottom` wallpaper scrim (`SCRIM_H` px tall,
+    /// Mounts or removes the extended `Layer::Bottom` wallpaper scrim (`backing::scrim_h` px tall,
     /// click-through, strictly above `hyprpaper` and behind all app windows).
     fn sync_scrim_surface(&mut self) -> Task<Message> {
         let want = self.config.topbar_style == topbar::TopbarStyle::Transparent && !self.veil().is_none();
@@ -693,6 +693,7 @@ impl Bar {
             .unwrap_or_else(Task::none);
         let id = window::Id::unique();
         self.scrim_surface = Some((id, output.clone()));
+        let h = backing::scrim_h();
         old.chain(get_layer_surface(SctkLayerSurfaceSettings {
             id,
             layer: Layer::Bottom,
@@ -700,10 +701,10 @@ impl Bar {
             anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
             output: IcedOutput::Output(output),
             namespace: SCRIM_NAMESPACE.to_string(),
-            size: Some((None, Some(SCRIM_H as u32))),
+            size: Some((None, Some(h as u32))),
             exclusive_zone: -1,
             input_zone: Some(Vec::new()),
-            size_limits: Limits::NONE.min_width(1.0).min_height(SCRIM_H).max_width(16384.0).max_height(SCRIM_H),
+            size_limits: Limits::NONE.min_width(1.0).min_height(h).max_width(16384.0).max_height(h),
             ..Default::default()
         }))
     }
@@ -976,7 +977,8 @@ fn save_wallpaper_cache(cache_path: &Path, entries: &[WallpaperCacheEntry]) {
 /// picture is read.
 fn guess_wallpaper_top(cache_path: &Path, key: &WallpaperKey) -> Option<WallTop> {
     let e = load_wallpaper_cache(cache_path).into_iter().find(|e| e.key == *key)?;
-    let (luminance, gray) = if e.dark_top { (0.0, 0) } else { (1.0, u8::MAX) };
+    // Not dark says no more than that: how light, once it is read.
+    let (luminance, gray) = if e.dark_top { (0.0, 0) } else { (dark_to(), u8::MAX) };
     Some(WallTop { luminance: e.luminance.unwrap_or(luminance), hard: e.hard.unwrap_or(backing::Hard::flat([gray; 3])) })
 }
 
@@ -1585,7 +1587,7 @@ impl Application for Bar {
         let bar_glass = self.bar_glass().and_then(|l| l.glass);
         let bar: Element<'_, Message> = match style {
             topbar::TopbarStyle::Transparent => {
-                // Tahoe bar-less mode over wallpaper: the extended 88 px gradient scrim
+                // Tahoe bar-less mode over wallpaper: the extended gradient scrim
                 // runs on `Layer::Bottom` (`lume_top_scrim`) so it feathers smoothly past
                 // the 38 px bar without ever tinting application windows. Only the side
                 // (left/right) whose text/icons are actually overlapped by a window gets

@@ -325,9 +325,27 @@ impl Motions {
     }
 
     fn lens_is_due(&self) -> bool {
+        self.would_change(&self.lens)
+    }
+
+    /// `lens` is not what the compositor has of the window.
+    fn would_change(&self, lens: &Option<Lens>) -> bool {
         match &self.object {
-            Some(object) => object.wants_lens(&self.lens),
-            None => self.lens.is_some(),
+            Some(object) => object.wants_lens(lens),
+            None => lens.is_some(),
+        }
+    }
+
+    /// Commits this lens at once, with what is on screen.
+    fn lens_now(&mut self, surface: &WlSurface, lens: Option<Lens>) {
+        if self.is_closed(surface) {
+            return;
+        }
+        self.lens = lens;
+        if let Some(object) = self.object(surface)
+            && object.lens(lens)
+        {
+            surface.commit();
         }
     }
 
@@ -464,6 +482,94 @@ impl Motions {
             self.object = Object::new(surface);
         }
         self.object.as_mut()
+    }
+}
+
+/// A lens that goes from one window to another in one go
+/// ([`iced_runtime::platform_specific::wayland::lens::trade`]). Two surfaces
+/// have no frame in common, but both commits are written one after the other,
+/// with the buffers they have, for the compositor to read together.
+#[derive(Debug, Default)]
+pub(crate) struct Trade {
+    sides: Vec<Side>,
+}
+
+#[derive(Debug)]
+struct Side {
+    id: window::Id,
+    lens: Option<Lens>,
+    /// Known once its frame is about to be committed.
+    surface: Option<WlSurface>,
+}
+
+impl Trade {
+    /// Takes in what a window said as it was drawn. `true` if it waits for the
+    /// other one; otherwise it goes with its own frame, as any.
+    pub(crate) fn said(
+        &mut self,
+        motions: &mut Motions,
+        drawn: &iced_runtime::platform_specific::wayland::lens::Drawn,
+    ) -> bool {
+        let before = self.sides.iter().position(|side| side.id == drawn.id);
+        let lens = drawn.lens.filter(Lens::is_finite);
+
+        if !drawn.trades || !motions.would_change(&lens) {
+            if let Some(before) = before {
+                _ = self.sides.remove(before);
+            }
+            return false;
+        }
+
+        match before {
+            Some(before) => self.sides[before].lens = lens,
+            None => self.sides.push(Side { id: drawn.id, lens, surface: None }),
+        }
+        true
+    }
+
+    /// The window is gone: the other one's goes by itself.
+    pub(crate) fn forget(&mut self, id: window::Id) {
+        self.sides.retain(|side| side.id != id);
+    }
+
+    /// The frame of `id` is about to be committed. Once there is a side that
+    /// takes a lens and one that gives one up, commits both. `true` if it did.
+    pub(crate) fn before_frame(
+        &mut self,
+        motions: &mut HashMap<window::Id, Motions>,
+        id: window::Id,
+        surface: &WlSurface,
+        size: Size,
+    ) -> bool {
+        let Some(side) = self.sides.iter_mut().find(|side| side.id == id)
+        else {
+            return false;
+        };
+        if size.width < 2.0 || size.height < 2.0 {
+            return false;
+        }
+        side.surface = Some(surface.clone());
+
+        let ready = |takes: bool| {
+            self.sides.iter().position(|side| {
+                side.surface.is_some() && side.lens.is_some() == takes
+            })
+        };
+        let (Some(takes), Some(gives)) = (ready(true), ready(false)) else {
+            return false;
+        };
+
+        // The one that takes it first: read apart, there would be two for a
+        // moment, and not none.
+        for side in [&self.sides[takes], &self.sides[gives]] {
+            if let Some(motions) = motions.get_mut(&side.id)
+                && let Some(surface) = &side.surface
+            {
+                motions.lens_now(surface, side.lens);
+            }
+        }
+        self.sides.clear();
+        true
     }
 }
 
@@ -925,6 +1031,73 @@ mod tests {
         motions.before_frame(&surface, OPEN);
         assert_eq!(sent(&motions), None);
         assert!(!motions.set_lens(None));
+    }
+
+    #[test]
+    fn a_lens_goes_from_one_window_to_another_at_once() {
+        let drawn = |id, lens, trades| {
+            iced_runtime::platform_specific::wayland::lens::Drawn { id, lens, trades }
+        };
+        let (from, to) = (window::Id::unique(), window::Id::unique());
+        let (mut one, one_surface, _wire) = shown_at(3);
+        let (two, two_surface, _wire) = shown_at(3);
+        assert!(one.set_lens(Some(lens(10.0))));
+        one.before_frame(&one_surface, OPEN);
+        let mut motions = HashMap::from([(from, one), (to, two)]);
+        let mut trade = Trade::default();
+
+        // The one that takes it is drawn first, a frame or two: it waits.
+        for _ in 0..2 {
+            let said = drawn(to, Some(lens(4.0)), true);
+            assert!(trade.said(motions.get_mut(&to).unwrap(), &said));
+            motions.get_mut(&to).unwrap().before_frame(&two_surface, OPEN);
+            assert!(!trade.before_frame(&mut motions, to, &two_surface, OPEN));
+            assert_eq!(sent(&motions[&to]), None);
+        }
+        assert!(trade.said(motions.get_mut(&from).unwrap(), &drawn(from, None, true)));
+        motions.get_mut(&from).unwrap().before_frame(&one_surface, OPEN);
+        assert_eq!(sent(&motions[&from]), Some(lens(10.0)), "still there");
+        assert!(trade.before_frame(&mut motions, from, &one_surface, OPEN));
+        assert_eq!((sent(&motions[&from]), sent(&motions[&to])), (None, Some(lens(4.0))));
+        // Said again, it is what each has.
+        assert!(!trade.said(motions.get_mut(&to).unwrap(), &drawn(to, Some(lens(4.0)), true)));
+        assert!(!trade.said(motions.get_mut(&from).unwrap(), &drawn(from, None, true)));
+
+        // With no other one, not to be waited for any more: by itself.
+        assert!(trade.said(motions.get_mut(&to).unwrap(), &drawn(to, None, true)));
+        assert!(!trade.said(motions.get_mut(&to).unwrap(), &drawn(to, None, false)));
+        assert!(!trade.before_frame(&mut motions, to, &two_surface, OPEN));
+        assert!(motions.get_mut(&to).unwrap().set_lens(None));
+    }
+
+    #[test]
+    fn a_window_that_goes_leaves_nobody_waiting_for_its_lens() {
+        let drawn = |id, lens, trades| {
+            iced_runtime::platform_specific::wayland::lens::Drawn { id, lens, trades }
+        };
+        let (gone, stays) = (window::Id::unique(), window::Id::unique());
+        let (mut one, one_surface, _wire) = shown_at(3);
+        let (two, two_surface, _wire) = shown_at(3);
+        assert!(one.set_lens(Some(lens(10.0))));
+        one.before_frame(&one_surface, OPEN);
+        let mut motions = HashMap::from([(gone, one), (stays, two)]);
+        let mut trade = Trade::default();
+
+        // One waits, the other said its part, and is closed before its frame.
+        assert!(trade.said(motions.get_mut(&stays).unwrap(), &drawn(stays, Some(lens(4.0)), true)));
+        assert!(!trade.before_frame(&mut motions, stays, &two_surface, OPEN));
+        assert!(trade.said(motions.get_mut(&gone).unwrap(), &drawn(gone, None, true)));
+        trade.forget(gone);
+        _ = motions.remove(&gone);
+
+        // On its next frame, with no trade, the one that stays has its lens.
+        let two = motions.get_mut(&stays).unwrap();
+        assert!(!trade.said(two, &drawn(stays, Some(lens(4.0)), false)));
+        assert!(two.set_lens(Some(lens(4.0))));
+        two.before_frame(&two_surface, OPEN);
+        assert_eq!(sent(two), Some(lens(4.0)));
+        assert!(!trade.before_frame(&mut motions, stays, &two_surface, OPEN));
+        assert!(trade.sides.is_empty());
     }
 
     #[test]
