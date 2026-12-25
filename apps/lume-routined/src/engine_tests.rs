@@ -829,3 +829,78 @@ fn a_new_one_saved_twice_with_its_id_is_one() {
     }
     assert_eq!(t.e.routines().routines.len(), 1);
 }
+
+/// Every request that could write `routines.json`, with the code it is refused with.
+fn ask_all<St: Store>(e: &mut Engine<Fake, St>, now: Now, id: &str) -> Vec<(&'static str, Option<&'static str>)> {
+    let code = |r: Result<(), Refusal>| r.err().map(|e| e.code);
+    let of = |id: &str| Routine { id: id.into(), ..youtube() };
+    vec![
+        ("save, new, no id", code(e.save(now, of(""), 0).map(|_| ()))),
+        ("save, new, its id", code(e.save(now, of("r-0a1b2c3d"), 0).map(|_| ()))),
+        ("save", code(e.save(now, of(id), youtube().rev).map(|_| ()))),
+        ("delete", code(e.delete(now, id, youtube().rev))),
+        ("move", code(e.move_to(now, id, 0))),
+        ("set on", code(e.set(now, id, true))),
+        ("set off", code(e.set(now, id, false))),
+        ("resume", code(e.resume(now))),
+        ("stop_all", code(e.stop_all(now))),
+    ]
+}
+
+#[test]
+fn an_unreadable_file_is_never_written_over_by_any_request() {
+    use crate::store::{FileStore, Paths, load_routines};
+    let id = youtube().id;
+    let dir = std::env::temp_dir().join(format!("lume-routined-test-broken-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let paths = Paths::under(&dir);
+    let good = serde_json::to_vec(&list(vec![youtube()])).unwrap();
+    std::fs::create_dir_all(paths.routines.parent().unwrap()).unwrap();
+    let now = Now { at: Instant::now(), ms: 1_798_145_400_000 };
+    let owed = || Owed { v: 1, owed: Vec::new() };
+    for broken in [&b"{ \"v\": 1, \"routines\": [ not json"[..], &b""[..], &br#"{"v":2,"routines":[]}"#[..]] {
+        let same = |what: &str| assert_eq!(std::fs::read(&paths.routines).unwrap(), broken, "{what}");
+
+        // Broken before it starts.
+        std::fs::write(&paths.routines, broken).unwrap();
+        let store = FileStore { paths: paths.clone() };
+        let mut e = Engine::new(Fake::with_filter("none"), store, load_routines(&paths.routines), owed(), now);
+        for (what, code) in ask_all(&mut e, now, &id) {
+            assert_eq!(code, Some("not_ready"), "{what}");
+            same(what);
+        }
+        assert_eq!(e.stop(now, &id).unwrap_err().code, "unknown_routine");
+        e.quit(now);
+        same("on leaving");
+
+        // Broken while it runs, with the gray on, and told.
+        std::fs::write(&paths.routines, &good).unwrap();
+        let store = FileStore { paths: paths.clone() };
+        let mut e = Engine::new(Fake::with_filter("none"), store, load_routines(&paths.routines), owed(), now);
+        e.front(now, yt(), false);
+        assert_eq!(e.hands().filter(), "greyscale");
+        std::fs::write(&paths.routines, broken).unwrap();
+        e.reload(now, load_routines(&paths.routines));
+        assert_eq!(e.hands().filter(), "none", "given back");
+        for (what, code) in ask_all(&mut e, now, &id) {
+            assert_eq!(code, Some("not_ready"), "{what}, once told");
+            same(what);
+        }
+        let _ = e.stop(now, &id);
+        e.quit(now);
+        same("on leaving, once told");
+
+        // Broken a moment ago, and a request comes before it is told.
+        std::fs::write(&paths.routines, &good).unwrap();
+        let store = FileStore { paths: paths.clone() };
+        let mut e = Engine::new(Fake::with_filter("none"), store, load_routines(&paths.routines), owed(), now);
+        std::fs::write(&paths.routines, broken).unwrap();
+        for (what, code) in ask_all(&mut e, now, &id) {
+            assert_eq!(code, Some("failed"), "{what}, not told yet");
+            same(what);
+        }
+        e.quit(now);
+        same("on leaving, not told yet");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

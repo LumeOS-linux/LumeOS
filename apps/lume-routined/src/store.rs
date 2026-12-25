@@ -169,6 +169,10 @@ impl Store for FileStore {
     }
 
     fn save_routines(&mut self, routines: &Routines) -> io::Result<()> {
+        // Broken by hand since it was read, and not told yet: never written over.
+        if load_routines(&self.paths.routines).is_none() {
+            return Err(io::Error::other("the file there cannot be read"));
+        }
         write_whole(&self.paths.routines, &serde_json::to_vec_pretty(routines)?)
     }
 
