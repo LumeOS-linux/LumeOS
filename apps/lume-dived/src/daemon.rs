@@ -384,6 +384,7 @@ impl SharedState {
             // Nobody has heard lume-comp yet.
             coming_on: config.enabled,
             one_escape: false,
+            esc_ends_the_look: false,
             outside_shut: false,
             accessibility: None,
             only_looks_here: !onde::acts_here(),
@@ -1275,6 +1276,12 @@ impl SharedState {
     /// user turned the Dive on (R3-D1).
     pub(crate) fn acts_on_windows(&self) -> bool {
         self.mode() == DiveMode::Act && self.config.enabled
+    }
+
+    /// Whether lume-comp is to listen for Esc twice in a turn that begins now: in what may act, and on a machine where the Dive only
+    /// looks as well, where nothing but Esc and the button ends an answer. Elsewhere a turn that only looks asks for it once it acts.
+    fn wants_to_be_heard(&self) -> bool {
+        self.acts_on_windows() || self.config.enabled && self.status.only_looks_here
     }
 
     /// Sets `lease_active` and tells the clients, only when it changes.
@@ -2265,7 +2272,7 @@ impl Drop for CompTurn {
 async fn open_comp_turn(shared: &Arc<Mutex<SharedState>>, turn: u64, since: Accepted) {
     let socket = {
         let st = shared.lock().await;
-        if st.turns != turn || !st.acts_on_windows() || st.comp_turn.is_some() {
+        if st.turns != turn || !st.wants_to_be_heard() || st.comp_turn.is_some() {
             // It gets no lease, or it has one open.
             return;
         }
@@ -2275,12 +2282,14 @@ async fn open_comp_turn(shared: &Arc<Mutex<SharedState>>, turn: u64, since: Acce
     let known = opened.as_ref().err().is_none_or(|err| classify_dive_error(err) != DiveFailure::NoDiveProtocol);
     trace::emit("turn.watched", json!({ "known": known, "error": opened.as_ref().err().map(ToString::to_string) }));
     let mut st = shared.lock().await;
-    if st.turns != turn || !st.turn_open || st.stopped_by.is_some() || !st.acts_on_windows() || st.comp_turn.is_some() {
+    if st.turns != turn || !st.turn_open || st.stopped_by.is_some() || !st.wants_to_be_heard() || st.comp_turn.is_some() {
         return;
     }
     match opened {
         Ok(client) => {
             st.comp_turn = Some(hold(shared, client, turn, since));
+            // The window promises it only where it is so, and it is told of with the next status.
+            st.status.esc_ends_the_look = !st.acts_on_windows();
         }
         Err(err) if known => {
             if !st.turned_away(&err) {
@@ -4438,6 +4447,7 @@ pub(crate) async fn start_prompt_turn(
         st.lease_before_turn = st.old_lease();
         st.turn_open = true;
         st.stopped_by = None;
+        st.status.esc_ends_the_look = false;
         // It begins with nothing of before.
         st.lease = None;
         st.let_go_of_turn();

@@ -668,6 +668,61 @@ async fn a_long_request_ends_when_the_screen_is_locked_between_two_tools() {
     shut(&[]);
 }
 
+/// Nothing acts, and Esc twice ends the answer all the same: lume-comp listens for as long as the request runs. One that does not know of
+/// turns hears nothing, and then the window does not say that it does.
+#[tokio::test]
+async fn esc_twice_ends_an_answer_where_it_only_looks() {
+    shut(&ALL);
+    for (name, listens) in [("turn-only-looks-esc", true), ("only-looks-no-esc", false)] {
+        let (sock, seen) = fake_comp(name, "ok");
+        let shared = acting(&sock);
+        shared.lock().await.config.told = Some(TOLD);
+        let cli = FakeCli::saying(name, "cat > $d/heard\nexec sleep 60");
+        shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+        let asked = || fs::read_dir(&cli.calls).unwrap().flatten().find(|call| fs::metadata(call.path().join("heard")).is_ok_and(|heard| heard.len() > 0));
+        crate::capture::PICTURE.set(Some(taken()));
+        let mut events = shared.lock().await.events_tx.subscribe();
+        assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok, "{name}");
+        for _ in 0..400 {
+            if asked().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let model = asked().expect("the model is at work").file_name().to_string_lossy().into_owned();
+        let turn = {
+            let st = shared.lock().await;
+            assert_eq!((st.comp_turn.is_some(), st.status.esc_ends_the_look), (listens, listens), "{name}");
+            st.turns
+        };
+        // Of a request that is over already it is not.
+        on_aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape, Some(turn + 7));
+        assert_eq!(shared.lock().await.turn_open, listens, "{name}: with a turn of its own it knows which one was meant");
+        if listens {
+            on_aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape, Some(turn));
+        }
+        let (ok, summary) = tokio::time::timeout(Duration::from_secs(5), finished(&mut events)).await.expect("it ends");
+        assert!(!ok && summary.contains("você apertou Esc duas vezes"), "{name}: {summary}");
+        for _ in 0..80 {
+            if !Path::new("/proc").join(&model).exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!Path::new("/proc").join(&model).exists(), "{name}: the program of the AI goes with it");
+        assert!(shared.lock().await.comp_turn.is_none(), "{name}: and the next Esc is for the app");
+        assert_eq!(asked_to_act(&seen), Vec::<Value>::new(), "{name}");
+    }
+    // Where it may act a request that only looks is as before.
+    shut(&[]);
+    let (sock, seen) = fake_comp("turn-looks-where-it-acts", "ok");
+    let shared = acting(&sock);
+    shared.lock().await.status.mode = DiveMode::Guide;
+    let turn = { let mut st = shared.lock().await; st.turns += 1; st.turn_open = true; st.turns };
+    open_comp_turn(&shared, turn, Accepted::now()).await;
+    assert!(shared.lock().await.comp_turn.is_none() && !seen.lock().unwrap().iter().any(|r| r["op"] == "dive_turn"));
+}
+
 /// The title of the window says nothing of the vault that is open in a tab of it: a tool tells neither the tab nor the rest.
 #[tokio::test]
 async fn a_private_tab_keeps_all_of_the_window_from_a_tool() {

@@ -65,6 +65,9 @@ pub struct DiveStatus {
     /// lume-comp said that one Esc stops the Dive (`one_escape`). Without that it takes two.
     #[serde(default)]
     pub one_escape: bool,
+    /// The turn that runs only looks, and lume-comp said that it listens for Esc twice all the same.
+    #[serde(default)]
+    pub esc_ends_the_look: bool,
     /// What there is to say about the accessibility of the session, if anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accessibility: Option<Accessibility>,
