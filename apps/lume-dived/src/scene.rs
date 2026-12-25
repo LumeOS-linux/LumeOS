@@ -976,14 +976,23 @@ impl SceneClient {
             .or_else(|| wm.windows.iter().find(|w| w.focused));
         let mut scene = match win {
             None => Scene::empty(rev, None, "no focused window"),
-            Some(win) => match tokio::time::timeout(BUILD_TIMEOUT, self.build_for(rev, win, wm, output_scale(wm, win))).await {
-                Ok(Ok(scene)) => scene,
-                Ok(Err(note)) => {
-                    let no_tree = note.ends_with(NO_TREE);
-                    Scene { no_tree, ..Scene::empty(rev, Some(win), note) }
+            Some(win) => {
+                let building = EXPIRED.scope(Default::default(), async {
+                    let built = self.build_for(rev, win, wm, output_scale(wm, win)).await;
+                    (built, EXPIRED.with(std::cell::RefCell::take))
+                });
+                match tokio::time::timeout(BUILD_TIMEOUT, building).await {
+                    Ok((built, expired)) => {
+                        let mut scene = built.unwrap_or_else(|note| {
+                            let no_tree = note.ends_with(NO_TREE);
+                            Scene { no_tree, ..Scene::empty(rev, Some(win), note) }
+                        });
+                        scene.late = self.kept_silent(&scene, win, expired).await;
+                        scene
+                    }
+                    Err(_) => Scene::of_a_late_app(rev, win),
                 }
-                Err(_) => Scene::of_a_late_app(rev, win),
-            },
+            }
         };
         scene.build_ms = started.elapsed().as_millis() as u64;
         let scene = Arc::new(scene);
@@ -997,6 +1006,20 @@ impl SceneClient {
             st.recent.remove(0);
         }
         scene
+    }
+
+    /// Whether the app of `win` left a question of this reading without an answer, one of `expired`, and no tab in use was read. Another app
+    /// that hangs says nothing of this one. Without the registry nobody was asked at all.
+    async fn kept_silent(&self, scene: &Scene, win: &WmWindow, expired: HashSet<String>) -> bool {
+        if expired.is_empty() || scene.shows_tab(|_| true) {
+            return false;
+        }
+        if expired.contains(REGISTRY) || scene.frame.as_ref().is_some_and(|frame| expired.contains(&frame.bus)) {
+            return true;
+        }
+        let Ok(conn) = self.connection().await else { return false };
+        let whose = join_all(expired.iter().map(|bus| process_of(&conn, bus))).await;
+        win.pid != 0 && whose.contains(&Some(win.pid))
     }
 
     /// Whether the process shows any window on the accessibility bus. `None`: the bus did not say.
@@ -1909,6 +1932,11 @@ impl SceneClient {
     }
 }
 
+tokio::task_local! {
+    /// The names on the bus of those who did not answer in time while one window is read.
+    static EXPIRED: std::cell::RefCell<HashSet<String>>;
+}
+
 /// The app was asked and kept silent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoAnswer;
@@ -1938,13 +1966,13 @@ async fn call_for<B>(
 where
     B: serde::Serialize + zbus::zvariant::DynamicType,
 {
-    tokio::time::timeout(
-        limit,
-        conn.call_method(Some(obj.bus.as_str()), obj.path.as_str(), Some(iface), method, body),
-    )
-    .await
-    .ok()?
-    .ok()
+    let asked = conn.call_method(Some(obj.bus.as_str()), obj.path.as_str(), Some(iface), method, body);
+    let Ok(reply) = tokio::time::timeout(limit, asked).await else {
+        // Whoever reads a window may want to know, see `SceneClient::build`.
+        let _ = EXPIRED.try_with(|all| all.borrow_mut().insert(obj.bus.clone()));
+        return None;
+    };
+    reply.ok()
 }
 
 async fn property(conn: &zbus::Connection, obj: &ObjRef, name: &str) -> Option<String> {
@@ -3462,6 +3490,67 @@ pub(crate) mod tests {
         assert_eq!(scene.find_by_name("buscar  PRODUTOS").unwrap().name, "Buscar produtos");
         assert_eq!(scene.find_by_name("buscar").unwrap().name, "Buscar produtos");
         assert!(scene.find_by_name("comprar").is_none());
+    }
+
+    /// A bus with the app of the window, process 41, and another one, 42. Neither has a window to tell of, and those of `hang` never answer.
+    async fn a_bus_where(hang: &'static [&'static str]) -> (SceneClient, zbus::Connection) {
+        use zbus::zvariant::OwnedObjectPath;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let app = zbus::connection::Builder::async_io_unix_stream(theirs).server(zbus::Guid::generate()).unwrap().p2p().build();
+        let dive = zbus::connection::Builder::async_io_unix_stream(ours).p2p().build();
+        let (app, dive) = tokio::join!(app, dive);
+        let (app, dive) = (app.unwrap(), dive.unwrap());
+        let mut calls = zbus::MessageStream::from(&app);
+        let answers = app.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(call)) = calls.next().await {
+                let header = call.header();
+                let to = header.destination().map(|name| name.to_string()).unwrap_or_default();
+                if hang.contains(&to.as_str()) {
+                    continue;
+                }
+                let refs = |all: &[&str]| -> Vec<(String, OwnedObjectPath)> { all.iter().map(|bus| (bus.to_string(), OwnedObjectPath::try_from("/app").unwrap())).collect() };
+                match header.member().map(|name| name.as_str()) {
+                    Some("GetChildren") if to == REGISTRY => answers.reply(&header, &refs(&[":1.1", ":1.2"])).await.unwrap(),
+                    Some("GetChildren") => answers.reply(&header, &refs(&[])).await.unwrap(),
+                    Some("GetConnectionUnixProcessID") => {
+                        let bus: String = call.body().deserialize().unwrap();
+                        answers.reply(&header, &if bus == ":1.1" { 41u32 } else { 42 }).await.unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let client = SceneClient::default();
+        client.inner.lock().await.conn = Some(dive);
+        (client, app)
+    }
+
+    /// A browser that hangs is not one without a tree: each question to it ends by itself long before the reading is given up on.
+    #[tokio::test]
+    async fn only_the_app_of_the_window_makes_its_list_late() {
+        let win = WmWindow { id: "1".into(), app_id: "firefox".into(), title: "Notícias".into(), pid: 41, focused: true, width: 800, height: 600, ..WmWindow::default() };
+        let wm = WmState { focused_window: Some("1".into()), windows: vec![win.clone()], ..WmState::default() };
+        for (what, hang, late) in [
+            ("it does not answer", &[":1.1"][..], true),
+            ("it answers and has no tree", &[], false),
+            ("another one does not answer", &[":1.2"], false),
+            ("neither does", &[":1.1", ":1.2"], true),
+            ("nobody tells which there are", &[REGISTRY], true),
+        ] {
+            let (client, _app) = a_bus_where(hang).await;
+            let scene = client.build(&wm).await;
+            assert!(scene.elements.is_empty() && scene.window_id == "1", "{what}");
+            assert_eq!(scene.late, late, "{what}: {:?}", scene.note);
+        }
+        // With the tab in use read, a page that is slow does not count.
+        let (client, _app) = a_bus_where(&[]).await;
+        let mut tab = element("Notícias", 0.0, 0.0, false);
+        (tab.role, tab.states) = ("tab", 1 << STATE_SELECTED);
+        let mut scene = Scene::empty(1, Some(&win), "");
+        assert!(client.kept_silent(&scene, &win, HashSet::from([":1.1".to_string()])).await);
+        scene.elements.push(tab);
+        assert!(!client.kept_silent(&scene, &win, HashSet::from([":1.1".to_string()])).await);
     }
 
     /// A page of a browser that knows its address by one name, and leaves the others empty.
