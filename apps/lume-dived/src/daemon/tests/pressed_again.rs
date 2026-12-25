@@ -508,10 +508,18 @@ async fn pressed_in(name: &str, prompt: &str, button: &'static str, held: WmStat
         // A page that is there as the Dive looks for the first time would be the screen that the click left: the same button on it,
         // one that buys, is turned down as done, here and on the main branch before.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        for (after, wm) in news.into_iter().filter(|_| !at_once) {
+        let last = news.len();
+        for (nth, (after, wm)) in (1..).zip(news).filter(|_| !at_once) {
             later(&mut *there.lock().await, Duration::from_secs(after - 1));
+            let mut st = there.lock().await;
             after_inputs(&comp, 1, wm.clone());
-            update_wm_state(&mut *there.lock().await, wm);
+            // What is on the last window is told together with it. Between the two the screen would describe a window that is gone, and a
+            // box for a file is looked at as soon as it is there: the same button in the same window, which is turned down.
+            if nth == last {
+                describe_screen(Some(then.clone()));
+            }
+            update_wm_state(&mut st, wm);
+            drop(st);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         describe_screen(Some(then));
