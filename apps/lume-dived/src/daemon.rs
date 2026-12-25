@@ -254,6 +254,8 @@ pub(crate) struct SharedState {
     lent_to: Option<(u64, u64)>,
     /// See `lapis::closes_what_was_left`.
     pub(crate) open_line: Option<crate::lapis::Left>,
+    /// See `lapis::gives_the_lock_back`.
+    pub(crate) left_locked: Option<crate::lapis::Left>,
     /// The last turn that had a lease: it gets no other.
     leased_turn: Option<u64>,
     /// The last turn that the direct Dive took: see `direct.rs`.
@@ -463,6 +465,7 @@ impl SharedState {
             outside_at_work: 0,
             lent_to: None,
             open_line: None,
+            left_locked: None,
             deaf: true,
             misses: 0,
             front: Front::default(),

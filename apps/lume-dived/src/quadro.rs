@@ -154,6 +154,11 @@ impl Board {
         self.is_in(scene) && has(self.line.1) && !has(marks.chosen) && (form, corners, arrow, pencil, text) == wanted
     }
 
+    /// Whether something on the board is chosen, by the user or by a shape that was just drawn.
+    pub(crate) fn has_chosen(&self, scene: &Scene) -> bool {
+        named(scene, self.marks.chosen).is_some()
+    }
+
     /// Whether the panel has the kinds of fill. The strokes have a `solid` of their own, which is there always.
     pub(crate) fn has_a_fill(&self, scene: &Scene) -> bool {
         named(scene, self.marks.fills).is_some()

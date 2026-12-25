@@ -1294,6 +1294,7 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
         this.broken = Some(format!("{:?} failed: {why}", line.said));
         return;
     }
+    crate::lapis::gives_the_lock_back(shared).await;
     hands.since = Some(Instant::now());
     let tugs = hands.leash.as_ref().and_then(Leash::tugs);
     let went = {

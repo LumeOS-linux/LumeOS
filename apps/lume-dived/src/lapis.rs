@@ -112,7 +112,7 @@ impl Queue {
     }
 }
 
-/// Where a line that goes corner by corner may be open still.
+/// Where a stop left something of a drawing in the app: a line that goes corner by corner may be open, or the tools stay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Left {
     window: String,
@@ -177,6 +177,31 @@ pub(crate) async fn closes_what_was_left(shared: &Arc<Mutex<SharedState>>) -> Re
     direct::send_to(shared, ops, vec![window]).await.map_err(|why| format!("{STAYS_OPEN} ({why})"))?;
     shared.lock().await.open_line = None;
     Ok(())
+}
+
+/// A stop also leaves the tools as the drawing needs them: they stay after each shape. The next drawing would take that for the wish of the
+/// user, and keep it. So the first act that finds the board in front puts it back, once. Not over what the user has chosen there or writes:
+/// that would be gone, and the act may be for it.
+pub(crate) async fn gives_the_lock_back(shared: &Arc<Mutex<SharedState>>) {
+    let is_there = |st: &SharedState| st.left_locked.as_ref().and_then(|left| left.is_in_front(&st.wm_state)).is_some();
+    if !is_there(&*shared.lock().await) {
+        return;
+    }
+    let scene = crate::actions::refresh_scene(shared, "lapis").await;
+    if scene.focused_field().is_some() {
+        return;
+    }
+    let Some(mut lapis) = Lapis::sees(shared, scene).await.filter(|lapis| !lapis.board.has_chosen(&lapis.scene)) else { return };
+    #[cfg(test)]
+    if let Some(eyes) = tests::EYES.take() {
+        lapis.eyes = eyes;
+    }
+    // Nobody waits long for this.
+    (lapis.locked, lapis.stuck) = (true, true);
+    let began = Instant::now();
+    let went = lapis.unlocks(shared).await;
+    trace::emit("lapis.lock_back", json!({ "ms": began.elapsed().as_millis() as u64, "why": went.as_ref().err().map(|missed| &missed.why) }));
+    shared.lock().await.left_locked = None;
 }
 
 /// Begins as all that surely did nothing: see `direto::surely_nothing`.
@@ -265,12 +290,21 @@ impl Lapis {
 
     async fn gets_ready(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
         self.keys(shared, "escape").await?;
-        shared.lock().await.open_line.take_if(|open| open.window == self.window);
+        let was_left = {
+            let mut st = shared.lock().await;
+            st.open_line.take_if(|open| open.window == self.window);
+            st.left_locked.as_ref().is_some_and(|left| left.window == self.window)
+        };
         self.tool = None;
         self.takes(shared, Tool::Rectangle).await?;
         if !self.locks(shared).await? {
             // They stayed before, and the key took that off.
             self.turns(shared).await?;
+            if was_left {
+                // By a drawing that was stopped, and not by the user.
+                self.locked = true;
+                self.notes_the_lock(shared).await;
+            }
             self.tool = None;
             self.takes(shared, Tool::Rectangle).await?;
         }
@@ -282,9 +316,26 @@ impl Lapis {
 
     async fn turns(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
         self.told = false;
+        if !self.locked {
+            // Before the key: a stop may come right after it.
+            self.notes_the_lock(shared).await;
+        }
         self.keys(shared, self.board.lock.0).await?;
         self.locked = !self.locked;
+        if !self.locked {
+            shared.lock().await.left_locked = None;
+        }
         Ok(())
+    }
+
+    async fn notes_the_lock(&self, shared: &Arc<Mutex<SharedState>>) {
+        let left = self.left(shared).await;
+        shared.lock().await.left_locked = Some(left);
+    }
+
+    async fn left(&self, shared: &Arc<Mutex<SharedState>>) -> Left {
+        let title = shared.lock().await.wm_state.windows.iter().find(|w| w.id == self.window).map(|w| w.title.clone()).unwrap_or_default();
+        Left { window: self.window.clone(), title }
     }
 
     /// With a tool in hand, presses the key that makes the tools stay, and tells whether they stay now. No browser tells that. But to take it
@@ -832,11 +883,8 @@ impl Lapis {
     /// One click for each corner, and the last one on `closes`, or a key that ends the line.
     async fn clicks(&mut self, shared: &Arc<Mutex<SharedState>>, corners: &[(f64, f64)], closes: Option<(f64, f64)>) -> Result<(), Missed> {
         (self.by_corners, self.unclosed) = (true, true);
-        {
-            let mut st = shared.lock().await;
-            let title = st.wm_state.windows.iter().find(|w| w.id == self.window).map(|w| w.title.clone()).unwrap_or_default();
-            st.open_line = Some(Left { window: self.window.clone(), title });
-        }
+        let left = self.left(shared).await;
+        shared.lock().await.open_line = Some(left);
         let all: Vec<DiveInputOp> = corners.iter().chain(closes.iter()).map(|at| click(*at)).collect();
         for (i, some) in all.chunks(self.queue.together()).enumerate() {
             if SIGNS_IN_A_LINE && i > 0 && self.queue.acts >= SIGNS && !self.tells(shared, true).await {
@@ -905,6 +953,8 @@ pub(crate) mod tests {
     thread_local! {
         /// The words of the page after a stop.
         pub(crate) static PAGE_SAYS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+        /// What the hands that only put something back see of the app.
+        pub(super) static EYES: std::cell::RefCell<Option<Eyes>> = const { std::cell::RefCell::new(None) };
     }
 
     /// The middle of a button.
@@ -1824,6 +1874,92 @@ pub(crate) mod tests {
         assert!(!Browser::default().now(&seen).locked);
         daemon::as_task(&shared, lapis.ends(&shared)).await;
         assert!(!Browser::default().now(&seen).locked, "{:?}", told(&seen, 0));
+    }
+
+    /// The next drawing takes it off at its end, and does not take it for the wish of the user.
+    #[tokio::test]
+    async fn the_lock_that_a_stop_left_goes_with_the_next_drawing_and_that_of_the_user_stays() {
+        for (name, ours) in [("ours", true), ("theirs", false)] {
+            let (sock, seen) = daemon::tests::fake_comp(&format!("lapis-left-locked-{name}"), "ok");
+            let shared = daemon::tests::acting(&sock);
+            let app = Browser { locked: !ours, ..Browser::default() };
+            let mut lapis = app.opens(&shared, &seen).await;
+            daemon::as_task(&shared, lapis.ready(&shared)).await.unwrap();
+            // A stop drops them.
+            drop(lapis);
+            assert!(app.now(&seen).locked);
+            assert_eq!(shared.lock().await.left_locked.is_some(), ours, "{name}");
+            let mut lapis = app.opens(&shared, &seen).await;
+            daemon::as_task(&shared, async {
+                lapis.ready(&shared).await.unwrap();
+                assert!(app.now(&seen).locked, "{name}: the tools stay for the drawing");
+                lapis.ends(&shared).await;
+            })
+            .await;
+            assert_eq!(app.now(&seen).locked, !ours, "{name}");
+            assert!(shared.lock().await.left_locked.is_none(), "{name}");
+        }
+    }
+
+    /// Between two requests: once the one before gave it back, it is theirs alone. And one that they took off after a stop stays off.
+    #[tokio::test]
+    async fn a_lock_that_the_user_turns_on_or_off_between_two_requests_is_left_as_they_have_it() {
+        for (name, stopped, locked) in [("on-after-an-end", false, true), ("off-after-a-stop", true, false)] {
+            let (shared, seen, mut lapis) = taken(&format!("between-{name}")).await;
+            let app = Browser::default();
+            if !stopped {
+                daemon::as_task(&shared, lapis.ends(&shared)).await;
+            }
+            drop(lapis);
+            seen.lock().unwrap().push(json!({ "op": "dive_input", "ops": [{ "type": "key_combo", "keys": ["q"] }] }));
+            assert_eq!(app.now(&seen).locked, locked, "{name}");
+            // by the pointer
+            let (sees, how) = (Arc::clone(&seen), app.clone());
+            EYES.set(Some(Eyes::Told(Box::new(move |sign| how.now(&sees).tells(sign)))));
+            let from = ops(&seen).len();
+            daemon::as_task(&shared, gives_the_lock_back(&shared)).await;
+            assert_eq!(app.now(&seen).locked, locked, "{name}, by the pointer");
+            assert!(stopped || ops(&seen).len() == from, "{name}: it does not even ask");
+            // and by a drawing
+            let mut lapis = app.opens(&shared, &seen).await;
+            daemon::as_task(&shared, async {
+                lapis.ready(&shared).await.unwrap();
+                lapis.draw(&shared, &box_at(300.0, BLUE), &AREA).await.unwrap();
+                lapis.ends(&shared).await;
+            })
+            .await;
+            assert_eq!(app.now(&seen).locked, locked, "{name}, by a drawing");
+        }
+    }
+
+    /// The board has the half of a drawing on it, so the next request works with the pointer and makes nothing ready.
+    #[tokio::test]
+    async fn the_first_act_after_a_stop_puts_the_lock_back_once_and_never_over_what_is_chosen() {
+        let (shared, seen, lapis) = taken("lock-back").await;
+        drop(lapis);
+        let app = Browser::default();
+        let gives = async || {
+            let (sees, how) = (Arc::clone(&seen), app.clone());
+            EYES.set(Some(Eyes::Told(Box::new(move |sign| how.now(&sees).tells(sign)))));
+            let from = ops(&seen).len();
+            daemon::as_task(&shared, gives_the_lock_back(&shared)).await;
+            ops(&seen).len() - from
+        };
+        // the user has a shape in hand
+        describe_screen(Some(Light { tool: "v".into(), selects: true, drew: vec!["r".into()], ..Light::default() }.scene()));
+        assert_eq!(gives().await, 0);
+        assert!(shared.lock().await.left_locked.is_some(), "for the next one");
+        // another page of the same window
+        let calls = async |title: &str| shared.lock().await.wm_state.windows[0].title = title.into();
+        calls("Planilha de custos - Chromium").await;
+        assert_eq!(gives().await, 0);
+        calls("Excalidraw Whiteboard - Chromium").await;
+        let sees = Arc::clone(&seen);
+        describe_app(move || Browser::default().now(&sees).scene());
+        assert!(app.now(&seen).locked && gives().await > 0);
+        let now = app.now(&seen);
+        assert_eq!((now.locked, now.tool.as_str(), now.open), (false, "v", None), "{:?}", told(&seen, 0));
+        assert_eq!(gives().await, 0, "once");
     }
 
     /// With another tool the stroke would drag away what the user drew.
