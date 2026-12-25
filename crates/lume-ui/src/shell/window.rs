@@ -20,16 +20,19 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::fmt::Write as _;
 use std::rc::Rc;
+use std::sync::Mutex;
 
 use cosmic::Element;
 use cosmic::iced::advanced::layout::{self, Layout};
-use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
-use cosmic::iced::advanced::{Clipboard, Shell, mouse, overlay, renderer};
+use cosmic::iced::advanced::widget::{Operation, Tree, Widget};
+use cosmic::iced::advanced::{Clipboard, Shell, mouse, overlay, renderer, svg};
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Color, Length, Padding, Point, Rectangle, Size, Vector};
 use cosmic::widget;
+use lume_tokens::dots::{Dot, Sign};
 
 use crate::frame::{on_grid, physical_px};
 use crate::lights::{self, Light};
@@ -54,10 +57,6 @@ macro_rules! glyph {
     };
 }
 
-const MINIMIZE: &[u8] = glyph!("3 3 18 18", "3.2", "M6 12h12");
-const MAXIMIZE: &[u8] = glyph!("3 3 18 18", "3.2", "M6.5 6.5h11v11h-11z");
-const RESTORE: &[u8] = glyph!("3 3 18 18", "3.2", "M6 10h8v8h-8zM11 6h7v7");
-const CLOSE_WINDOW: &[u8] = glyph!("3 3 18 18", "3.2", "M7 7l10 10M17 7L7 17");
 /// The × of what is not a window, and is always seen.
 pub(crate) const CLOSE: &[u8] = glyph!("0 0 24 24", "2", "M7 7l10 10M17 7L7 17");
 
@@ -295,17 +294,16 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
         }
         items.push(middle);
         items.extend(self.end);
-        let lit = Rc::new(Cell::new(false));
         let buttons = in_order(self.buttons).map(|light| {
-            let (glyph, name) = match light {
-                Light::Minimize => (MINIMIZE, "Minimize"),
-                Light::Zoom if self.maximized => (RESTORE, "Restore"),
-                Light::Zoom => (MAXIMIZE, "Maximize"),
-                Light::Close => (CLOSE_WINDOW, "Close"),
+            let (sign, name) = match light {
+                Light::Minimize => (Sign::Minimize, "Minimize"),
+                Light::Zoom if self.maximized => (Sign::Restore, "Restore"),
+                Light::Zoom => (Sign::Maximize, "Maximize"),
+                Light::Close => (Sign::Close, "Close"),
             };
             // The corner of the screen closes a maximized window.
             let edge = if self.maximized && light == Light::Close { t.button_end } else { 0.0 };
-            let button = frame_button(glyph, name, active, light, Shape::of_window(t, edge), lit.clone(), &p, on(Event::Lights(lights::Event::Press(light))));
+            let button = frame_button(sign, name, active, Shape::of_window(t, edge), &p, on(Event::Lights(lights::Event::Press(light))));
             if light != Light::Zoom {
                 return button;
             }
@@ -314,7 +312,6 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
             hold(widget::mouse_area(button).on_right_press(menu.clone()), menu.clone())
         });
         let buttons = widget::row::with_children(buttons.collect::<Vec<Element<'a, M>>>());
-        let buttons: Element<'a, M> = Element::new(Lit { content: buttons.into(), lit });
         // At the top, however tall the bar is.
         let buttons: Element<'a, M> = widget::container(buttons).height(Length::Fill).into();
         // All the rest is what fills, so it is they that are given their room first.
@@ -407,67 +404,101 @@ fn glyph_button<'a, M: Clone + 'static>(
     if open { button } else { focus::tip(button, name, palette) }
 }
 
-/// The colour of one of the window's own, and that `times` as light.
-fn colour(p: &Palette, light: Light) -> Color {
-    match light {
-        Light::Minimize => p.window.minimize,
-        Light::Zoom => p.window.maximize,
-        Light::Close => p.window.close,
-    }
+/// The dot of one of the window's own and its sign: at rest, under the pointer
+/// and pressed. In a window without the focus (`active`) it is the one that is
+/// pointed at that has its colours.
+fn colours(p: &Palette, sign: Sign, active: bool) -> [(Color, Color); 3] {
+    let w = &p.window;
+    let rest = if active { (w.button, w.on_button) } else { (w.button_off, w.on_button_off) };
+    let (over, held) = if sign == Sign::Close { (w.button_close_over, w.button_close_held) } else { (w.button_over, w.button_held) };
+    [rest, (over, w.on_button), (held, w.on_button)]
 }
 
-fn times(c: Color, k: f32) -> Color {
-    Color { r: (c.r * k).min(1.0), g: (c.g * k).min(1.0), b: (c.b * k).min(1.0), a: c.a }
-}
-
-/// One of the window's own: a dot of its colour, whose glyph is seen while the
-/// pointer is on any of them (`lit`) or the keyboard on it.
-#[allow(clippy::too_many_arguments)]
-fn frame_button<'a, M: Clone + 'static>(
-    glyph: &'static [u8],
-    name: &'static str,
-    active: bool,
-    light: Light,
-    shape: Shape,
-    lit: Rc<Cell<bool>>,
-    p: &Palette,
-    on_press: M,
-) -> Element<'a, M> {
-    let t = &tokens::now().window;
-    // Its colour is the button's.
-    let mut icon = widget::icon::from_svg_bytes(glyph);
-    icon.symbolic = true;
-    let icon = widget::icon::icon(icon).size(t.glyph.round() as u16);
-    let shown = Rc::new(Cell::new(false));
-    let glyph = Element::new(Shown { content: icon.into(), shown: shown.clone() });
-    let held_at = t.button_held.get(p.dark);
-    let (fill, off, ink, radius) = (colour(p, light), p.window.button_off, p.window.on_button, shape.radius);
-    // Asked right before what is in the button is drawn.
-    let style = move |fill: Color, show: bool, shown: &Cell<bool>| {
-        shown.set(show);
-        let mut s = widget::button::Style::new();
-        s.background = Some(Background::Color(fill));
-        s.border_radius = radius.into();
-        s.text_color = Some(ink);
-        s.icon_color = Some(ink);
-        s
+/// One of the window's own: a dot and what it does, always written on it.
+fn frame_button<'a, M: Clone + 'static>(sign: Sign, name: &'static str, active: bool, shape: Shape, p: &Palette, on_press: M) -> Element<'a, M> {
+    let [rest, over, held] = colours(p, sign, active);
+    // Told by the button as it is drawn, right before the dot is.
+    let look = Rc::new(Cell::new(rest));
+    let told = |of: (Color, Color)| {
+        let look = look.clone();
+        move || {
+            look.set(of);
+            widget::button::Style { border_radius: shape.radius.into(), ..widget::button::Style::new() }
+        }
     };
-    let (rest, over, held) = (shown.clone(), shown.clone(), shown);
-    let button = widget::button::custom(widget::container(glyph).center_x(shape.plate.width).center_y(shape.plate.height))
+    let (rest, over, held) = (told(rest), told(over), told(held));
+    let button = widget::button::custom(widget::Space::new().width(shape.plate.width).height(shape.plate.height))
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |focused, _| {
-                let show = lit.get() || focused;
-                style(if active || show { fill } else { off }, show, &rest)
-            }),
+            active: Box::new(move |_, _| rest()),
             disabled: Box::new(move |_| widget::button::Style::new()),
-            hovered: Box::new(move |_, _| style(times(fill, t.button_lit), true, &over)),
-            pressed: Box::new(move |_, _| style(times(fill, held_at), true, &held)),
+            hovered: Box::new(move |_, _| over()),
+            pressed: Box::new(move |_, _| held()),
         })
         .on_press(on_press);
-    let button = focus::ring(focus::called(button, name.into()), radius, p).in_bar();
+    let button = focus::ring(focus::called(button, name.into()), shape.radius, p).in_bar();
     // The keyboard has the compositor's own for what they do.
-    stop::out(Element::new(Reach { content: button.into(), size: shape.reach, at: shape.at }), p)
+    stop::out(Element::new(Reach { content: button.into(), size: shape.reach, at: shape.at, dot: Some((sign, look)) }), p)
+}
+
+/// What a dot is of, for the documents that are kept: a sign or, without one,
+/// the disc.
+type Part = (Option<Sign>, Dot);
+
+/// `of` ([`lume_tokens::dots`]) as an image to be drawn on as many pixels as it
+/// has. One path has all of them that have the same share.
+fn document(of: &[f32], side: usize) -> svg::Handle {
+    let mut paths: Vec<(f32, String)> = Vec::new();
+    for (at, share) in of.iter().enumerate().filter(|(_, share)| **share > 0.0) {
+        let i = paths.iter().position(|(of, _)| of == share).unwrap_or_else(|| {
+            paths.push((*share, String::new()));
+            paths.len() - 1
+        });
+        let _ = write!(paths[i].1, "M{} {}h1v1h-1z", at % side, at / side);
+    }
+    let mut document = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}" shape-rendering="crispEdges">"#);
+    for (share, path) in paths {
+        let _ = write!(document, r#"<path fill-opacity="{share}" d="{path}"/>"#);
+    }
+    svg::Handle::from_memory((document + "</svg>").into_bytes())
+}
+
+/// The same, made once for each scale: the last ones are kept.
+fn part(sign: Option<Sign>, dot: Dot) -> svg::Handle {
+    static KEPT: Mutex<Vec<(Part, svg::Handle)>> = Mutex::new(Vec::new());
+    let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, made)) = kept.iter().find(|(of, _)| *of == (sign, dot)) {
+        return made.clone();
+    }
+    let made = document(&sign.map_or_else(|| dot.disc(), |sign| dot.sign(sign)), dot.side);
+    if kept.len() == 40 {
+        kept.remove(0);
+    }
+    kept.push(((sign, dot), made.clone()));
+    made
+}
+
+/// Where the image of `dot` goes, for its middle to be the nearest to `middle`
+/// that whole pixels have.
+fn dot_at(middle: Point, dot: &Dot, scale: f64) -> Rectangle {
+    // The renderers cut or round to a pixel: a bit past where it begins, and as
+    // wide as it is, both do the same.
+    const BIT: f64 = 0.005;
+    let points = |pixels: f64| (pixels / scale) as f32;
+    let at = |v: f32| points(dot.begins(f64::from(v) * scale) + BIT);
+    let side = points(dot.side as f64 + BIT);
+    Rectangle { x: at(middle.x), y: at(middle.y), width: side, height: side }
+}
+
+/// A dot with its sign, both of one image's pixels.
+fn draw_dot(renderer: &mut cosmic::Renderer, middle: Point, scale: f64, sign: Sign, (fill, ink): (Color, Color), viewport: &Rectangle) {
+    use cosmic::iced::advanced::svg::Renderer as _;
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let dot = Dot::new(scale, &tokens::now().window);
+    let at = dot_at(middle, &dot, scale);
+    for (part, color) in [(part(None, dot), fill), (part(Some(sign), dot), ink)] {
+        renderer.draw_svg(svg::Svg::new(part).color(color), at, *viewport);
+    }
 }
 
 /// Where a button is pressed, and what is seen of it: its middle is `at`, or
@@ -523,13 +554,13 @@ fn disc<'a, M: Clone + 'static>(
         })
         .on_press(on_press);
     let button = focus::ring(focus::called(button, name), radius, p).in_bar();
-    Element::new(Reach { content: button.into(), size: shape.reach, at: shape.at })
+    Element::new(Reach { content: button.into(), size: shape.reach, at: shape.at, dot: None })
 }
 
 /// `content` in the middle of a square of `size`, pressed from anywhere in it
 /// and drawn as large as it is: one of these buttons where there is no bar.
 pub fn reach<'a, M: 'a>(content: impl Into<Element<'a, M>>, size: f32) -> Element<'a, M> {
-    Element::new(Reach { content: content.into(), size: Size::new(size, size), at: None })
+    Element::new(Reach { content: content.into(), size: Size::new(size, size), at: None, dot: None })
 }
 
 /// The page under the bar: solid, and of a piece with it, so what is scrolled
@@ -732,162 +763,14 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Plated<'_, M> {
     }
 }
 
-/// The glyph of one of the window's buttons, drawn while it is to be seen.
-struct Shown<'a, M> {
-    content: Element<'a, M>,
-    shown: Rc<Cell<bool>>,
-}
-
-impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Shown<'_, M> {
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.content)]
-    }
-
-    fn diff(&mut self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_mut(&mut self.content));
-    }
-
-    fn size(&self) -> Size<Length> {
-        self.content.as_widget().size()
-    }
-
-    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
-        let node = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
-        layout::Node::with_children(node.size(), vec![node])
-    }
-
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut cosmic::Renderer,
-        theme: &cosmic::Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        if let (true, Some(at)) = (self.shown.get(), layout.children().next()) {
-            self.content.as_widget().draw(&tree.children[0], renderer, theme, style, at, cursor, viewport);
-        }
-    }
-}
-
-/// The window's buttons, which are told as they are drawn whether the pointer is
-/// on any of them.
-struct Lit<'a, M> {
-    content: Element<'a, M>,
-    lit: Rc<Cell<bool>>,
-}
-
-/// Whether it was, when last asked.
-#[derive(Default)]
-struct WasLit(bool);
-
-impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Lit<'_, M> {
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<WasLit>()
-    }
-
-    fn state(&self) -> tree::State {
-        tree::State::new(WasLit::default())
-    }
-
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.content)]
-    }
-
-    fn diff(&mut self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_mut(&mut self.content));
-    }
-
-    fn size(&self) -> Size<Length> {
-        self.content.as_widget().size()
-    }
-
-    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
-        let node = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
-        layout::Node::with_children(node.size(), vec![node])
-    }
-
-    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
-        let Some(at) = layout.children().next() else { return };
-        self.content.as_widget_mut().operate(&mut tree.children[0], at, renderer, operation);
-    }
-
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &cosmic::iced::Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &cosmic::Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, M>,
-        viewport: &Rectangle,
-    ) {
-        let over = cursor.is_over(layout.bounds());
-        let was = tree.state.downcast_mut::<WasLit>();
-        if was.0 != over {
-            was.0 = over;
-            shell.request_redraw();
-        }
-        let Some(at) = layout.children().next() else { return };
-        self.content.as_widget_mut().update(&mut tree.children[0], event, at, cursor, renderer, clipboard, shell, viewport);
-    }
-
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &cosmic::Renderer,
-    ) -> mouse::Interaction {
-        let Some(at) = layout.children().next() else { return mouse::Interaction::default() };
-        self.content.as_widget().mouse_interaction(&tree.children[0], at, cursor, viewport, renderer)
-    }
-
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut cosmic::Renderer,
-        theme: &cosmic::Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        self.lit.set(cursor.is_over(layout.bounds()));
-        let Some(at) = layout.children().next() else { return };
-        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, at, cursor, viewport);
-    }
-
-    fn overlay<'b>(
-        &'b mut self,
-        tree: &'b mut Tree,
-        layout: Layout<'b>,
-        renderer: &cosmic::Renderer,
-        viewport: &Rectangle,
-        translation: Vector,
-    ) -> Option<overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
-        let at = layout.children().next()?;
-        self.content.as_widget_mut().overlay(&mut tree.children[0], at, renderer, viewport, translation)
-    }
-
-    #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
-        let parts = [&self.content];
-        let of = parts.iter().zip(layout.children()).zip(&tree.children);
-        cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
-    }
-}
-
 /// `content` with its middle `at`, or in that of `size`, pressed from anywhere
 /// in it.
 struct Reach<'a, M> {
     content: Element<'a, M>,
     size: Size,
     at: Option<Point>,
+    /// What is seen of it, where it is one of the window's own.
+    dot: Option<(Sign, Rc<Cell<(Color, Color)>>)>,
 }
 
 /// The pointer as the content has it: over it, wherever it is in `reach`.
@@ -963,6 +846,9 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Reach<'_, M> {
         let Some(at) = layout.children().next() else { return };
         let cursor = reached(cursor, layout.bounds(), at.bounds());
         self.content.as_widget().draw(&tree.children[0], renderer, theme, style, at, cursor, viewport);
+        if let Some((sign, look)) = &self.dot {
+            draw_dot(renderer, at.bounds().center(), style.scale_factor, *sign, look.get(), viewport);
+        }
     }
 
     fn overlay<'b>(
@@ -999,7 +885,7 @@ mod tests {
         assert_eq!(set("hoje").window.bar_h, unified::STRIP_H);
         for visual in ["hoje", "nevoa"] {
             let t = set(visual).window;
-            assert!(t.disc <= t.button && t.button <= t.bar_h && t.glyph <= t.disc, "{visual}");
+            assert!(t.disc <= t.button && t.button <= t.bar_h && t.sign_restore[0] < t.disc, "{visual}");
             assert!(t.bar_h <= t.bar_h_tools && t.apart_disc <= t.apart, "{visual}");
         }
     }
@@ -1011,7 +897,7 @@ mod tests {
         let t = &set.window;
         let from_the_end = [0.0, 1.0, 2.0].map(|n| t.button_end + (n + 0.5) * t.button);
         assert_eq!((from_the_end, buttons_y_of(t)), ([20.0, 42.0, 64.0], 17.0));
-        assert_eq!((t.bar_h, t.bar_h_tools, t.disc, t.glyph), (34.0, 44.0, 14.0, 9.0));
+        assert_eq!((t.bar_h, t.bar_h_tools, t.disc, t.sign_stroke), (34.0, 44.0, 14.0, 1.0));
         // The end of the bar is the button's or nobody's, and the disc stays.
         for (edge, wide) in [(0.0, 22.0), (t.button_end, 31.0)] {
             let shape = Shape::of_window(t, edge);
@@ -1023,48 +909,104 @@ mod tests {
         }
     }
 
-    /// Drawn 17 from the top and as far from the end, with controls in the bar
-    /// or without: found by what is told apart under the pointer.
-    #[test]
-    fn the_buttons_are_drawn_where_the_compositor_has_them() {
+    /// A bar of `width` as it is seen, in pixels: whole ones from its top left.
+    fn shot(bar: Bar<'static, Event>, width: f32, scale: f32, pointer: Option<Point>) -> (usize, Vec<[u8; 3]>) {
         use cosmic::iced::advanced::renderer::Headless;
+        let (mut bar, all) = (bar.view(), Size::new(width, 60.0));
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+        let mut tree = Tree::new(&bar);
+        tree.diff(&mut bar);
+        let node = bar.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, all));
+        let ink = Color::BLACK;
+        let style = renderer::Style { icon_color: ink, text_color: ink, scale_factor: f64::from(scale) };
+        let cursor = pointer.map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
+        let seen = Rectangle::with_size(all);
+        bar.as_widget().draw(&tree, &mut renderer, &cosmic::theme::Theme::dark(), &style, Layout::new(&node), cursor, &seen);
+        let size = Size::new((width * scale).round() as u32, (60.0 * scale).round() as u32);
+        let shot = renderer.screenshot(size, scale, ink);
+        (size.width as usize, shot.chunks(4).map(|p| [p[0], p[1], p[2]]).collect())
+    }
+
+    const SCALES: [f32; 8] = [1.0, 1.0667, 1.25, 1.3333, 1.5, 1.6667, 2.0, 8.0 / 3.0];
+
+    /// How much of `to` is in what is between it and `from`.
+    fn share(of: [u8; 3], from: Color, to: Color) -> f64 {
+        let ([fr, fg, fb, _], [tr, tg, tb, _]) = (from.into_rgba8(), to.into_rgba8());
+        let way = [tr, tg, tb].iter().zip([fr, fg, fb]).map(|(t, f)| f64::from(*t) - f64::from(f)).collect::<Vec<_>>();
+        let gone = of.iter().zip([fr, fg, fb]).map(|(o, f)| f64::from(*o) - f64::from(f));
+        let long = way.iter().map(|w| w * w).sum::<f64>();
+        (gone.zip(&way).map(|(g, w)| g * w).sum::<f64>() / long).clamp(0.0, 1.0)
+    }
+
+    /// Drawn 17 from the top and as far from the end, with controls in the bar
+    /// or without, at every scale and in a window of any width; and what is
+    /// written in the middle of the disc, by all the pixels of both: no more than
+    /// a tenth of one away, with as many free on the left as on the right and
+    /// over it as under it.
+    #[test]
+    fn a_sign_is_in_the_middle_of_its_dot() {
         let set = tokens::now();
         if !set.nevoa() {
             return;
         }
         let _alone = sidebar::DECLARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
-        let p = Palette::of(set, true, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
-        let state = lights::State { active: true, ..lights::State::default() };
-        for (plain, maximized) in [(true, false), (true, true), (false, false), (false, true)] {
-            let bar = super::bar(state, p, |e: Event| e).maximized(maximized);
-            let (mut bar, all) = (if plain { bar.plain() } else { bar }.view(), Size::new(300.0, 60.0));
-            let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
-            let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
-            let mut tree = Tree::new(&bar);
-            tree.diff(&mut bar);
-            let node = bar.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, all));
-            let style = renderer::Style { icon_color: p.fg, text_color: p.fg, scale_factor: 1.0 };
-            let seen = Rectangle::with_size(all);
-            bar.as_widget().draw(&tree, &mut renderer, &cosmic::theme::Theme::dark(), &style, Layout::new(&node), mouse::Cursor::Unavailable, &seen);
-            let shot = renderer.screenshot(Size::new(300, 60), 1.0, Color::BLACK);
-            let page = p.window.page.into_rgba8();
-            let drawn = |x: usize, y: usize| (0..3).any(|c| shot[4 * (y * 300 + x) + c].abs_diff(page[c]) > 8);
-            for middle in [280_usize, 258, 236] {
-                let rows: Vec<_> = (0..34).filter(|&y| (middle - 10..middle + 10).any(|x| drawn(x, y))).collect();
-                let columns: Vec<_> = (middle - 11..middle + 11).filter(|&x| (0..34).any(|y| drawn(x, y))).collect();
-                let ends = |of: &[usize]| [of[0], of[of.len() - 1] + 1];
-                assert_eq!((ends(&rows), ends(&columns)), ([10, 24], [middle - 7, middle + 7]), "plain {plain}, maximized {maximized}");
+        let mut bad = Vec::new();
+        for (dark, plain, maximized) in [(true, true, false), (true, false, true), (false, true, true), (false, false, false)] {
+            let p = Palette::of(set, dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
+            for scale in SCALES {
+                for width in [300.0, 301.0, 333.0] {
+                    let state = lights::State { active: true, ..lights::State::default() };
+                    let bar = super::bar(state, p, |e: Event| e).maximized(maximized);
+                    let (across, shot) = shot(if plain { bar.plain() } else { bar }, width, scale, None);
+                    let [page, fill, ink] = [p.window.page, p.window.button, p.window.on_button];
+                    for (from_the_end, name) in [(64.0, "minimize"), (42.0, "maximize"), (20.0, "close")] {
+                        let what = format!("{name}, maximized {maximized}, {width} at {scale}, dark {dark}");
+                        let middle = [(width - from_the_end) * scale, 17.0 * scale].map(f64::from);
+                        // The disc by what is not the page's, the sign by what is its own.
+                        let reach = (10.0 * scale) as usize;
+                        let [left, top] = middle.map(|v| v as usize - reach);
+                        let (mut disc, mut sign) = (Vec::new(), Vec::new());
+                        for (x, y) in (0..=2 * reach).flat_map(|y| (0..=2 * reach).map(move |x| (left + x, top + y))) {
+                            let of = shot[y * across + x];
+                            let from = (x as f64 + 0.5 - middle[0]).hypot(y as f64 + 0.5 - middle[1]);
+                            let inside = from < f64::from(5.0 * scale);
+                            disc.push((x, y, if inside { 1.0 } else { share(of, page, fill) }));
+                            sign.push((x, y, if inside { share(of, fill, ink) } else { 0.0 }));
+                        }
+                        let along = |of: &[(usize, usize, f64)], down: bool| {
+                            let at = |of: &(usize, usize, f64)| if down { of.1 } else { of.0 };
+                            let all = of.iter().map(|p| p.2).sum::<f64>();
+                            let seen = of.iter().filter(|p| p.2 > 0.02).map(at);
+                            let ends = [seen.clone().min().unwrap(), seen.max().unwrap() + 1];
+                            (of.iter().map(|p| (at(p) as f64 + 0.5) * p.2).sum::<f64>() / all, ends)
+                        };
+                        for down in [false, true] {
+                            let ((disc, round), (sign, written)) = (along(&disc, down), along(&sign, down));
+                            if (disc - middle[usize::from(down)]).abs() > 0.52 {
+                                bad.push(format!("{what}: the disc is at {disc}, down {down}"));
+                            }
+                            let restores = maximized && name == "maximize";
+                            if (written[0] - round[0]) != (round[1] - written[1]) {
+                                bad.push(format!("{what}: free {} and {}, down {down}", written[0] - round[0], round[1] - written[1]));
+                            }
+                            // (The one to go back is of two windows: all of it is in the middle.)
+                            if !restores && (sign - disc).abs() > 0.1 {
+                                bad.push(format!("{what}: {} px off, down {down}", sign - disc));
+                            }
+                        }
+                    }
+                }
             }
         }
+        assert!(bad.is_empty(), "{} wrong:\n{}", bad.len(), bad[..bad.len().min(20)].join("\n"));
     }
 
-    /// Dots of a colour each; with the pointer on any of them, or between two,
-    /// the three have their glyph and the one it is on is lighter; without the
-    /// focus they are gray until then.
+    /// The signs are always seen; with the pointer on one of them that one alone
+    /// changes, and in a window without the focus the others stay out.
     #[test]
-    fn the_glyphs_come_with_the_pointer_on_any_of_them() {
-        use cosmic::iced::advanced::renderer::Headless;
+    fn only_the_one_under_the_pointer_changes() {
         let set = tokens::now();
         if !set.nevoa() {
             return;
@@ -1073,41 +1015,19 @@ mod tests {
         sidebar::declare_bar(cosmic::iced::window::Id::unique(), true);
         for dark in [true, false] {
             let p = Palette::of(set, dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
-            // What is in the middle of each, where its glyph is not (the one that
-            // maximizes has nothing there), and whether something is written on it.
-            let seen = |active: bool, pointer: Option<Point>| {
-                let mut bar = super::bar(lights::State { active, ..Default::default() }, p, |e: Event| e).view();
-                let all = Size::new(300.0, 60.0);
-                let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
-                let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
-                let mut tree = Tree::new(&bar);
-                tree.diff(&mut bar);
-                let node = bar.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, all));
-                let style = renderer::Style { icon_color: p.fg, text_color: p.fg, scale_factor: 1.0 };
-                let cursor = pointer.map_or(mouse::Cursor::Unavailable, mouse::Cursor::Available);
-                bar.as_widget().draw(&tree, &mut renderer, &cosmic::theme::Theme::dark(), &style, Layout::new(&node), cursor, &Rectangle::with_size(all));
-                let shot = renderer.screenshot(Size::new(300, 60), 1.0, Color::BLACK);
-                let at = move |x: usize, y: usize| <[u8; 3]>::try_from(&shot[4 * (y * 300 + x)..][..3]).unwrap();
-                [236_usize, 258, 280].map(|x| {
-                    let fill = at(x, 11);
-                    let written = (x - 4..x + 4).flat_map(|x| (13..21).map(move |y| (x, y))).filter(|&(x, y)| (0..3).any(|c| at(x, y)[c].abs_diff(fill[c]) > 40)).count();
-                    (fill, written > 3)
-                })
-            };
-            let page = p.window.page;
             let near = |a: [u8; 3], b: Color| (0..3).all(|c| a[c].abs_diff(b.into_rgba8()[c]) <= 3);
-            let all = [Light::Minimize, Light::Zoom, Light::Close].map(|light| colour(&p, light));
-            for (n, (fill, written)) in seen(true, None).into_iter().enumerate() {
-                assert!(near(fill, all[n]) && !written, "dark {dark}, {n}: {fill:?} {written}");
-            }
-            for (fill, written) in seen(false, None) {
-                assert!(near(fill, over(page, p.window.button_off, p.window.button_off.a)) && !written, "dark {dark}: {fill:?} {written}");
-            }
             for active in [true, false] {
-                for (on, x) in [236.0, 258.0, 280.0].into_iter().enumerate() {
-                    for (n, (fill, written)) in seen(active, Some(Point::new(x, 3.0))).into_iter().enumerate() {
-                        let asks = if n == on { times(all[n], set.window.button_lit) } else { all[n] };
-                        assert!(near(fill, asks) && written, "dark {dark}, active {active}, on {on}, {n}: {fill:?} {written}");
+                for on in [None, Some(0), Some(1), Some(2)] {
+                    let state = lights::State { active, ..Default::default() };
+                    let pointer = on.map(|n: usize| Point::new(236.0 + 22.0 * n as f32, 3.0));
+                    let (across, shot) = shot(super::bar(state, p, |e: Event| e), 300.0, 2.0, pointer);
+                    for (n, sign) in [Sign::Minimize, Sign::Maximize, Sign::Close].into_iter().enumerate() {
+                        let (fill, ink) = colours(&p, sign, active)[usize::from(on == Some(n))];
+                        // Over the sign, 5 from the middle; and the darkest or the lightest of it.
+                        let (x, y) = (472 + 44 * n, 34);
+                        let of = shot[(y - 10) * across + x];
+                        let written = (x - 8..x + 8).flat_map(|x| (y - 8..y + 8).map(move |y| y * across + x)).any(|at| near(shot[at], ink));
+                        assert!(near(of, fill) && written, "dark {dark}, active {active}, on {on:?}, {n}: {of:?}, written {written}");
                     }
                 }
             }
@@ -1398,14 +1318,15 @@ mod tests {
             let p = Palette::of(&set, dark, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
             let bar = p.window.page;
             assert_eq!(bar.a, 1.0);
-            let t = &set.window;
-            let dots = [Light::Minimize, Light::Zoom, Light::Close].map(|light| colour(&p, light));
-            for dot in dots {
-                for (n, on) in [1.0, t.button_lit, t.button_held.get(dark)].map(|k| times(dot, k)).into_iter().enumerate() {
-                    assert!((n > 0) == (on != dot) && contrast(p.window.on_button, on) >= 4.5, "dark {dark}: {:.2}", contrast(p.window.on_button, on));
+            for (sign, active) in Sign::ALL.into_iter().flat_map(|sign| [(sign, true), (sign, false)]) {
+                let all = colours(&p, sign, active);
+                for (n, (fill, ink)) in all.into_iter().enumerate() {
+                    // Without the focus and the pointer they are out of the way.
+                    let least = if active || n > 0 { 4.5 } else { 3.0 };
+                    assert!(fill.a == 1.0 && contrast(ink, fill) >= least, "dark {dark}, {sign:?}, {n}: {:.2}", contrast(ink, fill));
                 }
+                assert!(all[0].0 != all[1].0 && all[1].0 != all[2].0, "dark {dark}, {sign:?}");
             }
-            assert!(dots[0] != dots[1] && dots[1] != dots[2] && p.window.button_off.a < 0.5);
             let v = Veils::own(&p);
             for veil in [v.hover, v.pressed] {
                 for ink in [p.fg, p.fg_subtle] {

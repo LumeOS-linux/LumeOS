@@ -1086,7 +1086,7 @@ struct SandboxCanvas {
     fg: Color,
     fg_subtle: Color,
     /// Of the window's buttons, without the focus and with it.
-    signs: [[Color; 3]; 2],
+    signs: [(Color, Color); 2],
     /// How opaque the shadow of the focused window is, and the one of the other.
     shadows: [f32; 2],
 }

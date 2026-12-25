@@ -388,13 +388,17 @@ pub struct WindowColors {
     /// Its gray with glass behind, opaque here, and the whole ink there.
     pub side_glass: Color,
     pub side_ink: Color,
-    /// Its three buttons, what is written on them, and all of them in a window
-    /// that has not the focus.
-    pub minimize: Color,
-    pub maximize: Color,
-    pub close: Color,
-    pub on_button: Color,
+    /// Its three buttons at rest, under the pointer and pressed, the one that
+    /// closes then, and all of them in a window that has not the focus; and
+    /// their signs.
+    pub button: Color,
+    pub button_over: Color,
+    pub button_held: Color,
+    pub button_close_over: Color,
+    pub button_close_held: Color,
     pub button_off: Color,
+    pub on_button: Color,
+    pub on_button_off: Color,
     /// Of an app's own control in the bar, pressed; a close button that is not
     /// one of those under the pointer and pressed, and its × then.
     pub pressed: Color,
@@ -601,11 +605,14 @@ impl Palette {
                 side: paint(values.window.side),
                 side_glass: as_light(set.window.side_gray.get(dark) / 255.0),
                 side_ink: paint(values.window.side_ink),
-                minimize: paint(values.window.minimize),
-                maximize: paint(values.window.maximize),
-                close: paint(values.window.close),
-                on_button: paint(values.window.on_button),
+                button: paint(values.window.button),
+                button_over: paint(values.window.button_over),
+                button_held: paint(values.window.button_held),
+                button_close_over: paint(values.window.button_close_over),
+                button_close_held: paint(values.window.button_close_held),
                 button_off: paint(values.window.button_off),
+                on_button: paint(values.window.on_button),
+                on_button_off: paint(values.window.on_button_off),
                 pressed: paint(values.window.pressed),
                 close_hover: paint(values.window.close_hover),
                 close_pressed: paint(values.window.close_pressed),

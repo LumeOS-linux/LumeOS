@@ -799,15 +799,20 @@ bar_h_cosmic = 52.0
 pad_x = 6.0
 gap = 8.0
 # A button of the window's: how wide it is pressed (it is `bar_h` tall there),
-# its disc, its glyph, and what is after the last one, in every bar, ours or the
-# compositor's. Its colour is so many times as light under the pointer, and
-# pressed: no darker than its glyph reads on.
+# its disc, and what is after the last one, in every bar, ours or the
+# compositor's.
 button = 40.0
 disc = 26.0
-glyph = 15.0
 button_end = 6.0
-button_lit = 1.12
-button_held = { dark = 0.88, light = 0.96 }
+# Its sign (`dots`): how thick the line is, and how long what the pen follows,
+# for one that is a disc of 14. Minimize; a side of the square; across an arm of
+# the cross; and the two windows of the one to go back: the whole, the one in
+# front, and from where the one behind begins.
+sign_stroke = 1.0
+sign_line = 5.8
+sign_square = 5.1
+sign_cross = 4.8
+sign_restore = [5.6, 3.7, 2.1]
 # The disc of an app of COSMIC's or of GTK's, which draws it itself.
 disc_cosmic = 26.0
 # The glyph of a control of the app's own there, as tall as `control.height`.
@@ -1072,15 +1077,19 @@ success_soft = { dark = "button", light = "button" }
 page = { dark = "panel", light = "panel" }
 side = { dark = [0.086, 0.094, 0.118], light = [0.965, 0.973, 0.988] }
 side_ink = { dark = "fg", light = "fg" }
-# The window's buttons: each has its colour, the three of them have none in a
-# window that has not the focus until the pointer is on one, and the ink is of
-# what is written on them then. `close_hover` and what follows are of a close
-# button that is somewhere else; `pressed`, of an app's own control in the bar.
-minimize = { dark = "#8EA6D8", light = "#6F8BC9" }
-maximize = { dark = "#58C4C9", light = "#2BA7AE" }
-close = { dark = "#F2778F", light = "#E4566F" }
-on_button = { dark = "#12182A", light = "#12182A" }
-button_off = { dark = { color = "white", alpha = 0.19 }, light = { color = "#14161E", alpha = 0.15 } }
+# The window's buttons, whose sign is always seen: at rest, under the pointer
+# and pressed, and the one that closes then; in a window that has not the focus;
+# and the sign, which is the same with the pointer on it. `close_hover` and what
+# follows are of a close button that is somewhere else; `pressed`, of an app's
+# own control in the bar.
+button = { dark = "#4A4E5A", light = "#D3D7E0" }
+button_over = { dark = "#565B68", light = "#C7CCD7" }
+button_held = { dark = "#3F434E", light = "#B9BFCC" }
+button_close_over = { dark = "#85535E", light = "#ECC6CC" }
+button_close_held = { dark = "#75474F", light = "#E2B3BB" }
+button_off = { dark = "#33363F", light = "#E6E8ED" }
+on_button = { dark = "#F1F3F8", light = "#2A3040" }
+on_button_off = { dark = "#9298A6", light = "#767C8B" }
 pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
 close_hover = { dark = { color = "fg", alpha = 0.10 }, light = { color = "fg", alpha = 0.07 } }
 close_pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
@@ -1364,7 +1373,6 @@ bar_h_cosmic = 36.0
 pad_x = 1.0
 button = 22.0
 disc = 14.0
-glyph = 9.0
 button_end = 9.0
 disc_cosmic = 24.0
 page_radius = 0.0
