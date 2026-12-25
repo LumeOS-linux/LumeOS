@@ -840,6 +840,7 @@ public final class MirrorServer {
         private static void off() {
             // Before anything that may take its time.
             Panel.end();
+            Panel.letGo();
             try {
                 new FileOutputStream(mark).close();
             } catch (IOException e) {
@@ -987,6 +988,7 @@ public final class MirrorServer {
         static void want(boolean on) {
             lock.lock();
             try {
+                if (isOver) return;
                 if (!on && !wantsDark) {
                     isGivenUp = false;
                     // Said again, if it is so again.
@@ -1078,6 +1080,12 @@ public final class MirrorServer {
             } catch (IOException gone) {
                 // Then it does.
             }
+        }
+
+        /** After {@link #end}, which keeps the lock, where we go on for a while: the thread of the
+         * video would wait for it, and has something left to say. It is not darkened anymore. */
+        static void letGo() {
+            if (lock.isHeldByCurrentThread()) lock.unlock();
         }
 
         /** Without the lock: the PC may read nothing anymore. */
