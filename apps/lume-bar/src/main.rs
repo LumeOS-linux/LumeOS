@@ -594,7 +594,8 @@ impl Bar {
         })
     }
 
-    /// Puts the bar on the wanted output, moving it if needed.
+    /// Puts the bar on the wanted output, moving it if needed. What hangs from
+    /// it closes as it goes: under a bar that is not there, it is lost.
     fn place(&mut self) -> Task<Message> {
         let Some((_, output)) = self.wanted_output().cloned() else { return Task::none() };
         let bar_task = if let Some((_, on)) = &self.surface
@@ -602,10 +603,13 @@ impl Bar {
         {
             Task::none()
         } else {
+            // Its layer forgotten, the screen it was on is gone (`layer_left`).
+            let there = self.surface.is_some();
+            let hanging = self.surfaces.close_hanging(&shared!(self), there);
             let old = self.surface.take().map(|(id, _)| destroy_layer_surface(id)).unwrap_or_else(Task::none);
             let id = window::Id::unique();
             self.surface = Some((id, output.clone()));
-            old.chain(get_layer_surface(SctkLayerSurfaceSettings {
+            let new = old.chain(get_layer_surface(SctkLayerSurfaceSettings {
                 id,
                 layer: Layer::Top,
                 keyboard_interactivity: KeyboardInteractivity::None,
@@ -616,7 +620,8 @@ impl Bar {
                 exclusive_zone: BAR_H as i32,
                 size_limits: Limits::NONE.min_width(1.0).min_height(BAR_H).max_width(16384.0).max_height(BAR_H),
                 ..Default::default()
-            }))
+            }));
+            Task::batch([new, hanging])
         };
         let scrim_task = self.sync_scrim_surface();
         Task::batch([bar_task, scrim_task])
@@ -1309,10 +1314,13 @@ impl Application for Bar {
                 } else {
                     Task::none()
                 };
+                // The main display may be another now. Not before the bar is
+                // up: which output it starts on is waited for.
+                let place = if self.surface.is_some() { self.place() } else { self.sync_scrim_surface() };
                 return Task::batch([
                     lens_tones,
                     close_if_off,
-                    self.sync_scrim_surface(),
+                    place,
                     self.surfaces(surfaces::Event::Services("settings")),
                     self.surfaces(surfaces::Event::Sync),
                     self.surfaces.remeasure(),
@@ -1836,12 +1844,13 @@ const LAUNCHPAD_PREWARM_AFTER: Duration = Duration::from_secs(4);
 const SETTINGS_PREWARM_AFTER: Duration = Duration::from_secs(8);
 
 /// `outputs` after news of `output`. One already known keeps its place: with
-/// none preferred the bar is on the first, and moved at any news of it.
+/// none preferred the bar is on the first, and moved at any news of it. News
+/// that does not name it leaves it its name.
 fn keep_outputs<O: PartialEq>(outputs: &mut Vec<(Option<String>, O)>, name: Option<String>, output: O, added: bool) {
     if !added {
         outputs.retain(|(_, o)| *o != output);
     } else if let Some(known) = outputs.iter_mut().find(|(_, o)| *o == output) {
-        known.0 = name;
+        known.0 = name.or(known.0.take());
     } else {
         outputs.push((name, output));
     }
@@ -1985,6 +1994,183 @@ mod tests {
         keep_outputs(&mut outputs, None, 1, false);
         keep_outputs(&mut outputs, Some("Virtual-1".into()), 3, true);
         assert_eq!(outputs, [(Some("Virtual-2".into()), 2), (Some("Virtual-1".into()), 3)]);
+    }
+
+    /// News of an output that does not name it does not take its name: the bar
+    /// left the main display for the first of the list, and stayed there.
+    #[test]
+    fn news_without_a_name_leave_an_output_its_name() {
+        let mut outputs = Vec::new();
+        keep_outputs(&mut outputs, Some("DP-2".into()), 1, true);
+        keep_outputs(&mut outputs, None, 1, true);
+        assert_eq!(outputs, [(Some("DP-2".into()), 1)]);
+    }
+
+    struct Nobody;
+    cosmic::cctk::wayland_client::delegate_noop!(Nobody: ignore WlOutput);
+    cosmic::cctk::wayland_client::delegate_noop!(Nobody: ignore cosmic::cctk::wayland_client::protocol::wl_registry::WlRegistry);
+
+    /// The bar itself, on outputs of a compositor that never answers.
+    struct OnOutputs {
+        bar: Bar,
+        made: Vec<WlOutput>,
+        rt: tokio::runtime::Runtime,
+        _queue: cosmic::cctk::wayland_client::EventQueue<Nobody>,
+        _peer: std::os::unix::net::UnixStream,
+    }
+
+    impl OnOutputs {
+        fn new(main: &str, outputs: u32) -> Self {
+            use cosmic::cctk::wayland_client::Connection;
+            assert!(std::env::var_os("LUME_BAR_OUTPUT").is_none());
+            let (sock, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let conn = Connection::from_socket(sock).unwrap();
+            let queue = conn.new_event_queue::<Nobody>();
+            let registry = conn.display().get_registry(&queue.handle(), ());
+            let made = (1..=outputs).map(|n| registry.bind::<WlOutput, _, _>(n, 4, &queue.handle(), ())).collect();
+            let rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
+            let on = rt.enter();
+            Self::main(main);
+            let (bar, _) = Bar::init(Core::default(), ());
+            drop(on);
+            OnOutputs { bar, made, rt, _queue: queue, _peer: peer }
+        }
+
+        fn main(name: &str) {
+            settings::set_test(Some(serde_json::json!({ "primary_display": name })));
+        }
+
+        fn say(&mut self, message: Message) {
+            let _on = self.rt.enter();
+            drop(self.bar.update(message));
+        }
+
+        /// News of the output made as number `at`.
+        fn output(&mut self, name: Option<&str>, at: usize, there: bool) {
+            let output = self.made[at].clone();
+            self.say(Message::Output(name.map(str::to_string), output, there));
+            // And it is drawn there: from then on it waits for no output.
+            if let Some(id) = self.bar.surface.as_ref().map(|(id, _)| *id) {
+                self.say(Message::FirstFrame(id));
+            }
+        }
+
+        /// The number of the output the bar is on, and its layer.
+        fn on(&self) -> (usize, window::Id) {
+            let (id, on) = self.bar.surface.as_ref().expect("the bar is up");
+            let at = |o: &WlOutput| self.made.iter().position(|m| m == o).unwrap();
+            if let Some((_, veil)) = &self.bar.scrim_surface {
+                assert_eq!(at(veil), at(on), "the veil is under the bar");
+            }
+            (at(on), *id)
+        }
+    }
+
+    impl Drop for OnOutputs {
+        fn drop(&mut self) {
+            settings::set_test(None);
+        }
+    }
+
+    /// Another main display chosen in Settings: the Dock went to it and the
+    /// bar stayed where it was, until its next start.
+    #[test]
+    fn the_bar_goes_to_the_main_display_chosen_in_settings() {
+        let mut b = OnOutputs::new("eDP-1", 2);
+        b.output(Some("eDP-1"), 0, true);
+        b.output(Some("HDMI-A-1"), 1, true);
+        let (at, id) = b.on();
+        assert_eq!(at, 0);
+        OnOutputs::main("HDMI-A-1");
+        b.say(Message::SettingsChanged);
+        let (at, moved) = b.on();
+        assert_eq!(at, 1);
+        assert_ne!(moved, id);
+        // Any other setting: the same layer, or the bar would blink.
+        b.say(Message::SettingsChanged);
+        assert_eq!(b.on(), (1, moved));
+    }
+
+    /// Before the bar is up its first output is still waited for.
+    #[test]
+    fn a_setting_changed_at_the_start_does_not_put_the_bar_up() {
+        let mut b = OnOutputs::new("HDMI-A-1", 1);
+        b.output(Some("eDP-1"), 0, true);
+        assert!(b.bar.surface.is_none(), "the main one may be on its way");
+        b.say(Message::SettingsChanged);
+        assert!(b.bar.surface.is_none());
+    }
+
+    /// The main display off (Super+P, its cable, asleep) and back.
+    #[test]
+    fn the_bar_comes_back_to_the_main_display() {
+        let mut b = OnOutputs::new("DP-2", 3);
+        b.output(Some("eDP-1"), 0, true);
+        b.output(Some("DP-2"), 1, true);
+        assert_eq!(b.on().0, 1);
+        b.output(None, 1, false);
+        assert_eq!(b.on().0, 0);
+        // Its name late, as it may come.
+        b.output(None, 2, true);
+        assert_eq!(b.on().0, 0);
+        b.output(Some("DP-2"), 2, true);
+        assert_eq!(b.on().0, 2);
+        // News of it with no name: on the same layer.
+        let on = b.on();
+        b.output(None, 2, true);
+        assert_eq!(b.on(), on);
+    }
+
+    /// A screen that is not the main one (Sidecar's) comes, is told of again
+    /// and goes: the bar does not move.
+    #[test]
+    fn a_sidecar_screen_does_not_move_the_bar() {
+        let mut b = OnOutputs::new("HDMI-A-1", 3);
+        b.output(Some("HDMI-A-1"), 0, true);
+        b.output(Some("eDP-1"), 1, true);
+        let on = b.on();
+        assert_eq!(on.0, 0);
+        for (name, there) in [(None, true), (Some("SIDECAR-1"), true), (Some("SIDECAR-1"), true), (None, false)] {
+            b.output(name, 2, there);
+            assert_eq!(b.on(), on, "{name:?} {there}");
+        }
+    }
+
+    /// A card open under the bar closes as the bar goes to another display.
+    #[test]
+    fn a_card_closes_as_the_bar_leaves() {
+        let mut b = OnOutputs::new("eDP-1", 2);
+        b.output(Some("eDP-1"), 0, true);
+        b.output(Some("HDMI-A-1"), 1, true);
+        {
+            let _on = b.rt.enter();
+            let env = b.bar.env();
+            drop(b.bar.surfaces.open_now("wifi", &shared!(b.bar), env));
+        }
+        assert!(b.bar.surfaces.is_open("wifi"));
+        b.say(Message::SettingsChanged);
+        assert!(b.bar.surfaces.is_open("wifi"), "the bar stays, and so does its card");
+        OnOutputs::main("HDMI-A-1");
+        b.say(Message::SettingsChanged);
+        assert!(!b.bar.surfaces.is_open("wifi"));
+    }
+
+    /// The open island's screen goes: it closes at once, for it is never drawn
+    /// again there and its folding would not end.
+    #[test]
+    fn the_island_closes_with_its_screen() {
+        let mut b = OnOutputs::new("HDMI-A-1", 2);
+        b.output(Some("eDP-1"), 0, true);
+        b.output(Some("HDMI-A-1"), 1, true);
+        {
+            let _on = b.rt.enter();
+            let env = b.bar.env();
+            drop(b.bar.surfaces.open_now("island", &shared!(b.bar), env));
+        }
+        assert!(b.bar.surfaces.is_open("island"));
+        b.output(None, 1, false);
+        assert_eq!(b.on().0, 0);
+        assert!(!b.bar.surfaces.is_open("island"));
     }
 
     /// Every output out and the same one back: the layer went with the first,

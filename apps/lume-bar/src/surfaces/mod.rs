@@ -2241,6 +2241,12 @@ impl Registry {
         Task::batch(motions)
     }
 
+    /// [`Registry::open`], from the tests of the bar itself.
+    #[cfg(test)]
+    pub fn open_now(&mut self, name: &'static str, shared: &Shared, env: Env) -> Task<Message> {
+        self.open(name, None, None, false, shared, env)
+    }
+
     /// The height of the layer the applets' cards share: the tallest one's.
     fn tallest_applet(&self, shared: &Shared, screen: &Screen) -> u32 {
         self.slots()
@@ -2678,6 +2684,24 @@ impl Registry {
     /// into the topbar's pill, or without animations goes once the bar has
     /// drawn it.
     pub fn close_all_smooth(&mut self, shared: &Shared) -> Task<Message> {
+        self.close_smooth(shared, |_| true)
+    }
+
+    /// Closes what hangs from the bar, which goes to another screen. Not what
+    /// is in the middle of one: the display-mode picker is what moves the bar,
+    /// and closed while it waits for a monitor it would call the change off.
+    /// With the screen it was on no more `there`, at once: nothing is drawn on
+    /// it, and the island would wait for its last frame.
+    pub fn close_hanging(&mut self, shared: &Shared, there: bool) -> Task<Message> {
+        let hangs = |p| p != Placement::Center;
+        if there {
+            return self.close_smooth(shared, hangs);
+        }
+        let names: Vec<_> = self.slots().iter().filter(|s| s.modal() && hangs(s.placement())).map(|s| s.name()).collect();
+        Task::batch(names.into_iter().map(|n| self.snap_close(n)).collect::<Vec<_>>())
+    }
+
+    fn close_smooth(&mut self, shared: &Shared, which: impl Fn(Placement) -> bool) -> Task<Message> {
         let smooth_island = self.is_open("island");
         let mut tasks = Vec::new();
         if smooth_island {
@@ -2688,7 +2712,7 @@ impl Registry {
         let others: Vec<&'static str> = self
             .slots()
             .iter()
-            .filter(|s| s.modal() && (!smooth_island || s.name() != "island"))
+            .filter(|s| s.modal() && which(s.placement()) && (!smooth_island || s.name() != "island"))
             .map(|s| s.name())
             .collect();
         for n in others {
@@ -3895,6 +3919,29 @@ mod popover_tests {
             out._kept.push(action);
         }
         out
+    }
+
+    /// The bar goes to another screen: its cards close. The display-mode
+    /// picker stays: closed while it waits for a monitor, it gives the change up.
+    #[test]
+    fn what_hangs_from_the_bar_closes_and_the_mode_picker_stays() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        for there in [true, false] {
+            for (name, stays) in [("wifi", false), ("cc", false), ("system_menu", false), ("projection_osd", true)] {
+                let mut reg = Registry::default();
+                let _ = asked(reg.open(name, None, None, false, &b.shared(), b.env()));
+                assert!(reg.is_open(name), "{name}");
+                let _ = asked(reg.close_hanging(&b.shared(), there));
+                assert_eq!(reg.is_open(name), stays, "{name}, its screen there: {there}");
+            }
+        }
+        // The island goes at once with its screen.
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("island", None, None, false, &b.shared(), b.env()));
+        assert!(reg.is_open("island"));
+        let _ = asked(reg.close_hanging(&b.shared(), false));
+        assert!(!reg.is_open("island"));
     }
 
     /// `open logout` from the socket is `leave log-out`: opened at once, after

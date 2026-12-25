@@ -709,11 +709,8 @@ impl Preview {
         if monitors.is_empty() {
             return;
         }
-        // Re-resolve if unknown or monitor was unplugged.
-        let need_pick = self.bar_output.as_ref().is_none_or(|n| !monitors.iter().any(|m| m.name == *n));
-        if need_pick {
-            self.bar_output = pick_bar_output(monitors);
-        }
+        // Each time: the main display may be another, all of them still here.
+        self.bar_output = pick_bar_output(monitors);
         if let Some(name) = &self.bar_output
             && let Some(m) = monitors.iter().find(|m| m.name == *name)
         {
@@ -3183,6 +3180,24 @@ mod tests {
     fn never_drawn_it_still_ends() {
         let a = VisibilityAnim::open(0.0, true);
         assert!(!a.running(Instant::now() + CLOCK_WAIT + Duration::from_millis(ENTER_TRAVEL_MS + 10)));
+    }
+
+    /// The main display changed with both still here: the previews are laid out
+    /// on the new one, as the Dock is.
+    #[test]
+    fn the_previews_follow_the_main_display() {
+        let on = |name: &str, width: i32| hypr::Monitor { name: name.into(), width, height: 1200, scale: 1.0, ..Default::default() };
+        let mut sv = crate::services::Services::default();
+        sv.hypr.monitors = vec![on("eDP-1", 1920), on("HDMI-A-1", 3840)];
+        let media = lume_shell_core::media::State::default();
+        let shared = Shared { look: Look::current(), animations: true, config: Default::default(), sv: &sv, media: &media };
+        let mut p = Preview::default();
+        for (name, width) in [("eDP-1", 1920.0), ("HDMI-A-1", 3840.0), ("eDP-1", 1920.0)] {
+            crate::settings::set_test(Some(serde_json::json!({ "primary_display": name })));
+            p.sync_env(&shared);
+            assert_eq!((p.bar_output.as_deref(), p.screen_w), (Some(name), width));
+        }
+        crate::settings::set_test(None);
     }
 
     #[test]
