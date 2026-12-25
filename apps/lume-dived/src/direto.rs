@@ -30,7 +30,7 @@ use crate::direct::{self, Allowed, Ended, Scale, takers, drag, open_eyed, send, 
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::router::normalize_pt;
-use crate::scene::{Element, PageNow, Scene, Still};
+use crate::scene::{Element, Field, PageNow, Scene, Still};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
 use crate::worker_pool::Thinks;
@@ -155,7 +155,7 @@ How to work:
 - Then the single most useful command immediately; speed matters.
 - Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
-- After open or sys abrir of an address or of a terminal, the same reply may only type one line of text: every key and click after it is turned down. Look at the next picture, and press enter there.
+- After open or sys abrir of an address or of a terminal, the same reply may only type one line of text: every key and click after it is turned down. For a page that text only goes out while a field of it has the keyboard. Look at the next picture, and go on there.
 - Go to an address with open, and not with ctrl+l. When you went to one by the keyboard all the same, type nothing more in that reply.
 - Use ctrl+l for the browser address bar to search, ctrl+t for a new tab, ctrl+c and ctrl+v for the clipboard. On this computer ctrl is the shortcut key.
 - Click the center of targets. Never guess coordinates outside the screenshot.
@@ -866,6 +866,8 @@ struct Opened {
     /// The addresses of the pages in them, by the id of the window, of those that told.
     pages: HashMap<String, String>,
     at: Instant,
+    /// The window and the address that a text of this reply went to.
+    took: Option<(String, String)>,
 }
 
 /// Asked right before an app opens, which is the first act of a reply as much as a click is.
@@ -889,6 +891,11 @@ const COMES: Duration = Duration::from_millis(if cfg!(test) { 2500 } else { 5000
 /// Nor is this: how long another window of an app that was in front takes. Most apps bring none.
 const COMES_AGAIN: Duration = Duration::from_millis(2000);
 const COMES_NEXT: Duration = Duration::from_millis(40);
+/// How long a slow page took until its field had the keyboard, once its address was there.
+const FIELD_IN: Duration = Duration::from_millis(1000);
+
+/// What the model is to do about a text that nobody read back.
+const IN_PART: &str = "The text before it was sent, but it may have come in incomplete. In the new picture compare it with what you wanted to write. If all of it is there, do not write it again, and go on with what did not go out. If something is missing, erase it and write it again. Do not open it again";
 
 impl Opened {
     /// Whether `w`, which is in front, shows it. What was in front before may be a talk with somebody, or a terminal, that takes the text and its
@@ -899,9 +906,9 @@ impl Opened {
 
     /// To open an app only starts it, and what the model writes next is for its window. So that waits until the app is in front, in a new
     /// window or in one that it had. No time that went by lets anything out. An `Err` begins as in [`surely_nothing`].
-    async fn comes(&self, shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
-        if let Some(url) = self.app.page() {
-            return self.shows(shared, url).await;
+    async fn comes(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+        if let Some(url) = self.app.page().map(String::from) {
+            return self.shows(shared, &url).await;
         }
         let was_there = daemon::in_front(&self.before).is_some_and(|w| self.app.is_its(w));
         let (most, why) = if was_there { (COMES_AGAIN, "was in front already and nothing new came of it") } else { (COMES, "is not in front yet") };
@@ -915,41 +922,48 @@ impl Opened {
         }
     }
 
-    /// The same for a page, which may come up in a window that was there, also in one that was behind. It shows by its address, once it is
-    /// ready, see [`arrival`]. In a browser that had no window it is only waited for, so that the next picture has it.
-    async fn shows(&self, shared: &Arc<Mutex<SharedState>>, url: &str) -> Result<(), String> {
+    /// The same for a page, which may come up in a window that was there, also in one that was behind. It shows by its address, see
+    /// [`arrival`], and gets a text while one of its fields has the keyboard. In a browser that had no window it is only waited for, so that
+    /// the next picture has it.
+    async fn shows(&mut self, shared: &Arc<Mutex<SharedState>>, url: &str) -> Result<(), String> {
         let its: Vec<&WmWindow> = self.before.windows.iter().filter(|w| self.app.is_its(w)).collect();
         let front = daemon::in_front(&self.before).map(|w| w.id.as_str());
         // Then only another window or another address could do, and few pages bring one.
         let is_there = front.and_then(|id| self.pages.get(id)).is_some_and(|page| arrival::is_same_page(page, url));
         let is_unlikely = !its.is_empty() && (is_there || its.iter().all(|w| !self.pages.contains_key(&w.id)));
         let most = if is_unlikely { COMES_AGAIN } else { COMES };
-        // Since when a browser is in front that had no window and tells nothing.
-        let mut mute: Option<Instant> = None;
+        // Since when a browser is in front that had no window and tells nothing, and since when the page is there without a field. The time
+        // only ends the wait.
+        let (mut mute, mut bare): (Option<Instant>, Option<Instant>) = (None, None);
         let (came, there) = loop {
             let (came, page) = self.looks(shared, url).await;
             let is_mute = came == Err(Not::Closed) && page.is_none();
             mute = if is_mute { mute.or_else(|| Some(Instant::now())) } else { None };
-            // Any page that is ready is one to look at. The first one of a window is of no site.
-            let is_ready = page.as_ref().is_some_and(|page| !page.is_busy && arrival::host(&page.address).is_some()) || mute.is_some_and(|since| since.elapsed() >= COMES_AGAIN);
-            if came.is_ok() || came == Err(Not::Closed) && is_ready || self.at.elapsed() >= most {
-                break (came, page.and_then(|page| arrival::host(&page.address)));
+            // Of a browser that had no window any page is one to look at. Its first one is of no site.
+            let is_first = came == Err(Not::Closed) && page.as_ref().is_some_and(|page| arrival::host(&page.address).is_some());
+            bare = if is_first || came.as_ref().is_err_and(|not| not.is_bare()) { bare.or_else(|| Some(Instant::now())) } else { None };
+            let long = |since: Option<Instant>, most: Duration| since.is_some_and(|since| since.elapsed() >= most);
+            let is_seen = is_first && (page.as_ref().is_some_and(|page| page.field != Field::Nowhere) || long(bare, FIELD_IN));
+            if came.is_ok() || is_seen || came == Err(Not::Moved) || long(mute, COMES_AGAIN) || long(bare, COMES_AGAIN) || self.at.elapsed() >= most {
+                break (came, page.map(|page| page.address));
             }
             tokio::time::sleep(COMES_NEXT).await;
         };
         trace::emit(
             "direct.opened",
             json!({
-                "came": came.is_ok(), "ms": self.at.elapsed().as_millis() as u64, "why": came.as_ref().err().map(|not| not.name()), "asked": arrival::host(url), "there": there,
+                "came": came.is_ok(), "ms": self.at.elapsed().as_millis() as u64, "why": came.as_ref().err().map(|not| not.name()), "asked": arrival::host(url), "there": there.as_deref().and_then(arrival::host), "again": self.took.is_some(),
                 "windows_before": its.len(), "told_before": its.iter().filter(|w| self.pages.contains_key(&w.id)).count(),
             }),
         );
         let id = came.map_err(|not| {
-            let why = not.says(arrival::host(url).as_deref(), there.as_deref());
-            format!("não foi feito: the page that you opened {why}, so nothing went out. Look at the new picture, and write without opening it again")
+            let why = not.says(arrival::host(url).as_deref(), there.as_deref().and_then(arrival::host).as_deref());
+            let then = if self.took.is_some() { IN_PART } else { "Look at the new picture, click the field that the text is for, and write then, without opening it again" };
+            format!("não foi feito: the page that you opened {why}, so this did not go out. {then}")
         })?;
         // Nobody saw this page: it gets a text, and no click.
         shared.lock().await.pictured.iter_mut().for_each(|picture| picture.shows_another(&id));
+        self.took = Some((id, there.unwrap_or_default()));
         Ok(())
     }
 
@@ -980,6 +994,12 @@ impl Opened {
         };
         if let Some(not) = not {
             return (Err(not), page);
+        }
+        // A text is of one page, all of it.
+        if let Some((id, address)) = &self.took
+            && page.as_ref().is_some_and(|page| *id != w.id || *address != page.address)
+        {
+            return (Err(Not::Moved), page);
         }
         let front = daemon::in_front(&self.before).map(|w| w.id.as_str());
         let is = page.as_ref().map_or(Err(Not::Told), |page| arrival::is_the_one(url, page, &w.id, front, &self.pages));
@@ -1027,6 +1047,8 @@ struct Round {
     held: Option<Held>,
     /// A text went out in this reply.
     wrote: bool,
+    /// What was opened last, when the Dive knows that it is no terminal.
+    known: Option<daemon::Opening>,
     /// When each window that is on no picture was first in front of an act.
     met: HashMap<String, Instant>,
     /// The line that failed was of a scene, where none is taken: nothing of the drawing is there, whatever else ran.
@@ -1044,7 +1066,8 @@ impl Round {
     async fn waits_for(&mut self, shared: &Arc<Mutex<SharedState>>, (before, pages): (WmState, HashMap<String, String>), at: Instant) {
         if let Some(app) = shared.lock().await.opened_since(at) {
             self.held = self.held.or(if app.page().is_some() { Some(Held::Page) } else { app.is_a_terminal().then_some(Held::Terminal) });
-            self.opened = Some(Opened { app, before, pages, at });
+            self.known = Some(app.clone()).filter(daemon::Opening::is_known);
+            self.opened = Some(Opened { app, before, pages, at, took: None });
         }
     }
 
@@ -1062,7 +1085,7 @@ impl Round {
                 break;
             }
             let has_one = if is_terminal(&w.app_id) { Some(true) } else { terminals::has_one(w.pid).await };
-            if has_one == Some(false) && met.elapsed() < SETTLES && terminals::is_younger(w.pid, ago) {
+            if has_one == Some(false) && !self.known.as_ref().is_some_and(|app| app.is_its(&w)) && met.elapsed() < SETTLES && terminals::is_younger(w.pid, ago) {
                 tokio::time::sleep(COMES_NEXT).await;
                 continue;
             }
@@ -1080,7 +1103,7 @@ impl Round {
         trace::emit("direct.held", json!({ "why": match held { Held::Page => "page", Held::Terminal => "terminal", Held::Untold => "not_told" }, "wrote": self.wrote, "breaks": matches!(act, Act::Type { .. }) }));
         const ONLY: &str = "não foi feito: in the reply that opens a page or a terminal only one line of text goes out, with no line break, no tab, no key and no click";
         Err(if self.wrote {
-            format!("{ONLY}. The text before it was sent, but it may have come in incomplete. In the new picture compare it with what you wanted to write. If all of it is there, only press enter. If something is missing, erase it and write it again. Do not open it again")
+            format!("{ONLY}. {IN_PART}")
         } else {
             format!("{ONLY}. Nothing was written yet. Look at the new picture, and go on in what is open already")
         })
@@ -1669,8 +1692,11 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         _ => Did::Nothing,
     });
     if !matches!(act, Act::Move { .. } | Act::Wait { .. } | Act::Open { .. } | Act::Sys { .. } | Act::Release { .. } | Act::ReleaseMouse { .. } | Act::ReleaseAll) {
-        if let Some(opened) = this.opened.take() {
+        // Each text for a page asks for its field anew. What else comes after a text is held back all the same.
+        let is_next = !this.wrote || matches!(act, Act::Type { .. });
+        if let Some(mut opened) = this.opened.take_if(|_| is_next) {
             opened.comes(shared).await?;
+            this.opened = Some(opened).filter(|opened| opened.app.page().is_some());
         }
         this.holds_back(shared, act).await?;
     }
@@ -1815,8 +1841,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The windows that a test shows, the first one in front: each by its id, its title, its address, and whether it loads. An empty address is
-    /// not told.
+    /// The windows that a test shows, the first one in front: each by its id, its title, its address, and whether no field of it has
+    /// the keyboard yet. An empty address is not told.
     type Shown = &'static [(&'static str, &'static str, &'static str, bool)];
 
     fn showing(all: Shown) -> WmState {
@@ -1837,8 +1863,8 @@ pub(crate) mod tests {
         let now = Arc::new(std::sync::Mutex::new(all));
         let page = Arc::clone(&now);
         crate::scene::tests::PAGE.set(Some(Box::new(move |w| {
-            let (.., address, is_busy) = *page.lock().unwrap().iter().find(|(id, ..)| *id == w.id)?;
-            (!address.is_empty()).then(|| PageNow { address: address.into(), is_busy })
+            let (.., address, is_bare) = *page.lock().unwrap().iter().find(|(id, ..)| *id == w.id)?;
+            (!address.is_empty()).then(|| PageNow { address: address.into(), field: if is_bare { Field::Nowhere } else { Field::Here } })
         })));
         now
     }
@@ -1862,7 +1888,7 @@ pub(crate) mod tests {
             ("empty-between", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", "", false)], &[("1", "Chat", LIA, false)]], None),
             ("titles-itself", &[&[("1", "(3) Ana", ANA, false)], &[("1", "Ana está digitando", ANA, false)]], Some("the address of the one that was there")),
             ("titled-first", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", NEWS, false)]], Some("the address of the one that was there")),
-            ("loads-on", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, true)]], Some("still loading")),
+            ("loads-on", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, true)]], Some("none of its fields has the keyboard")),
             ("moves-itself", &[&[("1", "Ana", ANA, false)], &[("1", "Bia", "https://chat.com/c/3", false)]], Some("another one of the same site")),
             ("raised", &[&[("text", "Texto", "", false), ("1", "Ana", ANA, false)], &[("1", "Ana", ANA, false), ("text", "Texto", "", false)]], Some("the address of the one that was there")),
             // One address may be of all the talks, also in a new tab and in a new window.
@@ -1883,7 +1909,7 @@ pub(crate) mod tests {
             daemon::tests::after_inputs(&sock, 0, showing(turns[0]));
             let pages = told(turns[0]);
             let (before, tells) = before_it(&shared, true).await;
-            let mut this = Round { opened: Some(Opened { app: daemon::Opening::of("xdg-open", Some(LIA)), before, pages: tells, at: Instant::now() }), ..Round::default() };
+            let mut this = Round { opened: Some(Opened { app: daemon::Opening::of("xdg-open", Some(LIA)), before, pages: tells, at: Instant::now(), took: None }), ..Round::default() };
             let (mut hands, mut cena) = (Hands::default(), None);
             let scale = Scale::of(&CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
             tokio::spawn(async move {
@@ -1916,6 +1942,7 @@ pub(crate) mod tests {
         // The window that the first reply reaches how often, and the second one, and what the model hears in between.
         for (name, before, then, reply, next, goes, hears) in [
             ("text", paper, chat, "type \"oi\"\n", "done \"Feito.\"\n", 1, None),
+            ("texts", paper, chat, "type \"oi\"\ntype \" de novo\"\n", "done \"Feito.\"\n", 2, None),
             // a space alone presses a button
             ("space", paper, chat, "type \" \"\n", "done \"Feito.\"\n", 0, Some("or a page in one")),
             ("click", paper, chat, "click 100 50\n", "done \"Feito.\"\n", 0, Some("Nothing was written yet")),
@@ -2019,7 +2046,7 @@ pub(crate) mod tests {
             let heard = asked.lines().nth(1).unwrap_or_default();
             let wrote = usize::from(!name.ends_with("first-break"));
             let hears = if wrote == 1 { "may have come in incomplete" } else { "Nothing was written yet" };
-            if to != vec![then[0].0; wrote + usize::from(next)] || !heard.contains(hears) || heard.contains(LIA) {
+            if to != vec![then[0].0; wrote + usize::from(next)] || !heard.contains(hears) || heard.contains(LIA) || heard.contains("press enter there") || heard.contains("only press enter") {
                 wrong.push(format!("{name}: {to:?}: {summary}: {heard}"));
             }
         }
@@ -2031,6 +2058,62 @@ pub(crate) mod tests {
             assert_eq!(this.holds_back(&shared, &Act::Press { keys: vec!["enter".into()] }).await.is_ok(), goes, "{held:?}");
         }
         assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// The second text goes to the field that took the first one, or nowhere.
+    #[tokio::test]
+    async fn each_text_for_a_page_asks_for_its_field_anew() {
+        let (paper, chat): (Shown, Shown) = (&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, false)]);
+        let cases: [(&str, Shown, Option<&str>); 4] = [
+            ("stays", chat, None),
+            ("loses-it", &[("1", "Chat", LIA, true)], Some("none of its fields has the keyboard")),
+            ("goes-on", &[("1", "Chat", "https://chat.com/c/3", false)], Some("went on to another address")),
+            ("another", &[("2", "Chat", LIA, false), ("1", "Chat", LIA, false)], Some("went on to another address")),
+        ];
+        for (name, then, why) in cases {
+            let (sock, seen) = daemon::tests::fake_comp(&format!("field-{name}"), "ok");
+            let shared = daemon::tests::acting(&sock);
+            shared.lock().await.wm_state = showing(chat);
+            daemon::tests::after_inputs(&sock, 0, showing(chat));
+            daemon::tests::after_inputs(&sock, 1, showing(then));
+            let pages = told(chat);
+            let before = showing(paper);
+            let was = HashMap::from([("1".to_string(), NEWS.to_string())]);
+            let mut this = Round { held: Some(Held::Page), opened: Some(Opened { app: daemon::Opening::of("xdg-open", Some(LIA)), before, pages: was, at: Instant::now(), took: None }), ..Round::default() };
+            let (mut hands, mut cena) = (Hands::default(), None);
+            let scale = Scale::of(&CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
+            for text in ["oi", "tchau"] {
+                let line = Read::Act(lume_dive_lines::Line { act: Act::Type { text: text.into(), wpm: None }, said: "a line".into(), index: 0 });
+                daemon::as_task(&shared, carry_out(&shared, line, &mut this, &mut hands, &mut cena, scale, None, 0, Instant::now())).await;
+                *pages.lock().unwrap() = then;
+            }
+            assert_eq!(daemon::tests::inputs(&seen), if why.is_none() { 2 } else { 1 }, "{name}: {:?}", this.broken);
+            assert_eq!(this.broken.is_some(), why.is_some(), "{name}: {:?}", this.broken);
+            assert!(this.broken.iter().all(|broken| broken.contains(why.unwrap()) && broken.contains("may have come in incomplete") && !broken.contains("/c/")), "{name}: {:?}", this.broken);
+        }
+    }
+
+    /// A program that began just now may open a terminal yet. One of ours does not, and the first key waits for nothing.
+    #[tokio::test]
+    async fn the_first_key_waits_only_where_a_terminal_may_come_yet() {
+        let (sock, _seen) = daemon::tests::fake_comp("held-known", "ok");
+        let shared = daemon::tests::acting(&sock);
+        for (bin, app_id, waits) in [("lume-edit", "lume-edit", false), ("caderno", "caderno", true), ("lume-edit", "caderno", true)] {
+            {
+                let mut st = shared.lock().await;
+                st.pictured = Some(direct::Pictured::of(st.turns, HashSet::new()));
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let mut own = daemon::tests::start(std::path::Path::new("/bin/cat"), &[]);
+            shared.lock().await.wm_state = WmState { focused_window: Some("new".into()), windows: vec![WmWindow { pid: own.id(), ..daemon::tests::window("new", app_id, (0, 0, 800, 600), true) }], ..WmState::default() };
+            let mut this = Round { known: Some(daemon::Opening::of(bin, None)).filter(daemon::Opening::is_known), ..Round::default() };
+            let began = Instant::now();
+            let goes = this.holds_back(&shared, &Act::Press { keys: vec!["enter".into()] }).await;
+            let _ = own.kill();
+            let _ = own.wait();
+            assert!(goes.is_ok(), "{bin}: {goes:?}");
+            assert_eq!(began.elapsed() >= Duration::from_millis(900), waits, "{bin} {app_id}: {:?}", began.elapsed());
+        }
     }
 
     /// An app of the system may be no more than an address for the browser, which the model did not write. It comes to the front with the talk

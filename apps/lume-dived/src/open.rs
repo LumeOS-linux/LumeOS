@@ -52,6 +52,11 @@ fn known(name: &str) -> Option<(&'static [&'static str], bool)> {
     })
 }
 
+/// Whether `bin` is a program that this names, and so no terminal in disguise.
+pub(crate) fn is_known(bin: &str) -> bool {
+    known(bin.rsplit('/').next().unwrap_or_default()).is_some()
+}
+
 /// Whether people call an app this, so that who opens it means no file. In small letters and without accents.
 pub(crate) fn is_an_app(name: &str) -> bool {
     const SAID: [&str; 12] = ["editor de texto", "calculadora", "arquivos", "ajustes", "configuracoes", "google chrome", "text editor", "visualizador", "terminal", "monitor do sistema", "navegador", "bloco de notas"];

@@ -6367,9 +6367,10 @@ pub(crate) mod tests {
             wrap: Option<&'static [(&'static str, &'static str)]>,
             /// The app does not answer which pages it has.
             hides_pages: bool,
-            /// How many pages it lists when it is asked for them alone, side by side, and whether they load.
-            shows: usize,
-            loads: bool,
+            /// The pages that it lists when it is asked for them alone: each with what it is in, and its address. And what the fields that have
+            /// the keyboard are in.
+            shows: &'static [(&'static str, &'static str, &'static str)],
+            fields: &'static [&'static str],
             /// The box of `wrap` is a dialog with everything in it.
             dialog: bool,
             /// What is written on every widget that is no field, whatever its name.
@@ -6438,8 +6439,8 @@ pub(crate) mod tests {
                     crossed: false,
                     wrap: None,
                     hides_pages: false,
-                    shows: 0,
-                    loads: false,
+                    shows: &[],
+                    fields: &[],
                     dialog: false,
                     inside: "",
                     gone: false,
@@ -6750,6 +6751,34 @@ pub(crate) mod tests {
             const DIALOG: u32 = 16;
             const MENU: u32 = 33;
             let h = &header;
+            let (shows, fields) = {
+                let desk = desk.lock().unwrap();
+                (desk.shows, desk.fields)
+            };
+            if !shows.is_empty() {
+                let page = shows.iter().find(|(page, ..)| *page == path);
+                let field = path.strip_prefix("/field/").and_then(|n| fields.get(n.parse::<usize>().ok()?));
+                let above = page.map(|(_, above, _)| *above).or(field.copied());
+                match method.as_str() {
+                    "GetMatches" => {
+                        type Rule = (Vec<i32>, i32, std::collections::HashMap<String, String>, i32, Vec<i32>, i32, Vec<String>, i32, bool);
+                        let (rule, ..): (Rule, u32, i32, bool) = call.body().deserialize().unwrap();
+                        // A field that has the keyboard, or the pages.
+                        let is_field = rule.0[0] == 1 << 7 | 1 << 12;
+                        let found = if is_field { (0..fields.len()).map(|i| format!("/field/{i}")).collect() } else { shows.iter().map(|(page, ..)| page.to_string()).collect() };
+                        return reply(h, &refs(found));
+                    }
+                    "GetRole" if above.is_some() => return reply(h, &if page.is_some() { PAGE } else { 79 }),
+                    "Get" if above.is_some() => {
+                        return match above {
+                            Some(above) if !above.is_empty() => reply(h, &Variant::from(refs(vec![above.into()]).remove(0))),
+                            _ => refuse(h),
+                        };
+                    }
+                    "GetAttributeValue" if page.is_some() && matches!(desk.lock().unwrap().address, Address::Told(_)) => return reply(h, &page.unwrap().2),
+                    _ => {}
+                }
+            }
             match (method.as_str(), path.as_str()) {
                 ("Hello", _) => reply(h, &":1.9"),
                 ("GetChildren", "/org/a11y/atspi/accessible/root") => {
@@ -6764,10 +6793,6 @@ pub(crate) mod tests {
                 ("GetAttributes", _) if one.as_ref().is_some_and(|w| w.about != SILENT) => {
                     let about: std::collections::HashMap<&str, &str> = one.map(|w| w.about.iter().copied().collect()).unwrap_or_default();
                     reply(h, &about)
-                }
-                ("GetMatches", "/frame") if desk.lock().unwrap().shows > 0 => {
-                    let shows = desk.lock().unwrap().shows;
-                    reply(h, &refs(vec!["/page".into(); shows]))
                 }
                 // Only who has the keyboard is told: the rest of the tree is walked.
                 ("GetMatches", "/frame") if unlisted.is_some() => {
@@ -6844,9 +6869,6 @@ pub(crate) mod tests {
                     let mut states = 1u64 << 25 | 1 << 30;
                     if path == "/frame" && desk.lock().unwrap().framed == Framed::Active {
                         states |= 1 << 1;
-                    }
-                    if path == "/page" && desk.lock().unwrap().loads {
-                        states |= 1 << 3;
                     }
                     if let Some(w) = one.filter(Widget::is_field) {
                         states |= 1 << 7 | 1 << if w.one_line { STATE_SINGLE_LINE } else { STATE_MULTI_LINE };
@@ -7231,27 +7253,38 @@ pub(crate) mod tests {
         /// The page of one window is never taken for that of another, and nobody waits long for a browser that is busy.
         #[test]
         fn the_address_of_a_page_is_read_from_the_browser() {
+            use crate::scene::{Field, PageNow};
             const CHAT: &str = "https://chat.com/c/1";
-            let desk = Desk { app: "google-chrome", title: "Conversa", paged: true, shows: 1, address: Address::Told(CHAT), ..Desk::new(None, Vec::new()) };
+            const AD: &str = "https://outro.com/";
+            const ONE: &[(&str, &str, &str)] = &[("/page", "/frame", CHAT)];
+            const FRAMED: &[(&str, &str, &str)] = &[("/page", "/frame", CHAT), ("/ad", "/page", AD)];
+            let desk = Desk { app: "google-chrome", title: "Conversa", paged: true, address: Address::Told(CHAT), ..Desk::new(None, Vec::new()) };
             on("the_address_of_a_page_is_read_from_the_browser", desk, async |shared, desk| {
                 let client = { shared.lock().await.scene_client.clone() };
                 type Turns = fn(&mut Desk);
-                // whether it tells the page of the first window, and whether that loads
-                let cases: [(&str, Turns, bool, Option<bool>); 7] = [
-                    ("ready", |_| {}, true, Some(false)),
-                    ("loads", |desk| desk.loads = true, true, Some(true)),
-                    ("two side by side", |desk| desk.shows = 2, false, None),
+                // whether it tells the page of the first window, and where the field with the keyboard is
+                let cases: [(&str, Turns, bool, Option<Field>); 14] = [
+                    ("ready", |_| {}, true, Some(Field::Here)),
+                    ("no field", |desk| desk.fields = &[], true, Some(Field::Nowhere)),
+                    ("two fields", |desk| desk.fields = &["/page", "/page"], true, Some(Field::Untold)),
+                    ("a field that is nowhere", |desk| desk.fields = &[""], true, Some(Field::Untold)),
+                    ("framed", |desk| desk.shows = FRAMED, true, Some(Field::Here)),
+                    ("framed first", |desk| desk.shows = &[("/ad", "/page", AD), ("/page", "/frame", CHAT)], true, Some(Field::Here)),
+                    ("the field is in the frame", |desk| (desk.shows, desk.fields) = (FRAMED, &["/ad"]), true, Some(Field::Framed)),
+                    ("framed twice", |desk| desk.shows = &[("/page", "/frame", CHAT), ("/ad", "/page", AD), ("/in", "/ad", AD)], true, Some(Field::Here)),
+                    ("side by side", |desk| desk.shows = &[("/page", "/frame", CHAT), ("/other", "/frame", AD)], false, None),
+                    ("nobody tells what it is in", |desk| desk.shows = &[("/page", "/frame", CHAT), ("/ad", "", AD)], false, None),
                     ("no page", |desk| desk.address = Address::Refused, false, None),
                     // Chromium has such a page between the old one and the new one, and says that it is ready.
-                    ("no address yet", |desk| desk.address = Address::Told(""), false, None),
+                    ("no address yet", |desk| desk.shows = &[("/page", "/frame", "")], false, None),
                     // as the second window is called
                     ("two of one title", |desk| desk.title = "Outra janela", false, None),
                     ("silent", |desk| desk.address = Address::Silent, false, None),
                 ];
-                for (name, turns, told, loads) in cases {
+                for (name, turns, told, field) in cases {
                     let wm = {
                         let mut desk = desk.lock().unwrap();
-                        (desk.loads, desk.shows, desk.title, desk.address) = (false, 1, "Conversa", Address::Told(CHAT));
+                        (desk.shows, desk.fields, desk.title, desk.address) = (ONE, &["/page"], "Conversa", Address::Told(CHAT));
                         turns(&mut desk);
                         desk.windows()
                     };
@@ -7261,7 +7294,7 @@ pub(crate) mod tests {
                     assert_eq!(pages, told.then(|| ("1".to_string(), CHAT.to_string())).into_iter().collect(), "{name}");
                     if name != "two of one title" {
                         let page = client.page_in(&wm.windows[0], &wm).await;
-                        assert_eq!(page, loads.map(|is_busy| crate::scene::PageNow { address: CHAT.into(), is_busy }), "{name}");
+                        assert_eq!(page, field.map(|field| PageNow { address: CHAT.into(), field }), "{name}");
                     }
                 }
             });

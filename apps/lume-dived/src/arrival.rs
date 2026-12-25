@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::scene::PageNow;
+use crate::scene::{Field, PageNow};
 
 struct Address {
     secure: bool,
@@ -76,8 +76,13 @@ pub(crate) enum Not {
     OneWindow,
     Told,
     ToldBefore,
-    /// It loads.
-    Ready,
+    /// None of its fields has the keyboard, or none yet.
+    Field,
+    /// One of a page that is framed in it has.
+    Framed,
+    FieldTold,
+    /// It has another address than when a part of the text went there.
+    Moved,
     /// The one that was there, or one with its address.
     Another,
     ThisSite,
@@ -86,6 +91,11 @@ pub(crate) enum Not {
 }
 
 impl Not {
+    /// The page is the right one, and has no field for a text.
+    pub(crate) fn is_bare(self) -> bool {
+        matches!(self, Self::Field | Self::Framed | Self::FieldTold)
+    }
+
     /// For the trace.
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -94,7 +104,10 @@ impl Not {
             Self::OneWindow => "two_windows",
             Self::Told => "not_told",
             Self::ToldBefore => "not_told_before",
-            Self::Ready => "busy",
+            Self::Field => "no_field",
+            Self::Framed => "field_in_a_frame",
+            Self::FieldTold => "field_not_told",
+            Self::Moved => "moved",
             Self::Another => "same_page",
             Self::ThisSite => "another_site",
             Self::ThisPage => "another_page",
@@ -109,7 +122,10 @@ impl Not {
             Self::OneWindow => "may be in either of two new windows".into(),
             Self::Told => "does not tell its address".into(),
             Self::ToldBefore => "cannot be told from the one that was there".into(),
-            Self::Ready => "is still loading".into(),
+            Self::Field => "is there, but none of its fields has the keyboard".into(),
+            Self::Framed => "is there, but the keyboard is in a page that is framed in it".into(),
+            Self::FieldTold => "is there, but does not tell which field has the keyboard".into(),
+            Self::Moved => "went on to another address".into(),
             Self::Another => "has the address of the one that was there".into(),
             Self::ThisSite => format!("is not there: asked for {}, and it shows {}", asked.unwrap_or("a site"), there.unwrap_or("no site")),
             Self::ThisPage => "is another one of the same site".into(),
@@ -133,7 +149,12 @@ pub(crate) fn is_the_one(asked: &str, now: &PageNow, id: &str, front: Option<&st
     if from.iter().filter_map(|from| Address::read(from)).any(|from| from.host == there.host) && !(wanted.is_page(&there) && wanted.place == there.place) {
         return Err(Not::ThisPage);
     }
-    if now.is_busy { Err(Not::Ready) } else { Ok(()) }
+    match now.field {
+        Field::Here => Ok(()),
+        Field::Framed => Err(Not::Framed),
+        Field::Nowhere => Err(Not::Field),
+        Field::Untold => Err(Not::FieldTold),
+    }
 }
 
 #[cfg(test)]
@@ -175,11 +196,13 @@ mod tests {
             (ASKED, "about:blank", "about:blank", Err(Not::Another)),
         ] {
             let before = HashMap::from([("1".to_string(), was.to_string())]);
-            let page = |is_busy| PageNow { address: now.into(), is_busy };
+            let page = |field| PageNow { address: now.into(), field };
             // in the window that it was in, and in a new one
             for id in ["1", "2"] {
-                assert_eq!(is_the_one(asked, &page(false), id, Some("1"), &before), wanted, "{asked} {was} {now} {id}");
-                assert_eq!(is_the_one(asked, &page(true), id, Some("1"), &before), wanted.and(Err(Not::Ready)), "{asked} {was} {now} {id}");
+                assert_eq!(is_the_one(asked, &page(Field::Here), id, Some("1"), &before), wanted, "{asked} {was} {now} {id}");
+                for (field, why) in [(Field::Nowhere, Not::Field), (Field::Framed, Not::Framed), (Field::Untold, Not::FieldTold)] {
+                    assert_eq!(is_the_one(asked, &page(field), id, Some("1"), &before), wanted.and(Err(why)), "{asked} {was} {now} {id}");
+                }
             }
         }
     }

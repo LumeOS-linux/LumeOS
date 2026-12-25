@@ -1734,6 +1734,11 @@ impl Opening {
         self.url.as_deref().or(self.site.as_deref())
     }
 
+    /// Of one that the Dive knows by itself, see [`crate::open::is_known`].
+    pub(crate) fn is_known(&self) -> bool {
+        crate::open::is_known(&self.bin)
+    }
+
     /// By its name, also where that only holds another program: `lume-term -e htop`.
     pub(crate) fn is_a_terminal(&self) -> bool {
         self.bin.rsplit('/').next().is_some_and(is_terminal)

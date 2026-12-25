@@ -1428,7 +1428,7 @@ impl SceneClient {
             let mut called = frames.iter().filter(|(_, name)| name == title);
             let frame = called.next().filter(|_| !title.is_empty() && called.next().is_none())?;
             let is_alone = !wm.windows.iter().any(|w| w.id != win.id && w.title.trim() == title);
-            let page = tokio::time::timeout_at(until, page_of(conn, &frame.0)).await.ok()?;
+            let page = tokio::time::timeout_at(until, page_of(conn, &frame.0, false)).await.ok()?;
             Some((win.id.clone(), page.filter(|_| is_alone)?.address))
         });
         join_all(looks).await.into_iter().flatten().collect()
@@ -1442,7 +1442,7 @@ impl SceneClient {
         }
         let conn = self.connection().await.ok()?;
         let frame = find_frame(&conn, win, wm).await.ok()??;
-        page_of(&conn, &frame).await
+        page_of(&conn, &frame, true).await
     }
 
     /// An element as it is right now: its name, role and state may have changed since it was listed.
@@ -2057,18 +2057,87 @@ async fn process_of(conn: &zbus::Connection, bus: &str) -> Option<u32> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PageNow {
     pub(crate) address: String,
-    /// It loads.
-    pub(crate) is_busy: bool,
+    pub(crate) field: Field,
 }
 
-/// The page that `frame` shows, and not what is framed in it. `None` when that is not told, and also for two side by side.
-async fn page_of(conn: &zbus::Connection, frame: &ObjRef) -> Option<PageNow> {
+/// Where the field is that has the keyboard. A page without one takes letters as commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Field {
+    /// In the page itself.
+    Here,
+    /// In a page that is framed in it.
+    Framed,
+    Nowhere,
+    /// Nobody asked, nobody told, or there are several.
+    Untold,
+}
+
+/// The page that `frame` shows, and not what is framed in it. `None` when that is not told in [`PAGES_IN`], and also for two side by side.
+/// Its fields are only asked for when somebody `writes`.
+async fn page_of(conn: &zbus::Connection, frame: &ObjRef, writes: bool) -> Option<PageNow> {
+    let look = async {
+        let page = outer_page(conn, frame).await?;
+        let there = address(conn, &page).await?;
+        let field = if writes { field_of(conn, &page).await.unwrap_or(Field::Untold) } else { Field::Untold };
+        // Another page may have come meanwhile, and the field is of that one.
+        let is_there = !writes || address(conn, &page).await? == there;
+        is_there.then_some(PageNow { address: there, field })
+    };
+    tokio::time::timeout(PAGES_IN, look).await.ok()?
+}
+
+/// How far up from a thing its page is looked for.
+const MOST_UP: usize = 100;
+
+/// Of the pages that `frame` shows the one that is in no other.
+async fn outer_page(conn: &zbus::Connection, frame: &ObjRef) -> Option<ObjRef> {
+    const MOST: usize = 32;
     let pages = matches(conn, frame, DOCUMENT_ROLES.iter().copied(), STATE_SHOWING).await?;
-    let [page] = &pages[..] else { return None };
-    // In this order: the other way round the old page would say that it is ready, and the new one where it is.
-    let address = address(conn, page).await?;
-    let states = read_states(conn, page).await?;
-    Some(PageNow { address, is_busy: states >> STATE_BUSY & 1 == 1 })
+    if pages.len() > MOST {
+        return None;
+    }
+    if let [page] = &pages[..] {
+        return Some(page.clone());
+    }
+    let is_framed = |page: &ObjRef| {
+        let (mut at, pages) = (page.clone(), &pages);
+        async move {
+            for _ in 0..MOST_UP {
+                at = parent(conn, &at).await?;
+                if at == *frame || pages.contains(&at) {
+                    return Some(at != *frame);
+                }
+            }
+            None
+        }
+    };
+    let mut outer = None;
+    for (page, framed) in pages.iter().zip(join_all(pages.iter().map(is_framed)).await) {
+        if !framed? && outer.replace(page.clone()).is_some() {
+            return None;
+        }
+    }
+    outer
+}
+
+/// The field with the keyboard is the one of `page` when that is the first page above it.
+async fn field_of(conn: &zbus::Connection, page: &ObjRef) -> Option<Field> {
+    let mut found = matches_all(conn, page, [-1; 5], 1 << STATE_EDITABLE | 1 << STATE_FOCUSED).await?.into_iter();
+    let Some(mut at) = found.next() else { return Some(Field::Nowhere) };
+    if found.next().is_some() {
+        return None;
+    }
+    for _ in 0..MOST_UP {
+        if at == *page {
+            return Some(Field::Here);
+        }
+        let (role, above) = tokio::join!(read_role(conn, &at), parent(conn, &at));
+        if DOCUMENT_ROLES.contains(&role?) {
+            return Some(Field::Framed);
+        }
+        at = above?;
+    }
+    None
 }
 
 /// The toplevels of an app, with their titles.
@@ -2137,19 +2206,24 @@ async fn matches(
     roles: impl Iterator<Item = u32>,
     state: u32,
 ) -> Option<Vec<ObjRef>> {
-    const MATCH_ALL: i32 = 1;
-    const MATCH_ANY: i32 = 2;
-    const SORT_CANONICAL: u32 = 1;
-    let mut role_bits = vec![0i32; 5];
+    let mut role_bits = [0i32; 5];
     for role in roles {
         role_bits[(role / 32) as usize] |= (1u32 << (role % 32)) as i32;
     }
+    matches_all(conn, root, role_bits, 1 << state).await
+}
+
+/// The same for one of the roles of these bits, with all of the states of `states`.
+async fn matches_all(conn: &zbus::Connection, root: &ObjRef, role_bits: [i32; 5], states: u32) -> Option<Vec<ObjRef>> {
+    const MATCH_ALL: i32 = 1;
+    const MATCH_ANY: i32 = 2;
+    const SORT_CANONICAL: u32 = 1;
     let rule: MatchRule = (
-        vec![(1u32 << state) as i32, 0],
+        vec![states as i32, 0],
         MATCH_ALL,
         std::collections::HashMap::new(),
         MATCH_ALL,
-        role_bits,
+        role_bits.to_vec(),
         MATCH_ANY,
         Vec::new(),
         MATCH_ALL,
