@@ -378,7 +378,7 @@ impl App {
             // In the middle of the window: the ⋯ and the three buttons are at its right.
             let title = one_line(title, Style::Subheadline, true).class(ink(if self.lights.active { p.fg } else { p.fg_subtle }));
             let (room, more) = (window::title_room(), tokens::now().control.height);
-            bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: more + 3.0 * set.button + 2.0 * set.gap + room.right, ..room }))
+            bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: more + window::buttons_w() - set.pad_x + 2.0 * set.gap + room.right, ..room }))
         };
         // Without the focus it fades, as those of the window beside it.
         let look = if self.lights.active { *p } else { Palette { fg: p.fg_subtle, ..*p } };
@@ -396,7 +396,7 @@ impl App {
         let add = small(icons::add(), "New Tab", (side, FIND_GLYPH), false, Message::TabNew, &Palette { fg: ink, ..*p });
         // What `window::bar` has before the tabs, and after them with the ⋯.
         let w = &tokens::now().window;
-        let aside = [w.pad_x, w.pad_x + tokens::now().control.height + 3.0 * w.button + 2.0 * w.gap];
+        let aside = [w.pad_x, window::buttons_w() + tokens::now().control.height + 2.0 * w.gap];
         let strip = tabs::tabs(items, edges, *p).track(add, aside, lit).focused(self.lights.active).wrap(move |i, tab| match names.get(i) {
             Some((entity, name)) => tab_dnd::drop_zone(tab_dnd::drag_source(tab, pane, *entity, i, name.clone(), look), 1000 + i as u64, i),
             None => tab,

@@ -2439,7 +2439,7 @@ fn the_title_is_right_after_the_arrows() {
                 let here = word_in_the_bar(&mut b, section.info().label).expect("the title");
                 let first = section.parent().map_or(here, |on| word_in_the_bar(&mut b, on.info().label).expect("the page it is in"));
                 let right = here.x + here.width;
-                let buttons = width - w.pad_x - 3.0 * w.button;
+                let buttons = width - lume_ui::shell::window::buttons_w();
                 let case = format!("{section:?} {letters} {width}: {first:?} to {here:?}");
                 assert!((first.x - begins).abs() <= 0.5 && right <= buttons - w.title_end + 0.5, "{case}");
                 if whole.is_empty() {

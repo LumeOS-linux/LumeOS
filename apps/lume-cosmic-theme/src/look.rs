@@ -132,7 +132,7 @@ pub fn sizes(set: &Set) -> Vec<(&'static str, f32)> {
         ("segmented.thumb-radius", set.segmented.thumb_radius),
         ("segmented.inset", set.segmented.inset),
         ("window.bar-h", set.window.bar_h_cosmic),
-        ("window.disc", set.window.disc),
+        ("window.disc", set.window.disc_cosmic),
         ("window.page-radius", set.window.page_radius),
         ("tab.height", set.tab.height),
         ("tab.radius", set.tab.radius),

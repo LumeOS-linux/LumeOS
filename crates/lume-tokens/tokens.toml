@@ -798,10 +798,18 @@ tool_h = 28.0
 bar_h_cosmic = 52.0
 pad_x = 6.0
 gap = 8.0
-# A button: how wide it is pressed, its disc, its glyph.
+# A button of the window's: how wide it is pressed (it is `bar_h` tall there),
+# its disc, its glyph, and what is after the last one, in every bar, ours or the
+# compositor's. Its colour is so many times as light under the pointer, and
+# pressed.
 button = 40.0
 disc = 26.0
 glyph = 15.0
+button_end = 6.0
+button_lit = 1.12
+button_held = 0.88
+# The disc of an app of COSMIC's or of GTK's, which draws it itself.
+disc_cosmic = 26.0
 # The glyph of a control of the app's own there, as tall as `control.height`.
 tool_glyph = 15.0
 # A button like the window's where there is no bar.
@@ -1064,12 +1072,15 @@ success_soft = { dark = "button", light = "button" }
 page = { dark = "panel", light = "panel" }
 side = { dark = [0.086, 0.094, 0.118], light = [0.965, 0.973, 0.988] }
 side_ink = { dark = "fg", light = "fg" }
-# A button's disc: at rest, under the pointer, pressed, and at rest in a window
-# that has not the focus. `pressed` is of an app's own control there.
-disc = { dark = { color = "fg", alpha = 0.0 }, light = { color = "fg", alpha = 0.0 } }
-disc_hover = { dark = { color = "fg", alpha = 0.10 }, light = { color = "fg", alpha = 0.07 } }
-disc_pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
-disc_off = { dark = { color = "fg", alpha = 0.0 }, light = { color = "fg", alpha = 0.0 } }
+# The window's buttons: each has its colour, the three of them have none in a
+# window that has not the focus until the pointer is on one, and the ink is of
+# what is written on them then. `close_hover` and what follows are of a close
+# button that is somewhere else; `pressed`, of an app's own control in the bar.
+minimize = { dark = "#8EA6D8", light = "#6F8BC9" }
+maximize = { dark = "#58C4C9", light = "#2BA7AE" }
+close = { dark = "#F2778F", light = "#E4566F" }
+on_button = { dark = "#12182A", light = "white" }
+button_off = { dark = { color = "white", alpha = 0.19 }, light = { color = "#14161E", alpha = 0.15 } }
 pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
 close_hover = { dark = { color = "fg", alpha = 0.10 }, light = { color = "fg", alpha = 0.07 } }
 close_pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
@@ -1351,9 +1362,11 @@ bar_h = 34.0
 bar_h_tools = 44.0
 bar_h_cosmic = 36.0
 pad_x = 1.0
-button = 32.0
-disc = 24.0
-glyph = 12.0
+button = 22.0
+disc = 14.0
+glyph = 9.0
+button_end = 9.0
+disc_cosmic = 24.0
 page_radius = 0.0
 side_gray = { dark = 42.0, light = 235.0 }
 
@@ -1476,10 +1489,6 @@ side = { dark = "#232428", light = "#F1F1F1" }
 # The whole ink on it with glass behind: as far as it goes in the dark, for the
 # row that is chosen to be seen and what is on it still read.
 side_ink = { dark = "white", light = "fg" }
-disc = { dark = { color = "white", alpha = 0.10 }, light = { color = "#14161E", alpha = 0.08 } }
-disc_hover = { dark = { color = "white", alpha = 0.17 }, light = { color = "#14161E", alpha = 0.14 } }
-disc_pressed = { dark = { color = "white", alpha = 0.24 }, light = { color = "#14161E", alpha = 0.20 } }
-disc_off = { dark = { color = "white", alpha = 0.06 }, light = { color = "#14161E", alpha = 0.05 } }
 pressed = { dark = { color = "fg", alpha = 0.24 }, light = { color = "fg", alpha = 0.24 } }
 close_hover = { dark = "#B3261E", light = "#B3261E" }
 close_pressed = { dark = "#861D17", light = "#861D17" }
