@@ -200,6 +200,19 @@ async fn one_that_comes_up_during_the_picture_keeps_it_from_the_model() {
     }
 }
 
+/// The question asks once more, but by then the window may be gone again. The picture that has it is not to be kept.
+#[tokio::test]
+async fn a_picture_that_one_came_up_in_is_not_given_out() {
+    let (sock, _) = fake_comp("private-in-picture", "ok");
+    let shared = acting(&sock);
+    PICTURE.set(Some(blank()));
+    assert!(crate::direct::picture(&shared, 1000).await.is_ok());
+    let held = Arc::clone(&shared);
+    AFTER_SHOT.set(Some(Box::new(move || held.try_lock().expect("nobody has it").wm_state.windows.push(vault()))));
+    let taken = crate::direct::picture(&shared, 1000).await;
+    assert!(taken.is_err_and(|why| why.contains(APPEARED)));
+}
+
 /// Asked right before it is written, each time: the picture is taken by then, and the process may have been waited for.
 #[tokio::test]
 async fn the_question_itself_is_held_back() {
