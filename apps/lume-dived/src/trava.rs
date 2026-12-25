@@ -748,6 +748,56 @@ mod tests {
         }
     }
 
+    /// An app that tells nothing of itself: its picture has to be the one that a key is for.
+    #[tokio::test]
+    async fn a_key_for_an_app_that_tells_nothing_goes_by_the_picture() {
+        for (name, now, goes) in [("same", Some("a"), true), ("unreadable", Some("b"), false), ("none", None, false)] {
+            for (kind, act) in [("text", texto()), ("enter", tecla(&["Return"]))] {
+                let (shared, ..) = vista(&format!("untold-{name}-{kind}"), None).await;
+                crate::capture::PICTURE.set(now.map(|now| CapturedFrame { base64: now.into(), ..CapturedFrame::default() }));
+                let went = vai(&shared, &act).await;
+                assert_eq!(went.is_ok(), goes, "{name} {kind}: {went:?}");
+            }
+        }
+    }
+
+    /// To get the controls in hand may take a while, and the page goes on meanwhile.
+    #[tokio::test]
+    async fn what_was_asked_long_before_it_goes_is_asked_again() {
+        for (name, ago, goes) in [("just-now", 0, true), ("long-ago", 500, false)] {
+            let (shared, tela, ..) = vista(&format!("again-{name}"), Some(mostra("1", SITE, Some(&campo()), &[]))).await;
+            let (ops, presas) = (texto(), Presas::default());
+            let vai = Vai::Entrada { ops: &ops, presas: &presas, janela: "1" };
+            assert!(porta::passes(&shared, &vai).await.is_ok(), "{name}");
+            *tela.lock().unwrap() = Some(mostra("1", Some("https://site.com/b"), Some(&campo()), &[]));
+            let since = Instant::now().checked_sub(Duration::from_millis(ago)).unwrap();
+            assert_eq!(ainda(&shared, &vai, De::Ia, since).await.is_ok(), goes, "{name}");
+        }
+    }
+
+    /// The page goes on right after the picture was taken: the model gets another picture, and what it writes is for that one.
+    #[tokio::test]
+    async fn a_page_that_goes_on_under_the_picture_is_pictured_again() {
+        let name = "trava-foto-de-novo";
+        let (cli, mind) = crate::direct::tests::writes(name, &[&["type \"oi\"\n"], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+        let (shared, seen, task) = crate::direct::tests::turn_of(name, "manda oi", mind).await;
+        let goes_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shot = Arc::clone(&goes_on);
+        crate::capture::AFTER_SHOT.set(Some(Box::new(move || shot.store(true, std::sync::atomic::Ordering::Release))));
+        let page = Arc::clone(&goes_on);
+        crate::scene::tests::OLHAR.set(Some(Box::new(move |id| {
+            let site = if page.load(std::sync::atomic::Ordering::Acquire) { Some("https://site.com/b") } else { SITE };
+            Some(mostra(id, site, Some(&campo()), &[]))
+        })));
+        let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+        crate::scene::tests::OLHAR.take();
+        crate::capture::AFTER_SHOT.take();
+        let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+        assert!(goes_on.load(std::sync::atomic::Ordering::Acquire), "a picture was taken");
+        assert_eq!((daemon::tests::inputs(&seen), ok), (1, true), "{summary}: {asked}");
+        assert!(asked.lines().nth(1).unwrap().contains("every command of your last reply ran"), "{asked}");
+    }
+
     /// The field is proved, and the button went somewhere else because of what was done in it: under the point is another one now.
     #[tokio::test]
     async fn what_a_click_lands_on_is_asked_after_a_field_was_proved_too() {
