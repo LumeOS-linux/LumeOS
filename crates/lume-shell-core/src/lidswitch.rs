@@ -263,9 +263,12 @@ async fn enforce(lid: Option<bool>, settings: &Store, memory: &mut Memory) {
     if outputs.is_empty() {
         return;
     }
-    let Some((specs, next)) = decide(closed, settings.bool("turn_off_internal_on_lid", true), &outputs, memory) else {
+    let Some((mut specs, next)) = decide(closed, settings.bool("turn_off_internal_on_lid", true), &outputs, memory) else {
         return;
     };
+    if specs.iter().any(|s| !s.disabled && outputs.iter().any(|m| m.is_internal() && m.name == s.name)) {
+        monitors::bring_home(&mut specs, &outputs);
+    }
     if !specs.is_empty()
         && let Err(e) = monitors::apply(specs, false).await
     {
