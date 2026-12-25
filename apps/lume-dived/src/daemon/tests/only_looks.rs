@@ -414,6 +414,35 @@ async fn it_does_not_come_on_for_another_ai() {
     shut(&[]);
 }
 
+/// The button of the window that changes the AI asks for this, with the settings as the window has them.
+#[tokio::test]
+async fn to_change_the_ai_turns_nothing_on_and_changes_nothing_else() {
+    shut(&ALL);
+    let old = json!({ "engine": "gemini", "voice_language": "pt", "blocked_app_ids": ["meu-banco"], "keep_pictures": false }).to_string();
+    let (shared, file) = started_with("only-looks-changes-ai", &old);
+    let _ = dispatch_request(ClientRequest::GetStatus, &shared).await;
+    let _ = dispatch_request(ClientRequest::SetControl { on: true }, &shared).await;
+    assert_eq!(fs::read_to_string(&file).unwrap(), old, "without the click the file is as it was");
+    let was = shared.lock().await.config.clone();
+    let config = DiveConfig { engine: DiveEngine::Claude, ..was.clone() };
+    assert!(dispatch_request(ClientRequest::UpdateConfig { config }, &shared).await.ok);
+    let now = saved(&file);
+    assert_eq!(now["engine"], "claude");
+    assert!(now["enabled"] != true && now["told"].is_null() && !shared.lock().await.config.enabled, "{now}");
+    let mut before = serde_json::to_value(&was).unwrap();
+    before["engine"] = json!("claude");
+    assert_eq!(serde_json::to_value(DiveConfig::load_from(&file)).unwrap(), before, "and the rest says what it said");
+    assert_eq!(dispatch_request(ClientRequest::SetControl { on: true }, &shared).await.error.as_deref(), Some(TELL_FIRST), "the user still has to read");
+    // One that was on for the other AI says why it is off, and no longer than that is so.
+    let on = json!({ "enabled": true, "enabled_for": SAFETY_VERSION, "told": TOLD, "engine": "gemini" }).to_string();
+    let (shared, _) = started_with("only-looks-changed-ai", &on);
+    let config = DiveConfig { engine: DiveEngine::Claude, ..shared.lock().await.config.clone() };
+    assert!(shared.lock().await.status.off_notice.is_some());
+    assert!(dispatch_request(ClientRequest::UpdateConfig { config }, &shared).await.ok);
+    assert_eq!(shared.lock().await.status.off_notice, None);
+    shut(&[]);
+}
+
 /// What the Dive turned on goes off with it, and what others need stays.
 #[tokio::test]
 async fn accessibility_goes_off_with_the_dive_that_turned_it_on() {

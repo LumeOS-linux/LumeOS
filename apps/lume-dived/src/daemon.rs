@@ -3092,6 +3092,8 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 let cache = st.screen_cache.clone();
                 tokio::spawn(async move { cache.invalidate().await });
             }
+            let other = onde::other_ai(&st.config).filter(|_| onde::other_ai(&config).is_none());
+            st.status.off_notice = st.status.off_notice.take().filter(|why| Some(why.as_str()) != other);
             st.config = config.clone();
             st.save_settings();
             if worker_changed {

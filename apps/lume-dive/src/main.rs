@@ -80,6 +80,8 @@ const GUIDE_LINGER: Duration = Duration::from_millis(1500);
 
 /// Two presses of Esc within this are one gesture, as in lume-comp.
 const ESC_PAIR: Duration = Duration::from_millis(450);
+/// The second click of two in a row on the button that changes the AI agrees to nothing.
+const READS_FIRST: Duration = Duration::from_secs(1);
 
 const GEMINI_FAST_MODELS: &[(&str, &str)] = &[
     ("Hydrogen Low", "gemini-4-hydrogen-low"),
@@ -451,6 +453,8 @@ struct DiveApp {
     lets_go_of: Option<watch::Sender<bool>>,
     /// The user turned the Dive on here, and it is not on yet.
     turned_on: bool,
+    /// When the button changed the AI. The one that says that the user understood takes its place then, under a text they did not read yet.
+    switched: Option<Instant>,
     /// When an Esc in the pill last ended something: the second of a pair closes nothing.
     ended_by_esc: Option<Instant>,
     settings_open: bool,
@@ -1064,9 +1068,17 @@ impl DiveApp {
         !self.config.enabled && !self.comes_on()
     }
 
+    /// Whether the settings ask for an AI that this version does not use, where the user reads the name of the one that gets what they send.
+    fn asks_for_the_ai(&self) -> bool {
+        self.daemon_connected && self.turns_on() && self.status.only_looks_here && self.config.engine.answering().1.is_some()
+    }
+
     /// What the user reads while the Dive is off, and why it is when they did not turn it off.
     fn off_text(&self) -> Option<String> {
         let off = self.daemon_connected && self.turns_on();
+        if self.asks_for_the_ai() {
+            return Some(OTHER_AI.into());
+        }
         off.then(|| {
             // What it says ends with what to click, and any other notice would stand between the two.
             let tells = TELLS.replace("IA_NAME", self.config.engine.answering().0.label());
@@ -1095,6 +1107,9 @@ impl DiveApp {
     fn turn_on_label(&self) -> &'static str {
         if self.comes_on() {
             return "Starting… click to turn it off";
+        }
+        if self.asks_for_the_ai() {
+            return CHANGE_AI;
         }
         if self.status.has_to_tell {
             return UNDERSTOOD;
@@ -1242,6 +1257,9 @@ const TELLS: &str = "O Dive está desligado. Antes de ligar, leia.\n\
      Para parar uma resposta, use o botão de parar, na janela do Dive: o Esc não a para.\n\
      Ligar o Dive também liga a acessibilidade do sistema: os outros programas da sua conta passam a poder ler o texto das janelas. Ao desligar o Dive, ela volta ao que era.";
 const UNDERSTOOD: &str = "Entendi, ligar";
+/// In the place of both, while the settings ask for the other AI. The button changes that and nothing else.
+const OTHER_AI: &str = "O Dive está configurado para o Gemini, que esta versão não usa. Trocar para o Claude?";
+const CHANGE_AI: &str = "Trocar para o Claude";
 /// In the place of the button that lets it act, where nobody let it.
 const ONLY_LOOKS_HERE: &str = "Neste computador ele só olha e conversa";
 
@@ -1498,6 +1516,7 @@ impl Application for DiveApp {
             stays_out: false,
             lets_go_of: None,
             turned_on: false,
+            switched: None,
             ended_by_esc: None,
             settings_open: flags.open_settings,
             panel: None,
@@ -1564,13 +1583,14 @@ impl Application for DiveApp {
                     return self.sync_panel();
                 }
                 DaemonEvent::ConfigUpdated { config } => {
+                    let asked = self.asks_for_the_ai();
                     let was_on = std::mem::replace(&mut self.config, config).enabled;
                     if self.config.enabled && !was_on {
                         self.bubble_text.clear();
                         if self.leads_to_the_field() {
                             return self.grab();
                         }
-                    } else if was_on {
+                    } else if was_on || asked != self.asks_for_the_ai() && self.current_bubble().is_some() {
                         self.tell_off();
                     }
                     return self.sync_panel();
@@ -1691,8 +1711,12 @@ impl Application for DiveApp {
                 return self.keyboard_moved(has);
             }
             Msg::SelectEngine(engine) => {
+                let asked = self.asks_for_the_ai();
                 self.config.engine = engine;
                 self.status.engine = engine.answering().0;
+                if asked != self.asks_for_the_ai() && self.current_bubble().is_some() {
+                    self.tell_off();
+                }
                 return self.push_config_update();
             }
             Msg::SelectMode(mode) => {
@@ -1833,11 +1857,19 @@ impl Application for DiveApp {
             Msg::ToggleEnabled => {
                 // The daemon answers with the settings: until then nothing is on.
                 let on = self.turns_on();
-                if on && self.status.has_to_tell && self.settings_open {
+                let asks = self.asks_for_the_ai();
+                if on && self.switched.is_some_and(|at| at.elapsed() < READS_FIRST) {
+                    return Task::none();
+                }
+                if on && (asks || self.status.has_to_tell) && self.settings_open {
                     // The click counts under the text that it is about, and that one is not here.
                     self.settings_open = false;
                     self.tell_off();
                     return Task::batch([self.sync_panel(), self.sync_guides()]);
+                }
+                if asks {
+                    self.switched = Some(Instant::now());
+                    return self.update(Msg::SelectEngine(DiveEngine::Claude));
                 }
                 self.turned_on = on;
                 if on && self.status.has_to_tell {
@@ -3656,6 +3688,45 @@ mod tests {
         assert!([TELLS, COMING_ON_TO_LOOK].iter().all(|text| text.contains("use o botão de parar") && text.contains("o Esc não a para")) && !COMING_ON_TO_LOOK.contains("Esc twice"));
         let _ = hud.update(event(coming(false)));
         assert_ne!(hud.current_bubble().as_deref(), Some(COMING_ON_TO_LOOK), "it goes once it is on");
+    }
+
+    /// The settings ask for the other AI: the button changes that, and the user still reads where it goes before anything is on.
+    #[test]
+    fn with_the_other_ai_in_the_settings_the_button_only_changes_it() {
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let config = |engine| DaemonEvent::ConfigUpdated { config: DiveConfig { engine, default_mode: DiveMode::Guide, ..DiveConfig::default() } };
+        let status = |only_looks_here| DaemonEvent::Status { status: DiveStatus { has_to_tell: only_looks_here, only_looks_here, mode: DiveMode::Guide, off_notice: Some("why".into()), ..DiveStatus::default() } };
+        let opened = |engine, only_looks| {
+            let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+            // in the order that the daemon tells them
+            let _ = hud.update(event(status(only_looks)));
+            let _ = hud.update(event(config(engine)));
+            hud
+        };
+        let tells = TELLS.replace("IA_NAME", "Claude");
+        let hud = opened(DiveEngine::Claude, true);
+        assert_eq!((hud.current_bubble().as_deref(), hud.turn_on_label()), (Some(tells.as_str()), UNDERSTOOD), "nothing to change");
+        let hud = opened(DiveEngine::Gemini, false);
+        assert!(hud.off_text().unwrap().starts_with(DIVE_OFF) && hud.turn_on_label() != CHANGE_AI, "where it may act all is as before");
+        let mut hud = opened(DiveEngine::Gemini, true);
+        assert_eq!((hud.current_bubble().as_deref(), hud.turn_on_label()), (Some(OTHER_AI), CHANGE_AI));
+        assert!(hud.offers_control());
+        // from the settings the click leads to the text
+        hud.settings_open = true;
+        let _ = hud.update(Msg::ToggleEnabled);
+        assert!(!hud.settings_open && hud.config.engine == DiveEngine::Gemini);
+        let was = hud.config.clone();
+        let _ = hud.update(Msg::ToggleEnabled);
+        assert_eq!(serde_json::to_value(&hud.config).unwrap(), serde_json::to_value(DiveConfig { engine: DiveEngine::Claude, ..was }).unwrap(), "and nothing else");
+        assert!(!hud.turned_on && !hud.config.enabled);
+        assert_eq!((hud.current_bubble().as_deref(), hud.turn_on_label()), (Some(tells.as_str()), UNDERSTOOD), "then they read where it goes");
+        // the second click of two in a row was not for this
+        let _ = hud.update(Msg::ToggleEnabled);
+        assert!(!hud.turned_on);
+        hud.switched = Some(Instant::now() - READS_FIRST);
+        let _ = hud.update(Msg::ToggleEnabled);
+        assert!(hud.turned_on);
     }
 
     #[test]
