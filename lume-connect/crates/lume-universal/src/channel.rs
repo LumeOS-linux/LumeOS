@@ -49,6 +49,9 @@ pub struct Keys {
     pub device: [u8; 32],
     /// What the desktop sends.
     pub desktop: [u8; 32],
+    /// The same two for the datagrams ([`crate::motion`]).
+    pub motion_device: [u8; 32],
+    pub motion_desktop: [u8; 32],
 }
 
 /// What both sides say of the handshake: the digest the MACs and the keys cover.
@@ -78,6 +81,8 @@ pub fn derive(key: &[u8; 32], t: &[u8; 32], shared: &[u8; 32]) -> Keys {
     Keys {
         device: make("device"),
         desktop: make("desktop"),
+        motion_device: make("motion device"),
+        motion_desktop: make("motion desktop"),
     }
 }
 
@@ -260,6 +265,11 @@ pub enum ToDevice {
     Text(String),
     /// A key that is no text, or one with Ctrl, Alt or Meta: evdev code and [`mods`].
     Key { code: u16, mods: u8, pressed: bool },
+    /// How far the mouse went, with nothing pressed or let go: what several of them say, their
+    /// sum says too. To a device that takes no datagrams it goes as a [`Self::HidLine`].
+    Move { buttons: u8, dx: i32, dy: i32, wheel: i32, pan: i32 },
+    /// Any other report of the mouse, and what is pressed from it on. A [`Self::HidLine`] there.
+    Press { buttons: u8, lines: String },
     /// Make a HID device: the first lines of its `hid -`.
     HidOpen { which: Which, lines: String },
     HidLine { which: Which, line: String },
@@ -301,6 +311,9 @@ pub enum FromDevice {
     Pong(u32),
     /// A HID device it had made is gone.
     HidGone(Which),
+    /// It takes datagrams on this port ([`crate::motion`]), and is this Android
+    /// (`Build.VERSION.SDK_INT`, and [`crate::ballistics::FLAT`]). Said again when that changes.
+    Motion { port: u16, sdk: u8 },
 }
 
 impl ToDevice {
@@ -324,6 +337,25 @@ impl ToDevice {
                 o.extend_from_slice(&code.to_le_bytes());
                 o.extend_from_slice(&[*mods, *pressed as u8]);
             }
+            Self::Move { buttons, dx, dy, wheel, pan } => {
+                o.extend_from_slice(&[0x07, Which::Mouse as u8]);
+                let (mut x, mut y, mut w, mut p) = (*dx, *dy, *wheel, *pan);
+                // One report holds any motion a hand makes; a wheel may need more.
+                loop {
+                    let (a, b) = (x.clamp(-32767, 32767), y.clamp(-32767, 32767));
+                    let (c, d) = (w.clamp(-127, 127), p.clamp(-127, 127));
+                    let r = crate::hid::MouseReport { buttons: *buttons, dx: a as i16, dy: b as i16, wheel: c as i8, pan: d as i8 };
+                    o.extend_from_slice(crate::hid::report_line(1, &r.bytes()).as_bytes());
+                    (x, y, w, p) = (x - a, y - b, w - c, p - d);
+                    if (x, y, w, p) == (0, 0, 0, 0) {
+                        break;
+                    }
+                }
+            }
+            Self::Press { lines, .. } => {
+                o.extend_from_slice(&[0x07, Which::Mouse as u8]);
+                o.extend_from_slice(lines.as_bytes());
+            }
             Self::HidOpen { which, lines } => {
                 o.extend_from_slice(&[0x06, *which as u8]);
                 o.extend_from_slice(lines.as_bytes());
@@ -338,7 +370,7 @@ impl ToDevice {
                 o.extend_from_slice(&n.to_le_bytes());
             }
             Self::Rest(on) => o.extend_from_slice(&[0x0a, *on as u8]),
-            // 0x0b and 0x0c are kept for motion in datagrams.
+            // 0x0b and 0x0c are of `motion.rs`.
             Self::Resume => o.push(0x0d),
         }
         o
@@ -394,6 +426,7 @@ impl FromDevice {
                 o
             }
             Self::HidGone(w) => vec![0x83, *w as u8],
+            Self::Motion { port, sdk } => [&[0x84][..], &port.to_le_bytes(), &[*sdk]].concat(),
         }
     }
 
@@ -413,6 +446,7 @@ impl FromDevice {
             }),
             (0x82, 4) => Self::Pong(u32::from_le_bytes(p.try_into().ok()?)),
             (0x83, 1) => Self::HidGone(Which::from_u8(p[0])?),
+            (0x84, 3) => Self::Motion { port: u16::from_le_bytes([p[0], p[1]]), sdk: p[2] },
             _ => return None,
         })
     }

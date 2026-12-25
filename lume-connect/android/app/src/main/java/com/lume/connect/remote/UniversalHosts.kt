@@ -13,8 +13,8 @@ import java.net.InetAddress
  *
  * The bus may come through the relay, so whoever has the relay can say any of this. What stops
  * them is the key of the pair ([com.lume.connect.pair.PairRecord]), which the relay does not have: without it nothing is
- * kept and nothing is dialled. That only home addresses are taken ([HomeAddress]) is a
- * second barrier.
+ * kept and nothing is dialled. That only addresses of the home network and of Tailscale are taken
+ * ([HomeAddress]) is a second barrier.
  */
 object UniversalHosts {
     const val TOPIC = "universal_hosts"
@@ -30,8 +30,11 @@ object UniversalHosts {
         val port = j.optInt("port", 0)
         val arr = j.optJSONArray("host_ips") ?: return null
         if (j.optInt("protocol", 0) != PROTOCOL || port !in 1..65535) return null
-        // The home network alone, which is all the desktop listens on: not Tailscale.
-        val hosts = (0 until arr.length()).mapNotNull { HomeAddress.of(arr.optString(it, ""), tailnet = false) }
+        // The home network's first. The desktop names a Tailscale address only if the person
+        // turned that on there; whoever else would, does not have the key.
+        val said = (0 until arr.length()).map { arr.optString(it, "") }
+        val home = said.mapNotNull { HomeAddress.of(it, tailnet = false) }
+        val hosts = (home + said.mapNotNull { HomeAddress.of(it, tailnet = true) })
             .distinct().take(SidecarHosts.MAX_HOSTS)
         return Hosts(hosts, port)
     }

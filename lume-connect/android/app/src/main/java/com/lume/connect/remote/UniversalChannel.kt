@@ -38,7 +38,10 @@ object UniversalChannel {
     /** The pairing was not proved: dialling again would not help. */
     class Refused(why: String) : IOException(why)
 
-    class Keys(val device: ByteArray, val desktop: ByteArray)
+    /** The last two are for the datagrams ([UniversalMotion]). */
+    class Keys(
+        val device: ByteArray, val desktop: ByteArray, val motionDevice: ByteArray, val motionDesktop: ByteArray,
+    )
 
     fun transcript(challenge: ByteArray, hello: ByteArray): ByteArray =
         MessageDigest.getInstance("SHA-256").run {
@@ -53,7 +56,10 @@ object UniversalChannel {
     fun derive(key: ByteArray, t: ByteArray, shared: ByteArray): Keys {
         val ikm = shared + key
         fun make(role: String) = SidecarCipher.hkdfSha256(t, ikm, "LMUC2 $role".toByteArray(Charsets.US_ASCII), 32)
-        return Keys(device = make("device"), desktop = make("desktop"))
+        return Keys(
+            device = make("device"), desktop = make("desktop"),
+            motionDevice = make("motion device"), motionDesktop = make("motion desktop"),
+        )
     }
 
     private fun writePart(out: OutputStream, bytes: ByteArray) {
@@ -223,4 +229,8 @@ object ToDesktop {
         ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN).put(0x82.toByte()).putInt(n).array()
 
     fun hidGone(which: Which): ByteArray = byteArrayOf(0x83.toByte(), which.ordinal.toByte())
+
+    /** Datagrams are taken on this port, by this Android (`SDK_INT`, and [Ballistics.FLAT]). */
+    fun motion(port: Int, android: Int): ByteArray =
+        ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).put(0x84.toByte()).putShort(port.toShort()).put(android.toByte()).array()
 }

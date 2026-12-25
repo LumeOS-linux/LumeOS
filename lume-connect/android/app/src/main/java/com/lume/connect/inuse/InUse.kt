@@ -73,7 +73,7 @@ class InUse(private val context: Context) {
         val waits = s.possible && s.wanted
         val paused = waits && s.inject == Inject.PAUSED
         val active = waits && s.connected && s.inject != Inject.NONE && !paused
-        val road = if (s.cable) Road.CABLE else Road.WIFI
+        val road = if (s.cable) Road.CABLE else if (s.far) Road.TAILNET else Road.WIFI
         val turn = turns.at(SystemClock.elapsedRealtime(), active, paused)?.let { Turn(it, desktop(), road, paused) }
         uses.set(Use.UNIVERSAL, turn)
         _universal.value = turn

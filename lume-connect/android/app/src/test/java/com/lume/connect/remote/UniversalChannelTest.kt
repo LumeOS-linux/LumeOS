@@ -133,7 +133,9 @@ class UniversalChannelTest {
         assertEquals("100.85.137.118", HomeAddress.of("100.85.137.118", tailnet = true)?.hostAddress)
         for (a in listOf("100.63.0.1", "100.128.0.1", "100.64.0.0", "100.127.255.255", "8.8.8.8"))
             assertNull(a, HomeAddress.of(a, tailnet = true))
+        assertEquals(listOf(true, false), listOf("100.85.137.118", "192.168.0.102").map { HomeAddress.isTailnet(at(it)) })
         val mixed = """{"host_ips":["203.0.113.7","100.64.0.1","fd00::1","010.0.0.1"],"port":4786,"protocol":2}"""
-        assertNull(UniversalHosts.Target.of(mixed, key))
+        // Of these only the tailnet's own is one lumed may say, and it says it only when asked to serve there.
+        assertEquals(listOf(at("100.64.0.1")), UniversalHosts.Target.of(mixed, key)!!.hosts)
     }
 }

@@ -14,6 +14,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use crate::ballistics;
 use crate::wire::Edge;
 
 /// Gap after which Android forgets the pointer velocity.
@@ -22,8 +23,10 @@ const HORIZON: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AccelParams {
-    /// `exp2(pointer_speed / 4)`, `pointer_speed` in -7..=7 (Android settings).
+    /// Px a step of a slow mouse goes ([`ballistics::slow`]).
     pub scale: f32,
+    /// The curve of Android 16 ([`ballistics::curve`]), not what follows here.
+    pub curved: bool,
     pub low: f32,
     pub high: f32,
     pub acceleration: f32,
@@ -34,6 +37,7 @@ impl Default for AccelParams {
     fn default() -> Self {
         Self {
             scale: 1.0,
+            curved: false,
             low: 500.0,
             high: 3000.0,
             acceleration: 3.0,
@@ -42,10 +46,23 @@ impl Default for AccelParams {
 }
 
 impl AccelParams {
+    /// Of this Android (`Build.VERSION.SDK_INT`, and [`ballistics::FLAT`]) at its pointer speed
+    /// `setting`.
+    pub fn of(android: u8, setting: i8) -> Self {
+        let p = Self { scale: ballistics::slow(android, setting) as f32, ..Self::default() };
+        match android & ballistics::FLAT {
+            0 => Self { curved: android >= ballistics::CURVED, ..p },
+            _ => Self { acceleration: 1.0, ..p },
+        }
+    }
+
     pub fn gain(&self, speed_raw: Option<f32>) -> f32 {
         let Some(v) = speed_raw else {
             return self.scale;
         };
+        if self.curved {
+            return self.scale * ballistics::curve(f64::from(v)) as f32;
+        }
         let speed = v * self.scale;
         let a = if speed >= self.high {
             self.acceleration
@@ -255,6 +272,25 @@ mod tests {
         };
         // Thresholds apply to the scaled speed.
         assert_eq!(slow.gain(Some(900.0)), 0.5);
+    }
+
+    #[test]
+    fn android_16_has_a_curve_of_its_own() {
+        let p = AccelParams::of(36, 0);
+        assert!((p.gain(None) - 2.0416).abs() < 1e-3);
+        assert_eq!(p.gain(Some(1000.0)), p.gain(None));
+        assert!((p.gain(Some(f32::INFINITY)) - 0.64 * 15.04).abs() < 1e-3);
+        assert_eq!(AccelParams::of(34, 0), AccelParams::default());
+    }
+
+    #[test]
+    fn an_android_that_does_not_accelerate_is_as_fast_at_any_speed() {
+        for (sdk, px) in [(34, 1.0), (36, 2.0416)] {
+            let p = AccelParams::of(sdk | ballistics::FLAT, 0);
+            for v in [None, Some(100.0), Some(1000.0), Some(4000.0)] {
+                assert!((p.gain(v) - px).abs() < 1e-3, "{sdk} {v:?}");
+            }
+        }
     }
 
     #[test]

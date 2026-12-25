@@ -25,12 +25,13 @@ internal fun UniversalPage(ui: LumeUi, act: LumeActions, wide: Boolean) {
     LumeScreen("Controle universal", wide, act::back) {
         LumeCard {
             LumeRow(
-                "Pelo Wi‑Fi",
+                if (u.connected && u.far) "Pelo Tailscale" else "Pelo Wi‑Fi",
                 when {
                     !u.possible -> "Ainda não: por enquanto, só com o cabo"
                     u.inject == Inject.PAUSED -> "Pausado neste aparelho"
                     u.inject == Inject.NONE -> "Falta permitir"
                     u.connected -> "Pronto: empurre o ponteiro para além da borda"
+                    u.wanted && u.tailscaleOff -> "O computador não está nesta rede. Fora de casa, ligue o Tailscale neste aparelho"
                     u.wanted -> "Procurando o computador"
                     else -> "Escolha a borda no computador, em Settings > Displays"
                 },

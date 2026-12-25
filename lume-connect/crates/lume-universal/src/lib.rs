@@ -15,6 +15,7 @@
 //! With it, files dragged on the device also come to the desktop (`bring.rs`).
 
 pub mod adb;
+pub mod ballistics;
 pub mod bring;
 pub mod channel;
 pub mod config;
@@ -22,6 +23,7 @@ pub mod daemon;
 pub mod drop;
 pub mod hid;
 pub mod keymap;
+pub mod motion;
 pub mod net;
 pub mod pause;
 pub mod peers;

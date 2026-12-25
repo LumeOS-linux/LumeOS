@@ -96,6 +96,17 @@ class PointerService : AccessibilityService() {
         cursor = null
     }
 
+    /** Nothing was heard for a while: a key held would go on writing, and later a finger pressing. */
+    fun letGo(all: Boolean) {
+        main.post {
+            held.toList().forEach { key(FromDesktop.Key(it, 0, false)) }
+            if (all) {
+                finger.lift()
+                buttons = 0
+            }
+        }
+    }
+
     private fun pointer(m: FromDesktop.Pointer) {
         // Only in a visit, whatever comes.
         val c = cursor ?: return

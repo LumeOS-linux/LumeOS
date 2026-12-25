@@ -13,6 +13,8 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+use crate::ballistics::FLAT;
+
 /// `LUME_ADB` overrides the binary (tests use a fake one).
 pub fn adb() -> String {
     std::env::var("LUME_ADB").unwrap_or_else(|_| "adb".into())
@@ -149,11 +151,27 @@ pub fn parse_pointer_speed(text: &str) -> Option<i32> {
     }
 }
 
-/// Asked with `adb`, for at most `wait`.
-pub async fn pointer_speed(adb: &str, serial: &str, wait: Duration) -> Option<i32> {
-    let args = ["-s", serial, "shell", "settings", "get", "system", "pointer_speed"];
-    let out = output_in(wait, Command::new(adb).args(args)).await.filter(answered)?;
-    parse_pointer_speed(&String::from_utf8_lossy(&out.stdout))
+/// What says that, one a line: the pointer speed, the version, and what turns the acceleration of
+/// a mouse off (Samsung's setting, Android's own).
+pub const ASK_SPEED: &str = "settings get system pointer_speed; getprop ro.build.version.sdk; \
+     settings get system enhance_pointer_precision; settings get system mouse_pointer_acceleration_enabled";
+
+/// The pointer speed, and which Android it is (`Build.VERSION.SDK_INT`, and
+/// [`crate::ballistics::FLAT`]): asked with `adb`, for at most `wait`.
+pub async fn pointer_speed(adb: &str, serial: &str, wait: Duration) -> (Option<i32>, Option<u8>) {
+    let args = ["-s", serial, "shell", ASK_SPEED];
+    match output_in(wait, Command::new(adb).args(args)).await.filter(answered) {
+        Some(out) => parse_speed_and_android(&String::from_utf8_lossy(&out.stdout)),
+        None => (None, None),
+    }
+}
+
+fn parse_speed_and_android(text: &str) -> (Option<i32>, Option<u8>) {
+    let mut lines = text.lines();
+    let speed = lines.next().and_then(parse_pointer_speed);
+    let sdk = lines.next().and_then(|l| l.trim().parse::<u8>().ok()).filter(|v| v & FLAT == 0);
+    let flat = lines.any(|l| l.trim() == "0");
+    (speed, sdk.map(|v| if flat { v | FLAT } else { v }))
 }
 
 /// How long a read-only query that a decision waits on may take (a device
@@ -298,5 +316,11 @@ mod tests {
         assert_eq!(parse_pointer_speed("null\n"), Some(0));
         assert_eq!(parse_pointer_speed(""), None);
         assert_eq!(parse_pointer_speed("12"), None);
+        assert_eq!(parse_speed_and_android("null\n36\n"), (Some(0), Some(36)));
+        assert_eq!(parse_speed_and_android("Failure calling service settings\n34\n"), (None, Some(34)));
+        assert_eq!(parse_speed_and_android("-3\n"), (Some(-3), None));
+        for (text, android) in [("0\nnull", 36 | FLAT), ("null\n0", 36 | FLAT), ("1\nnull", 36), ("null\nnull", 36), ("1\n1", 36)] {
+            assert_eq!(parse_speed_and_android(&format!("0\n36\n{text}\n")), (Some(0), Some(android)), "{text}");
+        }
     }
 }
