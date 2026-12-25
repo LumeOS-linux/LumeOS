@@ -203,7 +203,8 @@ impl Model {
 
     /// The notification is gone from the server: the app closed it
     /// (CloseNotification, reason 3) or invoking its action did (2). The
-    /// history keeps it as a frozen copy, in place.
+    /// history keeps it as a frozen copy, in place, unless it is `resident`:
+    /// that one is there until the app removes it, and it just did.
     pub fn close(&mut self, id: u32, reason: u32) -> Vec<Effect> {
         let mut fx = Vec::new();
         if self.store.get(&(id as Id)).is_none_or(|n| n.own.is_none()) {
@@ -411,8 +412,11 @@ impl Model {
         if let Some(at) = self.list.iter().position(|x| *x == nid)
             && let Some(n) = self.store.get(&nid).cloned()
         {
-            let copy = self.freeze(&n);
-            self.list[at] = copy;
+            if n.resident {
+                self.list.remove(at);
+            } else {
+                self.list[at] = self.freeze(&n);
+            }
         }
         self.drop_from_popups(nid, fx);
         self.forget(id, reason, fx);
@@ -716,6 +720,20 @@ mod tests {
         assert!(m.close(a, CLOSED).is_empty());
     }
 
+    /// A routine's rest that is over, a question that was answered.
+    #[test]
+    fn a_resident_one_leaves_the_history_when_its_app_closes_it() {
+        let mut m = Model::new();
+        post(&mut m, n("B", "b", ""));
+        let (a, _) = post(&mut m, Notification { resident: true, ..n("Routines", "rests for 4 min", "") });
+        // Its toast going is not it going.
+        m.command(Command::DismissPopup("routines".into()), 0);
+        assert_eq!(m.state().list.len(), 2);
+        assert_eq!(m.close(a, CLOSED), [Effect::Closed { id: a, reason: CLOSED }]);
+        assert_eq!(m.state().list.iter().map(|n| n.summary.as_str()).collect::<Vec<_>>(), ["b"]);
+        assert!(!m.is_live(a) && m.close(a, CLOSED).is_empty());
+    }
+
     #[test]
     fn cap_closes_only_live_ones_and_never_breaks() {
         let mut m = Model::new();
@@ -843,6 +861,10 @@ mod tests {
         set(&mut m, &[used(Kind::Sidecar, Way::Cable, false)], 26);
         set(&mut m, &[InUse { now: Now::Stuck, ..used(Kind::Sidecar, Way::Cable, false) }], 27);
         assert_eq!(m.state().popups.len(), 2);
+        let usual = std::time::Duration::from_secs(5);
+        let s = m.state();
+        let ours = s.popups.iter().find(|p| p.members[0].own.is_some()).unwrap();
+        assert_eq!(ours.life(usual), Some(usual), "its toast is not there for good");
 
         // What comes is under it, and none of these takes it.
         for i in 0..HISTORY_CAP {

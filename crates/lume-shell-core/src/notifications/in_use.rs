@@ -220,6 +220,7 @@ fn local(own: Own, key: &str, summary: String) -> Notification {
     Notification {
         summary,
         resident: true,
+        expire_timeout: -1,
         own: Some(own),
         app: AppInfo { key: key.into(), name: "System".into(), ..AppInfo::default() },
         ..Notification::default()

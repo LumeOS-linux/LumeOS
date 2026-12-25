@@ -56,7 +56,8 @@ struct Banner {
     exit_at: Option<Instant>,
     touched: i64,
     deadline: Option<Instant>,
-    life: Duration,
+    /// None = until somebody closes it.
+    life: Option<Duration>,
     hovered: HashSet<String>,
     draft: String,
     typing_on: Option<String>,
@@ -697,18 +698,13 @@ impl IslandToasts {
         }
 
         for p in self.state.popups.iter().filter(actionable) {
-            let life = p
-                .members
-                .first()
-                .map(|n| n.expire_timeout)
-                .filter(|ms| *ms > 0)
-                .map_or(DEFAULT_LIFE, |ms| Duration::from_millis(ms as u64));
+            let life = p.life(DEFAULT_LIFE);
             let held = self.state.is_held(&p.key);
             let b = self.banners.entry(p.key.clone()).or_insert_with(|| Banner {
                 born: now,
                 exit_at: None,
                 touched: p.touched,
-                deadline: Some(now + life),
+                deadline: life.map(|life| now + life),
                 life,
                 hovered: HashSet::new(),
                 draft: String::new(),
@@ -718,8 +714,9 @@ impl IslandToasts {
                 pending_action: None,
                 pending_reply: None,
             });
-            b.life = life;
-            if b.touched != p.touched {
+            let other_life = std::mem::replace(&mut b.life, life) != life;
+            let touched = b.touched != p.touched;
+            if touched {
                 b.touched = p.touched;
                 if b.exit_at.is_some()
                     && b.pending_activate.is_none()
@@ -729,14 +726,14 @@ impl IslandToasts {
                     b.exit_at = None;
                     b.born = now;
                 }
-                if b.deadline.is_some() {
-                    b.deadline = Some(now + life);
-                }
+            }
+            if (touched || other_life) && b.deadline.is_some() {
+                b.deadline = life.map(|life| now + life);
             }
             if held || !b.draft.is_empty() {
                 b.deadline = None;
             } else if b.deadline.is_none() && b.exit_at.is_none() {
-                b.deadline = Some(now + life);
+                b.deadline = life.map(|life| now + life);
             }
         }
     }
@@ -902,6 +899,7 @@ mod tests {
             summary: "Alice".into(),
             body: "Ping!".into(),
             actions: actions.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+            expire_timeout: -1,
             app: AppInfo { key: app_name.to_ascii_lowercase(), name: app_name.into(), ..Default::default() },
             ..Default::default()
         }
@@ -959,6 +957,13 @@ mod tests {
         t.sync(now + Duration::from_secs(1));
         assert!(t.banners["whatsapp"].deadline.is_none());
         assert_eq!(t.next_due(), None);
+
+        // Sent with no timeout: no end once it is let go, either.
+        let asks = Arc::make_mut(&mut t.state.popups[1].members[0]);
+        asks.expire_timeout = 0;
+        t.banners.get_mut("whatsapp").unwrap().draft.clear();
+        t.sync(now + Duration::from_secs(2));
+        assert_eq!((t.next_due(), t.banners["whatsapp"].life), (None, None));
     }
 
     #[test]
