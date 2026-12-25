@@ -620,7 +620,7 @@ impl Lapis {
             let (sent, left) = *asked.get_or_insert_with(|| (last, left.saturating_duration_since(last)));
             if self.becomes_within(shared, Sign::Took(form), true, AGAIN).await {
                 // A sign as soon as the click went out again: the one before was lost, which says nothing of how long the page takes.
-                let is_from_a_loss = last > sent && last.elapsed() <= 2 * self.queue.alone.unwrap_or_default();
+                let is_from_a_loss = last > sent && last.elapsed() <= AGAIN / 4;
                 if !is_from_a_loss {
                     self.queue.learns(left, sent.elapsed());
                 }
