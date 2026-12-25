@@ -1910,6 +1910,7 @@ pub(crate) mod tests {
         for (name, id, read, why) in [
             // told of the board first, for that is the same at the next picture
             ("scene-after-an-act", "1", act(Act::Draw(lume_dive_lines::scene::Part::End)), "takes no scene now"),
+            ("scene-after-an-act-on-a-board", "1", act(Act::Draw(lume_dive_lines::scene::Part::End)), "may have changed the screen"),
             ("line-left-open", "half", act(Act::Press { keys: vec!["b".into()] }), "still open"),
             ("unreadable", "1", Read::Bad(lume_dive_lines::Bad { said: "pres b".into(), why: "no such command".into(), index: 0 }), "could not be read"),
             ("fails", "1", act(Act::Click { x: 9000, y: 9000, button: Button::Left, count: 1 }), "outside of the picture"),
@@ -1925,14 +1926,14 @@ pub(crate) mod tests {
             if id == "half" {
                 crate::lapis::tests::left_open(&shared, id).await;
             }
-            if name == "scene-after-an-act" {
+            if name.starts_with("scene-after-an-act") {
                 trava::Visto::de(&shared, trava::Antes::le(&shared).await, None, None).await;
                 let action = lume_wm::WmAction::FocusWindow { id: "2".into() };
                 trava::sai(&mut *shared.lock().await, &crate::porta::Vai::Janela(&action), De::Ia);
             }
             let mut hands = Hands { keys: vec!["Control_L".into()], ..Hands::default() };
             shared.lock().await.presas.teclas.push("Control_L".into());
-            let (mut this, mut cena) = (Round::default(), None);
+            let (mut this, mut cena) = (Round::default(), name.ends_with("on-a-board").then(crate::cena::tests::empty_board));
             let scale = Scale::of(&CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
             daemon::as_task(&shared, carry_out(&shared, read, &mut this, &mut hands, &mut cena, scale, None, 0, Instant::now())).await;
             let fails = !why.is_empty();

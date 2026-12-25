@@ -1505,9 +1505,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_name_of_an_arrow_is_beside_its_middle() {
-        let cena = Cena {
-            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false, acted: None, took_back: false, is_taken: false,
-        };
+        let cena = empty_board();
         for (from, to) in [((200.0, 300.0), (600.0, 300.0)), ((600.0, 300.0), (200.0, 300.0)), ((400.0, 100.0), (400.0, 600.0)), ((400.0, 600.0), (400.0, 100.0)), ((200.0, 200.0), (600.0, 500.0)), ((200.0, 500.0), (600.0, 200.0))] {
             let shapes = cena.shapes(Part::Arrow { from, to, text: Some("sobe devagar".into()) }, Kind::Illustration).unwrap();
             let [arrow, name] = [0, 1].map(|at| on_screen(&shapes[at], &AREA));
@@ -1515,6 +1513,13 @@ pub(crate) mod tests {
             let Shape::Text { at, .. } = &shapes[1] else { panic!("{name:?}") };
             let off = (at.0 - (from.0 + to.0) / 2.0).hypot(at.1 - (from.1 + to.1) / 2.0);
             assert!(off < 200.0, "{off}");
+        }
+    }
+
+    /// One that takes a drawing, and has none on it.
+    pub(crate) fn empty_board() -> Cena {
+        Cena {
+            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false, acted: None, took_back: false, is_taken: false,
         }
     }
 
@@ -1827,9 +1832,7 @@ pub(crate) mod tests {
     async fn a_detail_that_is_too_small_is_left_out_and_a_thing_that_is_goes_missing() {
         let dot = Shape::Ellipse { at: Rect { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }, paint: Paint::plain(INK) };
         let large = Shape::Ellipse { at: Rect { x: 10.0, y: 10.0, w: 90.0, h: 90.0 }, paint: Paint::plain(INK) };
-        let mut cena = Cena {
-            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false, acted: None, took_back: false, is_taken: false,
-        };
+        let mut cena = empty_board();
         assert_eq!(cena.fitting(vec![large.clone(), dot.clone()], "sol", true), Some(vec![large.clone()]));
         assert_eq!(cena.skipped, [("sol".to_string(), 1)]);
         assert_eq!(cena.fitting(vec![dot.clone()], "sol", true), None);
