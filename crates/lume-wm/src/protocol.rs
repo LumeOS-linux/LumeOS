@@ -276,6 +276,40 @@ pub struct WmState {
     /// not in it, for there the keyboard stays on the window.
     #[serde(default, deserialize_with = "told", skip_serializing_if = "Option::is_none")]
     pub popup_window: Option<Option<String>>,
+    /// The monitors on their cables and turned off, of no width and no height, with the place, the scale and the
+    /// modes they had: `outputs` has only the lit ones. `None`: this `lume-comp` does not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs_off: Option<Vec<WmOutput>>,
+    /// The external monitors that were turned off and then went from their cables, as one does that sleeps without a
+    /// signal: only the monitor itself (its button) brings it back. `None`: this `lume-comp` does not tell, and has no
+    /// [`WmAction::ProjectWhenBack`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs_asleep: Option<Vec<WmOutput>>,
+    /// The [`WmAction::ProjectWhenBack`] that waits for a monitor, or ended with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_wait: Option<WmProjectionWait>,
+}
+
+/// How a [`WmAction::ProjectWhenBack`] goes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WmProjectionWait {
+    /// The id it was asked with.
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub state: WmProjectionState,
+    /// The outputs that are not back.
+    #[serde(default)]
+    pub missing: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WmProjectionState {
+    #[default]
+    Waiting,
+    /// None came in time: nothing changed, and nothing will by itself.
+    NoAnswer,
 }
 
 /// A field that is there, `null` or not. `default` is for one that is not.
@@ -474,6 +508,12 @@ pub enum WmAction {
     SetBlur { enabled: bool },
     SetAnimations { enabled: bool },
     SetOutputs { outputs: Vec<WmOutputSpec> },
+    /// The same, for what may have to wait for a monitor that sleeps ([`WmState::outputs_asleep`]): those that are
+    /// there change at once, and a panel that goes off does it only after an external one shows a frame.
+    /// [`WmState::projection_wait`] tells of it by `id`.
+    ProjectWhenBack { id: u64, outputs: Vec<WmOutputSpec>, timeout_ms: u64 },
+    /// No more waiting for `id`. What is lit stays.
+    ProjectCancel { id: u64 },
     MoveWindowToWorkspace { id: String, workspace: i32 },
     RestoreWindow { id: String },
     SetInput {
@@ -638,6 +678,27 @@ impl<'de> Deserialize<'de> for TouchGesture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_projection_that_waits_is_told_as_lume_comp_tells_it() {
+        let spec = WmOutputSpec { name: "HDMI-A-1".into(), x: 0, y: 0, width: 3840, height: 2160, refresh_mhz: 60_000, scale: 1.5, transform: 0, disabled: false };
+        assert_eq!(
+            serde_json::to_string(&WmAction::ProjectWhenBack { id: 7, outputs: vec![spec], timeout_ms: 30_000 }).unwrap(),
+            r#"{"type":"project_when_back","id":7,"outputs":[{"name":"HDMI-A-1","x":0,"y":0,"width":3840,"height":2160,"refresh_mhz":60000,"scale":1.5,"transform":0,"disabled":false}],"timeout_ms":30000}"#
+        );
+        assert_eq!(serde_json::to_string(&WmAction::ProjectCancel { id: 7 }).unwrap(), r#"{"type":"project_cancel","id":7}"#);
+        // One from before them tells nothing of them.
+        let old: WmState = serde_json::from_str(r#"{"compositor":"lume-comp","outputs":[]}"#).unwrap();
+        assert_eq!((&old.outputs_off, &old.outputs_asleep, &old.projection_wait), (&None, &None, &None));
+        let new: WmState = serde_json::from_str(
+            r#"{"outputs_off":[],"outputs_asleep":[{"name":"DP-2"}],"projection_wait":{"id":7,"state":"no_answer","missing":["DP-2"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(new.outputs_off, Some(Vec::new()));
+        assert_eq!(new.outputs_asleep.unwrap()[0].name, "DP-2");
+        assert_eq!(new.projection_wait, Some(WmProjectionWait { id: 7, state: WmProjectionState::NoAnswer, missing: vec!["DP-2".into()] }));
+        assert_eq!(serde_json::from_str::<WmState>(r#"{"outputs_asleep":[],"projection_wait":null}"#).unwrap().projection_wait, None);
+    }
 
     #[test]
     fn new_wm_action_variants_roundtrip() {

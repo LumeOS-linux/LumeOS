@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
@@ -1007,6 +1007,40 @@ pub fn can_project(monitors: &[Monitor]) -> bool {
     internal_monitor(monitors).is_some() && !external_monitors(monitors).is_empty()
 }
 
+/// What the display-mode picker chooses among.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Projectable {
+    /// The monitors, those that sleep among them, as off.
+    pub monitors: Vec<Monitor>,
+    /// The connectors of those that sleep (`WmState::outputs_asleep`): turned
+    /// off, they left their cables, and only their own button brings them back.
+    pub asleep: Vec<String>,
+}
+
+impl Projectable {
+    fn of(state: &lume_wm::WmState) -> Self {
+        let mut monitors = monitors_from_wm(state);
+        let mut asleep = Vec::new();
+        for m in state.outputs_asleep.iter().flatten().map(|o| monitor_from_wm(&off(o))) {
+            if !m.is_internal() && !monitors.iter().any(|known| known.name == m.name) {
+                asleep.push(m.name.clone());
+                monitors.push(m);
+            }
+        }
+        Self { monitors, asleep }
+    }
+
+    /// The names of the monitors that `mode` has to wait for: those that
+    /// sleep, when there is no other external one to show it on.
+    pub fn waits_for(&self, mode: Projection) -> Vec<String> {
+        let externals = external_monitors(&self.monitors);
+        if mode == Projection::Internal || externals.iter().any(|m| !self.asleep.contains(&m.name)) {
+            return Vec::new();
+        }
+        externals.into_iter().map(|m| m.label.clone()).collect()
+    }
+}
+
 /// Infers which [`Projection`] the live monitor state corresponds to, or `None`
 /// when projection does not apply (no panel, no external, or all outputs off).
 pub fn current_projection(monitors: &[Monitor]) -> Option<Projection> {
@@ -1089,90 +1123,126 @@ pub fn projection_specs(
 
 // ===== I/O =====
 
+/// `o` as one that is off.
+fn off(o: &lume_wm::WmOutput) -> lume_wm::WmOutput {
+    lume_wm::WmOutput { width: 0, height: 0, ..o.clone() }
+}
+
 /// Maps a `lume-comp` [`lume_wm::WmState`] snapshot into normalized [`Monitor`] entries,
+/// the lit ones and then those that are off,
 /// populating all advertised display modes (`"WxH@R.RRHz"`, deduplicated and sorted by
 /// resolution descending, then refresh rate descending, always keeping the current mode).
 pub fn monitors_from_wm(state: &lume_wm::WmState) -> Vec<Monitor> {
-    state
-        .outputs
+    let mut all: Vec<Monitor> = state.outputs.iter().map(monitor_from_wm).collect();
+    for m in state.outputs_off.iter().flatten().map(|o| monitor_from_wm(&off(o))) {
+        if !all.iter().any(|lit| lit.name == m.name) {
+            all.push(m);
+        }
+    }
+    all
+}
+
+fn monitor_from_wm(o: &lume_wm::WmOutput) -> Monitor {
+    let description = match (o.make.trim().is_empty(), o.model.trim().is_empty()) {
+        (false, false) => format!("{} {}", o.make.trim(), o.model.trim()),
+        (false, true) => o.make.trim().to_string(),
+        (true, false) => o.model.trim().to_string(),
+        (true, true) => o.name.clone(),
+    };
+    let short_label = label(&o.name, &o.make, &o.model, &description);
+    let scale = snap_scale(if o.scale.is_finite() && o.scale > 0.0 { o.scale } else { 1.0 });
+    let width = o.width.max(0) as u32;
+    let height = o.height.max(0) as u32;
+    let refresh = if o.refresh_hz.is_finite() && o.refresh_hz > 0.0 { o.refresh_hz } else { 60.0 };
+    let disabled = width == 0 || height == 0;
+
+    let mut mode_entries: Vec<(u32, u32, u32)> = o
+        .modes
         .iter()
-        .map(|o| {
-            let description = match (o.make.trim().is_empty(), o.model.trim().is_empty()) {
-                (false, false) => format!("{} {}", o.make.trim(), o.model.trim()),
-                (false, true) => o.make.trim().to_string(),
-                (true, false) => o.model.trim().to_string(),
-                (true, true) => o.name.clone(),
-            };
-            let short_label = label(&o.name, &o.make, &o.model, &description);
-            let scale = snap_scale(if o.scale.is_finite() && o.scale > 0.0 { o.scale } else { 1.0 });
-            let width = o.width.max(0) as u32;
-            let height = o.height.max(0) as u32;
-            let refresh = if o.refresh_hz.is_finite() && o.refresh_hz > 0.0 { o.refresh_hz } else { 60.0 };
-            let disabled = width == 0 || height == 0;
-
-            let mut mode_entries: Vec<(u32, u32, u32)> = o
-                .modes
-                .iter()
-                .filter(|m| m.width > 0 && m.height > 0)
-                .map(|m| {
-                    let mhz = if m.refresh_mhz > 0 { m.refresh_mhz } else { 60_000 };
-                    (m.width as u32, m.height as u32, mhz)
-                })
-                .collect();
-
-            if !disabled {
-                let cur_mhz = (refresh * 1000.0).round().max(1.0) as u32;
-                let has_current = mode_entries
-                    .iter()
-                    .any(|&(w, h, mhz)| w == width && h == height && mhz.abs_diff(cur_mhz) <= 50);
-                if !has_current {
-                    mode_entries.push((width, height, cur_mhz));
-                }
-            }
-
-            mode_entries.sort_by(|a, b| {
-                let area_a = u64::from(a.0) * u64::from(a.1);
-                let area_b = u64::from(b.0) * u64::from(b.1);
-                area_b
-                    .cmp(&area_a)
-                    .then_with(|| b.0.cmp(&a.0))
-                    .then_with(|| b.1.cmp(&a.1))
-                    .then_with(|| b.2.cmp(&a.2))
-            });
-
-            let mut modes: Vec<String> = Vec::with_capacity(mode_entries.len());
-            for (w, h, mhz) in mode_entries {
-                let formatted = format!("{w}x{h}@{:.2}Hz", f64::from(mhz) / 1000.0);
-                if !modes.contains(&formatted) {
-                    modes.push(formatted);
-                }
-            }
-
-            let mode = match_mode(&modes, width, height, refresh);
-
-            Monitor {
-                name: o.name.clone(),
-                description,
-                label: short_label,
-                make: o.make.clone(),
-                model: o.model.clone(),
-                serial: o.serial.clone(),
-                physical_width: 0,
-                physical_height: 0,
-                x: o.x,
-                y: o.y,
-                scale,
-                transform: o.transform.clamp(0, 7) as u8,
-                width,
-                height,
-                refresh,
-                mode,
-                modes,
-                disabled,
-                mirror: None,
-            }
+        .filter(|m| m.width > 0 && m.height > 0)
+        .map(|m| {
+            let mhz = if m.refresh_mhz > 0 { m.refresh_mhz } else { 60_000 };
+            (m.width as u32, m.height as u32, mhz)
         })
-        .collect()
+        .collect();
+
+    if !disabled {
+        let cur_mhz = (refresh * 1000.0).round().max(1.0) as u32;
+        let has_current = mode_entries
+            .iter()
+            .any(|&(w, h, mhz)| w == width && h == height && mhz.abs_diff(cur_mhz) <= 50);
+        if !has_current {
+            mode_entries.push((width, height, cur_mhz));
+        }
+    }
+
+    mode_entries.sort_by(|a, b| {
+        let area_a = u64::from(a.0) * u64::from(a.1);
+        let area_b = u64::from(b.0) * u64::from(b.1);
+        area_b
+            .cmp(&area_a)
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+
+    let mut modes: Vec<String> = Vec::with_capacity(mode_entries.len());
+    for (w, h, mhz) in mode_entries {
+        let formatted = format!("{w}x{h}@{:.2}Hz", f64::from(mhz) / 1000.0);
+        if !modes.contains(&formatted) {
+            modes.push(formatted);
+        }
+    }
+
+    let mode = match_mode(&modes, width, height, refresh);
+
+    Monitor {
+        name: o.name.clone(),
+        description,
+        label: short_label,
+        make: o.make.clone(),
+        model: o.model.clone(),
+        serial: o.serial.clone(),
+        physical_width: 0,
+        physical_height: 0,
+        x: o.x,
+        y: o.y,
+        scale,
+        transform: o.transform.clamp(0, 7) as u8,
+        width,
+        height,
+        refresh,
+        mode,
+        modes,
+        disabled,
+        mirror: None,
+    }
+}
+
+/// Those that are off go where they were last lit, in the mode saved for them
+/// in `path` if they still have it: with no mode of its own, one that is off
+/// is taken to be in its largest.
+fn place_off(mons: &mut [Monitor], path: &Path) {
+    let mut store = home_store().lock().unwrap_or_else(|e| e.into_inner());
+    store.sync_from_lume_disk(path);
+    for m in mons.iter() {
+        if !m.disabled && m.name != "FALLBACK" {
+            store.homes.insert(m.name.clone(), (m.x, m.y));
+        }
+    }
+    if !mons.iter().any(|m| m.disabled) {
+        return;
+    }
+    let saved: Vec<Spec> = std::fs::read_to_string(path).ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+    for m in mons.iter_mut().filter(|m| m.disabled) {
+        if let Some(&(hx, hy)) = store.homes.get(&m.name) {
+            m.x = hx;
+            m.y = hy;
+        }
+        if let Some(s) = saved.iter().find(|s| s.name == m.name && m.modes.contains(&s.mode)) {
+            m.mode = s.mode.clone();
+        }
+    }
 }
 
 async fn read_checked() -> Result<Vec<Monitor>, String> {
@@ -1181,22 +1251,7 @@ async fn read_checked() -> Result<Vec<Monitor>, String> {
             .await
             .map_err(|e| format!("lume-comp snapshot: {e}"))?;
         let mut mons = monitors_from_wm(&state);
-        let path = lume_config_path();
-        let mut store = home_store().lock().unwrap_or_else(|e| e.into_inner());
-        store.sync_from_lume_disk(&path);
-        for m in &mons {
-            if !m.disabled && m.name != "FALLBACK" {
-                store.homes.insert(m.name.clone(), (m.x, m.y));
-            }
-        }
-        for m in &mut mons {
-            if m.disabled
-                && let Some(&(hx, hy)) = store.homes.get(&m.name)
-            {
-                m.x = hx;
-                m.y = hy;
-            }
-        }
+        place_off(&mut mons, &lume_config_path());
         return Ok(mons);
     }
     // Over the socket, no process: the Displays page re-reads every 2 s while
@@ -1315,6 +1370,19 @@ fn use_exact_refresh(outputs: &mut [lume_wm::protocol::WmOutputSpec], live: &[lu
     }
 }
 
+/// Saves `specs` in `path` (monitors.json), and where they are.
+fn keep(path: &Path, specs: &[Spec]) -> Result<(), String> {
+    persist_lume_monitors_to_path(path, specs)?;
+    let stamp = file_stamp(path);
+    let mut store = home_store().lock().unwrap_or_else(|e| e.into_inner());
+    store.loaded = true;
+    store.file_stamp = stamp;
+    for s in specs {
+        store.homes.insert(s.name.clone(), (s.x, s.y));
+    }
+    Ok(())
+}
+
 async fn apply_with_current(current: &[Monitor], specs: Vec<Spec>, persist: bool) -> Result<(), String> {
     let specs = pack_specs(current, specs);
     if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
@@ -1327,15 +1395,7 @@ async fn apply_with_current(current: &[Monitor], specs: Vec<Spec>, persist: bool
             .await
             .map_err(|e| format!("lume-comp set_outputs failed: {e}"))?;
         if persist {
-            let path = lume_config_path();
-            persist_lume_monitors_to_path(&path, &specs)?;
-            let stamp = file_stamp(&path);
-            let mut store = home_store().lock().unwrap_or_else(|e| e.into_inner());
-            store.loaded = true;
-            store.file_stamp = stamp;
-            for s in &specs {
-                store.homes.insert(s.name.clone(), (s.x, s.y));
-            }
+            keep(&lume_config_path(), &specs)?;
         }
         return Ok(());
     }
@@ -1388,6 +1448,145 @@ pub async fn set_projection(p: Projection) -> Result<(), String> {
     let specs = projection_specs(&current, &homes, p)
         .ok_or_else(|| "projection requires both an internal (eDP-*) and an external display".to_string())?;
     apply_with_current(&current, specs, true).await
+}
+
+/// What the picker chooses among now. Empty when it cannot be read.
+pub async fn read_projectable() -> Projectable {
+    if lume_wm::detect_compositor() != lume_wm::CompositorKind::LumeComp {
+        return Projectable { monitors: read().await, asleep: Vec::new() };
+    }
+    match lume_wm::lume_comp::snapshot().await {
+        Ok(state) => {
+            let mut all = Projectable::of(&state);
+            place_off(&mut all.monitors, &lume_config_path());
+            all
+        }
+        Err(e) => {
+            log::warn!("monitors: lume-comp snapshot: {e}");
+            Projectable::default()
+        }
+    }
+}
+
+/// What came of [`project`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Projected {
+    /// It is on, and saved.
+    Done,
+    /// No monitor woke up in time: nothing changed.
+    NoAnswer,
+    /// Stopped, or another choice took its place.
+    Dropped,
+}
+
+/// How long a monitor that sleeps is waited for.
+const WAKE: Duration = Duration::from_secs(30);
+
+/// Switches to `p` as [`set_projection`] does, waiting for a monitor when all
+/// the external ones sleep. It gives up as soon as `stop` ends.
+pub async fn project(p: Projection, stop: impl Future<Output = ()>) -> Result<Projected, String> {
+    if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
+        let sock = lume_wm::lume_comp::socket_path();
+        if let Some(done) = project_at(&sock, &lume_config_path(), p, WAKE, stop).await? {
+            return Ok(done);
+        }
+    }
+    set_projection(p).await.map(|()| Projected::Done)
+}
+
+/// `None`: this `lume-comp` does not wait for a monitor.
+async fn project_at(
+    sock: &Path,
+    config: &Path,
+    p: Projection,
+    wake: Duration,
+    stop: impl Future<Output = ()>,
+) -> Result<Option<Projected>, String> {
+    use lume_wm::WmAction;
+    use lume_wm::lume_comp::{send_action_at, snapshot_at, subscribe_at};
+    let state = snapshot_at(sock).await.map_err(|e| format!("lume-comp snapshot: {e}"))?;
+    if state.outputs_asleep.is_none() {
+        return Ok(None);
+    }
+    let mut all = Projectable::of(&state);
+    place_off(&mut all.monitors, config);
+    let homes = home_store().lock().unwrap_or_else(|e| e.into_inner()).homes.clone();
+    let specs = projection_specs(&all.monitors, &homes, p)
+        .ok_or_else(|| "projection requires both an internal (eDP-*) and an external display".to_string())?;
+    let specs = pack_specs(&all.monitors, specs);
+    let mut outputs = specs_to_wm_outputs(&all.monitors, &specs);
+    let live: Vec<lume_wm::WmOutput> =
+        [Some(&state.outputs), state.outputs_off.as_ref(), state.outputs_asleep.as_ref()].into_iter().flatten().flatten().cloned().collect();
+    use_exact_refresh(&mut outputs, &live);
+
+    if p == Projection::Internal {
+        // The panel alone: those that sleep are off already.
+        outputs.retain(|o| !all.asleep.contains(&o.name));
+        send_action_at(sock, WmAction::SetOutputs { outputs }).await.map_err(|e| format!("lume-comp set_outputs failed: {e}"))?;
+        keep(config, &specs)?;
+        return Ok(Some(Projected::Done));
+    }
+
+    // Of this choice alone, though the bar starts again.
+    let id = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(1, |t| t.as_micros() as u64);
+    let shown: Vec<String> = external_monitors(&all.monitors).into_iter().map(|m| m.name.clone()).collect();
+    let ask = WmAction::ProjectWhenBack { id, outputs, timeout_ms: wake.as_millis() as u64 };
+    send_action_at(sock, ask).await.map_err(|e| format!("lume-comp project_when_back failed: {e}"))?;
+
+    let came = async {
+        let mut states = subscribe_at(sock.to_path_buf(), None);
+        loop {
+            let now = judge(&states.borrow_and_update(), id, &shown);
+            match now {
+                Some(Projected::Dropped) => {
+                    // The end of the wait may be told before what is lit is.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let now = snapshot_at(sock).await.ok().and_then(|state| judge(&state, id, &shown));
+                    if let Some(now) = now {
+                        return now;
+                    }
+                }
+                Some(now) => return now,
+                None => {}
+            }
+            if states.changed().await.is_err() {
+                return Projected::Dropped;
+            }
+        }
+    };
+    let done = tokio::select! {
+        done = came => done,
+        () = stop => Projected::Dropped,
+        // `lume-comp` ends it by itself: this is for one that went.
+        () = tokio::time::sleep(wake + Duration::from_secs(5)) => Projected::NoAnswer,
+    };
+    match done {
+        Projected::Done => keep(config, &specs)?,
+        Projected::NoAnswer | Projected::Dropped => {
+            if let Err(e) = send_action_at(sock, WmAction::ProjectCancel { id }).await {
+                log::warn!("monitors: lume-comp project_cancel: {e}");
+            }
+        }
+    }
+    Ok(Some(done))
+}
+
+/// What `state` says of ask `id`, that shows on `shown`; `None` while it waits.
+fn judge(state: &lume_wm::WmState, id: u64, shown: &[String]) -> Option<Projected> {
+    if state.outputs_asleep.is_none() {
+        // Nothing was told yet.
+        return None;
+    }
+    let wait = state.projection_wait.as_ref().filter(|w| w.id == id);
+    // The first of them is enough: `lume-comp` lights the others as they come.
+    if state.outputs.iter().any(|o| o.width > 0 && o.height > 0 && shown.contains(&o.name)) {
+        return Some(Projected::Done);
+    }
+    match wait.map(|w| w.state) {
+        Some(lume_wm::WmProjectionState::Waiting) => None,
+        Some(lume_wm::WmProjectionState::NoAnswer) => Some(Projected::NoAnswer),
+        None => Some(Projected::Dropped),
+    }
 }
 
 // ===== Editing a pending layout (Settings → Displays) =====
@@ -2262,6 +2461,166 @@ mod tests {
         let homes = parse_lume_homes(&written);
         assert_eq!(homes.get("DP-1"), Some(&(0, 0)));
         assert_eq!(homes.get("eDP-1"), Some(&(2560, 0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn out(name: &str, width: i32) -> lume_wm::WmOutput {
+        let modes = [(3840, 2160, 60_000), (1920, 1080, 60_000)].map(|(width, height, refresh_mhz)| lume_wm::WmOutputMode { width, height, refresh_mhz });
+        lume_wm::WmOutput { name: name.into(), model: name.into(), width, height: width / 2, refresh_hz: 60.0, scale: 1.0, modes: modes.into(), ..Default::default() }
+    }
+
+    fn told(outputs: &[&str], off: &[&str], asleep: &[&str]) -> lume_wm::WmState {
+        // As big as they were when lit: that they are off is where they are.
+        let of = |names: &[&str]| names.iter().map(|n| out(n, 1920)).collect::<Vec<_>>();
+        lume_wm::WmState { compositor: "lume-comp".into(), outputs: of(outputs), outputs_off: Some(of(off)), outputs_asleep: Some(of(asleep)), ..Default::default() }
+    }
+
+    #[test]
+    fn one_turned_off_is_still_a_monitor_and_one_that_sleeps_is_the_pickers() {
+        // The panel alone, with the others on their cables: every mode is there.
+        let state = told(&["eDP-1"], &["HDMI-A-1"], &[]);
+        let mons = monitors_from_wm(&state);
+        assert_eq!(mons.iter().map(|m| (m.name.as_str(), m.disabled)).collect::<Vec<_>>(), [("eDP-1", false), ("HDMI-A-1", true)]);
+        assert!(can_project(&mons));
+        assert_eq!(current_projection(&mons), Some(Projection::Internal));
+        // Told in both while it changes, it is the lit one.
+        assert_eq!(monitors_from_wm(&told(&["eDP-1", "DP-2"], &["DP-2"], &[])).iter().filter(|m| m.disabled).count(), 0);
+        // Asleep, it is no monitor for who counts them.
+        let state = told(&["eDP-1"], &[], &["DP-2"]);
+        assert!(!can_project(&monitors_from_wm(&state)));
+        let all = Projectable::of(&state);
+        assert!(can_project(&all.monitors) && all.monitors[1].disabled);
+        assert_eq!(all.asleep, ["DP-2"]);
+        // From a `lume-comp` that tells of neither: as before.
+        let state = lume_wm::WmState { outputs_off: None, outputs_asleep: None, ..told(&["eDP-1"], &[], &[]) };
+        assert_eq!(Projectable::of(&state).monitors.len(), 1);
+    }
+
+    #[test]
+    fn what_is_lit_ends_the_wait_and_only_its_own_end_counts() {
+        let shown = ["DP-2".to_string()];
+        let wait = |id, state| Some(lume_wm::WmProjectionWait { id, state, missing: Vec::new() });
+        use lume_wm::WmProjectionState::*;
+        let mut state = told(&["eDP-1"], &[], &["DP-2"]);
+        assert_eq!(judge(&lume_wm::WmState::default(), 7, &shown), None);
+        state.projection_wait = wait(7, Waiting);
+        assert_eq!(judge(&state, 7, &shown), None);
+        state.projection_wait = wait(7, NoAnswer);
+        assert_eq!(judge(&state, 7, &shown), Some(Projected::NoAnswer));
+        // Another's.
+        state.projection_wait = wait(6, NoAnswer);
+        assert_eq!(judge(&state, 7, &shown), Some(Projected::Dropped));
+        let lit = told(&["eDP-1", "DP-2"], &[], &[]);
+        assert_eq!(judge(&lit, 7, &shown), Some(Projected::Done));
+    }
+
+    /// A `lume-comp` of `sock` with `state`, which an ask changes by `on_ask`.
+    /// What it was asked comes out.
+    fn comp(sock: &Path, state: lume_wm::WmState, on_ask: fn(&mut lume_wm::WmState, u64)) -> tokio::sync::mpsc::UnboundedReceiver<lume_wm::WmAction> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let _ = std::fs::remove_file(sock);
+        let listener = tokio::net::UnixListener::bind(sock).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = std::sync::Arc::new(tokio::sync::watch::channel(state).0);
+        tokio::spawn(async move {
+            while let Ok((conn, _)) = listener.accept().await {
+                let (tx, state) = (tx.clone(), state.clone());
+                tokio::spawn(async move {
+                    let (read, mut write) = conn.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let said = match serde_json::from_str::<lume_wm::WmRequest>(&line).unwrap() {
+                            lume_wm::WmRequest::Snapshot => serde_json::json!({"ok": true, "state": *state.borrow()}),
+                            lume_wm::WmRequest::Action { action } => {
+                                if let lume_wm::WmAction::ProjectWhenBack { id, .. } = &action {
+                                    let id = *id;
+                                    state.send_modify(|s| on_ask(s, id));
+                                }
+                                let _ = tx.send(action);
+                                serde_json::json!({"ok": true})
+                            }
+                            lume_wm::WmRequest::Subscribe => serde_json::json!({"event": "state", "state": *state.borrow()}),
+                            other => panic!("{other:?}"),
+                        };
+                        if write.write_all(format!("{said}\n").as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        rx
+    }
+
+    fn waiting(state: &mut lume_wm::WmState, id: u64) {
+        state.projection_wait = Some(lume_wm::WmProjectionWait { id, missing: vec!["DP-2".into()], ..Default::default() });
+    }
+
+    #[tokio::test]
+    async fn a_choice_is_saved_only_once_a_monitor_shows_it() {
+        let dir = std::env::temp_dir().join(format!("lume-project-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (sock, config) = (dir.join("comp.sock"), dir.join("monitors.json"));
+        let asleep = || told(&["eDP-1"], &[], &["DP-2"]);
+        let go = |p, wake, stop: std::pin::Pin<Box<dyn Future<Output = ()>>>| project_at(&sock, &config, p, wake, stop);
+        let never = || Box::pin(std::future::pending());
+
+        // It was lit: all of it is asked for in one go, and then saved.
+        let mut asked = comp(&sock, asleep(), |state, _| {
+            state.outputs.push(out("DP-2", 1920));
+            state.outputs_asleep = Some(Vec::new());
+        });
+        assert_eq!(go(Projection::External, WAKE, never()).await, Ok(Some(Projected::Done)));
+        let Some(lume_wm::WmAction::ProjectWhenBack { outputs, timeout_ms: 30_000, .. }) = asked.recv().await else { panic!() };
+        assert_eq!(outputs.iter().map(|o| (o.name.as_str(), o.disabled)).collect::<Vec<_>>(), [("eDP-1", true), ("DP-2", false)]);
+        assert!(outputs[1].width > 0 && outputs[1].refresh_mhz == 60_000);
+        assert!(asked.try_recv().is_err(), "nothing to cancel");
+        let saved: Vec<Spec> = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert!(saved[0].disabled && !saved[1].disabled);
+
+        // None came, or it was stopped: nothing is saved, and it is let go of.
+        std::fs::remove_file(&config).unwrap();
+        let mut asked = comp(&sock, asleep(), |state, id| {
+            waiting(state, id);
+            state.projection_wait.as_mut().unwrap().state = lume_wm::WmProjectionState::NoAnswer;
+        });
+        assert_eq!(go(Projection::Extend, WAKE, never()).await, Ok(Some(Projected::NoAnswer)));
+        assert!(matches!(asked.recv().await, Some(lume_wm::WmAction::ProjectWhenBack { .. })));
+        assert!(matches!(asked.recv().await, Some(lume_wm::WmAction::ProjectCancel { .. })));
+        let mut asked = comp(&sock, asleep(), waiting);
+        let stop = Box::pin(tokio::time::sleep(Duration::from_millis(100)));
+        assert_eq!(go(Projection::Extend, WAKE, stop).await, Ok(Some(Projected::Dropped)));
+        let Some(lume_wm::WmAction::ProjectWhenBack { id, .. }) = asked.recv().await else { panic!() };
+        assert_eq!(asked.recv().await, Some(lume_wm::WmAction::ProjectCancel { id }));
+        assert!(!config.exists());
+
+        // The panel alone waits for nobody, and does not forget the one that sleeps.
+        let mut asked = comp(&sock, asleep(), waiting);
+        assert_eq!(go(Projection::Internal, WAKE, never()).await, Ok(Some(Projected::Done)));
+        let Some(lume_wm::WmAction::SetOutputs { outputs }) = asked.recv().await else { panic!() };
+        assert_eq!(outputs.len(), 1);
+        let saved: Vec<Spec> = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(saved.iter().map(|s| (s.name.as_str(), s.disabled)).collect::<Vec<_>>(), [("eDP-1", false), ("DP-2", true)]);
+
+        // One that does not know how to wait is asked for nothing.
+        let mut asked = comp(&sock, lume_wm::WmState { outputs_asleep: None, ..asleep() }, waiting);
+        assert_eq!(go(Projection::Extend, WAKE, never()).await, Ok(None));
+        assert!(asked.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One that is off comes back in the mode it was saved with.
+    #[test]
+    fn one_that_is_off_keeps_its_mode() {
+        let dir = std::env::temp_dir().join(format!("lume-monitors-off-{}", std::process::id()));
+        let path = dir.join("monitors.json");
+        let mut mons = monitors_from_wm(&told(&["eDP-1"], &["DP-9"], &[]));
+        assert_eq!(mons[1].mode, "3840x2160@60.00Hz");
+        let spec = Spec { mode: "1920x1080@60.00Hz".into(), ..mons[1].to_spec() };
+        persist_lume_monitors_to_path(&path, &[spec]).unwrap();
+        place_off(&mut mons, &path);
+        assert_eq!(mons[1].mode, "1920x1080@60.00Hz");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
