@@ -136,8 +136,11 @@ pub struct Motion {
     dirty: bool,
     /// Datagrams since there was anything new.
     same: u32,
-    /// How long an answer takes, smoothed.
+    /// How long an answer takes, smoothed: of a datagram, or of the channel where they are not
+    /// answered. Zero: not known.
     takes: Duration,
+    /// Datagrams answered since [`Self::paces`] was asked.
+    answers: u32,
     /// Datagrams with something new, by the gap they kept: quick, plain and slow.
     paces: [u32; 3],
     sent: Instant,
@@ -170,6 +173,7 @@ impl Motion {
             dirty: false,
             same: 0,
             takes: Duration::ZERO,
+            answers: 0,
             paces: [0; 3],
             sent: now,
             by_channel: now,
@@ -258,16 +262,25 @@ impl Motion {
 
     fn pace(&self) -> usize {
         match self.takes {
-            _ if self.heard.is_none() => 1,
-            t if t > SLOW => 2,
+            Duration::ZERO => 1,
+            t if t > SLOW && self.heard.is_some() => 2,
             t if t > QUICK => 1,
             _ => 0,
         }
     }
 
-    /// How many went at each pace since last asked, and what an answer takes.
-    pub fn paces(&mut self) -> ([u32; 3], Duration) {
-        (std::mem::take(&mut self.paces), self.takes)
+    /// How many went at each pace since last asked, how many were answered, and what an answer takes.
+    pub fn paces(&mut self) -> ([u32; 3], u32, Duration) {
+        (std::mem::take(&mut self.paces), std::mem::take(&mut self.answers), self.takes)
+    }
+
+    /// An answer over the channel took `t`: the pace goes by it while the datagrams have none.
+    pub fn channel_took(&mut self, t: Duration) {
+        self.smooth(t);
+    }
+
+    fn smooth(&mut self, t: Duration) {
+        self.takes = if self.takes.is_zero() { t } else { (self.takes * 7 + t) / 8 };
     }
 
     fn gets_there(&self, now: Instant) -> bool {
@@ -346,6 +359,7 @@ impl Motion {
         let p = self.open.open(head, body)?;
         let (step, of) = (u32::from_le_bytes(p.get(..4)?.try_into().ok()?), u64::from_be_bytes(p.get(4..12)?.try_into().ok()?));
         self.heard_n = n;
+        self.answers += 1;
         self.heard = Some(now);
         while let Some((s, _, since)) = self.waiting.front()
             && step.wrapping_sub(*s) < 1 << 31
@@ -359,7 +373,7 @@ impl Motion {
             now.saturating_duration_since(at)
         });
         if let Some(t) = took {
-            self.takes = (self.takes * 7 + t) / 8;
+            self.smooth(t);
         }
         Some(Answer { took })
     }
@@ -524,6 +538,22 @@ pub(crate) mod tests {
         assert_eq!(pc.due(), Some(t + GAP + AGAIN));
         pc.take(mv(0, 5, 0), t + STOPPED_GAP * 3);
         assert!(pc.datagram(t + DEAF * 2, true).unwrap().1.is_some(), "deaf again");
+    }
+
+    /// Datagrams that go nowhere do not make a quick network a slow one.
+    #[test]
+    fn on_the_channel_alone_the_pace_goes_by_what_it_takes() {
+        let (k, t) = (keys(), Instant::now());
+        let mut pc = Motion::new(&k, 34, t);
+        pc.take(ToDevice::Enter, t).unwrap();
+        let gap = |pc: &Motion| pc.due().unwrap() - t;
+        assert_eq!(gap(&pc), GAP, "not known yet");
+        pc.channel_took(Duration::from_millis(5));
+        assert_eq!(gap(&pc), QUICK_GAP);
+        for _ in 0..8 {
+            pc.channel_took(Duration::from_millis(80));
+        }
+        assert_eq!(gap(&pc), GAP, "as it was in a bad one");
     }
 
     /// Merged or not, how long the hand took is told; a rest is not.

@@ -50,12 +50,11 @@ impl Rtts {
     }
 
     /// An answer to something not asked in this visit counts for nothing.
-    pub fn answered(&mut self, n: u32, at: Instant) {
-        if let Some(i) = self.asked.iter().position(|(a, _)| *a == n) {
-            let (_, t) = self.asked[i];
-            self.asked.remove(i);
-            self.took_us.push(u32::try_from((at - t).as_micros()).unwrap_or(u32::MAX));
-        }
+    pub fn answered(&mut self, n: u32, at: Instant) -> Option<Duration> {
+        let i = self.asked.iter().position(|(a, _)| *a == n)?;
+        let (_, t) = self.asked.remove(i)?;
+        self.took(at - t);
+        Some(at - t)
     }
 
     /// One measured elsewhere ([`crate::motion`]).

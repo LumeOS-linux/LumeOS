@@ -618,8 +618,8 @@ async fn talk(
                     ToDevice::Leave => {
                         if let Some((motion, _)) = &mut motion {
                             debug!(peer, ms = motion.slowest(Instant::now()).as_millis(), waiting = motion.waiting(), "slowest step of the visit");
-                            let ([quick, plain, slow], takes) = motion.paces();
-                            debug!(peer, quick, plain, slow, takes_ms = takes.as_secs_f32() * 1000.0, "motion of the visit");
+                            let ([quick, plain, slow], answered, takes) = motion.paces();
+                            info!(peer, answered, quick, plain, slow, takes_ms = takes.as_secs_f32() * 1000.0, "datagrams of the visit");
                         }
                         visit = None;
                         next_ping = Instant::now() + idle_ping(resting);
@@ -691,8 +691,10 @@ async fn talk(
                     Some(FromDevice::Pong(n)) => {
                         if let Some(v) = &mut visit
                             && !motion.as_ref().is_some_and(|(m, _)| m.works(heard))
+                            && let Some(t) = v.answered(n, heard)
+                            && let Some((m, _)) = &mut motion
                         {
-                            v.answered(n, heard);
+                            m.channel_took(t);
                         }
                         continue;
                     }
