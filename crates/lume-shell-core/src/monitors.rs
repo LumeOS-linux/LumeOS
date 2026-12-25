@@ -2647,6 +2647,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What the real `lume-comp` tells at each step of it (`tests/superp-estados.jsonl`, written by its own tests).
+    #[test]
+    fn it_reads_each_step_as_the_real_lume_comp_tells_it() {
+        let steps: Vec<(String, lume_wm::WmState)> = include_str!("../tests/superp-estados.jsonl")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                (v["passo"].as_str().unwrap().to_string(), serde_json::from_value(v["state"].take()).unwrap())
+            })
+            .collect();
+        assert_eq!(steps.len(), 12);
+        let at = |name: &str| &steps.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name}")).1;
+        let id = at("esperando").projection_wait.as_ref().unwrap().id;
+        // The step, the mode it is in, those that sleep, and whether Extend waits.
+        let mut seen = Vec::new();
+        for (name, state) in &steps {
+            let all = Projectable::of(state);
+            let lit = all.monitors.iter().filter(|m| !m.disabled).count();
+            println!("PASSO {name}: {:?} lit={lit} known={} asleep={:?} waits={:?} judge={:?}",
+                current_projection(&all.monitors), all.monitors.len(), all.asleep, all.waits_for(Projection::Extend), {
+                    let shown: Vec<String> = external_monitors(&all.monitors).iter().map(|m| m.name.clone()).collect();
+                    judge(state, id, &shown)
+                });
+            assert!(state.outputs_off.is_some() && state.outputs_asleep.is_some(), "{name} tells of both");
+            assert!(can_project(&all.monitors), "{name}: the picker has its four modes");
+            assert_eq!(all.monitors.len(), 3, "{name}: none is lost");
+            assert!(all.monitors.iter().all(|m| !m.modes.is_empty() && m.mode != "preferred"), "{name}: each has its modes");
+            seen.push(name.as_str());
+        }
+        let mode = |name| current_projection(&Projectable::of(at(name)).monitors);
+        let asleep = |name| Projectable::of(at(name)).asleep.len();
+        let waits = |name| Projectable::of(at(name)).waits_for(Projection::Extend).len();
+        let end = |name| {
+            let all = Projectable::of(at(name));
+            let shown: Vec<String> = external_monitors(&all.monitors).iter().map(|m| m.name.clone()).collect();
+            judge(at(name), id, &shown)
+        };
+        assert_eq!((mode("tudo_ligado"), asleep("tudo_ligado")), (Some(Projection::Extend), 0));
+        assert_eq!((mode("laptop_only"), asleep("laptop_only"), waits("laptop_only")), (Some(Projection::Internal), 0, 0));
+        assert_eq!((mode("um_dorme"), asleep("um_dorme"), waits("um_dorme")), (Some(Projection::Internal), 1, 0));
+        assert_eq!((asleep("os_dois_dormem"), waits("os_dois_dormem")), (2, 2));
+        assert_eq!(end("esperando"), None);
+        assert_eq!(end("sem_resposta"), Some(Projected::NoAnswer));
+        assert_eq!(end("cancelado"), Some(Projected::Dropped));
+        assert_ne!(end("acendeu_sem_quadro"), Some(Projected::Dropped));
+        assert_eq!(end("primeiro_quadro"), Some(Projected::Done));
+        assert_eq!(mode("display_only"), Some(Projection::External));
+        assert_eq!(mode("display_only_um_dorme"), Some(Projection::External));
+        assert_eq!(mode("extend"), Some(Projection::Extend));
+        for name in seen {
+            // What is asked for from there names a mode and a place for each.
+            let all = Projectable::of(at(name));
+            for p in Projection::ALL {
+                let specs = pack_specs(&all.monitors, projection_specs(&all.monitors, &HashMap::new(), p).unwrap());
+                let asked = specs_to_wm_outputs(&all.monitors, &specs);
+                assert!(asked.iter().all(|o| o.width > 0 && o.height > 0 && o.refresh_mhz > 0 && o.scale >= 0.5), "{name} {p:?}: {asked:?}");
+                assert!(asked.iter().any(|o| !o.disabled), "{name} {p:?}: a dark session");
+            }
+        }
+    }
+
+    /// And from each step Extend puts the three back where the real one had them.
+    #[test]
+    fn from_each_real_step_extend_goes_back_to_the_first_layout() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, path) = layout_dir("real");
+        let steps: Vec<(String, lume_wm::WmState)> = include_str!("../tests/superp-estados.jsonl")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                (v["passo"].as_str().unwrap().to_string(), serde_json::from_value(v["state"].take()).unwrap())
+            })
+            .collect();
+        let place = |specs: &[Spec]| {
+            let mut at: Vec<_> = specs.iter().map(|s| (s.name.clone(), s.x, s.y)).collect();
+            at.sort();
+            at
+        };
+        let first: Vec<Spec> = Projectable::of(&steps.iter().find(|(n, _)| n == "tudo_ligado").unwrap().1).monitors.iter().map(Monitor::to_spec).collect();
+        println!("CASA {:?}", place(&first));
+        assert_eq!(pack_specs(&[], first.clone()), first, "the first layout holds together");
+        for (name, state) in &steps {
+            for again in [false, true] {
+                keep(&path, &first).unwrap();
+                if again {
+                    home_store().lock().unwrap().loaded = false;
+                }
+                let mons = three_read(state, &path);
+                let homes = home_store().lock().unwrap().homes.clone();
+                for p in Projection::ALL {
+                    let (asked, saved) = plan(&mons, &homes, p).unwrap();
+                    assert_eq!(place(&saved), place(&first), "{name} {p:?} saves");
+                    if p == Projection::Extend {
+                        assert_eq!(place(&asked), place(&first), "{name} asks");
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A `lume-comp` of `sock` with `state`, which an ask changes by `on_ask`.
     /// What it was asked comes out.
     fn comp(sock: &Path, state: lume_wm::WmState, on_ask: fn(&mut lume_wm::WmState, u64)) -> tokio::sync::mpsc::UnboundedReceiver<lume_wm::WmAction> {
