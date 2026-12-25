@@ -7,8 +7,12 @@ pub mod ext_capture;
 pub mod ext_shm;
 pub mod hypr;
 pub mod lumecomp;
+pub mod pace;
 pub mod presence;
 pub mod protocol;
+pub mod relay;
+#[cfg(feature = "replay")]
+pub mod replay;
 pub mod server;
 pub mod transport;
 pub mod uinput;
