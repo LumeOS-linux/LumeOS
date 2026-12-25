@@ -15,7 +15,7 @@ use crate::scene::Scene;
 use crate::trava;
 
 /// What is held down right now.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Presas {
     pub(crate) teclas: Vec<String>,
     pub(crate) botao: bool,
