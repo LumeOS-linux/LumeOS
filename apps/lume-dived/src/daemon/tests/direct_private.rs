@@ -16,7 +16,7 @@ fn vault() -> WmWindow {
 }
 
 fn shows(element: crate::scene::Element) -> Scene {
-    let mut screen = Scene::empty(1, &window("1", "firefox", (0, 0, 800, 600), true), "");
+    let mut screen = Scene::empty(1, Some(&window("1", "firefox", (0, 0, 800, 600), true)), "");
     screen.elements = vec![crate::scene::Element { id: 1, ..element }];
     screen
 }
