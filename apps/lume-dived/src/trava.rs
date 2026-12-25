@@ -542,6 +542,39 @@ mod tests {
         }
     }
 
+    /// The way that keeps it fast, from the reply of the model to lume-comp: a click on a field, its text and the Enter in one go. The app gives
+    /// the field the keyboard only after the click.
+    #[tokio::test]
+    async fn one_reply_clicks_on_a_field_and_writes_and_sends() {
+        let (x, y) = campo().rect.center();
+        for (name, first, takes, goes) in [
+            ("place", format!("click {} {}\n", x / 2.0, y / 2.0), true, &["pointer_click", "type_text", "key_combo"][..]),
+            ("number", "click #1\n".to_string(), true, &["pointer_click", "type_text", "key_combo"]),
+            // the click was on the same place, and the field did not take the keyboard
+            ("not-taken", "click #1\n".to_string(), false, &["pointer_click"]),
+        ] {
+            let name = format!("trava-pedido-{name}");
+            let (cli, mind) = crate::direct::tests::writes(&name, &[&[&first, "type \"oi\"\npress enter\n"], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, seen, task) = crate::direct::tests::turn_of(&name, "manda oi", mind).await;
+            let mut cena = Scene::empty(1, None, "");
+            cena.window_id = "1".into();
+            cena.elements = vec![Element { id: 1, ..campo() }];
+            crate::actions::tests::describe_screen(Some(cena));
+            let sent = Arc::clone(&seen);
+            crate::scene::tests::OLHAR.set(Some(Box::new(move |id| {
+                let clicked = sent.lock().unwrap().iter().any(|r| r["op"] == "dive_input" && r["ops"].to_string().contains("pointer_click"));
+                Some(mostra(id, SITE, Some(&campo()).filter(|_| clicked && takes), &[]))
+            })));
+            let (_, _, summary) = crate::direto::tests::ends(&shared, task).await;
+            crate::scene::tests::OLHAR.take();
+            crate::actions::tests::describe_screen(None);
+            let went: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).map(|op| op["type"].as_str().unwrap_or_default().to_string()).collect();
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!(went, goes, "{name}: {summary}: {asked}");
+            assert_eq!(asked.lines().nth(1).unwrap().contains("every command of your last reply ran"), takes, "{name}: {asked}");
+        }
+    }
+
     #[tokio::test]
     async fn an_act_goes_out_only_on_the_screen_of_the_picture() {
         let on = |campo: Option<&Element>, page: Option<&str>, caixas: &[&str]| Some(mostra("1", page, campo, caixas));
