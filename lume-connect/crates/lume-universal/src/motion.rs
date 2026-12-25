@@ -31,6 +31,8 @@ const GAP: Duration = Duration::from_millis(8);
 /// Where answers take longer than [`SLOW`], the air is full: half as many of them.
 const SLOW_GAP: Duration = Duration::from_millis(16);
 const SLOW: Duration = Duration::from_millis(40);
+/// The same as [`QUICK`], of an answer over the channel: that one waits its turn in the app.
+const CHANNEL_QUICK: Duration = Duration::from_millis(30);
 /// The last one again, with nothing new: it may have been the one that was lost. A few times
 /// ([`AGAINS`]), and then only as a sign of life.
 const AGAIN: Duration = Duration::from_millis(50);
@@ -139,6 +141,8 @@ pub struct Motion {
     /// How long an answer takes, smoothed: of a datagram, or of the channel where they are not
     /// answered. Zero: not known.
     takes: Duration,
+    /// The last datagram went with the ones before it unanswered: the channel carries the motion.
+    deaf: bool,
     /// Datagrams answered since [`Self::paces`] was asked.
     answers: u32,
     /// Datagrams with something new, by the gap they kept: quick, plain and slow.
@@ -173,6 +177,7 @@ impl Motion {
             dirty: false,
             same: 0,
             takes: Duration::ZERO,
+            deaf: true,
             answers: 0,
             paces: [0; 3],
             sent: now,
@@ -263,6 +268,7 @@ impl Motion {
     fn pace(&self) -> usize {
         match self.takes {
             Duration::ZERO => 1,
+            t if self.deaf && t <= CHANNEL_QUICK => 0,
             t if t > SLOW && self.heard.is_some() => 2,
             t if t > QUICK => 1,
             _ => 0,
@@ -291,6 +297,7 @@ impl Motion {
     pub fn datagram(&mut self, now: Instant, channel_free: bool) -> io::Result<(Vec<u8>, Option<Vec<u8>>)> {
         let n = self.n;
         self.n += 1;
+        self.deaf = !self.gets_there(now);
         let mut place = n.to_be_bytes().to_vec();
         place.extend_from_slice(&self.step.to_le_bytes());
         self.place.encode(&mut place);
@@ -361,6 +368,7 @@ impl Motion {
         self.heard_n = n;
         self.answers += 1;
         self.heard = Some(now);
+        self.deaf = false;
         while let Some((s, _, since)) = self.waiting.front()
             && step.wrapping_sub(*s) < 1 << 31
         {
@@ -548,8 +556,10 @@ pub(crate) mod tests {
         pc.take(ToDevice::Enter, t).unwrap();
         let gap = |pc: &Motion| pc.due().unwrap() - t;
         assert_eq!(gap(&pc), GAP, "not known yet");
-        pc.channel_took(Duration::from_millis(5));
-        assert_eq!(gap(&pc), QUICK_GAP);
+        for ms in [5, 15, 25, 12] {
+            pc.channel_took(Duration::from_millis(ms));
+            assert_eq!(gap(&pc), QUICK_GAP);
+        }
         for _ in 0..8 {
             pc.channel_took(Duration::from_millis(80));
         }
