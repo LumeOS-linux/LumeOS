@@ -440,6 +440,7 @@ fn frame_button<'a, M: Clone + 'static>(
     let icon = widget::icon::icon(icon).size(t.glyph.round() as u16);
     let shown = Rc::new(Cell::new(false));
     let glyph = Element::new(Shown { content: icon.into(), shown: shown.clone() });
+    let held_at = t.button_held.get(p.dark);
     let (fill, off, ink, radius) = (colour(p, light), p.window.button_off, p.window.on_button, shape.radius);
     // Asked right before what is in the button is drawn.
     let style = move |fill: Color, show: bool, shown: &Cell<bool>| {
@@ -461,7 +462,7 @@ fn frame_button<'a, M: Clone + 'static>(
             }),
             disabled: Box::new(move |_| widget::button::Style::new()),
             hovered: Box::new(move |_, _| style(times(fill, t.button_lit), true, &over)),
-            pressed: Box::new(move |_, _| style(times(fill, t.button_held), true, &held)),
+            pressed: Box::new(move |_, _| style(times(fill, held_at), true, &held)),
         })
         .on_press(on_press);
     let button = focus::ring(focus::called(button, name.into()), radius, p).in_bar();
@@ -1397,13 +1398,11 @@ mod tests {
             let p = Palette::of(&set, dark, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
             let bar = p.window.page;
             assert_eq!(bar.a, 1.0);
-            // As approved: in the light the ink is white, and less told apart.
-            let least = if dark { 4.5 } else { 2.2 };
             let t = &set.window;
             let dots = [Light::Minimize, Light::Zoom, Light::Close].map(|light| colour(&p, light));
             for dot in dots {
-                for on in [times(dot, t.button_lit), times(dot, t.button_held)] {
-                    assert!(on != dot && contrast(p.window.on_button, on) >= least, "dark {dark}: {:.2}", contrast(p.window.on_button, on));
+                for (n, on) in [1.0, t.button_lit, t.button_held.get(dark)].map(|k| times(dot, k)).into_iter().enumerate() {
+                    assert!((n > 0) == (on != dot) && contrast(p.window.on_button, on) >= 4.5, "dark {dark}: {:.2}", contrast(p.window.on_button, on));
                 }
             }
             assert!(dots[0] != dots[1] && dots[1] != dots[2] && p.window.button_off.a < 0.5);

@@ -801,13 +801,13 @@ gap = 8.0
 # A button of the window's: how wide it is pressed (it is `bar_h` tall there),
 # its disc, its glyph, and what is after the last one, in every bar, ours or the
 # compositor's. Its colour is so many times as light under the pointer, and
-# pressed.
+# pressed: no darker than its glyph reads on.
 button = 40.0
 disc = 26.0
 glyph = 15.0
 button_end = 6.0
 button_lit = 1.12
-button_held = 0.88
+button_held = { dark = 0.88, light = 0.96 }
 # The disc of an app of COSMIC's or of GTK's, which draws it itself.
 disc_cosmic = 26.0
 # The glyph of a control of the app's own there, as tall as `control.height`.
@@ -1079,7 +1079,7 @@ side_ink = { dark = "fg", light = "fg" }
 minimize = { dark = "#8EA6D8", light = "#6F8BC9" }
 maximize = { dark = "#58C4C9", light = "#2BA7AE" }
 close = { dark = "#F2778F", light = "#E4566F" }
-on_button = { dark = "#12182A", light = "white" }
+on_button = { dark = "#12182A", light = "#12182A" }
 button_off = { dark = { color = "white", alpha = 0.19 }, light = { color = "#14161E", alpha = 0.15 } }
 pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
 close_hover = { dark = { color = "fg", alpha = 0.10 }, light = { color = "fg", alpha = 0.07 } }
