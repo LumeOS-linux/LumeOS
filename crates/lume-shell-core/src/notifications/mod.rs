@@ -28,6 +28,7 @@ mod server;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 
@@ -187,8 +188,8 @@ pub struct Notification {
     /// Survives its action being invoked (otherwise invoking closes it).
     pub resident: bool,
     pub image: Image,
-    /// How long its toast stays, ms, as the app asked; 0 or less: the
-    /// shell's default (5 s).
+    /// How long its toast stays, ms, as the app asked: 0 = until somebody
+    /// closes it, less than 0 = as long as the shell likes (`Popup::life`).
     pub expire_timeout: i32,
     /// Arrival, ms since the Unix epoch; a replace with new text gets a new one.
     pub received_at: i64,
@@ -357,6 +358,22 @@ pub struct Popup {
     pub count: u32,
     /// When it last got one (ms): eviction picks the least recently active.
     pub touched: i64,
+}
+
+impl Popup {
+    /// How long the pill stays: as long as the member that asked for most, so
+    /// that what comes after a question does not take it away. `None` = until
+    /// somebody closes it.
+    pub fn life(&self, default: Duration) -> Option<Duration> {
+        let mut life = Duration::ZERO;
+        for n in &self.members {
+            life = life.max(match n.expire_timeout {
+                0 => return None,
+                ms => u64::try_from(ms).map_or(default, Duration::from_millis),
+            });
+        }
+        Some(if self.members.is_empty() { default } else { life })
+    }
 }
 
 /// One history group: an app's notifications, newest first.

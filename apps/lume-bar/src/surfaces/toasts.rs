@@ -99,9 +99,10 @@ struct Toast {
     /// When it became a group (the peek eases in).
     peek_at: Option<Instant>,
     touched: i64,
-    /// None while held (or leaving).
+    /// None while held (or leaving), and with no `life` to run out.
     deadline: Option<Instant>,
-    life: Duration,
+    /// None = until somebody closes it.
+    life: Option<Duration>,
     /// Outputs where the pointer is on it.
     hovered: HashSet<String>,
     /// The output it was expanded on (expanded = being read there).
@@ -698,12 +699,7 @@ impl Toasts {
             self.deck_expanded = false;
         }
         for p in self.state.popups.iter().filter(regular) {
-            let life = p
-                .members
-                .first()
-                .map(|n| n.expire_timeout)
-                .filter(|ms| *ms > 0)
-                .map_or(DEFAULT_LIFE, |ms| Duration::from_millis(ms as u64));
+            let life = p.life(DEFAULT_LIFE);
             let count = (p.count as usize).max(p.members.len());
             let held = self.state.is_held(&p.key);
             let t = self.toasts.entry(p.key.clone()).or_insert_with(|| Toast {
@@ -717,14 +713,15 @@ impl Toasts {
                 expand_at: now - Duration::from_secs(1),
                 peek_at: None,
                 touched: p.touched,
-                deadline: Some(now + life),
+                deadline: life.map(|life| now + life),
                 life,
                 hovered: HashSet::new(),
                 expanded_on: String::new(),
                 held_sent: HashSet::new(),
             });
-            t.life = life;
-            if t.touched != p.touched {
+            let other_life = std::mem::replace(&mut t.life, life) != life;
+            let touched = t.touched != p.touched;
+            if touched {
                 t.touched = p.touched;
                 // Activity during the exit: cancel it instead of taking the
                 // newcomer down with the group.
@@ -732,11 +729,11 @@ impl Toasts {
                     t.exit_at = None;
                     t.born = now;
                 }
-                // Restarts only a RUNNING timer: a group being read must not
-                // expire under the pointer.
-                if t.deadline.is_some() {
-                    t.deadline = Some(now + life);
-                }
+            }
+            // Restarts only a RUNNING timer: a group being read must not
+            // expire under the pointer.
+            if (touched || other_life) && t.deadline.is_some() {
+                t.deadline = life.map(|life| now + life);
             }
             if count > 1 {
                 t.peek_at.get_or_insert(now);
@@ -748,7 +745,7 @@ impl Toasts {
             if held {
                 t.deadline = None;
             } else if t.deadline.is_none() && t.exit_at.is_none() {
-                t.deadline = Some(now + life);
+                t.deadline = life.map(|life| now + life);
             }
         }
     }
@@ -944,9 +941,9 @@ mod tests {
     #[test]
     fn life_runs_out_then_the_exit_plays_then_it_goes() {
         let now = Instant::now();
-        let mut t = with(vec![popup("a", 1, 1, 0)]);
+        let mut t = with(vec![popup("a", 1, 1, -1)]);
         t.sync(now);
-        assert_eq!(t.toasts["a"].life, DEFAULT_LIFE);
+        assert_eq!(t.toasts["a"].life, Some(DEFAULT_LIFE));
         t.reap(now + Duration::from_millis(4900));
         assert!(t.toasts["a"].exit_at.is_none());
         t.reap(now + Duration::from_millis(5000));
@@ -958,7 +955,7 @@ mod tests {
     #[test]
     fn wakes_only_when_something_is_due() {
         let now = Instant::now();
-        let mut t = with(vec![popup("a", 1, 1, 0), popup("b", 1, 1, 30_000)]);
+        let mut t = with(vec![popup("a", 1, 1, -1), popup("b", 1, 1, 30_000)]);
         assert_eq!(t.next_due(), None);
         t.sync(now);
         // The shortest life first, then its exit's end, then the other's life.
@@ -980,7 +977,7 @@ mod tests {
         let now = Instant::now();
         let mut t = with(vec![popup("sys", 1, 1, 30_000)]);
         t.sync(now);
-        assert_eq!(t.toasts["sys"].life, Duration::from_secs(30));
+        assert_eq!(t.toasts["sys"].life, Some(Duration::from_secs(30)));
         // Held: paused, activity does not restart it.
         t.state.holds.insert("sys".into(), BTreeSet::from(["DP-1".to_string()]));
         t.sync(now);
@@ -996,15 +993,61 @@ mod tests {
         assert_eq!(t.toasts["sys"].deadline, Some(later + Duration::from_secs(30)));
     }
 
+    /// The norm: 0 = never expires, -1 = as the server likes.
+    #[test]
+    fn one_with_no_timeout_stays_until_it_is_closed() {
+        let now = Instant::now();
+        let mut t = with(vec![popup("asks", 1, 1, 0), popup("chat", 1, 1, -1)]);
+        t.sync(now);
+        assert_eq!(t.next_due(), Some(now + DEFAULT_LIFE), "the chat's");
+        t.reap(now + DEFAULT_LIFE);
+        t.reap(now + DEFAULT_LIFE + EXIT_DONE);
+        assert_eq!(t.toasts.keys().collect::<Vec<_>>(), ["asks"]);
+        t.state.popups.retain(|p| p.key == "asks");
+        // Read and let go, or told again: still no end.
+        t.state.holds.insert("asks".into(), BTreeSet::from(["DP-1".to_string()]));
+        t.sync(now + Duration::from_secs(8));
+        t.state.holds.clear();
+        t.sync(now + Duration::from_secs(9));
+        t.state.popups[0].touched = 2;
+        t.sync(now + Duration::from_secs(10));
+        assert_eq!(t.next_due(), None);
+        // Closed by hand, it goes as any other.
+        let later = now + Duration::from_secs(3600);
+        t.start_exit("asks", later);
+        t.reap(later + EXIT_DONE);
+        assert!(t.toasts.is_empty());
+    }
+
+    /// «Why are you opening it?» with a routine's notice over it.
+    #[test]
+    fn what_comes_after_a_question_does_not_take_it_away() {
+        let now = Instant::now();
+        let asks = popup("routines", 1, 1, 60_000);
+        let mut both = popup("routines", 2, 2, 10_000);
+        both.members.push(asks.members[0].clone());
+        let mut t = with(vec![asks]);
+        t.sync(now);
+        t.state.popups = vec![both];
+        t.sync(now + Duration::from_secs(1));
+        t.reap(now + Duration::from_secs(12));
+        assert!(t.toasts["routines"].exit_at.is_none(), "not answered yet");
+        // Answered: what is left has its own time, from now.
+        t.state.popups = vec![popup("routines", 1, 2, 10_000)];
+        let answered = now + Duration::from_secs(20);
+        t.sync(answered);
+        assert_eq!(t.next_due(), Some(answered + Duration::from_secs(10)));
+    }
+
     #[test]
     fn activity_during_the_exit_cancels_it_unless_a_click_started_it() {
         let now = Instant::now();
-        let mut t = with(vec![popup("a", 1, 1, 0), popup("b", 1, 1, 0)]);
+        let mut t = with(vec![popup("a", 1, 1, -1), popup("b", 1, 1, -1)]);
         t.sync(now);
         t.start_exit("a", now);
         t.start_exit("b", now);
         t.toasts.get_mut("b").unwrap().pending_activate = Some(1);
-        t.state.popups = vec![popup("a", 2, 2, 0), popup("b", 2, 2, 0)];
+        t.state.popups = vec![popup("a", 2, 2, -1), popup("b", 2, 2, -1)];
         t.sync(now + Duration::from_millis(50));
         assert!(t.toasts["a"].exit_at.is_none());
         assert!(t.toasts["b"].exit_at.is_some());
@@ -1013,7 +1056,7 @@ mod tests {
     #[test]
     fn a_group_gone_from_the_service_goes_at_once() {
         let now = Instant::now();
-        let mut t = with(vec![popup("a", 1, 1, 0)]);
+        let mut t = with(vec![popup("a", 1, 1, -1)]);
         t.sync(now);
         t.state.popups.clear();
         t.sync(now);
@@ -1023,7 +1066,7 @@ mod tests {
     #[test]
     fn drop_unlisted_releases_outstanding_holds() {
         let now = Instant::now();
-        let mut t = with(vec![popup("a", 1, 1, 0), popup("b", 1, 1, 0)]);
+        let mut t = with(vec![popup("a", 1, 1, -1), popup("b", 1, 1, -1)]);
         t.sync(now);
         t.toasts.get_mut("a").unwrap().held_sent =
             HashSet::from(["DP-1".to_string(), "HDMI-1".to_string()]);
