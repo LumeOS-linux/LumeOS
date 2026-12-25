@@ -206,6 +206,22 @@ async fn nothing_private_is_on_a_picture_where_it_only_looks() {
     assert!(still_shareable(&wm, &config).is_ok(), "one behind is for the user, where the Dive may act");
     shut(&ALL);
     assert!(still_shareable(&wm, &config).unwrap_err().contains("KeePassXC"));
+    // whatever the file lists
+    let emptied = DiveConfig { blocked_app_ids: Vec::new(), ..config.clone() };
+    assert!(still_shareable(&wm, &emptied).unwrap_err().contains("KeePassXC"));
+    // the vault of a browser is a page of it
+    for (title, private) in [("Cofre | Bitwarden Web", true), ("Senhas.kdbx", true), ("1Password", true), ("Senhas e Chaves", true), ("Notícias", false)] {
+        let mut wm = alone("1", "firefox", PLACE);
+        wm.windows.push(WmWindow { title: title.into(), ..window("2", "chromium", (0, 0, 300, 200), false) });
+        assert_eq!(still_shareable(&wm, &emptied).is_err(), private, "{title}");
+        assert_eq!(crate::onde::told_of(wm.clone(), &emptied).windows.len(), if private { 1 } else { 2 }, "{title}");
+        // The file only adds to it.
+        let more = DiveConfig { blocked_app_ids: vec!["notícias".into()], ..config.clone() };
+        assert!(still_shareable(&wm, &more).is_err(), "{title}");
+        shut(&[]);
+        assert!(still_shareable(&wm, &config).is_ok(), "{title}: where it may act only the program counts");
+        shut(&ALL);
+    }
     vault.minimized = true;
     wm.windows[1] = vault;
     assert!(still_shareable(&wm, &config).is_ok(), "away");
@@ -213,11 +229,26 @@ async fn nothing_private_is_on_a_picture_where_it_only_looks() {
     assert!(still_shareable(&WmState::default(), &config).is_err(), "nobody said which windows there are");
     assert!(!crate::onde::keeps_pictures(&config), "whatever the file says");
     // the screen is locked, or nobody answers
-    for (kind, open) in [("ok", true), ("comp25", true), ("refused: session locked", false), ("invalid request: unknown variant `dive_acquire`", false)] {
-        let (sock, _) = fake_comp(&format!("only-looks-open-{}", kind.len()), kind);
+    for (kind, open, given) in [("ok", true, false), ("comp25", true, true), ("refused: session locked", false, false), ("invalid request: unknown variant `dive_acquire`", false, false), ("refused: the turn is over now", false, false)] {
+        let (sock, seen) = fake_comp(&format!("only-looks-open-{}", kind.len()), kind);
         assert_eq!(crate::onde::is_open(&sock).await.is_ok(), open, "{kind}");
+        // One that is given takes the place of another, and lume-comp tells everybody of each: only one of before `dive_turn` gives it.
+        for _ in 0..if given { 200 } else { 10 } {
+            if seen.lock().unwrap().iter().any(|r| r["op"] == "can_act_over") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let asked = seen.lock().unwrap().clone();
+        assert!(asked[0]["turn"] == lume_wm::lume_comp::ONLY_ASKS && asked[0]["mode"] == "guide", "{kind}: {asked:?}");
+        assert_eq!(asked.iter().any(|r| r["op"] == "can_act_over"), given, "{kind}: and it is given back");
     }
     assert!(crate::onde::is_open(Path::new("/dev/null/nobody")).await.is_err());
+    let mute = std::env::temp_dir().join(format!("lume-dived-mute-comp-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&mute);
+    let _mute = UnixListener::bind(&mute).unwrap();
+    assert!(crate::onde::is_open(&mute).await.is_err(), "it takes the question and says nothing");
+    let _ = fs::remove_file(&mute);
     shut(&[]);
 }
 
@@ -278,13 +309,20 @@ async fn nobody_opens_the_microphone_where_it_only_looks() {
 /// Both ways to the model, with a vault behind the window in front, in sight or away: what it was asked is all that it got.
 #[tokio::test]
 async fn with_a_private_window_in_sight_nothing_goes_to_the_model() {
-    const TITLE: &str = "cofre-da-ana";
+    const TITLE: &str = "cofre-da-ana Bitwarden";
+    const KEEPASS: &str = "org.keepassxc.KeePassXC";
     for (way, prompt) in [("short", "o que tem nessa tela?"), ("long", "compara os dois projetos")] {
-        for (place, locks, minimized, goes) in [("sight", &ALL[..], false, false), ("away", &ALL, true, true), ("open", &[], false, true)] {
+        for (place, app, locks, minimized, goes) in [
+            ("sight", KEEPASS, &ALL[..], false, false),
+            ("page", "chromium", &ALL, false, false),
+            ("away", KEEPASS, &ALL, true, true),
+            ("page-away", "chromium", &ALL, true, true),
+            ("open", KEEPASS, &[], false, true),
+        ] {
             shut(locks);
             let name = format!("only-looks-vault-{way}-{place}");
             let mut wm = alone("1", "firefox", PLACE);
-            wm.windows.push(WmWindow { title: TITLE.into(), minimized, ..window("2", "org.keepassxc.KeePassXC", (0, 0, 300, 200), false) });
+            wm.windows.push(WmWindow { title: TITLE.into(), minimized, ..window("2", app, (0, 0, 300, 200), false) });
             let (sock, _) = fake_comp_showing(&name, "ok", vec![Some(wm.clone())]);
             let shared = acting(&sock);
             let (cli, heard) = listening(&name, r#"printf '%s\n' '{"type":"result","result":"{\"say\":\"Pronto.\",\"done\":true}"}'"#);
@@ -292,13 +330,15 @@ async fn with_a_private_window_in_sight_nothing_goes_to_the_model() {
                 let mut st = shared.lock().await;
                 (st.wm_state, st.config.told, st.config.claude_bin) = (wm, Some(TOLD), Some(cli.bin.clone()));
                 st.status.mode = DiveMode::Guide;
+                // An old file lists none.
+                st.config.blocked_app_ids.clear();
             }
             crate::capture::PICTURE.set(Some(blank()));
             let mut events = shared.lock().await.events_tx.subscribe();
             assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok, "{name}");
             let (_, summary) = finished(&mut events).await;
             let got = fs::read_to_string(&heard).unwrap_or_default();
-            assert_eq!(!got.is_empty(), goes, "{name}: {got}");
+            assert_eq!(!got.is_empty(), goes, "{name}: {summary}: {got}");
             assert_eq!(summary.contains("gerenciador de senhas"), !goes, "{name}: {summary}");
             assert!(goes || summary == SENT_NOTHING || summary.starts_with("Parei"), "{name}: {summary}");
             // Where the Dive may act it is told of it, to leave it alone.
@@ -455,10 +495,21 @@ async fn a_long_request_ends_when_the_screen_is_locked_between_two_tools() {
     let (sock, _) = fake_comp("only-looks-tools", "ok");
     let shared = acting(&sock);
     shared.lock().await.config.told = Some(TOLD);
-    shared.lock().await.config.claude_bin = Some(FakeCli::mute("only-looks-tools").bin);
+    let cli = FakeCli::mute("only-looks-tools");
+    shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+    let at_work = async || {
+        for _ in 0..400 {
+            if fs::read_dir(&cli.calls).is_ok_and(|mut calls| calls.next().is_some()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the program of the AI never ran");
+    };
     crate::capture::PICTURE.set(Some(blank()));
     let mut events = shared.lock().await.events_tx.subscribe();
     assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+    at_work().await;
     let turn = shared.lock().await.turn_gen;
     let look = async |shared: &Arc<Mutex<SharedState>>| {
         let (client, server) = UnixStream::pair().unwrap();
@@ -474,6 +525,7 @@ async fn a_long_request_ends_when_the_screen_is_locked_between_two_tools() {
     let (ok, summary) = finished(&mut events).await;
     assert!(!ok && summary.contains("a tela foi bloqueada"), "{summary}");
     assert!(!shared.lock().await.turn_open);
+    assert!(cli.all_gone().await, "the program of the AI goes with it");
     AWAY.set(false);
     // And with no tool at all, by the look that each request has beside it.
     assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
@@ -481,7 +533,33 @@ async fn a_long_request_ends_when_the_screen_is_locked_between_two_tools() {
     AWAY.set(true);
     let (ok, summary) = tokio::time::timeout(Duration::from_secs(5), finished(&mut events)).await.expect("it does not wait for the model");
     assert!(!ok && summary.contains("não enviei mais nada"), "{summary}");
+    assert!(cli.all_gone().await, "and here too");
     AWAY.set(false);
+    shut(&[]);
+}
+
+/// The title of the window says nothing of the vault that is open in a tab of it: a tool tells neither the tab nor the rest.
+#[tokio::test]
+async fn a_private_tab_keeps_all_of_the_window_from_a_tool() {
+    const SELECTED: u64 = 1 << 23;
+    for (tab, states, locks, goes) in
+        [("Bitwarden", SELECTED, &ALL[..], false), ("Notícias", SELECTED, &ALL, true), ("Bitwarden", SELECTED, &[], true)]
+    {
+        shut(locks);
+        let (sock, _) = fake_comp(&format!("only-looks-tab-{tab}-{}", locks.len()), "ok");
+        let shared = acting(&sock);
+        shared.lock().await.config.told = Some(TOLD);
+        let wm = shared.lock().await.wm_state.clone();
+        let mut scene = crate::scene::Scene::empty(1, Some(&wm.windows[0]), "");
+        let named = |name: &str| crate::scene::tests::element(name, 40.0, 40.0, false);
+        scene.elements = vec![crate::scene::Element { id: 7, role: "tab", states, ..named(tab) }, crate::scene::Element { id: 8, ..named("saldo-da-ana") }];
+        crate::actions::tests::describe_screen(Some(scene));
+        let told = dispatch_request(ClientRequest::McpContext { include_a11y: true }, &shared).await;
+        assert_eq!(told.ok, goes, "{tab} with {locks:?}: {:?}", told.error);
+        let said = serde_json::to_string(&told).unwrap();
+        assert_eq!((said.contains(tab), said.contains("saldo-da-ana")), (goes, goes), "{tab} with {locks:?}");
+        crate::actions::tests::describe_screen(None);
+    }
     shut(&[]);
 }
 

@@ -8881,7 +8881,7 @@ pub(crate) fn only_scrolls(ops: &[DiveInputOp]) -> bool {
 
 /// Why `ops` may not go to `w`, whatever the point they are on.
 pub(crate) fn left_alone(w: &lume_wm::WmWindow, config: &DiveConfig, ops: &[DiveInputOp]) -> Option<String> {
-    if is_window_blocked(&w.app_id, &w.title, config) {
+    if onde::is_private(&w.app_id, &w.title, config) {
         return Some(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", w.app_id));
     }
     hands_off(w).filter(|why| !(only_scrolls(ops) && may_be_shown(why))).map(String::from)
@@ -8916,7 +8916,7 @@ pub(crate) fn input_lands(
         .as_deref()
         .and_then(|id| wm.windows.iter().find(|w| w.id == id))
         .or_else(|| wm.windows.iter().find(|w| w.focused));
-    let blocked = |w: &lume_wm::WmWindow| is_window_blocked(&w.app_id, &w.title, config);
+    let blocked = |w: &lume_wm::WmWindow| onde::is_private(&w.app_id, &w.title, config);
     let only_scrolls = only_scrolls(ops);
     let programs = std::cell::RefCell::new(BTreeSet::new());
     let gets_it = |w: &lume_wm::WmWindow| {
@@ -9673,6 +9673,10 @@ pub(crate) mod tests {
                             Some("dive_turn_check") => {
                                 let over = log.lock().unwrap().iter().any(|r| r["op"] == "esc_twice");
                                 if over { json!({ "ok": false, "error": STOPPED }) } else { json!({ "ok": true }) }
+                            }
+                            // It only asks whether the screen is open. One from before `dive_turn` gives it a lease.
+                            Some("dive_acquire") if req["turn"] == lume_wm::lume_comp::ONLY_ASKS && !["comp25", "refused", "invalid"].iter().any(|kind| acquire.starts_with(kind)) => {
+                                json!({ "ok": false, "error": lume_wm::lume_comp::NO_SUCH_TURN })
                             }
                             Some("dive_acquire") if log.lock().unwrap().iter().any(|r| r["op"] == "esc_twice") => {
                                 json!({ "ok": false, "error": STOPPED })

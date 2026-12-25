@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lume_dive_core::config::DiveConfig;
-use lume_dive_core::safety::is_window_blocked;
+use lume_dive_core::safety::{default_blocked_app_ids, is_window_blocked};
 use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend, Serves};
 use lume_wm::{DiveMode, WmState};
 use serde_json::Value;
@@ -107,6 +107,22 @@ pub(crate) fn has_to_tell(config: &DiveConfig) -> bool {
     !config.is_told() && !acts_here()
 }
 
+/// Whether a window, or a tab, is one that the user keeps private. Where the Dive only looks the names that the user reads of are always
+/// among them, whatever `dive.json` lists, and a title is enough: the vault of a browser is a page of it.
+pub(crate) fn is_private(app_id: &str, title: &str, config: &DiveConfig) -> bool {
+    const VAULTS: [&str; 9] = ["bitwarden", "keepass", ".kdbx", "1password", "enpass", "seahorse", "senhas e chaves", "passwords and keys", "gnome-keyring"];
+    if is_window_blocked(app_id, title, config) {
+        return true;
+    }
+    if acts_here() {
+        return false;
+    }
+    let made_with = default_blocked_app_ids();
+    let added = config.blocked_app_ids.iter().map(|name| name.trim().to_lowercase()).filter(|name| !name.is_empty() && !made_with.contains(name));
+    let title_says = VAULTS.into_iter().map(String::from).chain(added).any(|name| title.to_lowercase().contains(&name));
+    title_says || is_window_blocked(app_id, title, &DiveConfig { blocked_app_ids: made_with, ..DiveConfig::default() })
+}
+
 /// Asked right before anything of the screen is put together for a model, be it the picture, a text or the title of a window: when one
 /// may not go, none does. In a machine of tests what lies behind the window in
 /// front does not count, and a private window in front is for `capture.rs` everywhere.
@@ -123,7 +139,7 @@ pub(crate) fn may_show(wm: &WmState, config: &DiveConfig) -> Result<(), String> 
     // Whether another window covers it is not asked: a window may be translucent.
     let on_top: Vec<i32> = wm.workspaces.iter().filter(|desktop| desktop.active).map(|desktop| desktop.id).collect();
     let is_shown = |w: &&lume_wm::WmWindow| !w.minimized && (on_top.is_empty() || on_top.contains(&w.workspace_id));
-    match wm.windows.iter().filter(is_shown).find(|w| is_window_blocked(&w.app_id, &w.title, config)) {
+    match wm.windows.iter().filter(is_shown).find(|w| is_private(&w.app_id, &w.title, config)) {
         Some(w) => Err(format!("{PRIVATE_IN_SIGHT}: '{}'. The user has to minimize it first", w.app_id)),
         None => Ok(()),
     }
@@ -133,7 +149,7 @@ pub(crate) fn may_show(wm: &WmState, config: &DiveConfig) -> Result<(), String> 
 /// it may have to leave one alone.
 pub(crate) fn told_of(mut wm: WmState, config: &DiveConfig) -> WmState {
     if !acts_here() {
-        wm.windows.retain(|w| !is_window_blocked(&w.app_id, &w.title, config));
+        wm.windows.retain(|w| !is_private(&w.app_id, &w.title, config));
     }
     wm
 }
@@ -170,14 +186,14 @@ pub(crate) async fn may_tell(comp: &LumeCompBackend, config: &DiveConfig) -> Res
     may_show(&comp.snapshot().await.map_err(|_| NOBODY_TOLD)?, config)
 }
 
-/// Whether the screen is open, asked before and after a picture: lume-comp answers nobody who asks for the controls while it is locked.
+/// Whether the screen is open, asked before and after a picture: lume-comp says whether it is locked.
 /// Without an answer there is no picture.
 pub(crate) async fn is_open(socket: &Path) -> Result<(), String> {
     if acts_here() {
         return Ok(());
     }
     // The session last: lume-comp may take its time.
-    DiveLeaseClient::looks_at(socket).await.map_err(|err| format!("{MAY_BE_LOCKED}: {err}"))?;
+    DiveLeaseClient::is_open_at(socket).await.map_err(|err| format!("{MAY_BE_LOCKED}: {err}"))?;
     let seen = tokio::time::timeout(SEEN_IN, is_seen(socket)).await.unwrap_or_else(|_| Err("logind does not answer".into()));
     seen.map_err(|err| format!("{MAY_BE_LOCKED}: {err}"))
 }

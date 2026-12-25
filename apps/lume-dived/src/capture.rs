@@ -17,7 +17,6 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use lume_dive_core::config::DiveConfig;
-use lume_dive_core::safety::is_window_blocked;
 use lume_wm::lume_comp::LumeCompBackend;
 use lume_wm::{WmState, WmWindow};
 use serde::Serialize;
@@ -310,7 +309,7 @@ impl ScreenCache {
 /// The window in use, when it is one the user keeps private. One behind it, beside it or on another screen stops
 /// nothing: what it shows is in the picture, and the user chose that over a Dive that does not look.
 fn private_in_front<'a>(wm: &'a WmState, config: &DiveConfig) -> Option<&'a WmWindow> {
-    crate::daemon::in_front(wm).filter(|win| is_window_blocked(&win.app_id, &win.title, config))
+    crate::daemon::in_front(wm).filter(|win| crate::onde::is_private(&win.app_id, &win.title, config))
 }
 
 /// Whether a frame taken earlier (the cache keeps them up to 1.8 s) may still go to a model now:
@@ -368,7 +367,7 @@ pub async fn capture_screen(
         None => crate::daemon::in_front(wm_state),
     };
     if let Some(win) = target_window
-        && is_window_blocked(&win.app_id, &win.title, config)
+        && crate::onde::is_private(&win.app_id, &win.title, config)
     {
         return Err(format!(
             "capture blocked: sensitive window '{}' ({}) is on the privacy blocklist",
