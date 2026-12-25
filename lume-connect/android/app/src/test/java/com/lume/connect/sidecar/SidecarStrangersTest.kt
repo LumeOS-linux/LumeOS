@@ -19,13 +19,21 @@ class SidecarStrangersTest {
     private val all = listOf(cable, home, tailnet)
 
     @Test
-    fun theCableIsTriedWhateverFailedBefore() {
-        for (host in all) {
+    fun theCableIsTriedWhateverFailedElsewhere() {
+        for (host in listOf(home, tailnet)) {
             repeat(5) { strangers.failed(host) }
             strangers.refused(host, "no")
         }
         repeat(3) { assertEquals(listOf(cable), strangers.forTry(all)) }
         assertEquals(listOf(cable), strangers.without(all))
+    }
+
+    @Test
+    fun anotherComputersCableIsLeftOutUntilItIsUnplugged() {
+        strangers.refused(cable, "no")
+        assertEquals(listOf(home, tailnet), strangers.forTry(all))
+        strangers.forget(cable)
+        assertEquals(all, strangers.forTry(all))
     }
 
     @Test

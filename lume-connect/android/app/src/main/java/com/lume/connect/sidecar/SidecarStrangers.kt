@@ -2,8 +2,8 @@ package com.lume.connect.sidecar
 
 /**
  * What answered at the desktop's addresses and was not let in as the desktop. Away from home
- * something else may be there, and without this it would keep the relay from its turn. The cable
- * is never left out: what is at its end is the computer it is plugged into.
+ * something else may be there, and without this it would keep the relay from its turn. So may be
+ * at the end of the cable: another computer. That one is forgotten as soon as it is unplugged.
  */
 internal class SidecarStrangers(private val now: () -> Long = System::nanoTime) {
     private class Refusal(val until: Long, val why: String?)
@@ -14,13 +14,13 @@ internal class SidecarStrangers(private val now: () -> Long = System::nanoTime) 
     /** It spoke the protocol, and it was not the desktop or would not have us. */
     @Synchronized
     fun refused(host: String, why: String?) {
-        if (host != SidecarTargets.USB_HOST) refusals[host] = Refusal(now() + REFUSED_FOR_MS * 1_000_000L, why)
+        refusals[host] = Refusal(now() + REFUSED_FOR_MS * 1_000_000L, why)
     }
 
     /** The connection broke before it was known who that was: the desktop may just be starting. */
     @Synchronized
     fun failed(host: String) {
-        if (host != SidecarTargets.USB_HOST) failures.merge(host, 1, Int::plus)
+        failures.merge(host, 1, Int::plus)
     }
 
     /** It is the desktop, or nothing is there anymore: this is another network. */

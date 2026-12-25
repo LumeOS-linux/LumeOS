@@ -515,7 +515,7 @@ class SidecarClient(
         } catch (e: Exception) {
             if (!closed.get()) Log.w(TAG, "Sidecar session ended: ${e.message}")
             val answers = e is SidecarProtocol.ClosedWhileAsking
-            if (sock != null && hostUsed != SidecarTargets.USB_HOST && !connected && !answers && mayRelay) {
+            if (sock != null && !connected && !answers && mayRelay) {
                 if (SidecarProtocol.isFinal(e)) strangers.refused(hostUsed, e.message) else strangers.failed(hostUsed)
                 return Ended(e.message, retry = !closed.get(), wasConnected = false)
             }
@@ -553,16 +553,32 @@ class SidecarClient(
         onEnd: (reason: String?, back: Boolean) -> Unit
     ) {
         val on = { !closed.get() && !sessionOver.get() }
+        // Behind one that is not the desktop there may be another that is.
         fun isThere(hosts: List<String>): Boolean {
-            val (sock, host) = connectFirstAvailable(hosts, params.port, quiet = true) ?: return false
-            val speaks = sock.use { SidecarProtocol.speaks(it) }
-            if (speaks) strangers.forget(host)
-            return speaks && on()
+            var left = strangers.without(hosts)
+            while (on()) {
+                val (sock, host) = connectFirstAvailable(left, params.port, quiet = true) ?: return false
+                if (sock.use { SidecarProtocol.speaks(it) }) {
+                    strangers.forget(host)
+                    return on()
+                }
+                left = left - host
+            }
+            return false
+        }
+        // One that refused and is there no more: this is another network, or the cable is out.
+        fun forgetGone(hosts: List<String>) {
+            for (host in hosts - strangers.without(hosts).toSet()) {
+                val there = connectFirstAvailable(listOf(host), params.port, quiet = true)
+                runCatching { there?.first?.close() }
+                if (there == null && on()) strangers.forget(host)
+            }
         }
         val cable = scope.launch {
             while (isActive && on()) {
                 delay(CABLE_EVERY_MS)
                 val usb = candidates(1).filter { it == SidecarTargets.USB_HOST }
+                forgetGone(usb)
                 if (isThere(usb)) return@launch onEnd(null, true)
             }
         }
@@ -570,13 +586,8 @@ class SidecarClient(
             while (isActive && on()) {
                 delay(HOME_EVERY_MS)
                 val all = candidates(1).filter { it != SidecarTargets.USB_HOST }
-                val known = strangers.without(all)
-                for (host in all - known.toSet()) {
-                    val there = connectFirstAvailable(listOf(host), params.port, quiet = true)
-                    runCatching { there?.first?.close() }
-                    if (there == null) strangers.forget(host)
-                }
-                if (isThere(known)) return@launch onEnd(null, true)
+                forgetGone(all)
+                if (isThere(all)) return@launch onEnd(null, true)
             }
         }
         val watch = scope.launch {
