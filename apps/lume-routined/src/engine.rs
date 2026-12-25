@@ -480,7 +480,10 @@ impl<H: Hands, S: Store> Engine<H, S> {
             return Err(Refusal { code: "invalid", why: f.why, at: Some(f.at) });
         }
         let there = self.routines.routines.iter().any(|x| x.id == r.id);
-        if r.id.is_empty() || (!there && base_rev == 0 && made_id(&r.id)) {
+        if r.id.is_empty() || (!there && base_rev == 0) {
+            if !r.id.is_empty() && !made_id(&r.id) {
+                return Err(Refusal { at: Some("id".into()), ..Refusal::new("invalid", "a new id is r- and 8 hex digits") });
+            }
             if base_rev != 0 {
                 return Err(Refusal::new("invalid", "a new routine has base_rev 0"));
             }

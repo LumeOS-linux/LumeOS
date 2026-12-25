@@ -817,13 +817,15 @@ fn a_new_one_saved_twice_with_its_id_is_one() {
     assert_eq!((saved.id.as_str(), saved.rev), ("r-0a1b2c3d", 1));
     assert_eq!(t.e.save(t.now, new.clone(), 0).unwrap_err().code, "stale", "the answer got lost, sent again");
     assert_eq!(t.e.routines().routines, vec![saved.clone()], "one, as saved");
+    assert_eq!(saved, Routine { rev: 1, ..new.clone() }, "nothing adjusted but the rev: the window compares");
     assert_eq!(t.e.save(t.now, new, 1).unwrap().rev, 2, "and it goes on from there");
     // Known by nobody, but not new; and new, but not an id of ours.
     let gone = Routine { id: "r-ffffffff".into(), ..youtube() };
     assert_eq!(t.e.save(t.now, gone, 3).unwrap_err().code, "unknown_routine");
     for bad in ["mine", "r-0A1B2C3D", "r-0a1b2c3"] {
         let r = Routine { id: bad.into(), ..youtube() };
-        assert_eq!(t.e.save(t.now, r, 0).unwrap_err().code, "unknown_routine", "{bad}");
+        let e = t.e.save(t.now, r, 0).unwrap_err();
+        assert_eq!((e.code, e.at.as_deref()), ("invalid", Some("id")), "{bad}");
     }
     assert_eq!(t.e.routines().routines.len(), 1);
 }
