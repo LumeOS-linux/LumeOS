@@ -606,9 +606,6 @@ impl Lapis {
     /// next click there: a button that has it still tells that the page is behind.
     async fn tells_by_form(&mut self, shared: &Arc<Mutex<SharedState>>, form: Names) -> bool {
         let Some(at) = named(&self.scene, form).map(|e| e.rect.center()) else { return false };
-        if !self.becomes_within(shared, Sign::Took(form), false, PATIENCE).await {
-            return false;
-        }
         let by = Instant::now() + PATIENCE;
         let mut asked: Option<(Instant, Duration)> = None;
         while Instant::now() < by {
