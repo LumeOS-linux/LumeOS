@@ -483,13 +483,21 @@ impl Brake {
     }
 
     /// Call it right before the action, with nothing to wait for in between.
+    /// Right before the act: the task was not stopped, and this machine still lets the Dive act.
     pub(crate) fn check(&self) -> Result<(), String> {
-        if self.halt.load(Ordering::Acquire) == self.epoch { Ok(()) } else { Err(STOPPED.into()) }
+        if !self.goes_on() {
+            return Err(STOPPED.into());
+        }
+        if crate::onde::lets(crate::onde::Lock::Brake) { Ok(()) } else { Err(crate::onde::ONLY_LOOKS.into()) }
+    }
+
+    fn goes_on(&self) -> bool {
+        self.halt.load(Ordering::Acquire) == self.epoch
     }
 
     /// Returns once the task is stopped.
     async fn pulled(&self) {
-        while self.check().is_ok() {
+        while self.goes_on() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -546,6 +554,10 @@ fn asks_for_a_window(keys: &[String]) -> bool {
 fn may_go(st: &SharedState, epoch: u64) -> Result<(), String> {
     if !st.config.enabled {
         return Err(DIVE_OFF.into());
+    }
+    // Before the stop: with the machine closed nothing may act, and that is no doing of the user.
+    if !crate::onde::lets(crate::onde::Lock::Brake) {
+        return Err(crate::onde::ONLY_LOOKS.into());
     }
     if !st.may_act(epoch) {
         return Err(STOPPED.into());

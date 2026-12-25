@@ -306,6 +306,7 @@ fn private_in_front<'a>(wm: &'a WmState, config: &DiveConfig) -> Option<&'a WmWi
 /// Whether a frame taken earlier (the cache keeps them up to 1.8 s) may still go to a model now:
 /// looking may have been turned off, or a private window come to the front, since.
 pub fn still_shareable(wm: &WmState, config: &DiveConfig) -> Result<(), String> {
+    crate::onde::may_show(wm, config)?;
     if !config.share_pictures {
         return Err("looking at the screen is turned off in the HUD (Picture)".into());
     }
@@ -374,6 +375,8 @@ pub async fn capture_screen(
         return shot;
     }
     crate::session::reach("picture of the screen")?;
+    let comp = crate::session::comp();
+    crate::onde::is_open(comp.socket_path()).await?;
     let max_dim = max_dim_override
         .unwrap_or(config.max_capture_dim)
         .clamp(320, 2560);
@@ -448,6 +451,8 @@ pub async fn capture_screen(
     .map_err(|_| "screen capture timed out (grim)".to_string())?
     .map_err(|e| format!("failed to spawn grim: {e}"))?;
 
+    // It may have been locked meanwhile.
+    crate::onde::is_open(comp.socket_path()).await?;
     if output.status.success() && !output.stdout.is_empty() {
         // Sent exactly as `grim` encoded it: re-encoding costs CPU and blurs small text, and a
         // drawn coordinate grid did not help any model aim (see `bench/README.md`).
@@ -500,6 +505,7 @@ pub async fn capture_screen(
     .map_err(|_| "screen capture timed out (grim)".to_string())?
     .map_err(|e| format!("failed to spawn grim: {e}"))?;
 
+    crate::onde::is_open(comp.socket_path()).await?;
     if !png_out.status.success() {
         let stderr = String::from_utf8_lossy(&png_out.stderr);
         return Err(format!("grim failed: {}", stderr.trim()));

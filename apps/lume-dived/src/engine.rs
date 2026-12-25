@@ -272,6 +272,11 @@ fn build_prompt_envelope(
     };
 
     let mode_rules = match mode {
+        DiveMode::Guide if !crate::onde::acts_here() => {
+            "CURRENT MODE: GUIDE (read-only), and on this computer there is no other: nobody can turn on a mode that acts here. Do NOT call \
+             `dive_act_batch`, `dive_open` or `dive_window_action`. Use `dive_see` + `dive_guide` to highlight targets on screen, and tell the \
+             user in words what to do themselves."
+        }
         DiveMode::Guide => {
             "CURRENT MODE: GUIDE (read-only). Do NOT call `dive_act_batch` or `dive_open`. \
              Use `dive_see` + `dive_guide` to highlight targets on screen, or briefly ask the user to toggle Act mode."

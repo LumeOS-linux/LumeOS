@@ -57,6 +57,7 @@ pub fn acts(req: &ClientRequest) -> bool {
         | R::GetConfig
         | R::UpdateConfig { .. }
         | R::SetControl { .. }
+        | R::Understood { .. }
         | R::GiveAccessibilityBack
         | R::SetMode { .. }
         | R::SetEngine { .. }
@@ -125,6 +126,7 @@ impl Peer {
                 Self::NewHud,
                 R::UpdateConfig { .. }
                 | R::SetControl { .. }
+                | R::Understood { .. }
                 | R::GiveAccessibilityBack
                 | R::SetMode { .. }
                 | R::SetEngine { .. }
@@ -138,7 +140,7 @@ impl Peer {
                 Self::Other,
                 R::UpdateConfig { .. } | R::SetControl { .. } | R::GiveAccessibilityBack | R::SetMode { .. } | R::SetEngine { .. } | R::SetVoiceReply { .. },
             ) => Some(ONLY_THE_HUD),
-            (Self::Other, R::Answer { .. }) => Some(ONLY_THE_USER),
+            (Self::Other, R::Answer { .. } | R::Understood { .. }) => Some(ONLY_THE_USER),
             _ => None,
         }
     }

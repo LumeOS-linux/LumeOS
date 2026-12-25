@@ -4534,7 +4534,7 @@ async fn steps_now(
             return Report::fail(DIVE_OFF);
         }
         if st.mode() != DiveMode::Act {
-            return Report::fail("Guide mode is on: switch the HUD to Act mode to allow control");
+            return Report::fail(crate::onde::why_not("Guide mode is on: switch the HUD to Act mode to allow control"));
         }
         if let Some(win) = focused_window(&wm)
             && is_window_blocked(&win.app_id, &win.title, &st.config)

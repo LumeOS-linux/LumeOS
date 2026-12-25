@@ -31,6 +31,7 @@ mod lumeos_apps;
 mod mcp_server;
 mod model_cli;
 mod named;
+mod onde;
 mod open;
 mod peer;
 mod proof;

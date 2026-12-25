@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use lume_dive_core::config::{
-    DiveConfig, DiveEngine, VoiceProvider,
+    DiveConfig, DiveEngine, TOLD, VoiceProvider,
 };
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::protocol::{
@@ -56,6 +56,7 @@ use crate::glide::Halt;
 use crate::look::{self, Marks};
 use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt};
 use crate::scene::{About, Element, Rect, Scene, SceneClient};
+use crate::onde::{self, Lock};
 use crate::session;
 use crate::trace;
 use crate::usage::credits;
@@ -365,7 +366,9 @@ impl SharedState {
         self.typed.starts_with(self.title_of_the_editor());
     }
 
-    pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
+    pub(crate) fn new(mut config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
+        // Also what is written down from here on: should this machine let the Dive act one day, that takes a click of the user.
+        config.default_mode = onde::mode(Lock::Kept, config.default_mode);
         let status = DiveStatus {
             phase: DivePhase::Idle,
             engine: config.engine.answering().0,
@@ -383,6 +386,8 @@ impl SharedState {
             one_escape: false,
             outside_shut: false,
             accessibility: None,
+            only_looks_here: !onde::acts_here(),
+            has_to_tell: onde::has_to_tell(&config),
             turn: 0,
         };
         let switch = Switch::new(config.enabled);
@@ -569,7 +574,9 @@ impl SharedState {
     /// A turn that only looks goes on, unless the Dive is turned off.
     fn allow(&mut self, mode: DiveMode, enabled: bool) {
         let ends = self.turn_open && if enabled { self.acts_on_windows() } else { self.config.enabled };
+        let mode = onde::mode(Lock::Kept, mode);
         self.status.mode = mode;
+        self.knows_where();
         self.config.enabled = enabled;
         self.switch.set(enabled);
         if mode == DiveMode::Act && enabled {
@@ -588,6 +595,11 @@ impl SharedState {
         if !enabled {
             self.go_dark();
         }
+    }
+
+    /// What the window has to know of this machine.
+    fn knows_where(&mut self) {
+        (self.status.only_looks_here, self.status.has_to_tell) = (!onde::acts_here(), onde::has_to_tell(&self.config));
     }
 
     /// Where it stands what the accessibility of the session was like before the Dive.
@@ -636,6 +648,7 @@ impl SharedState {
         self.allow(mode, config.enabled);
         self.awake.send_replace(!config.enabled);
         self.config = config.clone();
+        self.knows_where();
         self.status.off_notice = notice;
         self.note_coming_on();
         self.broadcast_status();
@@ -1196,7 +1209,7 @@ impl SharedState {
 
     /// What Dive may do now: what the HUD says, or less when the turn asked for less.
     pub(crate) fn mode(&self) -> DiveMode {
-        if self.only_looks.is_some() { DiveMode::Guide } else { self.status.mode }
+        if self.only_looks.is_some() { DiveMode::Guide } else { onde::mode(Lock::Mode, self.status.mode) }
     }
 
     /// Whether the last text of the turn may not be whole where it went.
@@ -1447,8 +1460,17 @@ async fn rest(shared: &Arc<Mutex<SharedState>>) {
 /// safety rules. Then the file says so too, for `lume-comp`.
 fn come_up(settings: &Path) -> (DiveConfig, Option<String>) {
     let retired = DiveConfig::retire_switch(settings);
-    let config = DiveConfig::load_from(settings);
+    let mut config = DiveConfig::load_from(settings);
+    let untold = config.enabled && onde::has_to_tell(&config);
+    if untold {
+        // It was on before the user could read what goes to the AI. The file says off too, for lume-comp reads it.
+        config.enabled = false;
+        if let Err(err) = session::save_switch(&config, settings) {
+            log::warn!("lume-dived: off, and {} could not say so: {err}", settings.display());
+        }
+    }
     let notice = match retired {
+        _ if untold => Some(onde::TELL_FIRST.to_string()),
         _ if config.unreadable => Some(UNREADABLE.to_string()),
         Err(err) => {
             log::warn!("lume-dived: off, and {} could not say so: {err}", settings.display());
@@ -1562,7 +1584,7 @@ async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: DiveHearer) {
             (known, ask, off) = (false, None, None);
         } else if !known && (ask.is_some_and(|(at, _)| at <= Instant::now()) || ask.is_none() && event.is_some()) {
             let socket = shared.lock().await.comp.socket_path().to_path_buf();
-            let said = DiveLeaseClient::serves_at(&socket).await;
+            let said = onde::serves(&socket).await;
             let is_off = match &said {
                 Ok(serves) => *serves == Serves::Off,
                 Err(err) => err.to_string() == DIVE_IS_OFF,
@@ -2436,6 +2458,7 @@ fn takes_controls(req: &ClientRequest) -> bool {
         | R::GetConfig
         | R::UpdateConfig { .. }
         | R::SetControl { .. }
+        | R::Understood { .. }
         | R::GiveAccessibilityBack
         | R::SetMode { .. }
         | R::SetEngine { .. }
@@ -2732,6 +2755,7 @@ fn begins_work(req: &ClientRequest, st: &SharedState) -> bool {
         | ClientRequest::GetConfig
         | ClientRequest::UpdateConfig { .. }
         | ClientRequest::SetControl { .. }
+        | ClientRequest::Understood { .. }
         | ClientRequest::GiveAccessibilityBack
         | ClientRequest::SetMode { .. }
         | ClientRequest::SetEngine { .. }
@@ -2757,7 +2781,8 @@ fn read_again(st: &mut SharedState) -> bool {
     if config.unreadable {
         return false;
     }
-    st.config = DiveConfig { enabled: false, ..config };
+    st.config = DiveConfig { enabled: false, default_mode: onde::mode(Lock::Kept, config.default_mode), ..config };
+    st.knows_where();
     st.status.mode = st.config.default_mode;
     st.status.engine = st.config.engine.answering().0;
     st.status.voice_reply = st.config.voice_reply;
@@ -2798,7 +2823,7 @@ fn on_not_saved(st: &mut SharedState) -> DaemonReply {
 async fn begins_to_listen(shared: &Arc<Mutex<SharedState>>, socket: &Path, click: u64) -> Result<(), &'static str> {
     let asks = async {
         loop {
-            match DiveLeaseClient::serves_at(socket).await {
+            match onde::serves(socket).await {
                 Ok(Serves::Listens) => {
                     tokio::time::sleep(HEARD_FROM).await;
                     return Ok(());
@@ -2814,6 +2839,28 @@ async fn begins_to_listen(shared: &Arc<Mutex<SharedState>>, socket: &Path, click
     tokio::time::timeout(LISTENS_IN, asks).await.unwrap_or(Err(NOT_LISTENING))
 }
 
+/// The user clicked in the window that they read what goes to the AI. It counts once it is written down, and turns nothing on.
+async fn understood(shared: &Arc<Mutex<SharedState>>, told: u32) -> DaemonReply {
+    let mut st = shared.lock().await;
+    if told != TOLD {
+        // A window of before or after an update shows another text.
+        return DaemonReply::err(onde::TELL_FIRST);
+    }
+    if st.config.unreadable {
+        return DaemonReply::err(UNREADABLE);
+    }
+    let config = DiveConfig { told: Some(told), ..st.config.clone() };
+    if st.save_control(&config).is_err() {
+        return DaemonReply::err(ON_NOT_SAVED);
+    }
+    st.config = config;
+    st.knows_where();
+    st.status.off_notice = st.status.off_notice.take().filter(|why| why != onde::TELL_FIRST);
+    st.broadcast_status();
+    let _ = st.events_tx.send(DaemonEvent::ConfigUpdated { config: st.config.clone() });
+    DaemonReply::ok_status(st.status.clone())
+}
+
 /// The user turned the Dive on or off. On only with that written down: `lume-comp` reads it there,
 /// and so does the next start.
 async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply {
@@ -2822,12 +2869,17 @@ async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply 
         // The button said what it knew before this. The click that counts is one on what it says now.
         return DaemonReply::err(if read_again(&mut st) { READ_AGAIN } else { UNREADABLE });
     }
+    if on && onde::has_to_tell(&st.config) {
+        st.knows_where();
+        st.broadcast_status();
+        return DaemonReply::err(onde::TELL_FIRST);
+    }
     st.clicks += 1;
     if on && !st.config.enabled {
         // The one that runs, and not the one on the disk: that one begins at the next login.
         let (click, socket) = (st.clicks, st.comp.socket_path().to_path_buf());
         drop(st);
-        let able = DiveLeaseClient::serves_at(&socket).await;
+        let able = onde::serves(&socket).await;
         st = shared.lock().await;
         if st.clicks != click {
             // The user clicked again meanwhile, and that one counts.
@@ -2969,7 +3021,8 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         // Taken in `handle_client`, which knows the process that answers.
         ClientRequest::Answer { .. } => DaemonReply::err(crate::peer::ONLY_THE_USER),
         ClientRequest::GetStatus => {
-            let st = shared.lock().await;
+            let mut st = shared.lock().await;
+            st.knows_where();
             DaemonReply::ok_status(st.status.clone())
         }
         ClientRequest::GetConfig => {
@@ -2983,6 +3036,13 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 let why = if read_again(&mut st) { READ_AGAIN } else { UNREADABLE };
                 let _ = st.events_tx.send(DaemonEvent::ConfigUpdated { config: st.config.clone() });
                 return DaemonReply::err(why);
+            }
+            if config.default_mode == DiveMode::Act && !onde::lets(Lock::Kept) {
+                // The window shows what it asked for until it hears what there is.
+                let _ = st.events_tx.send(DaemonEvent::ConfigUpdated { config: st.config.clone() });
+                st.knows_where();
+                st.broadcast_status();
+                return DaemonReply::err(onde::NOT_HERE);
             }
             config.keep_switch_of(&st.config);
             let worker_changed = st.config.claude_model != config.claude_model || st.config.claude_bin != config.claude_bin;
@@ -3021,9 +3081,13 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             DaemonReply::ok_payload(serde_json::to_value(&config).unwrap_or_default())
         }
         ClientRequest::SetControl { on } => set_control(shared, on).await,
+        ClientRequest::Understood { told } => understood(shared, told).await,
         ClientRequest::GiveAccessibilityBack => crate::a11y::give_back(shared).await,
         ClientRequest::SetMode { mode } => {
             let mut st = shared.lock().await;
+            if mode == DiveMode::Act && !onde::lets(Lock::Kept) {
+                return DaemonReply::err(onde::NOT_HERE);
+            }
             let enabled = st.config.enabled;
             st.allow(mode, enabled);
             st.broadcast_status();
@@ -3299,7 +3363,7 @@ async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmActi
             return DaemonReply::err(DIVE_OFF);
         }
         if st.mode() != DiveMode::Act {
-            return DaemonReply::err("window actions need Act mode: Guide only looks");
+            return DaemonReply::err(onde::why_not("window actions need Act mode: Guide only looks"));
         }
     }
     if !is_allowed_window_action(&action) {
@@ -3424,9 +3488,7 @@ async fn execute_mcp_open(
     let config_snapshot = {
         let st = shared.lock().await;
         if st.mode() != DiveMode::Act {
-            return DaemonReply::err(
-                "dive_open denied: currently in Guide mode. Switch the HUD to Act mode to open apps or URLs.",
-            );
+            return DaemonReply::err(onde::why_not("dive_open denied: currently in Guide mode. Switch the HUD to Act mode to open apps or URLs."));
         }
         if !st.config.enabled {
             return DaemonReply::err(DIVE_OFF);
@@ -4085,7 +4147,7 @@ pub(crate) async fn spawn_tts_if_enabled(shared: &Arc<Mutex<SharedState>>, text:
 /// comes before the check, or finds the voice in `tts_cancel` and cuts it.
 fn speak(st: &mut SharedState, text: &str) {
     let clean = text.trim();
-    if !st.config.enabled || !st.voice_ready || !st.status.voice_reply || clean.is_empty() {
+    if onde::may_hear().is_err() || !st.config.enabled || !st.voice_ready || !st.status.voice_reply || clean.is_empty() {
         return;
     }
     #[cfg(test)]
@@ -5091,6 +5153,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("a private ", "há um app ou uma aba privada na frente, e o Dive não mexe nem olha"),
     ("capture blocked: ", "há um app ou uma aba privada na frente, e o Dive não mexe nem olha"),
     ("looking at the screen is turned off", "olhar a tela está desligado no HUD (Picture)"),
+    ("refused: on this computer Lume Dive only looks", "neste computador o Dive só olha e conversa"),
     ("Guide mode is on", "o Dive está no modo que só olha"),
     ("dive_open denied: ", "o Dive está no modo que só olha"),
     ("dive_act_batch denied: ", "o Dive está no modo que só olha"),
@@ -7533,7 +7596,7 @@ async fn run_claude_skydive_loop(
             // A question is answered all the same, whatever the model planned with it.
             let answers = plan.say.as_deref().is_some_and(|say| !say.trim().is_empty()) && !crate::proof::asks_to_act(prompt);
             if !answers {
-                end = Some((false, ONLY_LOOKED.into()));
+                end = Some((false, if onde::acts_here() { ONLY_LOOKED } else { onde::ONLY_LOOKED }.into()));
                 break;
             }
         }
@@ -7886,9 +7949,7 @@ async fn act_batch_now(
             return DaemonReply::err(DIVE_OFF);
         }
         if st.mode() != DiveMode::Act {
-            return DaemonReply::err(
-                "dive_act_batch denied: currently in Guide mode. Switch HUD to Act mode to allow desktop control.",
-            );
+            return DaemonReply::err(onde::why_not("dive_act_batch denied: currently in Guide mode. Switch HUD to Act mode to allow desktop control."));
         }
         if !st.may_act(epoch) {
             return DaemonReply::err(STOPPED);
@@ -8842,7 +8903,7 @@ const VOICE_READY: bool = false;
 const VOICE_OFF: &str = "Voice is off for now: type to the Dive instead.";
 
 async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
-    if !VOICE_READY {
+    if !VOICE_READY || onde::may_hear().is_err() {
         return DaemonReply::err(VOICE_OFF);
     }
     let (config, mic_gate, stop_rx, realtime, switch) = {
@@ -9320,6 +9381,8 @@ pub(crate) mod tests {
     mod another_comp;
 
     mod comes_on;
+
+    mod only_looks;
 
     /// The fake lume-comps that turn the Dive down while its file says off. See `comes_on`.
     static BY_FILE: std::sync::Mutex<Vec<ByFile>> = std::sync::Mutex::new(Vec::new());

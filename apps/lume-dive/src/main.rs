@@ -35,7 +35,7 @@ use cosmic::iced::{
 };
 use cosmic::widget::{Canvas, Id, mouse_area, svg, text_input};
 use cosmic::{Application, Element, executor};
-use lume_dive_core::config::{DiveConfig, DiveEngine};
+use lume_dive_core::config::{DiveConfig, DiveEngine, TOLD};
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::protocol::{Accessibility, Beside, ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus};
 use lume_ui::palette::Palette;
@@ -1062,8 +1062,9 @@ impl DiveApp {
     fn off_text(&self) -> Option<String> {
         let off = self.daemon_connected && self.turns_on();
         off.then(|| {
-            let why = self.status.off_notice.as_deref();
-            [Some(DIVE_OFF), why, self.status.accessibility.and_then(a11y_text)].into_iter().flatten().collect::<Vec<_>>().join("\n")
+            // What it says ends with what to click, and any other notice would stand between the two.
+            let (off, why) = if self.status.has_to_tell { (TELLS, None) } else { (DIVE_OFF, self.status.off_notice.as_deref()) };
+            [Some(off), why, self.status.accessibility.and_then(a11y_text)].into_iter().flatten().collect::<Vec<_>>().join("\n")
         })
     }
 
@@ -1087,6 +1088,9 @@ impl DiveApp {
     fn turn_on_label(&self) -> &'static str {
         if self.comes_on() {
             return "Starting… click to turn it off";
+        }
+        if self.status.has_to_tell {
+            return UNDERSTOOD;
         }
         match self.status.mode {
             DiveMode::Act => "Turn on: it clicks and types for you",
@@ -1209,6 +1213,18 @@ const NOT_SENT: &str = "Nothing was sent.";
 
 const COMING_ON: &str = "Dive is starting. It waits for LumeOS to listen for Esc twice, which stops it, and does nothing in your windows until then.\n\
      If this stays, restart the computer.";
+
+/// What goes to the AI, before the first of it does. Whoever changes what it tells of counts `TOLD` up, and the user is asked again.
+const TELLS: &str = "O Dive está desligado. Antes de ligar, leia.\n\
+     Quando você pede algo, ele envia para a IA, pela internet:\n\
+     • uma imagem da tela, com tudo o que estiver visível nela, como mensagens, e-mails e documentos;\n\
+     • os títulos das janelas abertas, também das que estão atrás;\n\
+     • textos que ele lê dos programas.\n\
+     Com um gerenciador de senhas à vista, ele não tira a imagem.\n\
+     Ligar o Dive também liga a acessibilidade do sistema: os outros programas da sua conta passam a poder ler o texto das janelas.";
+const UNDERSTOOD: &str = "Entendi, ligar";
+/// In the place of the button that lets it act, where nobody let it.
+const ONLY_LOOKS_HERE: &str = "Neste computador ele só olha e conversa";
 
 const DIVE_OFF: &str = "Dive is off. Nothing on your screen is read or sent.\nTurning it on also turns on accessibility: apps then \
      describe what their windows show, and every program of your account can read that.";
@@ -1798,7 +1814,22 @@ impl Application for DiveApp {
             Msg::ToggleEnabled => {
                 // The daemon answers with the settings: until then nothing is on.
                 let on = self.turns_on();
+                if on && self.status.has_to_tell && self.settings_open {
+                    // The click counts under the text that it is about, and that one is not here.
+                    self.settings_open = false;
+                    self.tell_off();
+                    return Task::batch([self.sync_panel(), self.sync_guides()]);
+                }
                 self.turned_on = on;
+                if on && self.status.has_to_tell {
+                    return cosmic::task::future(async move {
+                        let read = send_request(ClientRequest::Understood { told: TOLD }).await;
+                        Msg::RequestResult(match read {
+                            Ok(()) => send_request(ClientRequest::SetControl { on }).await,
+                            Err(why) => Err(why),
+                        })
+                    });
+                }
                 return cosmic::task::future(async move {
                     Msg::RequestResult(send_request(ClientRequest::SetControl { on }).await)
                 });
@@ -2382,19 +2413,23 @@ impl DiveApp {
         let engine_note = self.config.engine.answering().1.map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
 
         // Mode row
-        let mode_row = row![
-            section_label("Mode"),
-            chip(
-                "Act (Control)",
-                self.config.default_mode == DiveMode::Act,
-                Msg::SelectMode(DiveMode::Act),
-            ),
-            chip(
-                "Guide (Only)",
-                self.config.default_mode == DiveMode::Guide,
-                Msg::SelectMode(DiveMode::Guide),
-            ),
-        ]
+        let mode_row = if self.status.only_looks_here {
+            row![section_label("Mode"), text(ONLY_LOOKS_HERE).size(12.0).class(cosmic::theme::Text::Color(muted))]
+        } else {
+            row![
+                section_label("Mode"),
+                chip(
+                    "Act (Control)",
+                    self.config.default_mode == DiveMode::Act,
+                    Msg::SelectMode(DiveMode::Act),
+                ),
+                chip(
+                    "Guide (Only)",
+                    self.config.default_mode == DiveMode::Guide,
+                    Msg::SelectMode(DiveMode::Guide),
+                ),
+            ]
+        }
         .spacing(6)
         .align_y(Alignment::Center);
 
@@ -3569,6 +3604,29 @@ mod tests {
         hud.bubble_updated_at = Some(Instant::now());
         let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
         assert_eq!(hud.current_bubble().as_deref(), Some("São 10 horas."));
+    }
+
+    /// The button says that the user understood, so the text it is about stands right over it, whole and with nothing between.
+    #[test]
+    fn before_the_first_picture_the_user_reads_where_it_goes() {
+        let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+        let status = |has_to_tell| DaemonEvent::Status { status: DiveStatus { has_to_tell, only_looks_here: true, mode: DiveMode::Guide, off_notice: Some("why".into()), ..DiveStatus::default() } };
+        let _ = hud.update(event(status(true)));
+        assert_eq!(hud.current_bubble().as_deref(), Some(TELLS));
+        assert!(hud.offers_control() && hud.turn_on_label() == UNDERSTOOD);
+        for part in ["pela internet", "imagem da tela", "títulos das janelas", "textos que ele lê"] {
+            assert!(TELLS.contains(part), "{part}");
+        }
+        // In the settings there is no room for it: the click leads to it, and turns nothing on.
+        hud.settings_open = true;
+        let _ = hud.update(Msg::ToggleEnabled);
+        assert!(!hud.settings_open && !hud.turned_on && hud.current_bubble().as_deref() == Some(TELLS));
+        let _ = hud.update(Msg::ToggleEnabled);
+        assert!(hud.turned_on && !hud.config.enabled, "the daemon turns it on");
+        let _ = hud.update(event(status(false)));
+        assert!(hud.turn_on_label().contains("only looks") && hud.off_text().unwrap().starts_with(DIVE_OFF));
     }
 
     #[test]
