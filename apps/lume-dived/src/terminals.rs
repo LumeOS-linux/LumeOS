@@ -43,6 +43,19 @@ pub(crate) async fn look_at(programs: BTreeSet<u32>, stopped: impl Future<Output
     }
 }
 
+/// Whether the program `pid` has a terminal open right now. `None`: that cannot be told.
+pub(crate) async fn has_one(pid: u32) -> Option<bool> {
+    look_at(BTreeSet::from([pid]), std::future::pending()).await.first().map(|seen| seen.open)
+}
+
+/// Whether the process began less than `ago` before now. One that nobody can tell of may have.
+pub(crate) fn is_younger(pid: u32, ago: Duration) -> bool {
+    // What the kernel counts in for everybody else, whatever it runs with.
+    const TICKS: f64 = 100.0;
+    let up = fs::read_to_string("/proc/uptime").ok().and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok());
+    up.zip(started(pid)).is_none_or(|(up, start)| up - start as f64 / TICKS <= ago.as_secs_f64())
+}
+
 /// Why the Dive neither clicks nor types in one of `programs`, after what was seen of them.
 pub(crate) fn refusal(programs: &BTreeSet<u32>, looked: &[Looked]) -> Option<&'static str> {
     programs.iter().find_map(|pid| {

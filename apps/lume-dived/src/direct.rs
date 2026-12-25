@@ -930,6 +930,13 @@ impl Pictured {
     }
 }
 
+/// The window in front, when the picture that the model works from has it not, and how old that picture is.
+pub(crate) fn unseen_in_front(st: &SharedState) -> Option<(lume_wm::WmWindow, Duration)> {
+    let picture = st.pictured.as_ref().filter(|picture| picture.turn == st.turns)?;
+    let w = in_front(&st.wm_state).filter(|w| !picture.shown.contains(&w.id))?;
+    Some((w.clone(), picture.at.elapsed()))
+}
+
 /// What `op` may do in a window that the model did not see, but expects. `Some(true)`: a text and Ctrl with a letter or a number, for these
 /// press no button. `Some(false)`: the other keys, but only once one of those went there. `None`: a click, a key that stays down, and Alt
 /// or Super, which reach a button by its letter.

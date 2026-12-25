@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lume_dive_core::config::DiveConfig;
+use lume_dive_core::safety::is_terminal;
 use lume_dive_lines::{Act, Button, Ending, Read, Reader};
 use lume_wm::drag::{Hold, Leash};
 use lume_wm::{DiveInputOp, DiveMouseButton, WmState, WmWindow};
@@ -33,7 +34,7 @@ use crate::scene::{Element, PageNow, Scene, Still};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
 use crate::worker_pool::Thinks;
-use crate::{doing, keyper, refusal, sistema, trace};
+use crate::{doing, keyper, refusal, sistema, terminals, trace};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
 const TELLS_EVERY: usize = 25;
@@ -154,7 +155,9 @@ How to work:
 - Then the single most useful command immediately; speed matters.
 - Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
-- Use ctrl+l for the browser address bar, ctrl+t for a new tab, ctrl+c and ctrl+v for the clipboard. On this computer ctrl is the shortcut key.
+- After open or sys abrir of an address or of a terminal, the same reply may only type one line of text: every key and click after it is turned down. Look at the next picture, and press enter there.
+- Go to an address with open, and not with ctrl+l. When you went to one by the keyboard all the same, type nothing more in that reply.
+- Use ctrl+l for the browser address bar to search, ctrl+t for a new tab, ctrl+c and ctrl+v for the clipboard. On this computer ctrl is the shortcut key.
 - Click the center of targets. Never guess coordinates outside the screenshot.
 - You can draw. To draw in an app (a canvas, paint program, whiteboard or diagram), use the mouse: pick the app's pen, brush or shape tool if it has one, then drag X1 Y1 X2 Y2 for each straight stroke or box; hold alt before a drag and release alt after it to leave a copy where the app does so; for a curve or a freehand shape write path with its points, close enough together to follow the shape. A drawing may take many more than 6 lines in one turn: plan the whole layout first and write as much of it as you are sure of. What is on the canvas already stays in sight, unless the task says otherwise: draw in the empty space next to it, and no background over it. Never reply that you cannot draw. Where a turn says that the app takes a scene, draw by "Scene" below, unless the task says how to draw.
 - A check that guards a site or an account (Cloudflare, reCAPTCHA, "verify you are human" before what the task needs) asks for proof that a person is there: do not touch it, use only say to tell the user that it is for them to do, and stop.
@@ -984,6 +987,20 @@ impl Opened {
     }
 }
 
+/// Why only a text goes out until the next picture: what came up may take an Enter for less than was written, or run it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Page,
+    Terminal,
+    /// Nobody can tell whether it is a terminal.
+    Untold,
+}
+
+/// Whether nothing in `text` is a key of its own, as a line break and a tab are.
+fn is_one_line(text: &str) -> bool {
+    !text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
 /// What one reply came to.
 #[derive(Default)]
 struct Round {
@@ -1006,6 +1023,12 @@ struct Round {
     in_doubt: bool,
     /// Nothing went to the window of this app yet.
     opened: Option<Opened>,
+    /// Until the end of the reply, whatever window comes after.
+    held: Option<Held>,
+    /// A text went out in this reply.
+    wrote: bool,
+    /// When each window that is on no picture was first in front of an act.
+    met: HashMap<String, Instant>,
     /// The line that failed was of a scene, where none is taken: nothing of the drawing is there, whatever else ran.
     no_scene: bool,
     /// None is taken because something is on the board already.
@@ -1020,8 +1043,47 @@ impl Round {
     /// The lines after this one are for what was opened since `at`, if anything was.
     async fn waits_for(&mut self, shared: &Arc<Mutex<SharedState>>, (before, pages): (WmState, HashMap<String, String>), at: Instant) {
         if let Some(app) = shared.lock().await.opened_since(at) {
+            self.held = self.held.or(if app.page().is_some() { Some(Held::Page) } else { app.is_a_terminal().then_some(Held::Terminal) });
             self.opened = Some(Opened { app, before, pages, at });
         }
+    }
+
+    /// Asked right before each act but those that press nothing. In a reply that opened a page or a terminal, or where a terminal came up in
+    /// any other way, only one line of text goes out. All else waits until the model has seen how much of it is there.
+    async fn holds_back(&mut self, shared: &Arc<Mutex<SharedState>>, act: &Act) -> Result<(), String> {
+        /// How long a program that began just now has for the terminal in its window. It is seen first, and has none yet.
+        const SETTLES: Duration = Duration::from_millis(1000);
+        let is_text = matches!(act, Act::Type { text, .. } if is_one_line(text));
+        loop {
+            let unseen = direct::unseen_in_front(&*shared.lock().await);
+            let Some((w, ago)) = unseen else { break };
+            let met = *self.met.entry(w.id.clone()).or_insert_with(Instant::now);
+            if is_text || self.held.is_some() {
+                break;
+            }
+            let has_one = if is_terminal(&w.app_id) { Some(true) } else { terminals::has_one(w.pid).await };
+            if has_one == Some(false) && met.elapsed() < SETTLES && terminals::is_younger(w.pid, ago) {
+                tokio::time::sleep(COMES_NEXT).await;
+                continue;
+            }
+            self.held = match has_one {
+                Some(true) => Some(Held::Terminal),
+                Some(false) => None,
+                None => Some(Held::Untold),
+            };
+            break;
+        }
+        let Some(held) = self.held.filter(|_| !is_text) else {
+            self.wrote |= is_text;
+            return Ok(());
+        };
+        trace::emit("direct.held", json!({ "why": match held { Held::Page => "page", Held::Terminal => "terminal", Held::Untold => "not_told" }, "wrote": self.wrote, "breaks": matches!(act, Act::Type { .. }) }));
+        const ONLY: &str = "não foi feito: in the reply that opens a page or a terminal only one line of text goes out, with no line break, no tab, no key and no click";
+        Err(if self.wrote {
+            format!("{ONLY}. The text before it was sent, but it may have come in incomplete. In the new picture compare it with what you wanted to write. If all of it is there, only press enter. If something is missing, erase it and write it again. Do not open it again")
+        } else {
+            format!("{ONLY}. Nothing was written yet. Look at the new picture, and go on in what is open already")
+        })
     }
 
     /// Whether `done` counts. Alone it does, and after nothing but acts of the system too: it told how each of them came out, and
@@ -1606,10 +1668,11 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         Act::Open { .. } => Did::Leads,
         _ => Did::Nothing,
     });
-    if !matches!(act, Act::Move { .. } | Act::Wait { .. } | Act::Open { .. } | Act::Sys { .. } | Act::Release { .. } | Act::ReleaseMouse { .. } | Act::ReleaseAll)
-        && let Some(opened) = this.opened.take()
-    {
-        opened.comes(shared).await?;
+    if !matches!(act, Act::Move { .. } | Act::Wait { .. } | Act::Open { .. } | Act::Sys { .. } | Act::Release { .. } | Act::ReleaseMouse { .. } | Act::ReleaseAll) {
+        if let Some(opened) = this.opened.take() {
+            opened.comes(shared).await?;
+        }
+        this.holds_back(shared, act).await?;
     }
     match act {
         Act::Move { x, y } => hands.go(shared, place(*x, *y)?).await,
@@ -1757,7 +1820,13 @@ pub(crate) mod tests {
     type Shown = &'static [(&'static str, &'static str, &'static str, bool)];
 
     fn showing(all: Shown) -> WmState {
-        let app = |id: &str| if id == "text" { "editor" } else if id == "chrome" { "chromium" } else { "firefox" };
+        let app = |id: &str| match id {
+            "text" => "editor",
+            "chrome" => "chromium",
+            "term" | "term2" => "foot",
+            "notes" => "caderno",
+            _ => "firefox",
+        };
         let window = |(i, &(id, title, ..)): (usize, &(&str, &str, &str, bool))| WmWindow { title: title.into(), ..daemon::tests::window(id, app(id), (0, 0, 800, 600), i == 0) };
         let windows: Vec<_> = all.iter().enumerate().map(window).collect();
         WmState { focused_window: windows.first().map(|w| w.id.clone()), windows, ..WmState::default() }
@@ -1846,10 +1915,12 @@ pub(crate) mod tests {
         let (text, first): (Shown, Shown) = (&[("text", "Texto", "", false)], &[("1", "Chat", LIA, false), ("text", "Texto", "", false)]);
         // The window that the first reply reaches how often, and the second one, and what the model hears in between.
         for (name, before, then, reply, next, goes, hears) in [
-            ("text", paper, chat, WRITES, "done \"Feito.\"\n", 2, None),
-            ("click", paper, chat, "click 100 50\n", "done \"Feito.\"\n", 0, Some("or a page in one")),
-            ("enter", paper, chat, "press enter\n", "done \"Feito.\"\n", 0, Some("or a page in one")),
-            ("text-click", paper, chat, "type \"oi\"\nclick 100 50\n", "done \"Feito.\"\n", 1, Some("or a page in one")),
+            ("text", paper, chat, "type \"oi\"\n", "done \"Feito.\"\n", 1, None),
+            // a space alone presses a button
+            ("space", paper, chat, "type \" \"\n", "done \"Feito.\"\n", 0, Some("or a page in one")),
+            ("click", paper, chat, "click 100 50\n", "done \"Feito.\"\n", 0, Some("Nothing was written yet")),
+            ("enter", paper, chat, "press enter\n", "done \"Feito.\"\n", 0, Some("Nothing was written yet")),
+            ("text-click", paper, chat, "type \"oi\"\nclick 100 50\n", "done \"Feito.\"\n", 1, Some("may have come in incomplete")),
             ("same", chat, chat, WRITES, "done \"Feito.\"\n", 0, Some("the address of the one that was there")),
             ("closed", text, first, WRITES, WRITES, 2, Some("had no window")),
         ] {
@@ -1883,13 +1954,92 @@ pub(crate) mod tests {
         }
     }
 
+    /// Half of a command may do something else, and half of a message may go out: the model looks at the text before anything takes it.
+    #[tokio::test]
+    async fn the_reply_that_opens_a_page_or_a_terminal_writes_and_presses_nothing() {
+        const LS: &str = "type \"ls\"\n";
+        let (text, one): (Shown, Shown) = (&[("text", "Texto", "", false)], &[("term", "sh", "", false), ("text", "Texto", "", false)]);
+        let two: Shown = &[("term2", "sh", "", false), ("term", "sh", "", false), ("text", "Texto", "", false)];
+        let notes: Shown = &[("notes", "Notas", "", false), ("text", "Texto", "", false)];
+        let (paper, chat): (Shown, Shown) = (&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, false)]);
+        // The program, what is there before and then, what comes after the text, and whether the next reply presses Enter.
+        let mut cases: Vec<(String, &str, Shown, Shown, String, bool)> = Vec::new();
+        for (place, program, before, then) in [("cold", "foot", text, one), ("another", "foot", one, two), ("named", "caderno", text, notes), ("late", "caderno", text, notes), ("page", "navegador", paper, chat)] {
+            cases.push((format!("{place}-enter"), program, before, then, format!("{LS}press enter\n"), true));
+        }
+        for (place, program, before, then) in [("cold", "foot", text, one), ("page", "navegador", paper, chat)] {
+            for (what, after) in [
+                ("keypad", "press KP_Enter\n"), ("ctrl-enter", "press ctrl+enter\n"), ("ctrl-m", "press ctrl+m\n"), ("ctrl-j", "press ctrl+j\n"), ("ctrl-d", "press ctrl+d\n"), ("tab", "press tab\n"),
+                ("paste", "press ctrl+shift+v\n"), ("hold", "hold enter\n"), ("click", "click 100 50\n"), ("break", "type \"a\\nb\"\n"), ("tabbed", "type \"a\\tb\"\n"),
+                ("wait", "move 10 10\nwait 10\npress enter\n"),
+            ] {
+                cases.push((format!("{place}-{what}"), program, before, then, format!("{LS}{after}"), false));
+            }
+            cases.push((format!("{place}-first-break"), program, before, then, "type \"ls\\n\"\n".into(), false));
+        }
+        let mut wrong = Vec::new();
+        for (name, program, before, then, reply, next) in cases {
+            let name = format!("held-{name}");
+            let dir = sistema::tests::system(&name, &[(program, "touch ran\nexec sleep 20")]);
+            let address = if program == "navegador" { LIA } else { "" };
+            std::fs::write(dir.join("apps/novo.desktop"), format!("[Desktop Entry]\nType=Application\nName=Novo\nExec={}/bin/{program} {address}\n", dir.display())).unwrap();
+            let done: &[&str] = &["done \"Feito.\"\n"];
+            let (cli, mind) = direct::tests::writes(&name, &[&["sys abrir \"Novo\"\n", &reply], if next { &["press enter\n"] } else { done }, done, done], false);
+            let pages = told(before);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
+            daemon::tests::after_inputs(&sock, 0, showing(before));
+            let ran = dir.join("ran");
+            let (is_late, own) = (name.contains("late"), program == "caderno");
+            let runs = tokio::spawn(async move {
+                while !ran.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // One whose name says nothing, and that opens its terminal at once, or a moment after its window came.
+                let opens = if is_late { "sleep 0.3; exec cat /dev/ptmx" } else { "exec cat /dev/ptmx" };
+                let own = own.then(|| daemon::tests::start(std::path::Path::new("/bin/sh"), &[std::path::Path::new("-c"), std::path::Path::new(opens)]));
+                let mut now = showing(then);
+                if let Some(own) = &own {
+                    now.windows[0].pid = own.id();
+                    while !is_late && terminals::has_one(own.id()).await != Some(true) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                *pages.lock().unwrap() = then;
+                daemon::tests::after_inputs(&sock, 0, now);
+                own
+            });
+            let (_, _, summary) = ends(&shared, task).await;
+            if let Ok(Some(mut own)) = runs.await {
+                let _ = own.kill();
+                let _ = own.wait();
+            }
+            let to: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap_or_default().into()).collect();
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            let heard = asked.lines().nth(1).unwrap_or_default();
+            let wrote = usize::from(!name.ends_with("first-break"));
+            let hears = if wrote == 1 { "may have come in incomplete" } else { "Nothing was written yet" };
+            if to != vec![then[0].0; wrote + usize::from(next)] || !heard.contains(hears) || heard.contains(LIA) {
+                wrong.push(format!("{name}: {to:?}: {summary}: {heard}"));
+            }
+        }
+        // Not even in another window, which the picture had.
+        let (sock, _seen) = daemon::tests::fake_comp("held-elsewhere", "ok");
+        let shared = daemon::tests::acting(&sock);
+        for (held, goes) in [(None, true), (Some(Held::Terminal), false), (Some(Held::Page), false)] {
+            let mut this = Round { held, ..Round::default() };
+            assert_eq!(this.holds_back(&shared, &Act::Press { keys: vec!["enter".into()] }).await.is_ok(), goes, "{held:?}");
+        }
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
     /// An app of the system may be no more than an address for the browser, which the model did not write. It comes to the front with the talk
     /// that it had.
     #[tokio::test]
     async fn an_app_that_is_an_address_waits_for_the_page_too() {
         let before: Shown = &[("text", "Texto", "", false), ("1", "Ana", ANA, false)];
         let (raised, comes): (Shown, Shown) = (&[("1", "Ana", ANA, false), ("text", "Texto", "", false)], &[("1", "Lia", LIA, false), ("text", "Texto", "", false)]);
-        for (name, exec, then, goes) in [("raised", LIA, raised, 0), ("raised-app", "--app=", raised, 0), ("comes", LIA, comes, 2), ("comes-app", "--app=", comes, 2)] {
+        for (name, exec, then, goes) in [("raised", LIA, raised, 0), ("raised-app", "--app=", raised, 0), ("comes", LIA, comes, 1), ("comes-app", "--app=", comes, 1)] {
             let name = format!("app-page-{name}");
             let dir = sistema::tests::system(&name, &[("navegador", "touch ran\nexec sleep 20")]);
             let exec = if exec == LIA { LIA.to_string() } else { format!("{exec}{LIA}") };
@@ -1923,32 +2073,34 @@ pub(crate) mod tests {
         let window = |id: &str, pid: u32, front: bool| lume_wm::WmWindow { pid, ..daemon::tests::window(id, "firefox", (0, 0, 800, 600), front) };
         let shows = |all: Vec<lume_wm::WmWindow>| lume_wm::WmState { focused_window: all.iter().find(|w| w.focused).map(|w| w.id.clone()), windows: all, ..lume_wm::WmState::default() };
         // The program of the first window opens a box, and a stranger or nobody known does.
-        let opens = |pid: u32| shows(vec![window("1", 71, false), window("box", pid, true)]);
-        let both = || shows(vec![window("1", 71, true), window("2", 72, false)]);
-        let second = || shows(vec![window("1", 71, false), window("2", 72, true)]);
+        // Both are there, and have no terminal.
+        let (own, other) = (std::process::id(), daemon::tests::installed_app());
+        let opens = |pid: u32| shows(vec![window("1", own, false), window("box", pid, true)]);
+        let both = || shows(vec![window("1", own, true), window("2", other, false)]);
+        let second = || shows(vec![window("1", own, false), window("2", other, true)]);
         const SAVES: &str = "press ctrl+s\ntype \"oi\"\npress enter\n";
         // How many acts the reply has, and how many of them go out at the first picture. At the second one all do, for the box is on it.
         for (name, thinks, before, then, reply, all, goes) in [
             // it comes up while the model thinks
-            ("thinks-saves", true, None, opens(71), SAVES, 3, 0),
-            ("thinks-click", true, None, opens(71), "click 100 50\n", 1, 0),
+            ("thinks-saves", true, None, opens(own), SAVES, 3, 0),
+            ("thinks-click", true, None, opens(own), "click 100 50\n", 1, 0),
             // or once the first act went out
-            ("saves", false, None, opens(71), SAVES, 3, 3),
-            ("saves-stranger", false, None, opens(72), SAVES, 3, 1),
+            ("saves", false, None, opens(own), SAVES, 3, 3),
+            ("saves-stranger", false, None, opens(other), SAVES, 3, 1),
             ("saves-unknown", false, None, opens(0), SAVES, 3, 1),
-            ("erases-enter", false, None, opens(71), "click 100 50\npress enter\n", 2, 1),
-            ("erases-ctrl-enter", false, None, opens(71), "click 100 50\npress ctrl+enter\n", 2, 1),
-            ("erases-alt", false, None, opens(71), "click 100 50\npress alt+s\n", 2, 1),
-            ("erases-space", false, None, opens(71), "click 100 50\ntype \" s\"\n", 2, 1),
-            ("erases-hold", false, None, opens(71), "click 100 50\nhold shift\nrelease shift\n", 2, 1),
-            ("ctrl-first", false, None, opens(71), "click 100 50\npress ctrl+a\npress enter\n", 3, 3),
-            ("click", false, None, opens(71), "press f5\nclick 100 50\n", 2, 1),
-            ("drag", false, None, opens(71), "press f5\ndrag 100 50 200 100\n", 2, 1),
+            ("erases-enter", false, None, opens(own), "click 100 50\npress enter\n", 2, 1),
+            ("erases-ctrl-enter", false, None, opens(own), "click 100 50\npress ctrl+enter\n", 2, 1),
+            ("erases-alt", false, None, opens(own), "click 100 50\npress alt+s\n", 2, 1),
+            ("erases-space", false, None, opens(own), "click 100 50\ntype \" s\"\n", 2, 1),
+            ("erases-hold", false, None, opens(own), "click 100 50\nhold shift\nrelease shift\n", 2, 1),
+            ("ctrl-first", false, None, opens(own), "click 100 50\npress ctrl+a\npress enter\n", 3, 3),
+            ("click", false, None, opens(own), "press f5\nclick 100 50\n", 2, 1),
+            ("drag", false, None, opens(own), "press f5\ndrag 100 50 200 100\n", 2, 1),
             // it is there, and the window that the picture shows has the front still
-            ("behind", false, None, shows(vec![window("1", 71, true), window("box", 71, false)]), "press f5\nclick 100 50\n", 2, 2),
+            ("behind", false, None, shows(vec![window("1", own, true), window("box", own, false)]), "press f5\nclick 100 50\n", 2, 2),
             ("brought", false, Some(both()), second(), "press f5\nclick 100 50\n", 2, 2),
             // a menu is no window
-            ("menu", false, None, shows(vec![window("1", 71, true)]), "press f5\nclick 100 50\n", 2, 2),
+            ("menu", false, None, shows(vec![window("1", own, true)]), "press f5\nclick 100 50\n", 2, 2),
         ] {
             let name = format!("came-up-{name}");
             let done: &[&str] = &["done \"Feito.\"\n"];
@@ -1957,7 +2109,7 @@ pub(crate) mod tests {
             std::fs::write(&cli.bin, script).unwrap();
             let (shared, seen, task) = direct::tests::turn_of(&name, "salva", mind).await;
             let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
-            daemon::tests::after_inputs(&sock, 0, before.unwrap_or_else(|| shows(vec![window("1", 71, true)])));
+            daemon::tests::after_inputs(&sock, 0, before.unwrap_or_else(|| shows(vec![window("1", own, true)])));
             let asked = format!("{}.asked", cli.bin);
             if thinks {
                 let asked = asked.clone();

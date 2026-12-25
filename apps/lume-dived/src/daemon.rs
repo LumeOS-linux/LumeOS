@@ -1734,6 +1734,11 @@ impl Opening {
         self.url.as_deref().or(self.site.as_deref())
     }
 
+    /// By its name, also where that only holds another program: `lume-term -e htop`.
+    pub(crate) fn is_a_terminal(&self) -> bool {
+        self.bin.rsplit('/').next().is_some_and(is_terminal)
+    }
+
     pub(crate) fn is_its(&self, w: &lume_wm::WmWindow) -> bool {
         if self.site.is_some() { may_show_site(&w.app_id, &self.bin) } else { is_window_of(&w.app_id, &self.bin) || self.pid.is_some_and(|pid| descends(w.pid, pid)) }
     }

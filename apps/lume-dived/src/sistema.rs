@@ -485,10 +485,7 @@ impl Hands<'_> {
             } else {
                 let mut found = best(said, all_apps().await)?;
                 let app = found.remove(0);
-                let mut line = command_of(&app, with.as_deref())?;
-                if app.terminal {
-                    line.splice(0..0, ["lume-term".to_string(), "-e".to_string()]);
-                }
+                let mut line = line_of(&app, with.as_deref())?;
                 (line.remove(0), line, app.name, found.into_iter().map(|app| app.name).collect())
             }
         };
@@ -981,6 +978,15 @@ fn words_of(exec: &str) -> Result<Vec<String>, String> {
     if quoted || all.is_empty() { Err("o atalho desse app está escrito errado".into()) } else { Ok(all) }
 }
 
+/// All of what runs for `app`, which is in a terminal when it asks for one.
+fn line_of(app: &App, with: Option<&str>) -> Result<Vec<String>, String> {
+    let mut line = command_of(app, with)?;
+    if app.terminal {
+        line.splice(0..0, ["lume-term".to_string(), "-e".to_string()]);
+    }
+    Ok(line)
+}
+
 /// What starts `app`, with that file or address.
 fn command_of(app: &App, with: Option<&str>) -> Result<Vec<String>, String> {
     let mut used = false;
@@ -1159,6 +1165,16 @@ pub(crate) mod tests {
         assert_eq!(line(r#""/opt/My App/x" "a \"b\"" --p=100%%"#, None).unwrap(), ["/opt/My App/x", r#"a "b""#, "--p=100%"]);
         assert_eq!(line("flatpak run @@u %U @@", Some("https://a.b/")).unwrap(), ["flatpak", "run", "@@u", "https://a.b/", "@@"]);
         assert!(line("x", Some("https://a.b/")).is_err() && line(r#"x "a"#, None).is_err());
+    }
+
+    #[test]
+    fn an_app_that_runs_in_a_terminal_opens_one() {
+        for (more, is_one) in [("Terminal=true\n", true), ("", false)] {
+            let app = app_in("x".into(), &format!("[Desktop Entry]\nType=Application\nName=X\nExec=htop\n{more}"), &|_| true).unwrap();
+            let line = line_of(&app, None).unwrap();
+            assert_eq!(daemon::Opening::of(&line[0], None).is_a_terminal(), is_one, "{line:?}");
+        }
+        assert!(daemon::Opening::of("/usr/bin/foot", None).is_a_terminal());
     }
 
     #[test]
