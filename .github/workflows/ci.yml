@@ -104,7 +104,7 @@ jobs:
         run: cargo check --workspace
 
       - name: Run cargo test --workspace
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: Check standalone companion crates (if outside workspace)
         shell: bash
