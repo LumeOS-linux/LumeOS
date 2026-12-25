@@ -16,14 +16,14 @@ use std::time::Duration;
 
 use lume_dive_core::config::Asks as When;
 use lume_dive_core::question::{Does, InApp};
-use lume_dive_core::safety::{AGENTS_OFF, SETTINGS_OFF, TERMINALS_OFF, is_settings_file, is_terminal};
+use lume_dive_core::safety::{AGENTS_OFF, SETTINGS_OFF, TERMINALS_OFF, commands_agents, is_settings_file, is_terminal};
 use lume_dive_core::keys;
 use lume_wm::{DiveInputOp, DiveMouseButton, WmAction, WmState, WmWindow};
 use tokio::sync::Mutex;
 
 use crate::actions;
 use crate::confirm::{self, Asks, CHANGED, Setting, Subject, Try, Yes};
-use crate::daemon::{SharedState, app_of_lumeos, hands_off, refresh_windows};
+use crate::daemon::{SharedState, app_of_lumeos, hands_off, is_of_the_dive, refresh_windows};
 use crate::direct::SCREEN;
 use crate::lumeos_apps::{self, OWN_LOCK, Typed};
 use crate::risk::{self, Around, Kind, Link, Press, Target, Verdict};
@@ -42,7 +42,12 @@ const HAS_CONTROLS: &str = "refused: the text has signs that are keys and not le
 /// Whether what is written in a window may run: a terminal, or an app that commands one or an agent. The other programs that the old Dive
 /// keeps its hands off are only ones that it does not know, and the rules for all apps are for them.
 pub(crate) fn runs_commands(w: &WmWindow) -> bool {
-    matches!(hands_off(w), Some(TERMINALS_OFF | AGENTS_OFF))
+    commanded_by(w).is_some()
+}
+
+/// Why: [`hands_off`] stops at a window whose program nobody can tell, and its name may still say that it commands agents.
+fn commanded_by(w: &WmWindow) -> Option<&'static str> {
+    hands_off(w).filter(|why| matches!(*why, TERMINALS_OFF | AGENTS_OFF)).or_else(|| commands_agents(&w.app_id).then_some(AGENTS_OFF))
 }
 
 /// The windows where one line runs a program. Most of these are no window, and then nobody can tell them from the bar.
@@ -55,7 +60,7 @@ fn is_run_box(name: &str) -> bool {
 
 /// Why nothing of the Dive goes to `w` where the user wants it out of terminals.
 fn takes_commands(w: &WmWindow) -> Option<&'static str> {
-    hands_off(w).filter(|_| runs_commands(w)).or_else(|| is_run_box(&w.app_id).then_some(TERMINALS_OFF))
+    commanded_by(w).or_else(|| is_run_box(&w.app_id).then_some(TERMINALS_OFF))
 }
 
 /// `keys` as people call them.
@@ -196,7 +201,7 @@ impl Vai<'_> {
 
 /// What no yes and no setting lets out: the Dive neither works its own window nor writes its own settings.
 fn is_allowed(vai: &Vai<'_>, wm: &WmState) -> Result<(), String> {
-    let own = |id: &str| wm.windows.iter().find(|w| w.id == id).is_some_and(|w| hands_off(w) == Some(SETTINGS_OFF));
+    let own = |id: &str| wm.windows.iter().find(|w| w.id == id).is_some_and(|w| hands_off(w) == Some(SETTINGS_OFF) || is_of_the_dive(w));
     let only_goes_up = matches!(vai, Vai::Entrada { ops, .. } if ops.iter().all(lets_go));
     if !only_goes_up && vai.window().is_some_and(own) || matches!(vai, Vai::Texto { tudo, .. } if is_settings_file(tudo)) {
         return Err(OWN_LOCK.into());
@@ -738,6 +743,16 @@ fn commands_without_a_window(vai: &Vai<'_>, wm: &WmState) -> Option<&'static str
     touches.then_some(TERMINALS_OFF)
 }
 
+/// What opens an installed app by the name of its entry.
+const LAUNCHERS: [&str; 5] = ["gtk-launch", "gio", "dex", "kioclient", "exo-open"];
+
+/// Whether `arg` names a file that runs. The entry of an installed app, given to a launcher, only opens that app; one from anywhere else
+/// may say any line.
+fn runs_a_file(bin: &str, arg: &str) -> bool {
+    let installed = |entry: &str| !entry.contains('/') || entry.strip_prefix("/usr/share/applications/").is_some_and(|name| !name.contains('/'));
+    risk::runs(arg) && !(LAUNCHERS.contains(&bin) && arg.ends_with(".desktop") && installed(arg))
+}
+
 /// Whether to start `bin` with `args` opens a terminal or runs a line or a file.
 fn starts_a_command(bin: &str, args: &[String]) -> bool {
     const RUNNERS: [&str; 22] = [
@@ -747,9 +762,9 @@ fn starts_a_command(bin: &str, args: &[String]) -> bool {
     let last = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
     let name = last(bin);
     // What a launcher starts is in its arguments, by the name of its entry.
-    let launches = ["gtk-launch", "gio", "dex", "kioclient", "exo-open"].contains(&name.as_str());
+    let launches = LAUNCHERS.contains(&name.as_str());
     is_terminal(&name) || is_run_box(&name) || RUNNERS.contains(&name.as_str())
-        || args.iter().any(|arg| risk::runs(arg) || (launches || arg.ends_with(".desktop")) && !arg.contains("://") && is_terminal(&last(arg)))
+        || args.iter().any(|arg| runs_a_file(&name, arg) || (launches || arg.ends_with(".desktop")) && !arg.contains("://") && is_terminal(&last(arg)))
 }
 
 /// Whether to start `bin` with `args` does more than to open an app, an address or a document.
@@ -759,7 +774,7 @@ fn is_a_command(bin: &str, args: &[String]) -> bool {
         Some((scheme, _)) if !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) => !matches!(scheme, "http" | "https" | "file"),
         _ => false,
     };
-    is_terminal(name) && !args.is_empty() || args.iter().any(|arg| odd(arg) || risk::runs(arg))
+    is_terminal(name) && !args.is_empty() || args.iter().any(|arg| odd(arg) || runs_a_file(name, arg))
 }
 
 /// What the Dive wrote in a window since the last line that ran there, and whether it selected all of it.
@@ -1104,10 +1119,10 @@ mod tests {
     #[test]
     fn a_terminal_or_a_line_is_a_command_and_an_app_or_an_address_is_not() {
         let is = |bin: &str, args: &[&str]| starts_a_command(bin, &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
-        for (bin, args) in [("/usr/bin/foot", &[][..]), ("bash", &["-c", "ls"]), ("krunner", &[]), ("gtk-launch", &["foot.desktop"]), ("gio", &["launch", "/usr/share/applications/org.gnome.Console.desktop"]), ("xdg-open", &["/home/ana/jogo.appimage"])] {
+        for (bin, args) in [("/usr/bin/foot", &[][..]), ("bash", &["-c", "ls"]), ("krunner", &[]), ("gtk-launch", &["foot.desktop"]), ("gio", &["launch", "/usr/share/applications/org.gnome.Console.desktop"]), ("xdg-open", &["/home/ana/jogo.appimage"]), ("gio", &["launch", "/home/ana/x.desktop"]), ("gio", &["launch", "/usr/share/applications/../../../home/ana/x.desktop"]), ("xdg-open", &["x.desktop"])] {
             assert!(is(bin, args), "{bin} {args:?}");
         }
-        for (bin, args) in [("firefox", &["https://exemplo.com/terminal"][..]), ("lume-calc", &[]), ("gtk-launch", &["firefox.desktop"]), ("xdg-open", &["mailto:ana@exemplo.com"]), ("code", &[])] {
+        for (bin, args) in [("firefox", &["https://exemplo.com/terminal"][..]), ("lume-calc", &[]), ("gtk-launch", &["firefox.desktop"]), ("gio", &["launch", "/usr/share/applications/firefox.desktop"]), ("xdg-open", &["mailto:ana@exemplo.com"]), ("code", &[])] {
             assert!(!is(bin, args), "{bin} {args:?}");
         }
     }
