@@ -5859,6 +5859,7 @@ dependencies = [
  "ring",
  "rustix 1.1.6",
  "rustls",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite",

@@ -36,6 +36,9 @@ mod nevoa;
 mod once;
 mod pad;
 mod phone;
+// The same file the Sidecar counts in: one allowance for both.
+#[path = "../../../lume-connect/crates/lume-protocol/src/relay_use.rs"]
+mod relay_use;
 mod room;
 mod screen;
 mod seal;
