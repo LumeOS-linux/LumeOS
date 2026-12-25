@@ -437,8 +437,8 @@ mod tests {
     fn large_letters_widen_the_window() {
         let at = |letters: f32| least_width_with(letters);
         assert!(at(11.0) < at(13.0) && at(13.0) < at(20.0), "{} {} {}", at(11.0), at(13.0), at(20.0));
-        // Twice the letters: past the keys, which are 320 wide with their sides.
-        assert!(at(24.0) > keys_across(BASIC_COLS, KEY) + 2.0 * PAD, "{}", at(24.0));
+        // The largest there can be, three times the letters: past the keys, which are 320 wide with their sides.
+        assert!(at(36.0) > keys_across(BASIC_COLS, KEY) + 2.0 * PAD, "{}", at(36.0));
     }
 
     /// The drawing's own accents are drawn as they are.
