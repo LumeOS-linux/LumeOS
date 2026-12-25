@@ -1021,6 +1021,8 @@ pub struct Projectable {
     /// The connectors of those that sleep (`WmState::outputs_asleep`): turned
     /// off, they left their cables, and only their own button brings them back.
     pub asleep: Vec<String>,
+    /// Whether one can show the picture of another.
+    pub mirrors: bool,
 }
 
 impl Projectable {
@@ -1033,7 +1035,7 @@ impl Projectable {
                 monitors.push(m);
             }
         }
-        Self { monitors, asleep }
+        Self { monitors, asleep, mirrors: state.outputs_mirrored.is_some() }
     }
 
     /// The names of the monitors that `mode` has to wait for: those that
@@ -1131,17 +1133,18 @@ pub fn projection_specs(
 
 /// `o` as one that is off.
 fn off(o: &lume_wm::WmOutput) -> lume_wm::WmOutput {
-    lume_wm::WmOutput { width: 0, height: 0, ..o.clone() }
+    lume_wm::WmOutput { width: 0, height: 0, mirror: None, ..o.clone() }
 }
 
 /// Maps a `lume-comp` [`lume_wm::WmState`] snapshot into normalized [`Monitor`] entries,
-/// the lit ones and then those that are off,
+/// the lit ones, those that mirror another and those that are off,
 /// populating all advertised display modes (`"WxH@R.RRHz"`, deduplicated and sorted by
 /// resolution descending, then refresh rate descending, always keeping the current mode).
 pub fn monitors_from_wm(state: &lume_wm::WmState) -> Vec<Monitor> {
-    let mut all: Vec<Monitor> = state.outputs.iter().map(monitor_from_wm).collect();
-    for m in state.outputs_off.iter().flatten().map(|o| monitor_from_wm(&off(o))) {
-        if !all.iter().any(|lit| lit.name == m.name) {
+    let mut all: Vec<Monitor> = state.outputs.iter().map(|o| Monitor { mirror: None, ..monitor_from_wm(o) }).collect();
+    let mirrored = state.outputs_mirrored.iter().flatten().map(monitor_from_wm);
+    for m in mirrored.chain(state.outputs_off.iter().flatten().map(|o| monitor_from_wm(&off(o)))) {
+        if !all.iter().any(|known| known.name == m.name) {
             all.push(m);
         }
     }
@@ -1221,17 +1224,29 @@ fn monitor_from_wm(o: &lume_wm::WmOutput) -> Monitor {
         mode,
         modes,
         disabled,
-        mirror: None,
+        mirror: o.mirror.clone().filter(|source| !source.is_empty()),
     }
 }
 
-/// Those that are off go to their homes, in the mode saved for them
-/// in `path` if they still have it: with no mode of its own, one that is off
-/// is taken to be in its largest.
+/// The same with each at its home, as [`read`] has them.
+pub fn monitors_at_home(state: &lume_wm::WmState) -> Vec<Monitor> {
+    at_home_in(state, &lume_config_path())
+}
+
+fn at_home_in(state: &lume_wm::WmState, path: &Path) -> Vec<Monitor> {
+    let mut mons = monitors_from_wm(state);
+    place_off(&mut mons, path);
+    mons
+}
+
+/// Those that are off, or mirror another, go to their homes; one that is off,
+/// in the mode saved for it in `path` if it still has it: with no mode of its
+/// own, it is taken to be in its largest.
 fn place_off(mons: &mut [Monitor], path: &Path) {
     let mut store = home_store().lock().unwrap_or_else(|e| e.into_inner());
     store.sync_from_lume_disk(path);
-    if !mons.iter().any(|m| m.disabled) {
+    let away = |m: &Monitor| m.disabled || m.mirror.is_some();
+    if !mons.iter().any(away) {
         // With one of the saved gone, the others may have moved.
         let whole = store.saved.iter().all(|name| mons.iter().any(|m| m.name == *name));
         for m in mons.iter().filter(|m| m.name != "FALLBACK") {
@@ -1242,12 +1257,14 @@ fn place_off(mons: &mut [Monitor], path: &Path) {
         return;
     }
     let saved: Vec<Spec> = std::fs::read_to_string(path).ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
-    for m in mons.iter_mut().filter(|m| m.disabled) {
+    for m in mons.iter_mut().filter(|m| away(m)) {
         if let Some(&(hx, hy)) = store.homes.get(&m.name) {
             m.x = hx;
             m.y = hy;
         }
-        if let Some(s) = saved.iter().find(|s| s.name == m.name && m.modes.contains(&s.mode)) {
+        if m.disabled
+            && let Some(s) = saved.iter().find(|s| s.name == m.name && m.modes.contains(&s.mode))
+        {
             m.mode = s.mode.clone();
         }
     }
@@ -1258,9 +1275,7 @@ async fn read_checked() -> Result<Vec<Monitor>, String> {
         let state = lume_wm::lume_comp::snapshot()
             .await
             .map_err(|e| format!("lume-comp snapshot: {e}"))?;
-        let mut mons = monitors_from_wm(&state);
-        place_off(&mut mons, &lume_config_path());
-        return Ok(mons);
+        return Ok(monitors_at_home(&state));
     }
     // Over the socket, no process: the Displays page re-reads every 2 s while
     // it is on screen (Hyprland emits no event for a mode, scale or mirror
@@ -1352,6 +1367,7 @@ pub fn specs_to_wm_outputs(current: &[Monitor], specs: &[Spec]) -> Vec<lume_wm::
                 scale,
                 transform: i32::from(s.transform),
                 disabled: s.disabled,
+                mirror: s.mirror_name().filter(|_| !s.disabled).map(str::to_string),
             }
         })
         .collect()
@@ -1421,7 +1437,18 @@ fn settled(current: &[Monitor], specs: &[Spec]) -> Vec<Spec> {
     let Some(first) = specs.iter().position(|s| lit(s) && homes.contains_key(&s.name)) else {
         return at_home;
     };
-    if pack_specs(current, at_home.clone()) != specs {
+    // The Displays page packs them around the one that is chosen in it.
+    let page: Vec<Monitor> = at_home
+        .iter()
+        .filter_map(|s| {
+            let m = with_mode(current.iter().find(|m| m.name == s.name)?, &s.mode);
+            Some(Monitor { x: s.x, y: s.y, scale: s.scale, transform: s.transform, disabled: s.disabled, mirror: s.mirror.clone(), ..m })
+        })
+        .collect();
+    let is_asked = |packed: &[Monitor]| {
+        packed.len() == specs.len() && packed.iter().zip(specs).all(|(m, s)| !lit(s) || (m.x, m.y) == (s.x, s.y))
+    };
+    if pack_specs(current, at_home.clone()) != specs && !(0..page.len()).any(|i| is_asked(&pack_layout(&page, Some(i)))) {
         let (dx, dy) = (at_home[first].x - specs[first].x, at_home[first].y - specs[first].y);
         for (home, s) in at_home.iter_mut().zip(specs).filter(|(_, s)| lit(s)) {
             (home.x, home.y) = (s.x + dx, s.y + dy);
@@ -1500,7 +1527,7 @@ pub async fn set_projection(p: Projection) -> Result<(), String> {
 /// What the picker chooses among now. Empty when it cannot be read.
 pub async fn read_projectable() -> Projectable {
     if lume_wm::detect_compositor() != lume_wm::CompositorKind::LumeComp {
-        return Projectable { monitors: read().await, asleep: Vec::new() };
+        return Projectable { monitors: read().await, asleep: Vec::new(), mirrors: true };
     }
     match lume_wm::lume_comp::snapshot().await {
         Ok(state) => {
@@ -1585,7 +1612,7 @@ async fn project_at(
         .ok_or_else(|| "projection requires both an internal (eDP-*) and an external display".to_string())?;
     let mut outputs = specs_to_wm_outputs(&all.monitors, &specs);
     let live: Vec<lume_wm::WmOutput> =
-        [Some(&state.outputs), state.outputs_off.as_ref(), state.outputs_asleep.as_ref()].into_iter().flatten().flatten().cloned().collect();
+        [Some(&state.outputs), state.outputs_mirrored.as_ref(), state.outputs_off.as_ref(), state.outputs_asleep.as_ref()].into_iter().flatten().flatten().cloned().collect();
     use_exact_refresh(&mut outputs, &live);
 
     if p == Projection::Internal {
@@ -1648,7 +1675,7 @@ fn judge(state: &lume_wm::WmState, id: u64, shown: &[String]) -> Option<Projecte
     }
     let wait = state.projection_wait.as_ref().filter(|w| w.id == id);
     // The first of them is enough: `lume-comp` lights the others as they come.
-    if state.outputs.iter().any(|o| o.width > 0 && o.height > 0 && shown.contains(&o.name)) {
+    if state.outputs.iter().chain(state.outputs_mirrored.iter().flatten()).any(|o| o.width > 0 && o.height > 0 && shown.contains(&o.name)) {
         return Some(Projected::Done);
     }
     match wait.map(|w| w.state) {
@@ -1829,6 +1856,15 @@ pub fn set_mirror_source(pending: &mut [Monitor], name: &str, source: Option<&st
     }
     if let Some(m) = pending.iter_mut().find(|m| m.name == name) {
         m.mirror = Some(src.to_string());
+    }
+}
+
+/// Those of the page go to their homes before one of them is turned on, or has
+/// its own picture again: until then they may have moved. What was dragged meanwhile stays dragged.
+pub fn unshift(pending: &mut [Monitor]) {
+    let specs: Vec<Spec> = pending.iter().map(Monitor::to_spec).collect();
+    for (m, s) in pending.iter_mut().zip(settled(pending, &specs)) {
+        (m.x, m.y) = (s.x, s.y);
     }
 }
 
@@ -2456,6 +2492,7 @@ mod tests {
                         lume_wm::WmOutputMode { width: 2880, height: 1800, refresh_mhz: 120_000 },
                         lume_wm::WmOutputMode { width: 2880, height: 1800, refresh_mhz: 120_000 },
                     ],
+                    mirror: None,
                 },
                 lume_wm::WmOutput {
                     id: 1,
@@ -2476,6 +2513,7 @@ mod tests {
                         lume_wm::WmOutputMode { width: 2560, height: 1440, refresh_mhz: 59_950 },
                         lume_wm::WmOutputMode { width: 3840, height: 2160, refresh_mhz: 30_000 },
                     ],
+                    mirror: None,
                 },
             ],
             ..Default::default()
@@ -2533,6 +2571,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    use lume_wm::WmState;
+
     fn out(name: &str, width: i32) -> lume_wm::WmOutput {
         let modes = [(3840, 2160, 60_000), (1920, 1080, 60_000)].map(|(width, height, refresh_mhz)| lume_wm::WmOutputMode { width, height, refresh_mhz });
         lume_wm::WmOutput { name: name.into(), model: name.into(), width, height: width / 2, refresh_hz: 60.0, scale: 1.0, modes: modes.into(), ..Default::default() }
@@ -2581,6 +2621,29 @@ mod tests {
         assert_eq!(judge(&state, 7, &shown), Some(Projected::Dropped));
         let lit = told(&["eDP-1", "DP-2"], &[], &[]);
         assert_eq!(judge(&lit, 7, &shown), Some(Projected::Done));
+    }
+
+    #[test]
+    fn one_that_mirrors_says_whose_picture_it_shows_and_keeps_its_home() {
+        let mut state = told(&["eDP-1"], &[], &[]);
+        assert!(!Projectable::of(&state).mirrors, "one that does not tell cannot");
+        state.outputs_mirrored = Some(vec![lume_wm::WmOutput { mirror: Some("eDP-1".into()), ..out("DP-7", 1920) }]);
+        let all = Projectable::of(&state);
+        assert!(all.mirrors && !all.monitors[1].disabled);
+        assert_eq!(current_projection(&all.monitors), Some(Projection::Duplicate));
+        assert_eq!(judge(&WmState { outputs_asleep: Some(Vec::new()), ..state.clone() }, 7, &["DP-7".into()]), Some(Projected::Done));
+        // Its home is the saved one, not where the picture is; and back it goes there.
+        let dir = std::env::temp_dir().join(format!("lume-monitors-mirror-{}", std::process::id()));
+        let path = dir.join("monitors.json");
+        let mut mons = all.monitors;
+        persist_lume_monitors_to_path(&path, &[Spec { x: 1920, y: 40, ..mons[1].to_spec() }]).unwrap();
+        place_off(&mut mons, &path);
+        assert_eq!((mons[1].x, mons[1].y), (1920, 40));
+        let homes = HashMap::from([("DP-7".to_string(), (1920, 40))]);
+        let asked = |mode| specs_to_wm_outputs(&mons, &projection_specs(&mons, &homes, mode).unwrap());
+        assert_eq!(asked(Projection::Duplicate).iter().map(|o| o.mirror.as_deref()).collect::<Vec<_>>(), [None, Some("eDP-1")]);
+        assert!(asked(Projection::Extend).iter().chain(&asked(Projection::Internal)).all(|o| o.mirror.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A `lume-comp` of `sock` with `state`, which an ask changes by `on_ask`.
@@ -2832,6 +2895,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The panel is turned on in the Displays page, whichever of them is chosen
+    /// there, and with the panel between the others too.
+    #[test]
+    fn one_turned_on_in_the_page_brings_the_others_home() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for put in [three_put().iter().map(|s| (s.x, s.y)).collect::<Vec<_>>(), vec![(1920, 0), (0, 0), (3840, 0)]] {
+            let (dir, path) = layout_dir("on");
+            let mut all = three_put();
+            for (s, &(x, y)) in all.iter_mut().zip(&put) {
+                (s.x, s.y) = (x, y);
+            }
+            keep(&path, &all).unwrap();
+            let lit = three_read(&three_told(&all), &path);
+            for off_at in 0..3 {
+                // Turned off in the page, or before it was opened.
+                let mut page = lit.clone();
+                set_enabled(&mut page, "eDP-7", false);
+                let page = pack_layout(&page, Some(off_at));
+                let specs: Vec<Spec> = page.iter().map(Monitor::to_spec).collect();
+                assert_eq!(at(&settled(&lit, &specs)).to_vec(), put, "saved, chosen {off_at}");
+                for mut pending in [page, three_read(&three_told(&specs), &path)] {
+                    unshift(&mut pending);
+                    set_enabled(&mut pending, "eDP-7", true);
+                    for on_at in 0..3 {
+                        let back: Vec<Spec> = pack_layout(&pending, Some(on_at)).iter().map(Monitor::to_spec).collect();
+                        assert_eq!(at(&back).to_vec(), put, "chosen {off_at}, {on_at}");
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The page was just opened, by a Settings that knows nothing yet: the panel
+    /// is turned on, or one that mirrors it stops.
+    #[test]
+    fn a_page_just_opened_brings_them_home_too() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let put = [(1920, 0), (0, 0), (3840, 0)];
+        let (dir, path) = layout_dir("opened");
+        let mut all = three_put();
+        for (s, (x, y)) in all.iter_mut().zip(put) {
+            (s.x, s.y) = (x, y);
+        }
+        keep(&path, &all).unwrap();
+        for mirrors in [false, true] {
+            let mut specs = all.clone();
+            if mirrors {
+                specs[1].mirror = Some("eDP-7".into());
+            } else {
+                specs[0].disabled = true;
+            }
+            let specs = pack_specs(&[], specs);
+            assert_ne!(at(&specs), put, "they do move");
+            let mut state = three_told(&specs);
+            if mirrors {
+                let i = state.outputs.iter().position(|o| o.name == "HDMI-A-7").unwrap();
+                let o = state.outputs.remove(i);
+                state.outputs_mirrored = Some(vec![lume_wm::WmOutput { mirror: Some("eDP-7".into()), x: 0, y: 0, ..o }]);
+            }
+            start_again();
+            let mut page = at_home_in(&state, &path);
+            unshift(&mut page);
+            if mirrors {
+                set_mirror_source(&mut page, "HDMI-A-7", None);
+            } else {
+                set_enabled(&mut page, "eDP-7", true);
+            }
+            for chosen in 0..3 {
+                let back: Vec<Spec> = pack_layout(&page, Some(chosen)).iter().map(Monitor::to_spec).collect();
+                assert_eq!(at(&back), put, "mirrors {mirrors}, chosen {chosen}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The Displays page, with the panel off: a new rate moves nobody's home, and
     /// one that is dragged goes to its new place beside the others'.
     #[test]
@@ -2889,6 +3028,7 @@ mod tests {
                 focused: true,
                 active_workspace: 1,
                 modes: vec![mode(60_003), mode(59_940), mode(48_002)],
+                mirror: None,
             }],
             ..Default::default()
         };
@@ -2956,6 +3096,7 @@ mod tests {
                 scale: 1.25,
                 transform: 0,
                 disabled: false,
+                mirror: None,
             }
         );
         assert_eq!(
@@ -2970,6 +3111,7 @@ mod tests {
                 scale: 1.5,
                 transform: 1,
                 disabled: true,
+                mirror: None,
             }
         );
     }

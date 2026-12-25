@@ -313,6 +313,11 @@ enum Message {
     Minute,
     System(widgets::Load),
     Batteries(widgets::Batteries),
+    Routines(lume_routines::state::State),
+    /// What was asked of a routine ended (its number).
+    RoutineAsked(String, u64, bool),
+    /// It said for long enough that it did not change.
+    RoutineRest(String, u64),
     SettingsChanged,
     Palette(Palette),
     /// What lume-comp says of the popups' material (F70): whether it has it,
@@ -725,6 +730,8 @@ struct Press {
     at: Point,
     now: Point,
     grab: Grab,
+    /// The routine it is on: which one it is, not where it was.
+    routine: Option<String>,
     moved: bool,
 }
 
@@ -778,6 +785,7 @@ struct Desktop {
     /// The last sample's time on both clocks: they part only over a suspend.
     sampled: Option<(Instant, Duration)>,
     batteries: widgets::Batteries,
+    routines: widgets::Routines,
     notice: Option<(window::Id, String, u64)>,
     notice_seq: u64,
     overlays: Vec<Overlay>,
@@ -861,6 +869,7 @@ impl Application for Desktop {
             samples: std::collections::VecDeque::new(),
             sampled: None,
             batteries: widgets::Batteries::default(),
+            routines: widgets::Routines::default(),
             notice: None,
             notice_seq: 0,
             overlays: Vec::new(),
@@ -942,6 +951,7 @@ impl Application for Desktop {
             },
             if shown(Kind::System) { Subscription::run(system_stream) } else { Subscription::none() },
             if shown(Kind::Battery) { Subscription::run(battery_stream) } else { Subscription::none() },
+            if shown(Kind::Routines) { Subscription::run(routine_stream) } else { Subscription::none() },
         ])
     }
 
@@ -963,6 +973,7 @@ impl Application for Desktop {
             Message::Minute => Some(&[Kind::Clock][..]),
             Message::System(_) => Some(&[Kind::System][..]),
             Message::Batteries(_) => Some(&[Kind::Battery][..]),
+            Message::Routines(_) | Message::RoutineAsked(..) | Message::RoutineRest(..) => Some(&[Kind::Routines][..]),
             _ => None,
         };
         let before = ticks.map(|_| self.surfaces_seen());
@@ -1208,6 +1219,21 @@ impl Desktop {
             }
             Message::Batteries(b) => {
                 self.batteries = b;
+                Task::none()
+            }
+            Message::Routines(state) => {
+                self.routines.state = Some(state);
+                Task::none()
+            }
+            Message::RoutineAsked(key, n, ok) => {
+                let Some(n) = self.routines.asks.end(&key, n, ok) else { return Task::none() };
+                cosmic::task::future(async move {
+                    tokio::time::sleep(lume_routines::ask::FAILED).await;
+                    Message::RoutineRest(key, n)
+                })
+            }
+            Message::RoutineRest(key, n) => {
+                self.routines.asks.rest(&key, n);
                 Task::none()
             }
             Message::SettingsChanged => {
@@ -2770,7 +2796,11 @@ impl Desktop {
                 Grab::Band { base: self.selected.clone(), icons: None }
             }
         };
-        self.press = Some(Press { surface: id, at, now: at, grab, moved: false });
+        let routine = match grab {
+            Grab::Widget { id, start } if self.editing.is_none() => self.routine_at(i, id, start, at),
+            _ => None,
+        };
+        self.press = Some(Press { surface: id, at, now: at, grab, routine, moved: false });
         TRACKING.store(true, Ordering::Relaxed);
         Task::none()
     }
@@ -3186,9 +3216,42 @@ impl Desktop {
             }
             Grab::Icon(_) => self.drop_icons(i, press.by()),
             Grab::Widget { .. } if press.moved => return self.let_go(true),
+            // A click, and not while the widgets are put in place.
+            Grab::Widget { .. } if self.editing.is_none() => return press.routine.map_or_else(Task::none, |key| self.press_routine(i, key)),
             _ => {}
         }
         Task::none()
+    }
+
+    /// The routine at `at` of widget `id`, whose card is `card`.
+    fn routine_at(&self, i: usize, id: u64, card: Rectangle, at: Point) -> Option<String> {
+        self.placed(i, id).filter(|w| w.kind == Kind::Routines)?;
+        let (x, y) = (f64::from(at.x - card.x), f64::from(at.y - card.y));
+        let cells = sheets::routine_cells(f64::from(card.width), f64::from(card.height));
+        let n = cells.iter().position(|(cx, cy, w, h)| (*cx..cx + w).contains(&x) && (*cy..cy + h).contains(&y))?;
+        Some(self.routines.shown(*PT).into_iter().nth(n)?.key)
+    }
+
+    /// A click on the routine `key`: it is asked to be the other way.
+    fn press_routine(&mut self, i: usize, key: String) -> Task<Message> {
+        use lume_routines::words::Press;
+        let Some(routine) = self.routines.shown(*PT).into_iter().find(|r| r.key == key) else { return Task::none() };
+        match routine.said.press {
+            Press::Nothing => Task::none(),
+            Press::Pair => {
+                self.base_id(i).map_or_else(Task::none, |on| settings_task(on, "devices"))
+            }
+            Press::Set(on) => {
+                let n = self.routines.asks.go(&key);
+                cosmic::task::future(async move {
+                    let ok = match key.split_once('/') {
+                        Some((device, id)) => lume_routines::ask::set(device, id, on).await.is_ok(),
+                        None => false,
+                    };
+                    Message::RoutineAsked(key, n, ok)
+                })
+            }
+        }
     }
 
     /// While shortcuts, and only shortcuts, are dragged: the target that
@@ -3273,7 +3336,9 @@ impl Desktop {
                     .filter(|s| **s != w.span)
                     .map(|s| Row::Item(format!("{} {}", tr("Tamanho:", "Size:"), s.name(*PT)), MenuAction::Resize(wid, *s)))
                     .collect();
-                rows.push(Row::Sep);
+                if !rows.is_empty() {
+                    rows.push(Row::Sep);
+                }
                 rows.push(Row::Item(tr("Remover widget", "Remove widget").into(), MenuAction::Remove(wid)));
                 rows.push(Row::Sep);
                 rows.push(edit);
@@ -3777,6 +3842,7 @@ impl Desktop {
             history,
             history_min: (HISTORY.as_secs() / 60) as u32,
             batteries: &self.batteries,
+            routines: &self.routines,
             palette: self.palette,
             solid: self.solid,
             preview: false,
@@ -4327,6 +4393,8 @@ fn gallery_kinds(only: Option<Kind>, query: &str) -> Vec<Kind> {
     let query = query.trim().to_lowercase();
     let mut kinds: Vec<Kind> = Kind::ALL
         .into_iter()
+        // Drawn in the new look alone.
+        .filter(|k| *k != Kind::Routines || nevoa::on())
         .filter(|k| only.is_none_or(|o| o == *k))
         .filter(|k| query.is_empty() || format!("{} {}", k.name(*PT), kind_blurb(*k)).to_lowercase().contains(&query))
         .collect();
@@ -4340,6 +4408,7 @@ fn kind_blurb(kind: Kind) -> &'static str {
         Kind::Clock => tr("A hora, num relance.", "See the time at a glance."),
         Kind::Calendar => tr("O dia e o mês.", "See the date and the month."),
         Kind::System => tr("O processador, a memória e o gráfico.", "Keep an eye on the processor, the memory and the graphics."),
+        Kind::Routines => tr("Ligue e desligue as rotinas do celular.", "Turn your phone\u{2019}s routines on and off."),
         Kind::Battery => {
             tr("A carga deste computador e dos aparelhos ligados a ele.", "See the charge of this computer and of the devices connected to it.")
         }
@@ -4355,7 +4424,9 @@ fn app_tile<'a>(kind: Option<Kind>, day: u32) -> Element<'a, Message> {
         match kind {
             None => (Color::from_rgb8(0x8E, 0x8E, 0x93), sym_of(sym::SQUARE_GRID_2X2)),
             Some(Kind::Clock) => (Color::from_rgb8(0x1C, 0x1C, 0x1E), sym_of(sym::CLOCK)),
-            Some(Kind::System) => (Color::from_rgb8(0x5E, 0x5C, 0xE6), sym_of(sym::CPU)),
+            Some(k @ (Kind::System | Kind::Routines)) => {
+                (Color::from_rgb8(0x5E, 0x5C, 0xE6), sym_of(if k == Kind::System { sym::CPU } else { sym::BOLT_FILL }))
+            }
             Some(Kind::Battery) => (Color::from_rgb8(0x34, 0xC7, 0x59), sym_of(sym::BATTERY_100PERCENT)),
             Some(Kind::Calendar) => (
                 Color::from_rgb8(0xE5, 0x48, 0x4D),
@@ -4830,6 +4901,20 @@ fn battery_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
+/// The phone's routines, while a widget of them is shown.
+fn routine_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    cosmic::iced::stream::channel(1, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let mut rx = lume_routines::state::spawn();
+        loop {
+            let state = rx.borrow_and_update().clone();
+            if out.send(Message::Routines(state)).await.is_err() || rx.changed().await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
 /// The glass asked for under `card`: none while the popups are solid.
 fn card_glass(solid: bool, card: Rectangle) -> Vec<Rectangle> {
     if solid { Vec::new() } else { vec![card] }
@@ -4949,6 +5034,37 @@ mod tests {
             let p = at + by * (k as f32 / steps as f32) - origin;
             mouse(d, id, mouse::Event::CursorMoved { position: Point::new(p.x, p.y) });
         }
+    }
+
+    /// The one asked is the one that was pressed, wherever its device put it
+    /// meanwhile; after a drag, none is.
+    #[test]
+    fn a_click_is_of_the_routine_it_was_on() {
+        use lume_routines::words::Asked;
+        let _desk = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = desk(true, true, &["A"], &[(0, Kind::Routines, Span::M, 0, 0)]);
+        let s22 = lume_routines::state::parse("s22", include_str!("../../../crates/lume-routines/tests/state-s22.json")).unwrap();
+        let mut turned = s22.clone();
+        turned.routines.reverse();
+        let state = |d| lume_routines::state::State { devices: vec![d] };
+        let _ = d.update(Message::Routines(state(s22)));
+        let c = d.card(0, 1).unwrap();
+        let (id, at) = (c.id, rect_of(&d, 0, 1).position() + Vector::new(40.0, 40.0) - c.area.position());
+        *CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, Point::new(at.x, at.y)));
+        mouse(&mut d, id, mouse::Event::ButtonPressed(mouse::Button::Left));
+        drag(&mut d, id, Vector::new(60.0, 0.0));
+        release(&mut d, id);
+        arrive_all(&mut d);
+        assert_eq!(d.routines.asks.get("s22/screen_off_airplane"), None);
+        d.settling = None;
+        let c = d.card(0, 1).unwrap();
+        let (id, at) = (c.id, rect_of(&d, 0, 1).position() + Vector::new(40.0, 40.0) - c.area.position());
+        *CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, Point::new(at.x, at.y)));
+        mouse(&mut d, id, mouse::Event::ButtonPressed(mouse::Button::Left));
+        let _ = d.update(Message::Routines(state(turned)));
+        release(&mut d, id);
+        assert_eq!(d.routines.asks.get("s22/screen_off_airplane"), Some(Asked::Going));
+        assert_eq!(d.routines.asks.get("s22/theme_wallpaper"), None);
     }
 
     fn release(d: &mut Desktop, id: window::Id) {
@@ -5233,7 +5349,7 @@ mod tests {
     fn the_gallery_lists_the_kind_asked_or_what_the_search_finds() {
         // All, by name (as its list on the left).
         let all = gallery_kinds(None, "  ");
-        assert_eq!(all.len(), Kind::ALL.len());
+        assert_eq!(all.len(), Kind::ALL.len() - usize::from(!nevoa::on()));
         assert!(all.windows(2).all(|p| p[0].name(*PT) <= p[1].name(*PT)));
         // A search, in any case, in either language: the batteries only.
         let batt = Kind::Battery.name(*PT)[..4].to_uppercase();

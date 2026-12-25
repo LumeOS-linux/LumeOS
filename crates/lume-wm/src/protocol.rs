@@ -280,6 +280,10 @@ pub struct WmState {
     /// modes they had: `outputs` has only the lit ones. `None`: this `lume-comp` does not tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outputs_off: Option<Vec<WmOutput>>,
+    /// The lit monitors that show the picture of another ([`WmOutput::mirror`]). No program is told of them, and they
+    /// are not in `outputs`. `None`: this `lume-comp` does not tell, and cannot mirror.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs_mirrored: Option<Vec<WmOutput>>,
     /// The external monitors that were turned off and then went from their cables, as one does that sleeps without a
     /// signal: only the monitor itself (its button) brings it back. `None`: this `lume-comp` does not tell, and has no
     /// [`WmAction::ProjectWhenBack`].
@@ -405,6 +409,9 @@ pub struct WmOutput {
     pub active_workspace: i32,
     #[serde(default)]
     pub modes: Vec<WmOutputMode>,
+    /// The output it shows, for one of [`WmState::outputs_mirrored`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<String>,
 }
 
 impl WmOutput {
@@ -491,6 +498,9 @@ pub struct WmOutputSpec {
     pub transform: i32,
     #[serde(default)]
     pub disabled: bool,
+    /// The output it shows the picture of, whole and in the middle. A `lume-comp` from before it extends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<String>,
 }
 
 /// Action sent from shell/apps to the compositor.
@@ -681,20 +691,23 @@ mod tests {
 
     #[test]
     fn a_projection_that_waits_is_told_as_lume_comp_tells_it() {
-        let spec = WmOutputSpec { name: "HDMI-A-1".into(), x: 0, y: 0, width: 3840, height: 2160, refresh_mhz: 60_000, scale: 1.5, transform: 0, disabled: false };
+        let spec = WmOutputSpec { name: "HDMI-A-1".into(), x: 0, y: 0, width: 3840, height: 2160, refresh_mhz: 60_000, scale: 1.5, transform: 0, disabled: false, mirror: None };
         assert_eq!(
             serde_json::to_string(&WmAction::ProjectWhenBack { id: 7, outputs: vec![spec], timeout_ms: 30_000 }).unwrap(),
             r#"{"type":"project_when_back","id":7,"outputs":[{"name":"HDMI-A-1","x":0,"y":0,"width":3840,"height":2160,"refresh_mhz":60000,"scale":1.5,"transform":0,"disabled":false}],"timeout_ms":30000}"#
         );
+        let mirror = WmOutputSpec { name: "DP-2".into(), x: 0, y: 0, width: 1920, height: 1080, refresh_mhz: 60_000, scale: 1.0, transform: 0, disabled: false, mirror: Some("eDP-1".into()) };
+        assert!(serde_json::to_string(&mirror).unwrap().ends_with(r#""disabled":false,"mirror":"eDP-1"}"#));
         assert_eq!(serde_json::to_string(&WmAction::ProjectCancel { id: 7 }).unwrap(), r#"{"type":"project_cancel","id":7}"#);
         // One from before them tells nothing of them.
         let old: WmState = serde_json::from_str(r#"{"compositor":"lume-comp","outputs":[]}"#).unwrap();
         assert_eq!((&old.outputs_off, &old.outputs_asleep, &old.projection_wait), (&None, &None, &None));
         let new: WmState = serde_json::from_str(
-            r#"{"outputs_off":[],"outputs_asleep":[{"name":"DP-2"}],"projection_wait":{"id":7,"state":"no_answer","missing":["DP-2"]}}"#,
+            r#"{"outputs_off":[],"outputs_mirrored":[{"name":"DP-1","mirror":"eDP-1"}],"outputs_asleep":[{"name":"DP-2"}],"projection_wait":{"id":7,"state":"no_answer","missing":["DP-2"]}}"#,
         )
         .unwrap();
         assert_eq!(new.outputs_off, Some(Vec::new()));
+        assert_eq!(new.outputs_mirrored.unwrap()[0].mirror.as_deref(), Some("eDP-1"));
         assert_eq!(new.outputs_asleep.unwrap()[0].name, "DP-2");
         assert_eq!(new.projection_wait, Some(WmProjectionWait { id: 7, state: WmProjectionState::NoAnswer, missing: vec!["DP-2".into()] }));
         assert_eq!(serde_json::from_str::<WmState>(r#"{"outputs_asleep":[],"projection_wait":null}"#).unwrap().projection_wait, None);
@@ -714,6 +727,7 @@ mod tests {
                     scale: 1.25,
                     transform: 0,
                     disabled: false,
+                    mirror: None,
                 },
                 WmOutputSpec {
                     name: "eDP-1".into(),
@@ -725,6 +739,7 @@ mod tests {
                     scale: 1.0,
                     transform: 1,
                     disabled: true,
+                    mirror: None,
                 },
             ],
         };
@@ -891,6 +906,7 @@ mod tests {
                     scale: 1.0,
                     transform: 0,
                     disabled: false,
+                    mirror: None,
                 }],
             }
         );

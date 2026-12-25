@@ -124,8 +124,9 @@ pub fn decide(closed: bool, turn_off: bool, monitors: &[Monitor], memory: &Memor
         return None;
     }
     let Some(internal) = monitors.iter().find(|m| m.is_internal()) else {
-        // A desktop: nothing to do, and "off by us" cannot mean anything.
-        return memory.off_by_us.then(|| (Vec::new(), Memory { off_by_us: false, remirror: Vec::new(), ..memory.clone() }));
+        // A desktop, or `lume-comp` took the panel away with the lid: when it
+        // is back, it is still ours to turn on.
+        return None;
     };
     let has_external = monitors.iter().any(|m| !m.disabled && !m.is_internal() && !is_fallback(m));
 
@@ -434,7 +435,7 @@ async fn follow_lid(tx: &mpsc::UnboundedSender<Input>) -> zbus::Result<()> {
 async fn watch_wm_outputs(tx: mpsc::UnboundedSender<Input>, mut wm: watch::Receiver<WmState>) {
     let mut last: Option<Vec<WmOutput>> = None;
     loop {
-        let outputs = layout(&wm.borrow_and_update().outputs);
+        let outputs = layout(&wm.borrow_and_update());
         if last.as_ref() != Some(&outputs) {
             last = Some(outputs);
             if tx.send(Input::Outputs).is_err() {
@@ -447,10 +448,12 @@ async fn watch_wm_outputs(tx: mpsc::UnboundedSender<Input>, mut wm: watch::Recei
     }
 }
 
-/// The outputs without what moves as they are used: the focus and the desktop
-/// each one shows.
-fn layout(outputs: &[WmOutput]) -> Vec<WmOutput> {
-    outputs.iter().map(|o| WmOutput { focused: false, active_workspace: 0, ..o.clone() }).collect()
+/// The outputs, with those that mirror and those that are off, without what moves as they are used:
+/// the focus and the desktop each one shows.
+fn layout(wm: &WmState) -> Vec<WmOutput> {
+    // A panel may come back with the lid as one that is off.
+    let away = [&wm.outputs_mirrored, &wm.outputs_off].into_iter().flatten().flatten();
+    wm.outputs.iter().chain(away).map(|o| WmOutput { focused: false, active_workspace: 0, ..o.clone() }).collect()
 }
 
 /// Outputs coming and going on Hyprland's socket2. Reconnects.
@@ -525,6 +528,10 @@ mod tests {
         wm_tx.send_replace(state.clone());
         assert!(matches!(rx.recv().await, Some(Input::Outputs)));
         state.outputs[1].x = 0;
+        wm_tx.send_replace(state.clone());
+        assert!(matches!(rx.recv().await, Some(Input::Outputs)));
+        // The panel, back with the lid and off.
+        state.outputs_off = Some(vec![WmOutput { width: 0, height: 0, ..out("eDP-1", 0) }]);
         wm_tx.send_replace(state);
         assert!(matches!(rx.recv().await, Some(Input::Outputs)));
         drop(wm_tx);
@@ -598,11 +605,22 @@ mod tests {
     }
 
     #[test]
-    fn desktop_without_a_panel_drops_a_stale_claim() {
-        let desk = [mon("DP-1", false, None)];
-        assert_eq!(decide(true, true, &desk, &Memory::default()), None);
-        let stale = Memory { off_by_us: true, ..Default::default() };
-        assert_eq!(decide(true, true, &desk, &stale), Some((Vec::new(), Memory::default())));
+    fn a_panel_that_went_with_the_lid_is_still_ours_when_it_is_back() {
+        let mons = [mon("eDP-1", false, None), mon("HDMI-A-1", false, Some("eDP-1"))];
+        let (_, ours) = decide(true, true, &mons, &Memory::default()).unwrap();
+        // Told of by nobody, with the lid shut and as it opens.
+        let gone = [mon("HDMI-A-1", false, None)];
+        assert_eq!(decide(true, true, &gone, &ours), None);
+        assert_eq!(decide(false, true, &gone, &ours), None);
+        let back = [mon("HDMI-A-1", false, None), mon("eDP-1", true, None)];
+        let (specs, next) = decide(false, true, &back, &ours).unwrap();
+        assert_eq!(
+            names_off(&specs),
+            vec![("eDP-1".into(), false, None), ("HDMI-A-1".into(), false, Some("eDP-1".into()))]
+        );
+        assert_eq!(next, Memory::default());
+        // A desktop has nothing to do.
+        assert_eq!(decide(true, true, &gone, &Memory::default()), None);
     }
 
     #[test]

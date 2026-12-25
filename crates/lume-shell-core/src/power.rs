@@ -428,6 +428,9 @@ mod tests {
         assert_eq!(peripheral_kind(17), PeripheralKind::Headset);
         assert_eq!(peripheral_kind(19), PeripheralKind::Headset);
         assert_eq!(peripheral_kind(6), PeripheralKind::Keyboard);
+        for (n, kind) in [(8, PeripheralKind::Phone), (10, PeripheralKind::Tablet), (12, PeripheralKind::Controller), (13, PeripheralKind::Pen)] {
+            assert_eq!(peripheral_kind(n), kind);
+        }
     }
 
     #[test]

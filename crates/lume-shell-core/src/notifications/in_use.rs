@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::{AppInfo, Notification};
+use super::{AppInfo, Hint, Notification};
 use crate::universal;
 
 /// How long it is out of use before it is said to be: a Wi-Fi that falls and
@@ -74,6 +74,8 @@ pub enum Own {
     /// Universal Control was turned off for these devices (their serials):
     /// its button turns it on again.
     TurnedOff(Vec<String>),
+    /// It was turned off on this device: the same.
+    Paused(Device),
 }
 
 /// The way to a device.
@@ -132,7 +134,7 @@ impl Device {
     }
 }
 
-type Seen = BTreeMap<Kind, Vec<Device>>;
+pub type Seen = BTreeMap<Kind, Vec<Device>>;
 
 /// One in use, as it is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +193,29 @@ impl Ended {
     }
 }
 
+/// Universal Control was paused on `device`: in the list only, for that was
+/// done with the device in the hand.
+fn paused(device: Device) -> Notification {
+    let body = format!("Paused on {}.", device.called());
+    let mut n = local(Own::Paused(device), "turned-off:universal", "Universal Control is paused".into());
+    n.body = body;
+    n.actions = vec![("turn-on".into(), "Turn On".into())];
+    n.hints.insert("x-lume-quiet".into(), Hint::Bool(true));
+    n
+}
+
+/// «Turn On» of `own` did nothing: it says so, and can be pressed again.
+fn still_off(own: Own) -> Notification {
+    let body = match &own {
+        Own::Paused(device) => format!("{} did not answer. Turn it on there.", device.called()),
+        _ => "Try it in Settings > Displays.".into(),
+    };
+    let mut n = local(own, "turned-off:universal", "Couldn’t turn on Universal Control".into());
+    n.body = body;
+    n.actions = vec![("turn-on".into(), "Turn On".into())];
+    n
+}
+
 fn local(own: Own, key: &str, summary: String) -> Notification {
     Notification {
         summary,
@@ -222,6 +247,8 @@ pub struct Watch {
     kept: BTreeMap<Kind, Kept>,
     /// Those that ended by themselves, and when.
     left: BTreeMap<Kind, Instant>,
+    /// Those where Universal Control is paused.
+    paused: Vec<Device>,
 }
 
 impl Watch {
@@ -254,7 +281,10 @@ impl Watch {
             let since = *kept.gone.get_or_insert(now);
             let asked = kept.ending.is_some();
             // Out of reach is not turned off: that is known when it was done.
-            let is_over = if asked { kept.done } else { now.duration_since(since) >= GONE };
+            // The window of a phone says «Reconnect» once its connection is gone.
+            // And one that was paused is not to be waited for.
+            let is_told = kind == Kind::Mirror || kept.devices.iter().all(|d| self.paused.iter().any(|p| p.id == d.id));
+            let is_over = if asked { kept.done } else { is_told || now.duration_since(since) >= GONE };
             if !is_over {
                 continue;
             }
@@ -266,6 +296,24 @@ impl Watch {
             }
         }
         ended
+    }
+
+    /// What there is to say of the devices where it is paused: of each, once,
+    /// until it is on or off again. One out of reach is as it was. Before the
+    /// first [`Watch::see`], which comes after this, it is no news.
+    pub fn see_paused(&mut self, now: Vec<Device>, over: &[String]) -> Vec<Notification> {
+        self.paused.retain(|p| !over.contains(&p.id));
+        let mut said = Vec::new();
+        for device in now {
+            if self.paused.iter().any(|p| p.id == device.id) {
+                continue;
+            }
+            self.paused.push(device.clone());
+            if self.looked {
+                said.push(paused(device));
+            }
+        }
+        said
     }
 
     /// «Turn Off»: what is to be told to end. Once.
@@ -321,10 +369,23 @@ pub fn folders(run: &Path) -> [PathBuf; 3] {
     ["lume-sidecar", "lume-mirror", "lume-universal"].map(|dir| run.join(dir))
 }
 
-pub fn read(run: &Path) -> Seen {
+/// What the files tell.
+pub struct Found {
+    pub seen: Seen,
+    /// Where Universal Control is paused, and where it is not: on, or off.
+    pub paused: Vec<Device>,
+    pub over: Vec<String>,
+}
+
+pub fn read(run: &Path) -> Found {
+    use universal::UniState::{Active, Off};
     let config = universal::Config::read();
     let state = universal::State::load(&run.join("lume-universal/state.json")).ok().filter(universal::State::current).unwrap_or_default();
-    Seen::from([(Kind::Sidecar, sidecar(run)), (Kind::Mirror, mirror(run)), (Kind::Universal, linked(&state, &config))])
+    Found {
+        seen: Seen::from([(Kind::Sidecar, sidecar(run)), (Kind::Mirror, mirror(run)), (Kind::Universal, linked(&state, &config))]),
+        paused: of(state.devices.iter().filter(|d| paused_there(d)), &config),
+        over: state.devices.iter().filter(|d| matches!(d.state, Active | Off)).map(|d| d.serial.clone()).collect(),
+    }
 }
 
 /// `lume-sidecar`'s sessions (its `presence.rs`), one for each device.
@@ -355,10 +416,18 @@ fn sidecar(run: &Path) -> Vec<Device> {
     out
 }
 
+/// Turned off on the device itself: `lumed` waits.
+fn paused_there(d: &universal::DevState) -> bool {
+    d.state == universal::UniState::Idle && d.detail == universal::PAUSED_THERE
+}
+
 /// The devices the pointer crosses to now, by the names they have in Settings.
 fn linked(state: &universal::State, config: &universal::Config) -> Vec<Device> {
-    let active = state.devices.iter().filter(|d| d.state == universal::UniState::Active);
-    active
+    of(state.devices.iter().filter(|d| d.state == universal::UniState::Active), config)
+}
+
+fn of<'a>(devices: impl Iterator<Item = &'a universal::DevState>, config: &universal::Config) -> Vec<Device> {
+    devices
         .map(|d| {
             let name = config.devices.iter().find(|c| c.serial == d.serial).map_or_else(String::new, |c| c.name.clone());
             Device { id: d.serial.clone(), name, way: Way::of(&d.link) }
@@ -409,7 +478,7 @@ fn alive(pid: u32) -> bool {
 /// interface.
 pub fn turn_off(run: &Path, kind: Kind, devices: &[Device]) -> bool {
     let done = match kind {
-        Kind::Sidecar => each(devices, |d| stop_sidecar(run, &d.id)),
+        Kind::Sidecar => each(devices, |d| stop_sidecar(&d.id)),
         Kind::Mirror => each(devices, |d| close_mirror(run, &d.id)),
         Kind::Universal => {
             let ids: Vec<String> = devices.iter().map(|d| d.id.clone()).collect();
@@ -434,11 +503,18 @@ fn each(devices: &[Device], ask: impl Fn(&Device) -> io::Result<()>) -> io::Resu
     done
 }
 
-/// Universal Control again for the devices it was turned off for.
-pub fn turn_on(serials: &[String]) {
-    if let Err(e) = set_linked(&universal::default_path(), serials, true) {
-        log::warn!("turning on Universal Control: {e}");
-    }
+/// Universal Control again, for the devices `own` is of. What did not go is
+/// given back as what there is to say. Blocks.
+pub fn turn_on(own: Own) -> Option<Notification> {
+    let done = match &own {
+        Own::InUse(_) => Ok(()),
+        Own::TurnedOff(serials) => set_linked(&universal::default_path(), serials, true),
+        // It may have been turned off here since.
+        Own::Paused(d) => set_linked(&universal::default_path(), std::slice::from_ref(&d.id), true).and_then(|()| universal::resume(&d.id)),
+    };
+    let e = done.err()?;
+    log::warn!("turning on Universal Control: {e}");
+    Some(still_off(own))
 }
 
 /// As the switch of Settings > Displays: where each device sits is kept.
@@ -463,19 +539,9 @@ fn relink(config: &mut universal::Config, serials: &[String], on: bool) -> bool 
 
 /// The app in the device ends the session, as with its own button (`lumed`'s
 /// `sidecar_stop`, the one of `lume-ctl`).
-fn stop_sidecar(run: &Path, device: &str) -> io::Result<()> {
-    use std::io::{BufRead, BufReader, Write};
-    let mut sock = std::os::unix::net::UnixStream::connect(run.join("lume-connect.sock"))?;
-    sock.set_read_timeout(Some(ENDS))?;
+fn stop_sidecar(device: &str) -> io::Result<()> {
     let ask = serde_json::json!({ "cmd": "sidecar_stop", "device": device, "session_id": null, "reason": "turned off on the computer" });
-    writeln!(sock, "{ask}")?;
-    let mut line = String::new();
-    BufReader::new(sock).read_line(&mut line)?;
-    let answer: serde_json::Value = serde_json::from_str(&line)?;
-    if answer.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
-        return Ok(());
-    }
-    Err(io::Error::other(answer.get("error").and_then(serde_json::Value::as_str).unwrap_or("lumed said no").to_string()))
+    universal::ask_lumed(&ask, ENDS)
 }
 
 /// Its window closes, as with its own ×: it says goodbye to the phone, whose
@@ -618,6 +684,52 @@ mod tests {
         assert_eq!(w.shown()[0].now, Now::Stuck);
         w.see(&seen(Kind::Sidecar, &tab), t + after(92));
         assert_eq!(w.shown()[0].now, Now::On, "where and how is what it says again");
+    }
+
+    /// Turned off on the phone, it is no Wi-Fi that fell.
+    #[test]
+    fn one_that_was_ended_there_goes_at_once() {
+        let (mut w, t) = (looked(), Instant::now());
+        let s22 = [device("S22", Way::Wifi)];
+        w.see(&seen(Kind::Universal, &s22), t);
+        w.see_paused(s22.to_vec(), &[]);
+        assert!(w.see(&Seen::new(), t + after(1)).is_empty());
+        assert!(w.shown().is_empty());
+        w.see_paused(Vec::new(), &["s22".into()]);
+        w.see(&seen(Kind::Universal, &s22), t + after(30));
+        assert!(w.shown()[0].quiet);
+        // It is no word on another one that is out of reach.
+        w.see_paused(vec![device("Tab", Way::Cable)], &[]);
+        w.see(&Seen::new(), t + after(31));
+        assert_eq!(w.shown().len(), 1);
+        w.see(&Seen::new(), t + after(39));
+        assert!(w.shown().is_empty());
+        // And a phone that no longer shows here is that.
+        w.see(&seen(Kind::Mirror, &s22), t + after(40));
+        w.see(&Seen::new(), t + after(41));
+        assert!(w.shown().iter().all(|u| u.kind != Kind::Mirror));
+        let state = |state: &str, detail: &str| -> universal::DevState { serde_json::from_str(&format!(r#"{{"serial":"A","state":"{state}","detail":"{detail}"}}"#)).unwrap() };
+        assert!(paused_there(&state("idle", "paused on the device")));
+        assert!(!paused_there(&state("idle", "not reachable")) && !paused_there(&state("off", "")));
+    }
+
+    #[test]
+    fn each_device_that_is_paused_is_told_of_once_and_can_be_turned_on() {
+        let s22 = device("S22 Ultra", Way::Wifi);
+        assert!(Watch::default().see_paused(vec![s22.clone()], &[]).is_empty(), "it was so when the bar started");
+        let mut w = looked();
+        let said = w.see_paused(vec![s22.clone()], &[]);
+        assert_eq!((said.len(), said[0].body.as_str()), (1, "Paused on S22 Ultra."));
+        assert_eq!(said[0].button_actions(), [("turn-on", "Turn On")]);
+        assert!(said[0].hint_bool("x-lume-quiet"));
+        // Out of reach and back, or `lumed` anew: said already.
+        assert!(w.see_paused(Vec::new(), &[]).is_empty());
+        assert!(w.see_paused(vec![s22.clone()], &[]).is_empty());
+        w.see_paused(Vec::new(), std::slice::from_ref(&s22.id));
+        assert_eq!(w.see_paused(vec![s22.clone()], &[]).len(), 1);
+        let n = still_off(Own::Paused(s22));
+        assert_eq!(n.body, "S22 Ultra did not answer. Turn it on there.");
+        assert_eq!(n.button_actions(), [("turn-on", "Turn On")]);
     }
 
     #[test]

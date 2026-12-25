@@ -1257,6 +1257,7 @@ mod tests {
             focused,
             active_workspace: 1,
             modes: vec![],
+            mirror: None,
         }
     }
 

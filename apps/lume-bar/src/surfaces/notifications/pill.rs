@@ -1043,7 +1043,7 @@ pub fn in_use_symbol(kind: in_use::Kind) -> &'static str {
 fn own_icon<'a, M: 'static>(own: &in_use::Own, look: &Look) -> Element<'a, M> {
     let (kind, on) = match own {
         in_use::Own::InUse(kind) => (*kind, true),
-        in_use::Own::TurnedOff(_) => (in_use::Kind::Universal, false),
+        in_use::Own::TurnedOff(_) | in_use::Own::Paused(_) => (in_use::Kind::Universal, false),
     };
     let (fill, ink, radius) = match (on, kit::nevoa()) {
         (true, true) => (look.accent, look.control.on_accent, icon_radius()),

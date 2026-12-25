@@ -124,7 +124,10 @@ impl Uplink {
                     format!("Connected via {iface}")
                 }
             }
-            net::Path::Other | net::Path::None => "Not connected".to_string(),
+            // A VPN that takes it all is not what it is connected by.
+            net::Path::Other | net::Path::None => {
+                net_state.link_name().map_or_else(|| "Not connected".to_string(), |name| format!("Connected via {name}"))
+            }
         }
     }
 }

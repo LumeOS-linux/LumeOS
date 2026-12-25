@@ -101,6 +101,16 @@ impl Model {
         for id in over {
             self.take(id, &mut fx);
         }
+        // On again, where it was paused: what said so has nothing to say.
+        let on = |id: &String| used.iter().any(|u| u.kind == Kind::Universal && u.devices.iter().any(|x| x.id == *id));
+        let said = |id: &Id| match self.store.get(id).and_then(|n| n.own.as_ref()) {
+            Some(Own::Paused(d)) => on(&d.id),
+            Some(Own::TurnedOff(ids)) => ids.iter().any(on),
+            _ => false,
+        };
+        for id in self.list.iter().copied().filter(said).collect::<Vec<_>>() {
+            self.take(id, &mut fx);
+        }
         for u in used {
             let mut n = u.notification();
             if let Some(id) = self.list.iter().copied().find(|id| self.kind_of(*id) == Some(u.kind)) {
@@ -148,6 +158,16 @@ impl Model {
     pub fn notify(&mut self, mut n: Notification, replaces_id: u32, now: i64, muted: &[String], screen: &str) -> (u32, Vec<Effect>) {
         let mut fx = Vec::new();
         n.frozen = false;
+        // One of a kind: what is said now is instead of what was.
+        let same = |old: &Own| match (old, n.own.as_ref()) {
+            (Own::Paused(a), Some(Own::Paused(b))) => a.id == b.id,
+            (Own::TurnedOff(_), Some(Own::TurnedOff(_))) => true,
+            _ => false,
+        };
+        let was = |id: &Id| self.store.get(id).and_then(|old| old.own.as_ref()).is_some_and(same);
+        for id in self.list.iter().copied().filter(was).collect::<Vec<_>>() {
+            self.take(id, &mut fx);
+        }
         // Nor is anybody else in a group of the shell's own.
         if n.own.is_none() && in_use::is_own_key(&n.app.key) {
             n.app.key.insert_str(0, "app:");
@@ -877,6 +897,29 @@ mod tests {
         // And it can be cleared.
         post(&mut m, off);
         m.command(Command::ClearAll, 0);
+        assert_eq!(m.state().count(), 0);
+    }
+
+    #[test]
+    fn what_was_paused_on_a_device_goes_when_that_one_is_on_again() {
+        use crate::notifications::in_use::{Device, Ended};
+        let device = |id: &str| Device { id: id.into(), name: id.into(), ..Device::default() };
+        let on = |ids: &[&str]| [InUse { kind: Kind::Universal, devices: ids.iter().map(|id| device(id)).collect(), quiet: false, now: Now::On }];
+        let mut m = Model::new();
+        m.set_in_use(&on(&["tab"]), 0, &[], "");
+        let own = Some(Own::Paused(device("s22")));
+        let paused = Notification { summary: "paused".into(), own, app: AppInfo { key: "turned-off:universal".into(), ..AppInfo::default() }, ..Notification::default() };
+        post(&mut m, paused.clone());
+        post(&mut m, paused);
+        m.set_in_use(&on(&["tab"]), 1, &[], "");
+        assert_eq!(m.state().count(), 1, "one of it, and the other one says nothing of it");
+        m.set_in_use(&on(&["tab", "s22"]), 2, &[], "");
+        assert_eq!((m.state().count(), m.state().in_use().count()), (0, 1));
+        // What could not be turned on is on by now, with the other one all along.
+        post(&mut m, Ended(Kind::Universal, vec![device("s22")]).notification().unwrap());
+        m.set_in_use(&on(&["tab"]), 3, &[], "");
+        assert_eq!(m.state().count(), 1);
+        m.set_in_use(&on(&["tab", "s22"]), 4, &[], "");
         assert_eq!(m.state().count(), 0);
     }
 

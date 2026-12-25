@@ -68,6 +68,9 @@ pub struct Look {
     bad: Paint,
     /// The processor's, the memory's and the graphics'.
     load: [Paint; 3],
+    /// The Control Center's tile: its fill, its line, and what is written on
+    /// it of a routine doing something now, and of one that waits.
+    tile: [Paint; 4],
 }
 
 /// Halves of a pixel, for the shadows to be compared.
@@ -98,7 +101,7 @@ impl Look {
     /// changes: not the card, which turns from tone to tone.
     pub fn written(&self) -> impl std::hash::Hash + use<> {
         let l = *self;
-        (l.dark, l.load, [l.ink, l.ink_2, l.ink_3, l.accent, l.on_accent, l.mark, l.line_on, l.track, l.good, l.bad])
+        (l.dark, l.load, [l.ink, l.ink_2, l.ink_3, l.accent, l.on_accent, l.mark, l.line_on, l.track, l.good, l.bad], l.tile)
     }
 
     fn new(p: &Palette, ink: &Palette, radius: f32, fill: Color, line: Color) -> Look {
@@ -129,6 +132,10 @@ impl Look {
             good: Paint::new(p.success),
             bad: Paint::new(p.danger),
             load: [cpu, memory, graphics],
+            tile: {
+                let plate = if ink.place == Place::Solid { ink.sheet.card_solid } else { ink.sheet.card };
+                [plate, ink.sheet.line, ink.on_soft(ink.success, plate), ink.on_soft(ink.warn, plate)].map(Paint::new)
+            },
         }
     }
 }
@@ -387,6 +394,15 @@ pub fn parts(what: What, w: f64, h: f64, look: &Look, d: &Shown, lang: Lang) -> 
                 pieces.push(glass::piece((x, top - 1.0, cw, ch + 2.0), "", &body));
             }
         }
+        What::Routines => {
+            if d.no_routines {
+                s += &heading(t.routines());
+                s += &line(PAD, bot - high(Style::Callout), Style::Callout, 500, look.ink_2, t.no_routines, At::Start);
+            }
+            for (r, at) in d.routines.iter().zip(routine_cells(w, h)) {
+                s += &routine(look, r, at);
+            }
+        }
         What::Battery => {
             s += &heading(t.bat);
             let colour = |pct: u8| if pct <= glass::LOW { look.bad } else { look.good };
@@ -466,6 +482,109 @@ fn batteries_small(s: &mut String, look: &Look, d: &Shown, all: &[Cell], every: 
         let name = cut(&t.label(b, every), iw - 23.0 - 40.0, size);
         *s += &sized(39.0, mid, size, 500, look.ink, &name, At::Start);
         *s += &sized(PAD + iw, mid, size, 600, look.ink, &format!("{}%", b.pct), At::End);
+    }
+}
+
+/// Where the four routines of a medium widget are: each is a button.
+pub fn routine_cells(w: f64, h: f64) -> [(f64, f64, f64, f64); 4] {
+    const EDGE: f64 = 12.0;
+    const GAP: f64 = 8.0;
+    let (cw, ch) = ((w - 2.0 * EDGE - GAP) / 2.0, (h - 2.0 * EDGE - GAP) / 2.0);
+    [0, 1, 2, 3].map(|i| (EDGE + f64::from(i % 2) * (cw + GAP), EDGE + f64::from(i / 2) * (ch + GAP), cw, ch))
+}
+
+/// `svg` in a square of `side` at (`x`, `y`), in `c`.
+fn symbol(svg: &str, x: f64, y: f64, side: f64, c: Paint) -> String {
+    let (x, y, side) = (n2(x), n2(y), n2(side));
+    svg.trim().replacen("<svg ", &format!("<svg x=\"{x}\" y=\"{y}\" width=\"{side}\" height=\"{side}\" {} ", c.fill()), 1)
+}
+
+/// One, as the Control Center's tiles: its symbol on its square, lit while it
+/// is on, with what it runs on at the corner; its name and how it is.
+fn routine(look: &Look, r: &glass::Routine, (x, y, w, h): (f64, f64, f64, f64)) -> String {
+    use lume_routines::words::{Icon, Tone};
+    const DISC: f64 = 38.0;
+    const SEAL: f64 = 16.0;
+    let [plate, edge, now, waits] = look.tile;
+    let icon = match r.icon {
+        Icon::Airplane => include_str!("../assets/routines/airplane.svg"),
+        Icon::Battery => include_str!("../assets/routines/battery_saver.svg"),
+        Icon::Speed => include_str!("../assets/routines/speedometer.svg"),
+        Icon::Wallpaper => include_str!("../assets/routines/image.svg"),
+        Icon::Routine => include_str!("../assets/routines/auto_mode.svg"),
+    };
+    let on = match r.on {
+        glass::On::Phone => include_str!("../assets/routines/device_phone_portrait.svg"),
+        glass::On::Tablet => include_str!("../assets/routines/device_tablet_portrait.svg"),
+        glass::On::Computer => include_str!("../assets/routines/desktopcomputer.svg"),
+    };
+    let (fill, ink) = if r.said.lit { (look.accent, look.on_accent) } else { (look.track, look.ink) };
+    let (radius, control) = (f64::from(tokens::now().sheet.card_radius), f64::from(tokens::now().control.radius));
+    let (dx, dy) = (x + 11.0, y + (h - DISC) / 2.0);
+    // Its line outside its fill, as a card's.
+    let mut s = format!(
+        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" {}/>\
+         <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" fill=\"none\" {} stroke-width=\"1\"/>\
+         <rect x=\"{}\" y=\"{}\" width=\"{DISC}\" height=\"{DISC}\" rx=\"{}\" {}/>",
+        n2(x),
+        n2(y),
+        n2(w),
+        n2(h),
+        n2(radius),
+        plate.fill(),
+        n2(x - 0.5),
+        n2(y - 0.5),
+        n2(w + 1.0),
+        n2(h + 1.0),
+        n2(radius + 0.5),
+        edge.stroke(),
+        n2(dx),
+        n2(dy),
+        n2(control),
+        fill.fill(),
+    );
+    s += &symbol(icon, dx + (DISC - 20.0) / 2.0, dy + (DISC - 20.0) / 2.0, 20.0, ink);
+    let (cx, cy) = (dx + DISC - 3.0, dy + DISC - 3.0);
+    let solid = Paint(look.fill.0, 1000);
+    let _ = write!(
+        s,
+        "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" {} {} stroke-width=\"1\"/>",
+        n2(cx),
+        n2(cy),
+        n2(SEAL / 2.0),
+        solid.fill(),
+        edge.stroke()
+    );
+    s += &symbol(on, cx - 5.0, cy - 5.0, 10.0, look.ink);
+    let from = dx + DISC + 11.0;
+    let room = x + w - 8.0 - from;
+    let ink = match r.said.tone {
+        Tone::Plain => look.ink_2,
+        Tone::Now => now,
+        Tone::Waits => waits,
+    };
+    let (name, sub) = (high(Style::Callout), high(Style::Subheadline));
+    let under = on_two(r.said.words, room, size_of(Style::Subheadline));
+    let top = y + (h - name - under.len() as f64 * sub) / 2.0;
+    let size = size_of(Style::Callout);
+    s += &sized(from, top + name / 2.0, size, 600, look.ink, &cut(&r.name, room, size), At::Start);
+    for (i, words) in under.iter().enumerate() {
+        s += &line(from, top + name + i as f64 * sub, Style::Subheadline, 500, ink, words, At::Start);
+    }
+    s
+}
+
+/// `words` whole on one line, or on two where they are too long for it.
+fn on_two(words: &str, room: f64, size: f64) -> Vec<String> {
+    let whole = cut(words, room, size);
+    if whole == words {
+        return vec![whole];
+    }
+    // The longest beginning that fits, and the rest.
+    let first = words.match_indices(' ').map(|(i, _)| &words[..i]).filter(|s| cut(s, room, size) == **s).last();
+    match first {
+        Some(first) => vec![first.to_string(), cut(words[first.len()..].trim_start(), room, size)],
+        None => vec![whole],
     }
 }
 
@@ -567,7 +686,7 @@ mod tests {
     use crate::glass::Own;
     use resvg::usvg;
 
-    const SIZES: [(What, f64, f64); 9] = [
+    const SIZES: [(What, f64, f64); 10] = [
         (What::Clock, 170.0, 170.0),
         (What::Clock, 360.0, 170.0),
         (What::Calendar, 170.0, 170.0),
@@ -577,6 +696,7 @@ mod tests {
         (What::System, 360.0, 170.0),
         (What::Battery, 170.0, 170.0),
         (What::Battery, 360.0, 170.0),
+        (What::Routines, 360.0, 170.0),
     ];
 
     /// The longest words there are: a Wednesday in September in Portuguese,
@@ -597,6 +717,18 @@ mod tests {
             history_min: 2,
             own: Some(Own { pct: 100, charging: true, full: false }),
             devices: vec![cell(Device::Mouse, "A mouse of a rather <long> name & more"), cell(Device::Mouse, "MX"), cell(Device::Other, "Pen 2"), cell(Device::Headset, "")],
+            routines: {
+                let raw = include_str!("../../../crates/lume-routines/tests/state-s22.json");
+                let mut routines = crate::widgets::Routines::default();
+                routines.state = Some(lume_routines::state::State { devices: lume_routines::state::parse("s22", raw).into_iter().collect() });
+                // Out of reach but for the first one, said in its longest.
+                let mut shown = routines.shown(false);
+                for r in shown.iter_mut().skip(1) {
+                    r.said.words = "Update Lume Routines";
+                }
+                shown
+            },
+            no_routines: false,
             events: Vec::new(),
         }
     }
