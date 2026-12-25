@@ -112,6 +112,18 @@ impl ProjectionOsd {
         self.current != Some(mode) || (mode != Projection::Internal && !self.all.asleep.is_empty())
     }
 
+    /// Mirror only where one can show the picture of another.
+    fn usable(&self, index: usize) -> bool {
+        MODES.get(index).is_some_and(|opt| opt.mode != Projection::Duplicate || self.all.mirrors)
+    }
+
+    fn step(&mut self, delta: isize, animated: bool) {
+        let usable: [bool; TILE_COUNT] = std::array::from_fn(|i| self.usable(i));
+        if self.can_project() && self.picker.step(delta, MODES.len(), |i| usable[i], animated) {
+            self.user_moved = true;
+        }
+    }
+
     fn apply(&mut self, index: usize, cx: &mut Cx<'_, '_>) -> Task<Msg> {
         match &self.asleep {
             _ if self.closing => return Task::none(),
@@ -121,6 +133,7 @@ impl ProjectionOsd {
                 self.asleep = None;
                 return Task::none();
             }
+            None if self.can_project() && !self.usable(index) => return Task::none(),
             None => {}
         }
         let mode = MODES.get(index).map(|opt| opt.mode).filter(|_| self.can_project());
@@ -244,18 +257,10 @@ impl Surface for ProjectionOsd {
                 self.asleep.take_if(|asleep| matches!(asleep, Asleep::NoAnswer { .. }));
             }
             Msg::Prev => {
-                if self.can_project()
-                    && self.picker.step(-1, MODES.len(), |_| true, cx.shared.animations)
-                {
-                    self.user_moved = true;
-                }
+                self.step(-1, cx.shared.animations);
             }
             Msg::Next => {
-                if self.can_project()
-                    && self.picker.step(1, MODES.len(), |_| true, cx.shared.animations)
-                {
-                    self.user_moved = true;
-                }
+                self.step(1, cx.shared.animations);
             }
             Msg::Activate => return self.apply(self.picker.selected, cx),
         }
@@ -304,8 +309,11 @@ impl Surface for ProjectionOsd {
                     .map(|(i, opt)| {
                         let is_sel = self.picker.selected == i;
                         let hovered = self.picker.hovered == Some(i);
-                        let ink = if is_sel { colors.on_sel } else { colors.fg };
-                        let cut = if is_sel {
+                        let usable = self.usable(i);
+                        let ink = if !usable { colors.disabled_ink } else if is_sel { colors.on_sel } else { colors.fg };
+                        let cut = if !usable {
+                            colors.disabled_bg
+                        } else if is_sel {
                             colors.sel_bg
                         } else if hovered {
                             colors.plate_hover
@@ -314,7 +322,7 @@ impl Surface for ProjectionOsd {
                         };
                         Tile {
                             label: opt.label,
-                            usable: true,
+                            usable,
                             graphic: match colors.nevoa {
                                 Some(_) => pierced(opt.mode, ink),
                                 None => ProjectionGlyph { mode: opt.mode, ink, cut }.into(),
@@ -501,7 +509,7 @@ mod tests {
         let of = |name: &str, on: bool| monitors::Monitor { name: name.into(), label: format!("The {name}"), disabled: !on, ..Default::default() };
         let mut monitors: Vec<_> = outputs.iter().map(|(name, on)| of(name, *on)).collect();
         monitors.extend(asleep.iter().map(|name| of(name, false)));
-        Projectable { monitors, asleep: asleep.iter().map(|s| s.to_string()).collect() }
+        Projectable { monitors, asleep: asleep.iter().map(|s| s.to_string()).collect(), mirrors: true }
     }
 
     #[test]
@@ -527,6 +535,17 @@ mod tests {
         assert!(osd.changes(Projection::Extend));
         osd.current = Some(Projection::Internal);
         assert!(!osd.changes(Projection::Internal));
+    }
+
+    #[test]
+    fn mirror_is_passed_over_where_there_is_none() {
+        let mut osd = ProjectionOsd { all: projectable(&[("eDP-1", true), ("DP-1", true)], &[]), can_project: Some(true), ..Default::default() };
+        osd.step(1, false);
+        assert_eq!(osd.picker.selected, 1);
+        osd.all.mirrors = false;
+        osd.picker.snap(0);
+        osd.step(1, false);
+        assert_eq!(osd.picker.selected, 2);
     }
 
     /// Closing the card, whichever way, lets go of the wait.

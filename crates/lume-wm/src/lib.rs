@@ -139,6 +139,7 @@ mod tests {
                     WmOutputMode { width: 3840, height: 2160, refresh_mhz: 60_000 },
                     WmOutputMode { width: 2560, height: 1440, refresh_mhz: 60_000 },
                 ],
+                mirror: None,
             }],
             workspaces: vec![WmWorkspace {
                 id: 2,

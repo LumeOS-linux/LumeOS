@@ -296,7 +296,7 @@ fn read() -> Task<Msg> {
         if hypr::is_lume_comp() {
             match monitors::lume_wm::lume_comp::snapshot().await {
                 Ok(wm) => {
-                    let mons = monitors::monitors_from_wm(&wm);
+                    let mons = monitors::monitors_at_home(&wm);
                     let hypr_monitors = hypr::state_from_wm(&wm).monitors;
                     return Msg::Read(mons, Some(hypr_monitors));
                 }
@@ -344,7 +344,7 @@ fn lume_comp_monitors(follow_focus: &bool) -> impl cosmic::iced::futures::Stream
                 let wm = rx.borrow_and_update();
                 let mut hm = hypr::state_from_wm(&wm).monitors;
                 drawn_only(&mut hm, follow_focus);
-                (monitors::monitors_from_wm(&wm), hm)
+                (monitors::monitors_at_home(&wm), hm)
             };
             if last.as_ref() == Some(&now) {
                 continue;

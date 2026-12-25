@@ -1874,6 +1874,7 @@ mod tests {
                 focused: true,
                 active_workspace: 1,
                 modes: vec![],
+                mirror: None,
             }],
             workspaces: vec![WmWorkspace {
                 id: 1,

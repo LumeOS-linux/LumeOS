@@ -1190,6 +1190,7 @@ mod null_id_tests {
                 focused: true,
                 active_workspace: 2,
                 modes: vec![],
+                mirror: None,
             }],
             workspaces: vec![
                 lume_wm::WmWorkspace { id: 1, name: "1".into(), output: "eDP-1".into(), active: false, windows: 1 },
