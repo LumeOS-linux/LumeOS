@@ -5,7 +5,7 @@
 //! The picture proves that a shape is there, and not that the drawing is good. What it cannot tell is never taken for right.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use image::RgbImage;
 use lume_dive_lines::figuras;
@@ -22,6 +22,9 @@ use crate::trace;
 
 /// So many shapes in a row that do not go out: the hands do not work here.
 const GIVES_UP: usize = 4;
+/// A page has painted what it took within this. On 24/12/2026 a picture that began 2 ms after the last shape was without it, and it came
+/// twice. Nobody waits for this unless something seems to be missing.
+const PAINTED: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 500 });
 /// Two colours that are nearer than this are taken for one. A picture comes as a JPEG.
 const ALIKE: f64 = 48.0;
 /// The line around a shape is this wide at most, in points of the screen, with what a picture blurs.
@@ -196,6 +199,10 @@ pub(crate) struct Cena {
     drawn: usize,
     /// The model was asked for what is missing. Once is all.
     asked: bool,
+    /// When the hands did something to the board for the last time.
+    acted: Option<Instant>,
+    /// Shapes were taken back since the last picture.
+    took_back: bool,
 }
 
 impl Cena {
@@ -214,7 +221,7 @@ impl Cena {
             return None;
         }
         Some(Self {
-            hand, area, before, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
+            hand, area, before, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false, acted: None, took_back: false,
         })
     }
 
@@ -336,6 +343,18 @@ impl Cena {
 
     /// One shape, and once more at once when surely nothing of it is there: it is still its turn.
     async fn draw(&mut self, shared: &Arc<Mutex<SharedState>>, shape: &Shape) -> Result<Went, String> {
+        let went = self.draws(shared, shape).await;
+        self.acted = Some(Instant::now());
+        went
+    }
+
+    async fn takes_back(&mut self, shared: &Arc<Mutex<SharedState>>) -> bool {
+        let went = self.hand.undo(shared).await.is_ok();
+        (self.acted, self.took_back) = (Some(Instant::now()), true);
+        went
+    }
+
+    async fn draws(&mut self, shared: &Arc<Mutex<SharedState>>, shape: &Shape) -> Result<Went, String> {
         let (mut why, mut went) = (String::new(), Went::Nothing);
         for _ in 0..2 {
             match self.hand.draw(shared, shape, &self.area).await {
@@ -425,12 +444,41 @@ impl Cena {
     }
 
     /// Takes a picture and holds the plan against it.
+    ///
+    /// The page paints a shape some time after it took it, and a picture may be of the time between. So a shape that went out is only missing
+    /// or odd when a second picture, which begins once all is painted, says it as well.
     async fn looks(&mut self, shared: &Arc<Mutex<SharedState>>) {
+        if std::mem::take(&mut self.took_back) {
+            // The picture before that shows what is gone as if it were there.
+            self.is_painted().await;
+        }
+        self.looks_once(shared).await;
+        if !self.plan.iter().any(|planned| planned.sight == Sight::Wrong && planned.went != Went::Nothing) {
+            return;
+        }
+        let first: Vec<_> = self.plan.iter().map(|planned| (planned.sight, planned.there_is)).collect();
+        self.is_painted().await;
+        self.looks_once(shared).await;
+        for (planned, first) in self.plan.iter_mut().zip(first).filter(|(_, first)| first.0 == Sight::Right) {
+            (planned.sight, planned.there_is) = first;
+        }
+    }
+
+    async fn is_painted(&self) {
+        if let Some(acted) = self.acted {
+            tokio::time::sleep_until((acted + PAINTED).into()).await;
+        }
+    }
+
+    async fn looks_once(&mut self, shared: &Arc<Mutex<SharedState>>) {
         let began = Instant::now();
+        let after = self.acted.map(|acted| acted.elapsed().as_millis() as u64);
         let photo = photo(shared).await;
         let shot = began.elapsed();
         self.judges(photo);
-        trace::emit("direct.scene.look", json!({ "shot_ms": shot.as_millis() as u64, "judge_ms": (began.elapsed() - shot).as_millis() as u64, "shapes": self.plan.len() }));
+        // Each by its place in the plan, and whether something of it is there.
+        let wrong: Vec<_> = self.plan.iter().enumerate().filter(|(_, planned)| planned.sight == Sight::Wrong).map(|(at, planned)| (at, planned.there_is)).collect();
+        trace::emit("direct.scene.look", json!({ "after_ms": after, "shot_ms": shot.as_millis() as u64, "judge_ms": (began.elapsed() - shot).as_millis() as u64, "shapes": self.plan.len(), "wrong": wrong }));
     }
 
     fn judges(&mut self, photo: Option<Photo>) {
@@ -465,7 +513,7 @@ impl Cena {
     async fn draws_again(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<bool, String> {
         let odd = self.last().filter(|at| self.plan[*at].sight == Sight::Wrong && self.plan[*at].there_is == Some(true));
         if let Some(at) = odd
-            && self.hand.undo(shared).await.is_ok()
+            && self.takes_back(shared).await
         {
             self.looks(shared).await;
             if !self.plan[at].is_gone() {
@@ -506,7 +554,7 @@ impl Cena {
             return;
         }
         for _ in 0..undos {
-            if self.hand.undo(shared).await.is_err() {
+            if !self.takes_back(shared).await {
                 break;
             }
         }
@@ -1024,6 +1072,8 @@ impl Photo {
 }
 
 async fn photo(shared: &Arc<Mutex<SharedState>>) -> Option<Photo> {
+    #[cfg(test)]
+    tests::paints(Instant::now());
     refresh_windows(shared).await;
     let (wm, config) = {
         let st = shared.lock().await;
@@ -1046,10 +1096,22 @@ pub(crate) mod tests {
         /// What went over the paper, in order: a word for each shape, and `undo`.
         /// The shapes that are on the paper, whatever one sees of them.
         static THERE: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// So long after a shape the screen shows it.
+        static LATE: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+        static COMING: std::cell::RefCell<Vec<(Instant, CapturedFrame)>> = const { std::cell::RefCell::new(Vec::new()) };
         pub(crate) static DREW: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     const AREA: Area = Area { x: 100.0, y: 100.0, w: 600.0, h: 450.0 };
+
+    /// Puts on the screen what the page has painted by `now`.
+    pub(super) fn paints(now: Instant) {
+        COMING.with_borrow_mut(|coming| {
+            while coming.first().is_some_and(|(due, _)| *due <= now) {
+                crate::capture::PICTURE.set(Some(coming.remove(0).1));
+            }
+        });
+    }
 
     /// Hands with a paper of their own, which is what a picture of the screen shows.
     pub(crate) struct Fake {
@@ -1087,7 +1149,10 @@ pub(crate) mod tests {
             let mut bytes = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&self.paper).unwrap();
             let base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-            crate::capture::PICTURE.set(Some(CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, base64, ..CapturedFrame::default() }));
+            COMING.with_borrow_mut(|coming| coming.push((Instant::now() + LATE.get(), CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, base64, ..CapturedFrame::default() })));
+            if LATE.get().is_zero() {
+                paints(Instant::now());
+            }
         }
 
         /// With this on the paper, as a picture before the request shows it.
@@ -1229,7 +1294,7 @@ pub(crate) mod tests {
     #[test]
     fn the_name_of_an_arrow_is_beside_its_middle() {
         let cena = Cena {
-            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
+            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false, acted: None, took_back: false,
         };
         for (from, to) in [((200.0, 300.0), (600.0, 300.0)), ((600.0, 300.0), (200.0, 300.0)), ((400.0, 100.0), (400.0, 600.0)), ((400.0, 600.0), (400.0, 100.0)), ((200.0, 200.0), (600.0, 500.0)), ((200.0, 500.0), (600.0, 200.0))] {
             let shapes = cena.shapes(Part::Arrow { from, to, text: Some("sobe devagar".into()) }, Kind::Illustration).unwrap();
@@ -1283,10 +1348,24 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn what_is_not_there_is_drawn_again_without_a_model() {
+        is_drawn_again(0).await;
+    }
+
+    /// What was taken back is in a picture that comes too early, as if it were there still, and would never come again.
+    #[tokio::test]
+    async fn what_is_taken_back_comes_again_once_when_the_page_paints_late() {
+        is_drawn_again(100).await;
+    }
+
+    async fn is_drawn_again(late: u64) {
         use Fate::{Fine, Lost, Odd, Refused};
-        let paper = || crate::capture::PICTURE.with_borrow(|shows| shows.as_ref().unwrap().base64.clone());
+        let paper = || {
+            paints(Instant::now() + LATE.get());
+            crate::capture::PICTURE.with_borrow(|shows| shows.as_ref().unwrap().base64.clone())
+        };
         drawn("scene-clean", &[&[PLACE, THINGS, END]], &[]).await;
         let (clean, shapes) = (paper(), THERE.with_borrow(Vec::len));
+        LATE.set(Duration::from_millis(late));
         for (name, fate, begins) in [
             // The ground, before anything stands on it. An undo would take the sky, for that is the last one there.
             ("ground", &[Fine, Lost][..], &["polygon", "polygon", "polygon", "polygon", "line"][..]),
@@ -1297,15 +1376,36 @@ pub(crate) mod tests {
             ("both", &[Lost, Lost], &["polygon", "polygon", "polygon", "polygon", "polygon", "line"]),
             // One of the things, which nothing else touches: no other is taken back for it.
             ("thing", &[Fine, Fine, Lost], &["polygon", "polygon", "polygon", "line", "arrow", "text", "text", "polygon", "left"]),
+            // The last one, of which the first picture says nothing yet when the page is late.
+            ("last", &[Fine, Fine, Fine, Fine, Fine, Fine, Lost], &["polygon", "polygon", "polygon", "line", "arrow", "text", "text", "text", "left"]),
             // One that did not go out is tried again in its turn.
             ("refused", &[Fine, Fine, Refused], &["polygon", "polygon", "no polygon", "polygon", "line"]),
         ] {
+            let name = format!("{name}-{late}");
             let (ok, says, drew, asked) = drawn(&format!("scene-{name}"), &[&[PLACE, THINGS, END]], fate).await;
             assert!(ok && asked.len() == 1, "{name}: {says}");
             assert_eq!(drew[..begins.len()], *begins, "{name}: {drew:?}");
             assert_eq!(THERE.with_borrow(Vec::len), shapes, "{name}");
             assert!(paper() == clean, "{name}: all of it is there, and nothing else");
         }
+    }
+
+    async fn comes_late(name: &str, things: &str, all: &[&str]) {
+        LATE.set(Duration::from_millis(100));
+        let (ok, says, drew, asked) = drawn(name, &[&[PLACE, things, END]], &[]).await;
+        assert!(ok && asked.len() == 1, "{says}");
+        assert_eq!(drew, all);
+    }
+
+    /// In the t5 a picture that began 2 ms after the last shape was without it (24/12/2026).
+    #[tokio::test]
+    async fn a_last_shape_that_the_page_paints_late_is_not_drawn_twice() {
+        comes_late("late-last", "", &["polygon", "polygon", "left"]).await;
+    }
+
+    #[tokio::test]
+    async fn of_a_background_that_the_page_paints_late_nothing_is_taken_back() {
+        comes_late("late-ground", THINGS, &["polygon", "polygon", "polygon", "line", "arrow", "text", "text", "left"]).await;
     }
 
     #[tokio::test]
@@ -1406,7 +1506,7 @@ pub(crate) mod tests {
         let dot = Shape::Ellipse { at: Rect { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }, paint: Paint::plain(INK) };
         let large = Shape::Ellipse { at: Rect { x: 10.0, y: 10.0, w: 90.0, h: 90.0 }, paint: Paint::plain(INK) };
         let mut cena = Cena {
-            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false,
+            hand: Hand::Fake(Fake::new(&[])), area: AREA, before: None, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false, acted: None, took_back: false,
         };
         assert_eq!(cena.fitting(vec![large.clone(), dot.clone()], "sol", true), Some(vec![large.clone()]));
         assert_eq!(cena.skipped, [("sol".to_string(), 1)]);
