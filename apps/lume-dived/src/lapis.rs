@@ -598,8 +598,18 @@ impl Lapis {
 
     /// Whether the last line that went corner by corner is over. When the click that closes it was lost, it waits for more corners.
     async fn is_closed(&mut self, shared: &Arc<Mutex<SharedState>>) -> bool {
-        // Where the tools do not stay, the line that is over takes its tool with it, and its help.
-        self.becomes(shared, Sign::Helps, true).await || self.is(shared, Sign::WaitsForACorner).await == Some(false) && self.reads(shared, SHOWS, TWICE, |board, scene| !board.holds(scene, Tool::Line)).await
+        if self.becomes(shared, Sign::Helps, true).await {
+            return true;
+        }
+        // Where the tools do not stay, the line that is over takes its tool with it, and its help. What proves it are the words that are not
+        // there: the app counts a line that is open as chosen, so its panel may be the one of a chosen shape as well.
+        for _ in 0..TWICE {
+            if self.is(shared, Sign::WaitsForACorner).await != Some(false) {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+        self.reads(shared, SHOWS, TWICE, |board, scene| !board.holds(scene, Tool::Line)).await
     }
 
     /// The button that is down already gets a click, which changes nothing, and has the keyboard after it. The board takes that back with the
@@ -740,7 +750,7 @@ impl Lapis {
                     (st.scene_client.clone(), st.wm_state.clone())
                 };
                 daemon::in_front(&wm).filter(|w| w.id == self.window)?;
-                client.page_says(&wm).await.map(|words| if sign == Sign::Helps { self.board.is_help_of_line(&words) } else { self.board.is_help_of_open_line(&words) })
+                client.page_says(&wm).await.filter(|words| !words.is_empty()).map(|words| if sign == Sign::Helps { self.board.is_help_of_line(&words) } else { self.board.is_help_of_open_line(&words) })
             }
             Sign::Writes => Some(crate::actions::refresh_scene(shared, "lapis").await.focused_field().is_some()),
         }
@@ -1523,6 +1533,18 @@ pub(crate) mod tests {
             })
             .await;
             assert!(app.now(&seen).drew.is_empty(), "{n}");
+        }
+    }
+
+    /// The panel is the one of a chosen shape, which a line that is open may have as well: only the words are left to tell.
+    #[tokio::test]
+    async fn one_reading_without_the_words_does_not_tell_that_a_line_is_closed() {
+        for (name, without, closed) in [("open", 1, false), ("closed", usize::MAX, true)] {
+            let (shared, _seen, mut lapis) = taken(&format!("words-{name}")).await;
+            let read = std::sync::atomic::AtomicUsize::new(0);
+            lapis.eyes = Eyes::Told(Box::new(move |sign| sign == Sign::WaitsForACorner && read.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= without));
+            describe_screen(Some(Light { tool: "v".into(), selects: true, drew: vec!["l".into()], ..Light::default() }.scene()));
+            assert_eq!(daemon::as_task(&shared, lapis.is_closed(&shared)).await, closed, "{name}");
         }
     }
 
