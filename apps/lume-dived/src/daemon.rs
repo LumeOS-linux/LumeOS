@@ -257,6 +257,8 @@ pub(crate) struct SharedState {
     pub(crate) open_line: Option<crate::lapis::Left>,
     /// What the direct Dive holds down.
     pub(crate) presas: porta::Presas,
+    /// The screen that the model of the direct Dive writes for.
+    pub(crate) visto: Option<crate::trava::Visto>,
     /// See `direct::takers`.
     pub(crate) pictured: Option<crate::direct::Pictured>,
     /// See `lapis::gives_the_lock_back`.
@@ -471,6 +473,7 @@ impl SharedState {
             lent_to: None,
             open_line: None,
             presas: porta::Presas::default(),
+            visto: None,
             pictured: None,
             left_locked: None,
             deaf: true,

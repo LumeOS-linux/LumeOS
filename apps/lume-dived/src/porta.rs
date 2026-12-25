@@ -12,6 +12,7 @@ use tokio::sync::Mutex;
 
 use crate::daemon::SharedState;
 use crate::scene::Scene;
+use crate::trava;
 
 /// What is held down right now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -57,9 +58,12 @@ pub(crate) enum Vai<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum De<'a> {
     Ia,
+    /// Of the Dive itself: a scene, and what it puts in order for one.
     Cena,
     /// A part of a text that has its pass.
     Texto(&'a Passe),
+    /// The same of a text in a scene.
+    TextoDaCena(&'a Passe),
 }
 
 pub(crate) enum Resposta {
@@ -86,16 +90,22 @@ fn solta(ops: &[DiveInputOp]) -> bool {
     !ops.is_empty() && ops.iter().all(|op| matches!(op, DiveInputOp::KeySym { pressed: false, .. } | DiveInputOp::PointerButton { pressed: false, .. }))
 }
 
+/// First what the screen shows, then the question, and what the screen shows once more when somebody had to answer it.
 pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> Result<Passe, String> {
+    let de = if matches!(vai, Vai::Cena { .. }) { De::Cena } else { De::Ia };
+    trava::deixa(shared, vai, de).await?;
     let janela = match vai {
         Vai::Entrada { janela, .. } | Vai::Arrasto { janela, .. } | Vai::Texto { janela, .. } | Vai::Cena { janela } => Some(janela.to_string()),
         _ => None,
     };
     if !matches!(vai, Vai::Entrada { ops, .. } if solta(ops)) {
         match antes(shared, vai, None).await? {
-            Resposta::Livre | Resposta::Sim => {}
+            Resposta::Livre => {}
+            // The question had the keyboard, and what is compared is still what was there before it.
+            Resposta::Sim => trava::volta(shared, vai, de).await?,
         }
     }
+    trava::sai(&mut *shared.lock().await, vai);
     Ok(Passe { janela })
 }
 

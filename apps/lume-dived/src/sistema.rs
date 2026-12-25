@@ -24,7 +24,7 @@ use crate::daemon::{self, STOPPED, SharedState, halted, in_front, in_task, refre
 use crate::direct::Allowed;
 use crate::porta::{self, Vai};
 use crate::router::normalize_pt;
-use crate::trace;
+use crate::{trace, trava};
 
 /// The acts, for the text of the model: a line that asks for it, and what it does.
 pub(crate) const ATOS: &[(&str, &str)] = &[
@@ -354,6 +354,9 @@ impl Hands<'_> {
 
     /// The windows that `said` is about, at least one, and what to call them.
     async fn meant(self, said: &str) -> Result<(WmState, Vec<WmWindow>), String> {
+        if names_the_front(said) && trava::esta_preso(&*self.shared.lock().await) {
+            return Err("não foi feito: the act before it may have brought another window to the front. Name the window, or look at the new picture first".into());
+        }
         let apps = all_apps().await;
         let wm = called(self.windows().await?, &apps);
         let front = in_front(&wm).map(|w| w.id.clone());

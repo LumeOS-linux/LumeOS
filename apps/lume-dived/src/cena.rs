@@ -1081,7 +1081,7 @@ fn came(plan: &[Shape], at: usize, sights: &[Sight], is_there: &[Option<bool>], 
 }
 
 /// A picture of the screen, by the logical points of it.
-struct Photo {
+pub(crate) struct Photo {
     pixels: RgbImage,
     x: f64,
     y: f64,
@@ -1090,7 +1090,15 @@ struct Photo {
 }
 
 impl Photo {
-    async fn of(frame: CapturedFrame) -> Option<Self> {
+    /// Whether the same is drawn about `at`, over a word and less than two lines. The noise of a JPEG is far below this.
+    pub(crate) fn is_alike_around(&self, now: &Self, (x, y): Point) -> bool {
+        const OTHER: f64 = 40.0;
+        let spots = (-6..=6).flat_map(|dy| (-30..=30).map(move |dx| (x + f64::from(dx) * 2.0, y + f64::from(dy) * 2.0)));
+        let pairs: Vec<bool> = spots.filter_map(|at| Some((self.pixel(at)?, now.pixel(at)?))).filter_map(|(was, is)| Some(far(self.get(was.0, was.1)?, now.get(is.0, is.1)?) > OTHER)).collect();
+        !pairs.is_empty() && pairs.iter().filter(|other| **other).count() * 20 < pairs.len()
+    }
+
+    pub(crate) async fn of(frame: CapturedFrame) -> Option<Self> {
         use base64::Engine;
         let (x, y, wide) = (f64::from(frame.logical_x), f64::from(frame.logical_y), f64::from(frame.logical_width));
         let read = move || {
@@ -1372,7 +1380,24 @@ pub(crate) mod tests {
         }
     }
 
-    fn photo_of(shapes: &[Shape]) -> Photo {
+#[test]
+    fn a_place_is_compared_and_the_rest_of_the_screen_is_not() {
+        let paper = |ink: &[(u32, u32)]| {
+            let mut pixels = RgbImage::from_pixel(800, 600, image::Rgb([250; 3]));
+            for &(x, y) in ink {
+                for (dx, dy) in (0..40).flat_map(|dx| (0..16).map(move |dy| (dx, dy))) {
+                    pixels.put_pixel(x + dx, y + dy, image::Rgb([20; 3]));
+                }
+            }
+            Photo { pixels, x: 0.0, y: 0.0, scale: 1.0 }
+        };
+        let (was, moved, gone) = (paper(&[(100, 100)]), paper(&[(100, 100), (600, 400)]), paper(&[]));
+        assert!(was.is_alike_around(&was, (120.0, 108.0)) && was.is_alike_around(&moved, (120.0, 108.0)));
+        assert!(!was.is_alike_around(&gone, (120.0, 108.0)) && !was.is_alike_around(&moved, (620.0, 408.0)));
+        assert!(!was.is_alike_around(&was, (5000.0, 5000.0)), "what is not on the picture is not known");
+    }
+
+        fn photo_of(shapes: &[Shape]) -> Photo {
         let mut paper = RgbImage::from_pixel(800, 600, image::Rgb([255; 3]));
         shapes.iter().for_each(|shape| paint(&mut paper, shape));
         Photo { pixels: paper, x: 0.0, y: 0.0, scale: 1.0 }

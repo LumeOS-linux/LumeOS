@@ -50,6 +50,7 @@ mod speaker;
 mod terminals;
 mod times;
 mod titles;
+mod trava;
 mod switch;
 mod trace;
 mod tray;

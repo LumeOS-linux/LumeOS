@@ -20,7 +20,7 @@ use crate::scene::{Element, SceneClient};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
 use crate::worker_pool::WarmWorkerPool;
-use crate::{doing, refusal, sistema, trace};
+use crate::{doing, refusal, sistema, trace, trava};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
 const TELLS_EVERY: usize = 25;
@@ -449,6 +449,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
         };
         let picture_ms = looked.elapsed().as_millis() as u64;
         volta.sees(&wm, None);
+        trava::Visto::de(shared, in_front(&wm).map(|w| w.id.clone()), None, Some(frame.clone()).filter(|_| !blind)).await;
 
         doing::waits(shared, doing::FOR_THE_MODEL).await;
         let asked = Instant::now();
@@ -678,7 +679,7 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
         };
         let went = match to {
             Ok(to) => match &passe {
-                Some(passe) => first_of(shared, ops, to, De::Texto(passe)).await,
+                Some(passe) => first_of(shared, ops, to, if is_of_a_scene { De::TextoDaCena(passe) } else { De::Texto(passe) }).await,
                 None => first_part(shared, text, ops, to, is_of_a_scene).await.map(|(id, one)| {
                     let one = Arc::new(one);
                     race.iter_mut().for_each(|race| race.passe = Some(Arc::clone(&one)));
@@ -1040,7 +1041,11 @@ async fn first_of(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windo
     for id in &windows {
         let (one, presas);
         let passe = match de {
-            De::Texto(passe) => passe,
+            De::Texto(passe) | De::TextoDaCena(passe) => {
+                // What it was let out for, once more before each part.
+                trava::deixa(shared, &Vai::Entrada { ops: &ops, presas: &porta::Presas::default(), janela: id }, de).await?;
+                passe
+            }
             De::Cena => {
                 one = porta::passes(shared, &Vai::Cena { janela: id }).await?;
                 &one

@@ -1434,6 +1434,38 @@ impl SceneClient {
         join_all(looks).await.into_iter().flatten().collect()
     }
 
+    /// What `win`, the window in front, shows. `None` for an app that tells nothing of itself, or not in time.
+    pub(crate) async fn olha(&self, win: &WmWindow, wm: &WmState) -> Option<Olhar> {
+        #[cfg(test)]
+        if let Some(said) = tests::olhar(&win.id) {
+            return said;
+        }
+        #[cfg(test)]
+        if !self.has_app().await {
+            return Some(tests::mostra(&win.id, None, Some(&tests::campo()), &[]));
+        }
+        let look = async {
+            let conn = self.connection().await.ok()?;
+            let frame = find_frame(&conn, win, wm).await.ok()??;
+            olhar_de(&conn, &frame, is_browser(&win.app_id)).await
+        };
+        tokio::time::timeout(PAGES_IN * 2, look).await.ok()?
+    }
+
+    /// The same window once more, which does not have to be found again.
+    pub(crate) async fn olha_de_novo(&self, was: &Olhar) -> Option<Olhar> {
+        #[cfg(test)]
+        if let Some(said) = tests::olhar(&was.frame.path) {
+            return said;
+        }
+        #[cfg(test)]
+        if !self.has_app().await {
+            return Some(was.clone());
+        }
+        let conn = self.connection().await.ok()?;
+        tokio::time::timeout(PAGES_IN, olhar_de(&conn, &was.frame, was.is_browser)).await.ok()?
+    }
+
     /// The page of `win`, the window in front. `None` when it does not tell.
     pub(crate) async fn page_in(&self, win: &WmWindow, wm: &WmState) -> Option<PageNow> {
         #[cfg(test)]
@@ -2070,6 +2102,82 @@ pub(crate) enum Field {
     Nowhere,
     /// Nobody asked, nobody told, or there are several.
     Untold,
+}
+
+/// What a window shows, as far as the next act cares.
+#[derive(Debug, Clone)]
+pub(crate) struct Olhar {
+    frame: ObjRef,
+    /// The address of the page in a browser.
+    pagina: Option<String>,
+    is_browser: bool,
+    /// What has the keyboard: its role, its name and its place.
+    foco: Vec<(ObjRef, u32, String, Rect, bool)>,
+    /// The boxes and the menus that are open, and whether each is a box.
+    caixas: Vec<(ObjRef, bool)>,
+}
+
+impl Olhar {
+    /// Whether one field that takes a text has the keyboard, and nothing else.
+    pub(crate) fn tem_campo(&self) -> bool {
+        matches!(&self.foco[..], [(.., true)])
+    }
+
+    pub(crate) fn has_the_keyboard(&self, obj: &ObjRef) -> bool {
+        self.foco.iter().any(|(has, ..)| has == obj)
+    }
+
+    /// Whether the field `obj` has it, still with this name, and nothing else has.
+    pub(crate) fn is_only_in(&self, obj: &ObjRef, name: &str) -> bool {
+        let said = |name: &str| name.split_whitespace().collect::<Vec<_>>().join(" ");
+        matches!(&self.foco[..], [(has, _, called, _, true)] if has == obj && said(called) == said(name))
+    }
+
+    /// A field grows with its text, so its place only has to be about the same.
+    pub(crate) fn same_keyboard(&self, now: &Self) -> bool {
+        self.foco.len() == now.foco.len()
+            && self.foco.iter().zip(&now.foco).all(|(was, now)| (&was.0, was.1, &was.2) == (&now.0, now.1, &now.2) && (was.3 == now.3 || was.3.intersect(&now.3).is_some()))
+    }
+
+    /// Whether the same page is there, without a box that was not. A menu of the app is no matter for a scene, which opens some.
+    pub(crate) fn compara(&self, now: &Self, is_scene: bool) -> Result<(), crate::trava::Mudou> {
+        use crate::trava::Mudou;
+        if self.is_browser && (now.pagina.is_none() || self.pagina != now.pagina) {
+            return Err(Mudou::Pagina);
+        }
+        let is_new = |(obj, is_box): &&(ObjRef, bool)| (*is_box || !is_scene) && !self.caixas.iter().any(|(old, _)| old == obj);
+        if now.caixas.iter().any(|one| is_new(&one)) { Err(Mudou::Caixa) } else { Ok(()) }
+    }
+}
+
+/// All that [`Olhar`] is, asked of `frame` at once. `None` when any of it is not told.
+async fn olhar_de(conn: &zbus::Connection, frame: &ObjRef, is_browser: bool) -> Option<Olhar> {
+    const ANY: [i32; 5] = [-1; 5];
+    // A search stops at the border of a page.
+    let mut places = matches(conn, frame, DOCUMENT_ROLES.iter().copied(), STATE_SHOWING).await?;
+    let pagina = async { if is_browser { address(conn, &outer_page(conn, frame).await?).await } else { None } };
+    places.push(frame.clone());
+    let foco = join_all(places.iter().map(|place| matches_all(conn, place, ANY, 1 << STATE_FOCUSED)));
+    let caixas = join_all(places.iter().map(|place| matches(conn, place, POPUP_ROLES.iter().copied(), STATE_SHOWING)));
+    let (pagina, foco, caixas) = tokio::join!(pagina, foco, caixas);
+    let once = |found: Vec<Option<Vec<ObjRef>>>| {
+        let mut seen = HashSet::new();
+        Some(found.into_iter().collect::<Option<Vec<_>>>()?.into_iter().flatten().filter(|obj| obj != frame && seen.insert(obj.clone())).collect::<Vec<_>>())
+    };
+    let looks = once(foco)?.into_iter().map(|obj| async move {
+        let (role, name, area, states) = tokio::join!(read_role(conn, &obj), property(conn, &obj, "Name"), extents(conn, &obj), read_states(conn, &obj));
+        let (x, y, w, h) = area.unwrap_or_default();
+        let rect = Rect { x: x.into(), y: y.into(), w: w.into(), h: h.into() };
+        Some((role?, name.unwrap_or_default(), rect, states? >> STATE_EDITABLE & 1 == 1)).map(|(role, name, rect, editable)| (obj, role, name, rect, editable))
+    });
+    let foco = join_all(looks).await.into_iter().collect::<Option<Vec<_>>>()?;
+    // The page itself is said to have the keyboard along with its field.
+    let foco = foco.into_iter().filter(|(_, role, ..)| !DOCUMENT_ROLES.contains(role)).collect();
+    let boxes = once(caixas)?.into_iter().map(|obj| async move {
+        let is_box = read_role(conn, &obj).await.is_none_or(|role| [2, 16].contains(&role));
+        (obj, is_box)
+    });
+    Some(Olhar { frame: frame.clone(), pagina, is_browser, foco, caixas: join_all(boxes).await })
 }
 
 /// The page that `frame` shows, and not what is framed in it. `None` when that is not told in [`PAGES_IN`], and also for two side by side.
@@ -2949,6 +3057,33 @@ pub(crate) mod tests {
     thread_local! {
         /// The page of each window of a test. Without it the bus is asked.
         pub(crate) static PAGE: std::cell::RefCell<Option<Box<dyn Fn(&WmWindow) -> Option<PageNow>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// What each window of a test shows. Without it the bus is asked.
+        pub(crate) static OLHAR: std::cell::RefCell<Option<Box<dyn Fn(&str) -> Option<Olhar>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn olhar(id: &str) -> Option<Option<Olhar>> {
+        OLHAR.with_borrow(|olhar| olhar.as_ref().map(|olhar| olhar(id)))
+    }
+
+    /// A field that has the keyboard, where a test says nothing of it.
+    pub(crate) fn campo() -> Element {
+        let mut campo = element("Texto", 0.0, 0.0, false);
+        campo.states |= 1 << STATE_EDITABLE;
+        campo
+    }
+
+    /// The window `id` with the page `pagina`, where the keyboard is in the field `campo`, and with `caixas` open.
+    pub(crate) fn mostra(id: &str, pagina: Option<&str>, campo: Option<&Element>, caixas: &[&str]) -> Olhar {
+        Olhar {
+            frame: ObjRef::for_test("a", id),
+            pagina: pagina.map(String::from),
+            is_browser: pagina.is_some(),
+            foco: campo.iter().map(|e| (e.obj.clone(), 79, e.name.clone(), e.rect, e.is_editable())).collect(),
+            caixas: caixas.iter().map(|path| (ObjRef::for_test("a", path), true)).collect(),
+        }
     }
 
     pub(super) fn page(win: &WmWindow) -> Option<PageNow> {
