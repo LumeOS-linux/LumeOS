@@ -2679,6 +2679,7 @@ pub fn scene_event(scene: &Scene, trigger: &str) -> Value {
     json!({
         "trigger": trigger,
         "rev": scene.rev,
+        "window": scene.window_id,
         "app": scene.app_id,
         "title": scene.title,
         "build_ms": scene.build_ms,
