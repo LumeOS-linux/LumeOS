@@ -738,12 +738,10 @@ impl Cena {
             let more = if names.len() > TOLD { format!(" e mais {}", names.len() - TOLD) } else { String::new() };
             return (false, format!("Desenhei, mas não saiu tudo: faltou {}{more}.", names[..names.len().min(TOLD)].join(", ")));
         }
-        if self.plan.iter().any(|planned| planned.sight == Sight::Unclear) {
-            return (false, "Desenhei, mas não consegui conferir tudo pela foto: olhe se está como você quer.".into());
-        }
+        // Who could not see it does not say that it is done.
         let proven = self.plan.iter().filter(|planned| planned.sight == Sight::Right).count();
-        if proven * 2 < self.plan.len() {
-            return (true, format!("{done} Não consegui conferir tudo pela foto: olhe se está como você quer."));
+        if proven * 2 < self.plan.len() || self.plan.iter().any(|planned| planned.sight == Sight::Unclear) {
+            return (false, "Desenhei, mas não consegui conferir tudo pela foto: olhe se está como você quer.".into());
         }
         (true, done)
     }
@@ -1523,6 +1521,18 @@ pub(crate) mod tests {
         let (ok, says, drew, _) = drawn("corners-last", &[&[PLACE, END]], &[Fine, Lost]).await;
         assert!(ok, "{says}");
         assert_eq!(drew, ["polygon", "polygon", "polygon", "left"]);
+    }
+
+    /// Others cover them, so no picture shows them. A few of these are in every drawing.
+    #[tokio::test]
+    async fn a_drawing_of_which_most_was_not_seen_is_never_called_done() {
+        let of = |more: usize, color: &str| format!("free {color} {0} {0} {1} {0} {1} {1} {0} {1}\n", 300 - more, 500 + more);
+        let (small, middle, large) = (of(0, "red4"), of(20, "green3"), of(40, "blue3"));
+        let (ok, says, drew, asked) = drawn("hidden-most", &[&["scene ilustracao\n", &small, &middle, &large, END]], &[]).await;
+        assert!(!ok && says.contains("não consegui conferir tudo") && asked.len() == 1, "{says}");
+        assert_eq!(drew.len(), 4, "{drew:?}");
+        let (ok, says, ..) = drawn("hidden-one", &[&["scene ilustracao\n", &small, &large, END]], &[]).await;
+        assert!(ok, "{says}");
     }
 
     fn many() -> String {

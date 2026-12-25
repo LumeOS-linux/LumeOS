@@ -609,9 +609,14 @@ impl Lapis {
             if self.send(shared, vec![click(at)]).await.is_err() {
                 return false;
             }
-            let (sent, left) = *asked.get_or_insert_with(|| (Instant::now(), left.saturating_duration_since(Instant::now())));
+            let last = Instant::now();
+            let (sent, left) = *asked.get_or_insert_with(|| (last, left.saturating_duration_since(last)));
             if self.becomes_within(shared, Sign::Took(form), true, AGAIN).await {
-                self.queue.learns(left, sent.elapsed());
+                // A sign as soon as the click went out again: the one before was lost, which says nothing of how long the page takes.
+                let is_from_a_loss = last > sent && last.elapsed() <= 2 * self.queue.alone.unwrap_or_default();
+                if !is_from_a_loss {
+                    self.queue.learns(left, sent.elapsed());
+                }
                 return true;
             }
         }
@@ -1437,6 +1442,20 @@ pub(crate) mod tests {
         })
         .await;
         assert_eq!(app.now(&seen).drew, ["l"; 5]);
+    }
+
+    #[tokio::test]
+    async fn a_sign_that_was_lost_on_the_way_is_asked_for_again_and_teaches_nothing() {
+        let (shared, seen, app, mut lapis) = slow("lost-sign", 10).await;
+        lapis.queue.cost = 10.0;
+        daemon::as_task(&shared, async {
+            app.will_lose("click", 1, &seen);
+            // The first click on the panel is for the even fill.
+            assert_eq!(lapis.draw(&shared, &round(), &AREA).await, Ok(()));
+        })
+        .await;
+        assert!((6.0..14.0).contains(&lapis.queue.cost), "{}", lapis.queue.cost);
+        assert_eq!(told(&seen, 0).iter().filter(|what| what.starts_with("click 120")).count(), 5, "Architect, Sharp, Solid and two for the sign");
     }
 
     /// The colours are open for a moment, and what goes on the board then would only close them.
