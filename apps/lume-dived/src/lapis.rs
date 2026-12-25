@@ -1414,6 +1414,31 @@ pub(crate) mod tests {
         assert!(!now.repainted && !now.is_other_arrow);
     }
 
+    /// The button has the keyboard from the sign before until the page takes a click on the board. Read then, it told of a sign 1 ms after
+    /// the click, with up to 20 corners left (70 of 70, 25/12/2026).
+    #[tokio::test]
+    async fn a_sign_of_before_is_not_taken_for_a_new_one() {
+        let (shared, seen, app, mut lapis) = slow("old-sign", 5).await;
+        let page = Arc::clone(app.page.as_ref().unwrap());
+        let triangle = Shape::Polygon { points: vec![(400.0, 300.0), (500.0, 300.0), (450.0, 380.0)], paint: BLUE };
+        daemon::as_task(&shared, async {
+            lapis.draw(&shared, &triangle, &AREA).await.unwrap();
+            assert!(lapis.settles(&shared).await);
+            *page.each.lock().unwrap() = Duration::from_millis(40);
+            for _ in 0..4 {
+                // As a page that is slower than it told.
+                lapis.queue.cost = 5.0;
+                lapis.draw(&shared, &triangle, &AREA).await.unwrap();
+                assert!(lapis.is(&shared, Sign::Took(lapis.board.plain[0])).await == Some(true) && page.left() > Duration::from_millis(100), "the old one is there still");
+                assert!(lapis.settles(&shared).await);
+                assert_eq!(page.left(), Duration::ZERO);
+                assert!(lapis.queue.cost >= 5.0, "{}", lapis.queue.cost);
+            }
+        })
+        .await;
+        assert_eq!(app.now(&seen).drew, ["l"; 5]);
+    }
+
     /// The colours are open for a moment, and what goes on the board then would only close them.
     #[tokio::test]
     async fn the_pencil_and_the_text_tell_by_the_colours_which_are_closed_after_it() {
