@@ -24,7 +24,7 @@ use crate::art::{art, handle};
 use crate::maker::{Answer, Edit, Maker, Page, Spot, durations, matches};
 use crate::sentence::{self, Icon, Part, Piece};
 use crate::view::{GAP, PAD, ink, tile};
-use crate::{App, Engine, Message};
+use crate::{App, Message};
 
 /// The least a card is wide, and the most of them side by side.
 const CARD_W: f32 = 230.0;
@@ -399,7 +399,7 @@ impl App {
     /// Under the page: to try it, and to go on.
     fn foot<'a>(&'a self, maker: &'a Maker) -> View<'a> {
         let p = self.look;
-        let up = self.engine == Engine::Up;
+        let up = self.ready();
         let whole = maker.open(Page::Check, &self.catalog);
         let next = match maker.page {
             Page::When => Some(Page::Do),
@@ -415,6 +415,7 @@ impl App {
         let try_it = button(if maker.trying { "Trying…" } else { "Try It" }, p).size(ButtonSize::Large).icon(handle("play"));
         let try_it = try_it.on_press_maybe((up && whole && !maker.trying && !maker.busy).then_some(Message::Try)).view();
         let says = match (up, maker.page) {
+            (false, _) if self.unreadable() => "Your routines couldn’t be read.",
             (false, _) => "The routines service isn’t running.",
             (true, Page::When) if !whole => "Choose what starts it.",
             (true, _) if !whole => "Choose at least one thing to do.",

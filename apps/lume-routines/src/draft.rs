@@ -24,14 +24,16 @@ pub struct Draft {
     /// As it was before it was changed.
     pub was: Routine,
     pub routine: Routine,
+    /// The `id` it is to be saved with, when it has none.
+    pub fresh: String,
     /// Sent to be saved, with no answer yet.
     #[serde(default)]
     pub sent: Option<Sent>,
 }
 
 impl Draft {
-    pub fn new(page: Page, was: Routine, routine: Routine, sent: Option<Sent>) -> Draft {
-        Draft { v: V, page, was, routine, sent }
+    pub fn new(page: Page, was: Routine, routine: Routine, fresh: String, sent: Option<Sent>) -> Draft {
+        Draft { v: V, page, was, routine, fresh, sent }
     }
 }
 
@@ -94,11 +96,26 @@ impl Drafts {
     }
 }
 
+impl Drafts {
+    /// What is kept is on the disk even if the power goes now.
+    pub fn sync(&self) {
+        if let (Some((path, _)), Some(_)) = (&self.place, &self.kept)
+            && let Err(e) = File::open(path).and_then(|file| file.sync_all())
+        {
+            log::warn!("the draft may be lost with the power: {e}");
+        }
+    }
+}
+
 fn read(path: &Path) -> io::Result<Option<Draft>> {
     let text = match fs::read(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         text => text?,
     };
+    // The power went before it was written.
+    if text.is_empty() {
+        return Ok(None);
+    }
     // Why is not said: it could quote the routine.
     let draft = serde_json::from_slice::<Draft>(&text).ok().filter(|draft| draft.v == V);
     draft.map(Some).ok_or_else(|| io::Error::other("not a draft of this version"))
@@ -129,7 +146,7 @@ pub mod tests {
     fn draft(name: &str) -> Draft {
         let all: Routines = serde_json::from_str(include_str!("../tests/contrato/routines.json")).unwrap();
         let was = all.routines[0].clone();
-        Draft::new(Page::Check, was.clone(), Routine { name: name.into(), ..was }, None)
+        Draft::new(Page::Check, was.clone(), Routine { name: name.into(), ..was }, String::new(), None)
     }
 
     #[test]
@@ -160,6 +177,21 @@ pub mod tests {
         assert_eq!(Drafts::open(&folder).kept(), Some(&draft("Two")));
         drop(one);
         assert_eq!(Drafts::open(&folder).kept(), Some(&draft("One")));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_place_left_empty_is_free() {
+        let folder = place("empty");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("0.json"), "").unwrap();
+        let mut drafts = Drafts::open(&folder);
+        assert_eq!(drafts.kept(), None);
+        drafts.keep(Some(draft("One"))).unwrap();
+        drafts.sync();
+        drop(drafts);
+        assert_eq!(Drafts::open(&folder).kept(), Some(&draft("One")));
+        assert!(!folder.join("1.json").exists());
         fs::remove_dir_all(folder).unwrap();
     }
 

@@ -125,6 +125,8 @@ struct App {
     routines: Routines,
     /// The routines came, as they are.
     listed: bool,
+    /// They came, and not as a list this window knows.
+    unread: bool,
     /// Being turned on or off.
     going: HashMap<String, bool>,
     devices: State,
@@ -181,19 +183,25 @@ impl App {
             }
             News::Now(pc) => self.pc = pc,
             News::Routines(routines) => {
-                if !self.listed {
-                    // That they could not be read.
-                    self.trouble = None;
-                }
-                (self.routines, self.listed) = (routines, true);
+                (self.routines, self.listed, self.unread) = (routines, true, false);
                 self.settle();
             }
             News::Unread => {
-                self.listed = false;
-                self.trouble = Some("Your routines couldn’t be read. Nothing in them was changed.".into());
+                self.unread = true;
             }
         }
         Task::none()
+    }
+
+    /// The routines are there and could not be read, by the engine or here:
+    /// that is not to have none.
+    fn unreadable(&self) -> bool {
+        self.engine == Engine::Up && (self.unread || !self.pc.available)
+    }
+
+    /// Whether the engine may be asked to change something.
+    fn ready(&self) -> bool {
+        self.engine == Engine::Up && !self.unreadable()
     }
 
     /// Has on the disk what would be lost with the window; whether it is.
@@ -221,6 +229,7 @@ impl App {
                 return Task::none();
             }
         }
+        self.drafts.sync();
         // The next window may have the place: the process may end later.
         self.drafts = Drafts::default();
         self.maker = None;
@@ -243,12 +252,13 @@ impl App {
     }
 
     fn save(&mut self) -> Task<Message> {
+        let ready = self.ready();
         let Some(maker) = self.maker.as_mut().filter(|maker| !maker.busy) else { return Task::none() };
-        if self.engine != Engine::Up || !maker.open(Page::Check, &self.catalog) {
+        if !ready || !maker.open(Page::Check, &self.catalog) {
             return Task::none();
         }
         let (nth, routine) = (maker.nth, maker.finished(&self.catalog, &self.lists));
-        maker.send(routine.clone(), &self.routines.routines);
+        let routine = maker.send(routine);
         cosmic::task::future(async move { Message::Saved(nth, link::save(routine).await) })
     }
 
@@ -272,6 +282,14 @@ impl App {
         let maker = self.maker.as_mut().filter(|maker| maker.nth == nth)?;
         maker.busy = false;
         Some(maker)
+    }
+
+    /// `routine` in the list, before the engine tells of all of it.
+    fn listed_now(&mut self, routine: Routine) {
+        match self.routines.routines.iter_mut().find(|r| r.id == routine.id) {
+            Some(old) => *old = routine,
+            None => self.routines.routines.push(routine),
+        }
     }
 
     /// Saved with no answer, it may be in the list that came.
@@ -368,6 +386,7 @@ impl App {
                     }
                 });
             }
+            Message::New if !self.ready() => {}
             Message::New => {
                 self.make(Maker::new(&self.catalog));
                 // An app put in since the window opened.
@@ -405,10 +424,7 @@ impl App {
             }
             Message::Save => return self.save(),
             Message::Saved(nth, Ok(routine)) => {
-                match self.routines.routines.iter_mut().find(|r| r.id == routine.id) {
-                    Some(old) => *old = routine,
-                    None => self.routines.routines.push(routine),
-                }
+                self.listed_now(routine);
                 if self.waiting(nth).is_some() {
                     self.maker = None;
                     return self.answered();
@@ -419,15 +435,31 @@ impl App {
                     self.trouble = Some(refusal.says);
                     return Task::none();
                 };
-                if refusal.is_unknown() {
-                    maker.trouble = Some("The routines service didn’t answer. It may have been saved: look in the list before you save it again.".into());
+                if let Some(newer) = refusal.newer {
+                    let new = maker.is_new();
+                    if maker.settled(std::slice::from_ref(&newer)) {
+                        // It was saved the time before, with no answer.
+                        self.listed_now(*newer);
+                        self.maker = None;
+                    } else if new && !maker.is_new() {
+                        // What was saved then is an older one of this.
+                        let again = self.save();
+                        if self.maker.as_ref().is_some_and(|maker| maker.busy) {
+                            return again;
+                        }
+                    } else {
+                        maker.not_saved();
+                        maker.asked = Some(Asked::Stale(newer));
+                    }
+                } else if refusal.is_unknown() {
+                    maker.trouble = Some("The routines service didn’t answer. It may have been saved. You can save it again: it won’t be there twice.".into());
                     self.settle();
                 } else {
                     maker.not_saved();
-                    match refusal.newer {
-                        Some(newer) => maker.asked = Some(Asked::Stale(newer)),
-                        None if refusal.code == "unknown_routine" => maker.asked = Some(Asked::Gone),
-                        None => maker.trouble = Some(refusal.says),
+                    if refusal.code == "unknown_routine" {
+                        maker.asked = Some(Asked::Gone);
+                    } else {
+                        maker.trouble = Some(refusal.says);
                     }
                 }
                 return self.answered();
@@ -452,6 +484,10 @@ impl App {
                         return Task::none();
                     }
                     (None, None) => return Task::none(),
+                }
+                // It is still there: the window does not go without saying it.
+                if self.maker.is_some() {
+                    self.closing = false;
                 }
                 return self.answered();
             }
@@ -533,6 +569,7 @@ impl cosmic::Application for App {
             pc: now::Pc::default(),
             routines: Routines::default(),
             listed: false,
+            unread: false,
             going: HashMap::new(),
             devices: State::default(),
             asks: Asks::default(),
@@ -793,7 +830,9 @@ mod tests {
             tell(&mut app, Message::New);
             app.maker.as_mut().unwrap().routine = Routine { id: String::new(), rev: 0, name: "Mine".into(), ..all.routines[0].clone() };
             tell(&mut app, Message::Save);
-            let sent = app.maker.as_ref().unwrap().routine.clone();
+            let maker = app.maker.as_ref().unwrap();
+            let sent = Routine { id: maker.fresh.clone(), ..maker.routine.clone() };
+            let id = sent.id.clone();
             answer(&mut app, Err(Refusal::unknown()));
             assert!(app.maker.as_ref().is_some_and(|maker| !maker.busy && maker.trouble.is_some()));
             if changed {
@@ -801,7 +840,7 @@ mod tests {
             }
             let mut now = all.clone();
             if saved {
-                now.routines.push(Routine { id: "r-00000003".into(), rev: 1, ..sent });
+                now.routines.push(Routine { rev: 1, ..sent });
             }
             tell(&mut app, Message::News(News::Routines(now)));
             match (saved, changed) {
@@ -809,11 +848,57 @@ mod tests {
                 // What was changed since is saved over it, and not beside it.
                 (true, true) => {
                     let maker = app.maker.as_ref().unwrap();
-                    assert_eq!((maker.routine.id.as_str(), maker.routine.rev, mine(&app)), ("r-00000003", 1, Some("Later")));
+                    assert_eq!((maker.routine.id.as_str(), maker.routine.rev, mine(&app)), (id.as_str(), 1, Some("Later")));
                 }
                 (false, _) => assert!(app.maker.as_ref().is_some_and(Maker::is_new)),
             }
         }
+    }
+
+    /// Saved again after no answer, and it was there: it is one routine.
+    #[test]
+    fn a_new_one_saved_twice_is_there_once() {
+        for changed in [false, true] {
+            let mut app = app();
+            tell(&mut app, Message::New);
+            app.maker.as_mut().unwrap().routine = Routine { id: String::new(), rev: 0, name: "Mine".into(), ..app.routines.routines[0].clone() };
+            tell(&mut app, Message::Save);
+            let maker = app.maker.as_ref().unwrap();
+            let id = maker.fresh.clone();
+            assert!(lume_routines::routine::good_id(&id) && id.len() == 10 && id.starts_with("r-"), "{id}");
+            let first = Routine { id: id.clone(), rev: 1, ..maker.routine.clone() };
+            answer(&mut app, Err(Refusal::unknown()));
+            if changed {
+                tell(&mut app, Message::Edit(Edit::Name("Later".into())));
+            }
+            tell(&mut app, Message::Save);
+            assert_eq!(app.maker.as_ref().unwrap().fresh, id, "the same as before");
+            answer(&mut app, Err(Refusal { newer: Some(Box::new(first)), ..Refusal::of("stale") }));
+            if changed {
+                // It goes over the first, with nothing asked.
+                let maker = app.maker.as_ref().unwrap();
+                assert!(maker.busy && maker.asked.is_none());
+                assert_eq!((maker.routine.id.as_str(), maker.routine.rev, maker.routine.name.as_str()), (id.as_str(), 1, "Later"));
+            } else {
+                assert!(app.maker.is_none());
+                assert_eq!(app.routines.routines.iter().filter(|r| r.id == id).count(), 1);
+            }
+            // Another one has a name of its own.
+            app.maker = None;
+            tell(&mut app, Message::New);
+            assert_ne!(app.maker.as_ref().unwrap().fresh, id);
+        }
+    }
+
+    #[test]
+    fn a_change_saved_with_no_answer_is_not_of_somebody_else() {
+        let mut app = opened();
+        tell(&mut app, Message::Save);
+        let saved = Routine { rev: 5, ..app.maker.as_ref().unwrap().routine.clone() };
+        answer(&mut app, Err(Refusal::unknown()));
+        tell(&mut app, Message::Save);
+        answer(&mut app, Err(Refusal { newer: Some(Box::new(saved)), ..Refusal::of("stale") }));
+        assert!(app.maker.is_none() && app.routines.routines[0].name == "Mine");
     }
 
     #[test]
@@ -825,6 +910,86 @@ mod tests {
         assert!(maker.busy && maker.trouble.is_none() && app.unlisted.contains("app"));
         tell(&mut app, Message::Choices("app".into(), Ok(Vec::new())));
         assert!(app.unlisted.is_empty());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_to_have_none() {
+        let page = |app: &App| {
+            let laid = App { size: SIZE, ..copy(app) };
+            lume_ui::shell::window::words(laid.window(), SIZE).into_iter().map(|(word, _)| word).collect::<Vec<_>>().join("|")
+        };
+        // As the engine says it: a list with nothing, and why.
+        let mut app = app();
+        let state = json!({ "v": 1, "available": false, "why": "unreadable", "paused": false, "routines": [] });
+        tell(&mut app, Message::News(News::Now(serde_json::from_value(state).unwrap())));
+        tell(&mut app, Message::News(News::Routines(Routines::default())));
+        let says = page(&app);
+        assert!(says.contains("couldn’t be read") && !says.contains("No Routines Yet") && !says.contains("Stop All"), "{says}");
+        tell(&mut app, Message::New);
+        assert!(app.maker.is_none(), "there is nothing to save it over");
+        // Or in a form this window does not know.
+        let mut other = with(Drafts::default());
+        tell(&mut other, Message::News(News::Unread));
+        assert!(page(&other).contains("couldn’t be read"));
+        // Nothing is sent of one that was open.
+        let mut open = opened();
+        open.pc.available = false;
+        tell(&mut open, Message::Save);
+        assert!(!open.maker.as_ref().unwrap().busy);
+        // Read at last, all is as it was.
+        tell(&mut app, Message::News(News::Now(now::Pc { v: 1, ..now::Pc::default() })));
+        let says = page(&app);
+        assert!(says.contains("No Routines Yet") && !says.contains("couldn’t be read"), "{says}");
+    }
+
+    #[test]
+    fn a_window_closed_while_erasing_says_that_it_was_not() {
+        for (done, stays) in [(Err(Refusal::of("failed")), true), (Ok(Value::Null), false)] {
+            let mut app = app();
+            tell(&mut app, Message::Open("r-7f3a90c2".into()));
+            tell(&mut app, Message::Delete);
+            tell(&mut app, Message::Yes);
+            tell(&mut app, Message::Close);
+            assert!(app.closing);
+            let nth = app.maker.as_ref().unwrap().nth;
+            tell(&mut app, Message::Deleted(nth, "r-7f3a90c2".into(), done));
+            assert_eq!(app.maker.as_ref().is_some_and(|maker| maker.trouble.is_some()), stays);
+            assert!(!stays || !app.closing);
+        }
+    }
+
+    /// Where to press, for the proof in a virtual machine: see its script.
+    #[test]
+    #[ignore = "says it, and proves nothing"]
+    fn where_things_are() {
+        let say = |page: &str, app: &App| {
+            let laid = App { size: SIZE, ..copy(app) };
+            for (word, at) in lume_ui::shell::window::words(laid.window(), SIZE) {
+                println!("LUGAR {}", json!({ "page": page, "word": word, "x": at.center_x(), "y": at.center_y(), "w": at.width }));
+            }
+        };
+        let youtube = json!({ "kind": "site", "name": "YouTube", "title": "YouTube" });
+        let mut app = app();
+        say("one", &app);
+        app.pc = now::Pc::default();
+        say("idle", &app);
+        app.routines.routines.clear();
+        say("none", &app);
+        app.lists.insert("app".into(), vec![Choice { value: youtube.clone(), name: "YouTube".into(), detail: "Website".into(), icon: None }]);
+        tell(&mut app, Message::New);
+        say("when", &app);
+        tell(&mut app, Message::Edit(Edit::Set(Spot::When, "app".into(), youtube)));
+        say("when-chosen", &app);
+        tell(&mut app, Message::Edit(Edit::Page(Page::Do)));
+        say("do", &app);
+        tell(&mut app, Message::Edit(Edit::Act("screen.gray".into())));
+        say("do-chosen", &app);
+        tell(&mut app, Message::Edit(Edit::Page(Page::Check)));
+        say("check", &app);
+        let made = Routine { id: "r-00000001".into(), rev: 1, ..app.maker.as_ref().unwrap().finished(&app.catalog, &app.lists) };
+        app.maker = Some(Maker::of(made));
+        tell(&mut app, Message::Edit(Edit::Page(Page::Check)));
+        say("check-old", &app);
     }
 
     fn mine(app: &App) -> Option<&str> {
@@ -980,6 +1145,7 @@ mod tests {
             pc: app.pc.clone(),
             routines: app.routines.clone(),
             listed: app.listed,
+            unread: app.unread,
             going: app.going.clone(),
             devices: app.devices.clone(),
             asks: app.asks.clone(),

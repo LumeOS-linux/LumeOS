@@ -60,17 +60,29 @@ pub struct Sent {
     /// As it was in the maker, and as it was sent.
     made: Routine,
     routine: Routine,
-    /// The routines there were then.
-    before: Vec<String>,
+}
+
+/// It but for its name in the engine and how many times it was changed.
+fn bare(routine: &Routine) -> Routine {
+    Routine { id: String::new(), rev: 0, ..routine.clone() }
+}
+
+/// A name for a new one, drawn by chance: with the same one sent again, there
+/// is never a second of it.
+fn fresh() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let drawn = std::hash::RandomState::new().build_hasher().finish();
+    format!("r-{:08x}", drawn >> 32)
 }
 
 impl Sent {
     /// It among `all`, once it was saved.
     fn found<'a>(&self, all: &'a [Routine]) -> Option<&'a Routine> {
-        let bare = |r: &Routine| Routine { id: String::new(), rev: 0, ..r.clone() };
         all.iter().find(|r| {
-            let after = if self.routine.id.is_empty() { !self.before.contains(&r.id) } else { r.id == self.routine.id && r.rev > self.routine.rev };
-            after && bare(r) == bare(&self.routine)
+            // A new one just made is ours whatever it says: it may be of the
+            // time before, with no answer either.
+            let made = self.routine.rev == 0 && r.rev == 1;
+            r.id == self.routine.id && r.rev > self.routine.rev && (made || bare(r) == bare(&self.routine))
         })
     }
 }
@@ -117,6 +129,8 @@ pub struct Maker {
     pub busy: bool,
     pub trying: bool,
     pub trouble: Option<String>,
+    /// The `id` it is saved with while it has none.
+    pub fresh: String,
     sent: Option<Sent>,
 }
 
@@ -145,24 +159,29 @@ impl Maker {
             busy: false,
             trying: false,
             trouble: None,
+            fresh: fresh(),
             sent: None,
         }
     }
 
     /// One left when the window closed.
     pub fn back(draft: Draft) -> Maker {
-        Maker { was: draft.was, page: draft.page, sent: draft.sent, ..Maker::of(draft.routine) }
+        Maker { was: draft.was, page: draft.page, fresh: draft.fresh, sent: draft.sent, ..Maker::of(draft.routine) }
     }
 
     /// What of it would be lost.
     pub fn draft(&self) -> Option<Draft> {
-        self.changed().then(|| Draft::new(self.page, self.was.clone(), self.routine.clone(), self.sent.clone()))
+        self.changed().then(|| Draft::new(self.page, self.was.clone(), self.routine.clone(), self.fresh.clone(), self.sent.clone()))
     }
 
-    /// It goes to the engine as `routine`, with these there already.
-    pub fn send(&mut self, routine: Routine, all: &[Routine]) {
+    /// What goes to the engine of `routine`, which is it finished.
+    pub fn send(&mut self, mut routine: Routine) -> Routine {
         (self.busy, self.trouble) = (true, None);
-        self.sent = Some(Sent { made: self.routine.clone(), routine, before: all.iter().map(|r| r.id.clone()).collect() });
+        if self.is_new() {
+            routine.id = self.fresh.clone();
+        }
+        self.sent = Some(Sent { made: self.routine.clone(), routine: routine.clone() });
+        routine
     }
 
     /// Whether it is, or was, on its way to be saved.
@@ -182,17 +201,17 @@ impl Maker {
         if self.busy {
             return false;
         }
-        let Some((saved, made)) = self.sent.as_ref().and_then(|sent| Some((sent.found(all)?.clone(), sent.made.clone()))) else { return false };
+        let Some((saved, sent)) = self.sent.as_ref().and_then(|sent| Some((sent.found(all)?.clone(), sent.clone()))) else { return false };
         (self.sent, self.trouble) = (None, None);
         (self.routine.id, self.routine.rev) = (saved.id.clone(), saved.rev);
-        let all_of_it = Routine { id: made.id.clone(), rev: made.rev, ..self.routine.clone() } == made;
+        let all_of_it = bare(&self.routine) == bare(&sent.made) && bare(&saved) == bare(&sent.routine);
         self.was = saved;
         all_of_it
     }
 
     /// To be saved as one of its own.
     pub fn renew(&mut self) {
-        (self.routine.id, self.routine.rev) = (String::new(), 0);
+        (self.routine.id, self.routine.rev, self.fresh) = (String::new(), 0, fresh());
     }
 
     pub fn is_new(&self) -> bool {

@@ -155,7 +155,7 @@ impl App {
         let count = text::subheadline(count.to_string()).class(ink(p.fg_subtle));
         let all = side::item("Routines", Message::Back).icon(art("list", MARK, p.fg)).trailing(count).chosen(true).focused(active);
         let mut column = widget::column::with_capacity(3).push(side::list(vec![all], self.look)).push(widget::Space::new().height(Length::Fill));
-        if self.engine == Engine::Up {
+        if self.ready() {
             let (label, drawn) = if self.paused() { ("Resume", "play") } else { ("Stop All", "stop") };
             let stop = side::item(label, Message::Pause(!self.paused())).icon(art(drawn, MARK, p.fg));
             column = column.push(side::list(vec![stop], self.look));
@@ -191,10 +191,10 @@ impl App {
 
     fn list(&self) -> Element<'_, Message> {
         let p = self.look;
-        let new = button("New Routine", p).kind(Kind::Primary).size(ButtonSize::Large).icon(handle("plus")).on_press_maybe((self.engine == Engine::Up).then_some(Message::New));
+        let new = button("New Routine", p).kind(Kind::Primary).size(ButtonSize::Large).icon(handle("plus")).on_press_maybe(self.ready().then_some(Message::New));
         let mut head = widget::row::with_capacity(3).spacing(GAP).align_y(Alignment::Center);
         head = head.push(text::emphasized("Routines", Style::LargeTitle).class(ink(p.fg)).wrapping(Wrapping::None).width(Length::Fill));
-        if !self.sided() && self.engine == Engine::Up && !self.paused() {
+        if !self.sided() && self.ready() && !self.paused() {
             head = head.push(button("Stop All", p).size(ButtonSize::Large).icon(handle("stop")).on_press(Message::Pause(true)).view());
         }
         let mut page = widget::column::with_capacity(6).spacing(18).push(head.push(new.view()));
@@ -203,13 +203,15 @@ impl App {
         }
         if self.engine == Engine::Down {
             page = page.push(notice("The routines service isn’t running. Your routines are kept, and nothing happens until it is back.", p).icon(art("away", MARK, p.fg)).view());
+        } else if self.unreadable() {
+            page = page.push(notice("Your routines couldn’t be read. Nothing in them was changed, and none of them runs until they can be.", p).danger().view());
         } else if self.paused() {
             let resume = button("Resume", p).on_press(Message::Pause(false)).view();
             page = page.push(notice("All routines are stopped.", p).icon(art("stop", MARK, p.fg)).action(resume).view());
         }
         let (mut active, mut ready) = (Vec::new(), Vec::new());
         // What was there before the engine went is not said to be on.
-        let up = self.engine == Engine::Up;
+        let up = self.ready();
         for routine in &self.routines.routines {
             let on = up && self.pc.of(&routine.id).is_some_and(|now| now.active);
             if on { &mut active } else { &mut ready }.push(self.mine(routine));
@@ -220,7 +222,7 @@ impl App {
         }
         if active.is_empty() && ready.is_empty() {
             // There are none only when the engine said so.
-            return self.scrolled(if self.listed { page.push(self.empty()) } else { page });
+            return self.scrolled(if self.listed && !self.unreadable() { page.push(self.empty()) } else { page });
         }
         if !active.is_empty() {
             page = page.push(group("On now", active, p).view());
@@ -275,7 +277,7 @@ impl App {
 
     fn mine(&self, routine: &Routine) -> Row<'_, Message> {
         let p = self.look;
-        let up = self.engine == Engine::Up;
+        let up = self.ready();
         let trigger = self.catalog.trigger(&routine.when.id);
         let app = trigger.and_then(|t| t.params.iter().find_map(|param| self.app_icon(&param.kind, routine.when.params.get(&param.id)?)));
         let now = self.pc.of(&routine.id).filter(|_| up);

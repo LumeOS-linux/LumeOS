@@ -4,13 +4,26 @@
 
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Pc {
     pub v: u32,
+    /// Not when its routines could not be read: the list with it is empty.
+    #[serde(default = "yes")]
+    pub available: bool,
     #[serde(default)]
     pub paused: bool,
     #[serde(default)]
     pub routines: Vec<Now>,
+}
+
+impl Default for Pc {
+    fn default() -> Pc {
+        Pc { v: 0, available: true, paused: false, routines: Vec::new() }
+    }
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -65,7 +78,7 @@ mod tests {
     fn the_contracts_state_is_read() {
         let pc: Pc = serde_json::from_str(include_str!("../tests/contrato/state-pc.json")).unwrap();
         assert!(pc.of("r-7f3a90c2").is_some_and(|r| r.active && r.since_ms.is_some() && r.error.is_none()));
-        assert!(pc.of("another").is_none());
+        assert!(pc.of("another").is_none() && pc.available);
     }
 
     #[test]

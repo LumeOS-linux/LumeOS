@@ -115,15 +115,10 @@ pub async fn ask(request: Value) -> Result<Value, Refusal> {
     away(move || ask_at(&engine(), &request)).await
 }
 
+/// Saves it. A new one goes with an `id` of ours and `rev` 0.
 pub async fn save(routine: Routine) -> Result<Routine, Refusal> {
     let base = routine.rev;
-    let mut sent = serde_json::to_value(&routine).map_err(|_| Refusal::failed())?;
-    if routine.id.is_empty()
-        && let Some(sent) = sent.as_object_mut()
-    {
-        sent.remove("id");
-    }
-    let saved = ask(json!({ "cmd": "save", "routine": sent, "base_rev": base })).await?;
+    let saved = ask(json!({ "cmd": "save", "routine": routine, "base_rev": base })).await?;
     serde_json::from_value(saved).map_err(|_| Refusal::unknown())
 }
 
