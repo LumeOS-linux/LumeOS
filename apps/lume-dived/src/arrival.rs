@@ -125,7 +125,7 @@ impl Not {
             Self::Field => "is there, but none of its fields has the keyboard".into(),
             Self::Framed => "is there, but the keyboard is in a page that is framed in it".into(),
             Self::FieldTold => "is there, but does not tell which field has the keyboard".into(),
-            Self::Moved => "went on to another address".into(),
+            Self::Moved => "is not the one in front any more".into(),
             Self::Another => "has the address of the one that was there".into(),
             Self::ThisSite => format!("is not there: asked for {}, and it shows {}", asked.unwrap_or("a site"), there.unwrap_or("no site")),
             Self::ThisPage => "is another one of the same site".into(),

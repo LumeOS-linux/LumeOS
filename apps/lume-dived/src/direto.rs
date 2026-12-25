@@ -894,8 +894,11 @@ const COMES_NEXT: Duration = Duration::from_millis(40);
 /// How long a slow page took until its field had the keyboard, once its address was there.
 const FIELD_IN: Duration = Duration::from_millis(1000);
 
+/// What the model is to do when the page that took a text is not in front any more. What is there now may be a talk with somebody else.
+const ELSEWHERE: &str = "The text before it went to a page that is not this one. Write nothing and erase nothing here. See in the new picture where you are, and go back to the right page first";
+
 /// What the model is to do about a text that nobody read back.
-const IN_PART: &str = "The text before it was sent, but it may have come in incomplete. In the new picture compare it with what you wanted to write. If all of it is there, do not write it again, and go on with what did not go out. If something is missing, erase it and write it again. Do not open it again";
+const IN_PART: &str = "The text before it was sent, but it may have come in incomplete. In the new picture look first whether the window and the page that took it are still in front: if not, write nothing and go back there. Then compare it with what you wanted to write. If all of it is there, do not write it again, and go on with what did not go out. If something is missing, erase it and write it again. Do not open it again";
 
 impl Opened {
     /// Whether `w`, which is in front, shows it. What was in front before may be a talk with somebody, or a terminal, that takes the text and its
@@ -958,7 +961,11 @@ impl Opened {
         );
         let id = came.map_err(|not| {
             let why = not.says(arrival::host(url).as_deref(), there.as_deref().and_then(arrival::host).as_deref());
-            let then = if self.took.is_some() { IN_PART } else { "Look at the new picture, click the field that the text is for, and write then, without opening it again" };
+            let then = match &self.took {
+                None => "Look at the new picture, click the field that the text is for, and write then, without opening it again",
+                Some(_) if not.is_bare() => IN_PART,
+                Some(_) => ELSEWHERE,
+            };
             format!("não foi feito: the page that you opened {why}, so this did not go out. {then}")
         })?;
         // Nobody saw this page: it gets a text, and no click.
@@ -2045,7 +2052,7 @@ pub(crate) mod tests {
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
             let heard = asked.lines().nth(1).unwrap_or_default();
             let wrote = usize::from(!name.ends_with("first-break"));
-            let hears = if wrote == 1 { "may have come in incomplete" } else { "Nothing was written yet" };
+            let hears = if wrote == 1 { "are still in front: if not, write nothing" } else { "Nothing was written yet" };
             if to != vec![then[0].0; wrote + usize::from(next)] || !heard.contains(hears) || heard.contains(LIA) || heard.contains("press enter there") || heard.contains("only press enter") {
                 wrong.push(format!("{name}: {to:?}: {summary}: {heard}"));
             }
@@ -2067,8 +2074,8 @@ pub(crate) mod tests {
         let cases: [(&str, Shown, Option<&str>); 4] = [
             ("stays", chat, None),
             ("loses-it", &[("1", "Chat", LIA, true)], Some("none of its fields has the keyboard")),
-            ("goes-on", &[("1", "Chat", "https://chat.com/c/3", false)], Some("went on to another address")),
-            ("another", &[("2", "Chat", LIA, false), ("1", "Chat", LIA, false)], Some("went on to another address")),
+            ("goes-on", &[("1", "Chat", "https://chat.com/c/3", false)], Some("is not the one in front any more")),
+            ("another", &[("2", "Chat", LIA, false), ("1", "Chat", LIA, false)], Some("is not the one in front any more")),
         ];
         for (name, then, why) in cases {
             let (sock, seen) = daemon::tests::fake_comp(&format!("field-{name}"), "ok");
@@ -2089,7 +2096,10 @@ pub(crate) mod tests {
             }
             assert_eq!(daemon::tests::inputs(&seen), if why.is_none() { 2 } else { 1 }, "{name}: {:?}", this.broken);
             assert_eq!(this.broken.is_some(), why.is_some(), "{name}: {:?}", this.broken);
-            assert!(this.broken.iter().all(|broken| broken.contains(why.unwrap()) && broken.contains("may have come in incomplete") && !broken.contains("/c/")), "{name}: {:?}", this.broken);
+            assert!(this.broken.iter().all(|broken| broken.contains(why.unwrap()) && !broken.contains("/c/")), "{name}: {:?}", this.broken);
+            // Only in the page that took the first text there is anything to write again.
+            let again = |broken: &String| (broken.contains("may have come in incomplete") && broken.contains("write it again"), broken.contains("Write nothing and erase nothing here"));
+            assert!(this.broken.iter().map(again).all(|told| told == (name == "loses-it", name != "loses-it")), "{name}: {:?}", this.broken);
         }
     }
 
