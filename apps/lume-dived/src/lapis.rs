@@ -180,18 +180,24 @@ pub(crate) async fn closes_what_was_left(shared: &Arc<Mutex<SharedState>>) -> Re
 }
 
 /// A stop also leaves the tools as the drawing needs them: they stay after each shape. The next drawing would take that for the wish of the
-/// user, and keep it. So the first act that finds the board in front puts it back, once. Not over what the user has chosen there or writes:
-/// that would be gone, and the act may be for it.
-pub(crate) async fn gives_the_lock_back(shared: &Arc<Mutex<SharedState>>) {
+/// user, and keep it. So the next request for one puts it back, before the model sees the board: this also takes the tool out of the hand,
+/// and what the model does next counts on the tool that it saw or chose. Not over what the user has chosen there or writes: that would be
+/// gone, and the request may be for it. Then it waits for the request after that. Whether anything may have gone out.
+pub(crate) async fn gives_the_lock_back(shared: &Arc<Mutex<SharedState>>) -> bool {
     let is_there = |st: &SharedState| st.left_locked.as_ref().and_then(|left| left.is_in_front(&st.wm_state)).is_some();
     if !is_there(&*shared.lock().await) {
-        return;
+        return false;
+    }
+    // In a line that is open no key does anything. Once it is closed, what is chosen is that line and nothing of the user.
+    let had_a_line = shared.lock().await.open_line.is_some();
+    if closes_what_was_left(shared).await.is_err() {
+        return false;
     }
     let scene = crate::actions::refresh_scene(shared, "lapis").await;
     if scene.focused_field().is_some() {
-        return;
+        return had_a_line;
     }
-    let Some(mut lapis) = Lapis::sees(shared, scene).await.filter(|lapis| !lapis.board.has_chosen(&lapis.scene)) else { return };
+    let Some(mut lapis) = Lapis::sees(shared, scene).await.filter(|lapis| had_a_line || !lapis.board.has_chosen(&lapis.scene)) else { return had_a_line };
     #[cfg(test)]
     if let Some(eyes) = tests::EYES.take() {
         lapis.eyes = eyes;
@@ -201,7 +207,7 @@ pub(crate) async fn gives_the_lock_back(shared: &Arc<Mutex<SharedState>>) {
     let began = Instant::now();
     let went = lapis.unlocks(shared).await;
     trace::emit("lapis.lock_back", json!({ "ms": began.elapsed().as_millis() as u64, "why": went.as_ref().err().map(|missed| &missed.why) }));
-    shared.lock().await.left_locked = None;
+    true
 }
 
 /// Begins as all that surely did nothing: see `direto::surely_nothing`.
@@ -980,6 +986,10 @@ pub(crate) mod tests {
     struct Browser {
         /// The user made the tools stay.
         locked: bool,
+        /// The user has a shape chosen.
+        chosen: bool,
+        /// This many corners of a line are there already.
+        corners: usize,
         /// Its tree tells what was there at the reading before.
         lags: bool,
         /// It takes one input after the other, and is at each of them for so long. Without it: all of them at once.
@@ -1097,7 +1107,8 @@ pub(crate) mod tests {
 
         /// What it is once it got the first `until` inputs.
         fn after(seen: &Shut<Vec<Value>>, how: &Browser, until: usize) -> Self {
-            let mut app = Self { tool: "v".into(), locked: how.locked, ..Self::default() };
+            let corners: Vec<_> = (0..how.corners).map(|n| (300.0 + 90.0 * n as f64, 200.0)).collect();
+            let mut app = Self { tool: if how.corners > 0 { "l" } else { "v" }.into(), locked: how.locked, selects: how.chosen, corners, ..Self::default() };
             let mut loses = *how.loses.lock().unwrap();
             let mut is_lost = |what: &str, n: usize| {
                 let Some((lost, from, after)) = loses.filter(|(lost, from, _)| *lost == what && n >= *from) else { return false };
@@ -1960,6 +1971,45 @@ pub(crate) mod tests {
         let now = app.now(&seen);
         assert_eq!((now.locked, now.tool.as_str(), now.open), (false, "v", None), "{:?}", told(&seen, 0));
         assert_eq!(gives().await, 0, "once");
+    }
+
+    /// The model works with the tool that it chose, or that the picture showed it in hand: nothing takes that away between two of its acts.
+    #[tokio::test]
+    async fn the_lock_that_a_stop_left_goes_before_the_model_sees_the_board_and_never_between_its_acts() {
+        const R: &str = "press r\n";
+        const DRAG: &str = "drag 200 100 300 200\n";
+        const DONE: &[&str] = &["done \"Feito.\"\n"];
+        // the first key of the model lets go of what the user has chosen, and then nothing would be in the way of the lock any more
+        for (name, app, stays) in [
+            ("free", Browser { locked: true, ..Browser::default() }, false),
+            ("chosen", Browser { locked: true, chosen: true, ..Browser::default() }, true),
+            ("line", Browser { locked: true, corners: 2, ..Browser::default() }, false),
+        ] {
+            for (replies, mut says) in [("one", vec![&[R, DRAG][..]]), ("two", vec![&[R][..], &[DRAG][..]])] {
+                let name = format!("lapis-between-{name}-{replies}");
+                says.push(DONE);
+                let (cli, mind) = direct::tests::writes(&name, &says, false);
+                let (shared, seen, task) = direct::tests::turn_of(&name, "desenha", mind).await;
+                {
+                    let mut st = shared.lock().await;
+                    let left = Left { window: "1".into(), title: st.wm_state.windows[0].title.clone() };
+                    st.open_line = (app.corners > 0).then(|| left.clone());
+                    st.left_locked = Some(left);
+                }
+                let (sees, how) = (Arc::clone(&seen), app.clone());
+                describe_app(move || how.now(&sees).scene());
+                let (sees, how) = (Arc::clone(&seen), app.clone());
+                EYES.set(Some(Eyes::Told(Box::new(move |sign| how.now(&sees).tells(sign)))));
+                let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+                describe_screen(None);
+                EYES.take();
+                let now = app.now(&seen);
+                let drew: Vec<&str> = now.drew.iter().map(String::as_str).filter(|tool| *tool != "l").collect();
+                assert_eq!((ok, summary.as_str(), drew), (true, "Feito.", vec!["r"]), "{name}: {:?}", told(&seen, 0));
+                assert_eq!((now.locked, shared.lock().await.left_locked.is_some()), (stays, stays), "{name}: {:?}", told(&seen, 0));
+                assert_eq!(std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap().lines().count(), says.len(), "{name}");
+            }
+        }
     }
 
     /// With another tool the stroke would drag away what the user drew.

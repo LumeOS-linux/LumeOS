@@ -205,9 +205,9 @@ struct Line {
 /// Why there is no scene.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoScene {
-    /// The hands do not know the app in front.
+    /// The hands do not know the app in front, or nobody sees its board.
     App,
-    /// Something is on its board already, and a scene fills all of it.
+    /// Something is on its board already, and a scene fills all of it. A grid looks the same.
     Taken,
 }
 
@@ -253,7 +253,7 @@ impl Cena {
         let (is_empty, welcome) = (before.as_ref().is_some_and(|before| before.is_blank(&Area { y: area.y + HELP, h: area.h - HELP, ..area })), hand.welcomes(&area));
         trace::emit("direct.board", json!({ "empty": is_empty, "welcome": welcome }));
         if !is_empty && !welcome {
-            return Err(NoScene::Taken);
+            return Err(if before.is_some() { NoScene::Taken } else { NoScene::App });
         }
         Ok(Self {
             hand, area, before, kind: None, lines: Vec::new(), plan: Vec::new(), lost: Vec::new(), owed: Vec::new(), skipped: Vec::new(), title: None, background: true, over: false, missed_in_a_row: 0, drawn: 0, asked: false, acted: None, took_back: false, is_taken: false,
@@ -291,10 +291,12 @@ impl Cena {
                 if self.kind.is_none() {
                     // The model still writes meanwhile.
                     self.hand.ready(shared).await.map_err(|missed| missed.why)?;
-                    self.before = self.blank(shared).await;
-                    if self.before.is_none() {
-                        self.is_taken = true;
-                        return Err("something is on the board already, and it must stay in sight".into());
+                    match self.blank(shared).await {
+                        Ok(blank) => self.before = Some(blank),
+                        Err(why) => {
+                            self.is_taken = why == NoScene::Taken;
+                            return Err(if self.is_taken { "something is on the board already, and it must stay in sight" } else { "no picture shows the board" }.into());
+                        }
                     }
                 }
                 self.kind.get_or_insert(kind);
@@ -368,18 +370,21 @@ impl Cena {
         })
     }
 
-    /// The board without a welcome or a line of help, for these go away with the first tool. `None`: something is on it, or nobody sees.
-    async fn blank(&self, shared: &Arc<Mutex<SharedState>>) -> Option<Photo> {
+    /// The board without a welcome or a line of help, for these go away with the first tool.
+    async fn blank(&self, shared: &Arc<Mutex<SharedState>>) -> Result<Photo, NoScene> {
         const TRIES: usize = 4;
+        let mut why = NoScene::App;
         for nth in 0..TRIES {
             if nth > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             }
-            if let Some(photo) = photo(shared).await.filter(|photo| photo.is_blank(&self.area)) {
-                return Some(photo);
+            let Some(photo) = photo(shared).await else { continue };
+            if photo.is_blank(&self.area) {
+                return Ok(photo);
             }
+            why = NoScene::Taken;
         }
-        None
+        Err(why)
     }
 
     /// One shape, and once more at once when surely nothing of it is there: it is still its turn.
@@ -1188,6 +1193,8 @@ pub(crate) mod tests {
         /// It tells so at once, and paints when it can.
         static HASTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static COMING: std::cell::RefCell<Vec<(Instant, RgbImage)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// No picture can be read.
+        static BLIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The most that the page was behind.
         static BEHIND: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
         pub(crate) static DREW: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1206,7 +1213,7 @@ pub(crate) mod tests {
             use base64::Engine;
             let mut bytes = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&paper).unwrap();
-            let base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let base64 = if BLIND.get() { String::new() } else { base64::engine::general_purpose::STANDARD.encode(bytes) };
             crate::capture::PICTURE.set(Some(CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, base64, ..CapturedFrame::default() }));
         }
     }
@@ -1809,23 +1816,38 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn on_a_board_that_has_something_the_model_and_the_user_hear_so() {
         let done: &[&str] = &["done \"Desenhei.\"\n"];
+        const SCENE: &[&str] = &[PLACE, THINGS, END];
         let stroke = Shape::Line { points: vec![(960.0, 700.0), (985.0, 720.0)], color: INK, smooth: false };
-        for (name, then, says) in [
-            ("taken-does-nothing", done, (false, "Não desenhei: o quadro já tem algo, e não consegui desenhar ao lado. Abra um quadro vazio e peça de novo.")),
-            ("taken-by-hand", &["press a\n"], (true, "Desenhei.")),
+        // Of one at the top nobody knows before the app is ready: it may be the help of the app.
+        let on_top = Shape::Text { at: (500.0, 25.0), text: "algo no alto".into(), color: INK, size: Size::Name };
+        let nothing = (false, "Não desenhei: o quadro parece já ter algo, um desenho ou a grade, e não consegui desenhar ao lado. Abra um quadro vazio, sem grade, e peça de novo.");
+        for (name, on, replies, says, tells) in [
+            ("taken-does-nothing", &stroke, vec![SCENE, done, done], nothing, 1),
+            ("taken-by-hand", &stroke, vec![SCENE, &["press a\n"], done], (true, "Desenhei."), 1),
+            ("taken-on-top", &on_top, vec![SCENE, SCENE, done, done], nothing, 2),
         ] {
-            let (cli, mind) = crate::direct::tests::writes(name, &[&[PLACE, THINGS, END], then, done], false);
+            let (cli, mind) = crate::direct::tests::writes(name, &replies, false);
             let (shared, _seen, task) = crate::direct::tests::turn_of(name, "desenha", mind).await;
             DREW.take();
-            let fake = Fake::new(&[]).with(std::slice::from_ref(&stroke));
+            let fake = Fake::new(&[]).with(std::slice::from_ref(on));
             fake.shows();
             FAKE.set(Some(fake));
             let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
             assert_eq!((ok, summary.as_str()), says, "{name}");
-            assert!(DREW.take().is_empty(), "{name}");
+            assert!(DREW.take().iter().all(|what| what == "left"), "{name}");
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
-            assert!(asked.lines().nth(1).unwrap().contains("something is on it already"), "{name}: {asked}");
+            let told = asked.lines().nth(tells).unwrap();
+            assert!(told.contains("something is on it already") && told.contains("in the empty space next to it"), "{name}: {asked}");
         }
+        // Without a picture nobody knows what is there, and nobody is told that something is.
+        let (cli, mind) = crate::direct::tests::writes("taken-unseen", &[SCENE, done, done], false);
+        let (shared, _seen, task) = crate::direct::tests::turn_of("taken-unseen", "desenha", mind).await;
+        BLIND.set(true);
+        FAKE.set(Some(Fake::new(&[])));
+        let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+        BLIND.set(false);
+        let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+        assert!(!ok && !summary.contains("já ter algo") && !asked.contains("something is on"), "{summary}: {asked}");
     }
 
     /// What the user has out of sight would come under the scene.

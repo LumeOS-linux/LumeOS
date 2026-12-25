@@ -798,7 +798,7 @@ fn is_full_screen(wm: &WmState) -> bool {
 }
 
 /// The model heard it too, and drew nothing next to what is there.
-const TAKEN: &str = "Não desenhei: o quadro já tem algo, e não consegui desenhar ao lado. Abra um quadro vazio e peça de novo.";
+const TAKEN: &str = "Não desenhei: o quadro parece já ter algo, um desenho ou a grade, e não consegui desenhar ao lado. Abra um quadro vazio, sem grade, e peça de novo.";
 
 /// Maximizes the window `id`. Once: the same double click takes a maximized one back. When it grew, it waits until the window and the
 /// screen are at rest, for the model takes its places from the picture that comes next.
@@ -954,6 +954,12 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                     Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
                 };
             }
+        }
+        if round == 1 && !is_full && is_to_draw(request) && Allowed::here().is_some() && crate::lapis::gives_the_lock_back(shared).await {
+            look = match self::look(shared, None).await {
+                Ok(look) => look,
+                Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
+            };
         }
         if let Some(scene) = look.scene.take() {
             look.scene = Some(list_again(shared, &mut listed_before, scene).await);
@@ -1131,7 +1137,6 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         history.append(&mut this.ran.clone());
         of_scene.append(&mut this.of_scene);
         is_to_draw_now |= this.no_scene;
-        only_that = this.ran.is_empty() && if this.no_scene { is_taken } else { only_that };
         remember(&mut notes, &this.notes);
         undone = match (&this.broken, this.ran.is_empty() || this.no_scene) {
             (Some(_), false) => Some(Undone::InPart),
@@ -1143,8 +1148,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             // Nothing of it was drawn.
             unready.leaves(shared).await;
             takes_no_scene = true;
-            only_that |= unready.is_taken() && this.ran.is_empty();
+            is_taken = unready.is_taken();
         }
+        only_that = this.ran.is_empty() && if this.no_scene { is_taken } else { only_that };
         let drawing = &mut cena;
         if let Some(cena) = drawing.as_mut().filter(|cena| cena.began()) {
             let stops = |why: &str| format!("Parei no meio do desenho: {why}");
@@ -1292,7 +1298,8 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
         this.of_scene.push(line.said.clone());
         if let Err(why) = cena.part(shared, &line.said, part).await {
             this.no_scene = !cena.began();
-            this.broken = Some(if cena.began() { why } else { format!("this app takes no scene now ({why}). Draw with the pointer and the keys instead") });
+            let at = if cena.is_taken() { ", in the empty space next to it" } else { "" };
+            this.broken = Some(if cena.began() { why } else { format!("this app takes no scene now ({why}). Draw with the pointer and the keys instead{at}") });
         }
         return;
     }
@@ -1309,7 +1316,6 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Roun
         this.broken = Some(format!("{:?} failed: {why}", line.said));
         return;
     }
-    crate::lapis::gives_the_lock_back(shared).await;
     hands.since = Some(Instant::now());
     let tugs = hands.leash.as_ref().and_then(Leash::tugs);
     let went = {
