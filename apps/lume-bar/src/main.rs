@@ -603,7 +603,9 @@ impl Bar {
         {
             Task::none()
         } else {
-            let hanging = self.surfaces.close_hanging(&shared!(self));
+            // Its layer forgotten, the screen it was on is gone (`layer_left`).
+            let there = self.surface.is_some();
+            let hanging = self.surfaces.close_hanging(&shared!(self), there);
             let old = self.surface.take().map(|(id, _)| destroy_layer_surface(id)).unwrap_or_else(Task::none);
             let id = window::Id::unique();
             self.surface = Some((id, output.clone()));
@@ -2147,6 +2149,24 @@ mod tests {
         OnOutputs::main("HDMI-A-1");
         b.say(Message::SettingsChanged);
         assert!(!b.bar.surfaces.is_open("wifi"));
+    }
+
+    /// The open island's screen goes: it closes at once, for it is never drawn
+    /// again there and its folding would not end.
+    #[test]
+    fn the_island_closes_with_its_screen() {
+        let mut b = OnOutputs::new("HDMI-A-1", 2);
+        b.output(Some("eDP-1"), 0, true);
+        b.output(Some("HDMI-A-1"), 1, true);
+        {
+            let _on = b.rt.enter();
+            let env = b.bar.env();
+            drop(b.bar.surfaces.open_now("island", &shared!(b.bar), env));
+        }
+        assert!(b.bar.surfaces.is_open("island"));
+        b.output(None, 1, false);
+        assert_eq!(b.on().0, 0);
+        assert!(!b.bar.surfaces.is_open("island"));
     }
 
     /// Every output out and the same one back: the layer went with the first,

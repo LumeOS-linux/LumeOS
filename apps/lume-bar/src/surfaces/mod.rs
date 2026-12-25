@@ -2690,8 +2690,15 @@ impl Registry {
     /// Closes what hangs from the bar, which goes to another screen. Not what
     /// is in the middle of one: the display-mode picker is what moves the bar,
     /// and closed while it waits for a monitor it would call the change off.
-    pub fn close_hanging(&mut self, shared: &Shared) -> Task<Message> {
-        self.close_smooth(shared, |p| p != Placement::Center)
+    /// With the screen it was on no more `there`, at once: nothing is drawn on
+    /// it, and the island would wait for its last frame.
+    pub fn close_hanging(&mut self, shared: &Shared, there: bool) -> Task<Message> {
+        let hangs = |p| p != Placement::Center;
+        if there {
+            return self.close_smooth(shared, hangs);
+        }
+        let names: Vec<_> = self.slots().iter().filter(|s| s.modal() && hangs(s.placement())).map(|s| s.name()).collect();
+        Task::batch(names.into_iter().map(|n| self.snap_close(n)).collect::<Vec<_>>())
     }
 
     fn close_smooth(&mut self, shared: &Shared, which: impl Fn(Placement) -> bool) -> Task<Message> {
@@ -3920,13 +3927,21 @@ mod popover_tests {
     fn what_hangs_from_the_bar_closes_and_the_mode_picker_stays() {
         let b = Bench::new();
         let _runtime = b.rt.enter();
-        for (name, stays) in [("wifi", false), ("cc", false), ("system_menu", false), ("projection_osd", true)] {
-            let mut reg = Registry::default();
-            let _ = asked(reg.open(name, None, None, false, &b.shared(), b.env()));
-            assert!(reg.is_open(name), "{name}");
-            let _ = asked(reg.close_hanging(&b.shared()));
-            assert_eq!(reg.is_open(name), stays, "{name}");
+        for there in [true, false] {
+            for (name, stays) in [("wifi", false), ("cc", false), ("system_menu", false), ("projection_osd", true)] {
+                let mut reg = Registry::default();
+                let _ = asked(reg.open(name, None, None, false, &b.shared(), b.env()));
+                assert!(reg.is_open(name), "{name}");
+                let _ = asked(reg.close_hanging(&b.shared(), there));
+                assert_eq!(reg.is_open(name), stays, "{name}, its screen there: {there}");
+            }
         }
+        // The island goes at once with its screen.
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("island", None, None, false, &b.shared(), b.env()));
+        assert!(reg.is_open("island"));
+        let _ = asked(reg.close_hanging(&b.shared(), false));
+        assert!(!reg.is_open("island"));
     }
 
     /// `open logout` from the socket is `leave log-out`: opened at once, after
