@@ -100,6 +100,27 @@ async fn with_a_vault_in_a_tab_nothing_goes_out() {
     assert!(!runs("private-tab-common", |_| {}).await.2.is_empty(), "another tab does not hold it back");
 }
 
+/// The tab was a common one when the request began, and the vault by the time of the picture. Its window says nothing of it.
+#[tokio::test]
+async fn a_tab_that_becomes_a_vault_before_the_picture_keeps_it_from_the_model() {
+    let tab = |name: &str| {
+        let mut tab = crate::scene::tests::element(name, 10.0, 10.0, false);
+        (tab.role, tab.states) = ("tab", 1 << 23);
+        shows(tab)
+    };
+    let (common, vault) = (tab("Notícias"), tab("Cofre do Bitwarden"));
+    let (cli, mind) = writes("private-tab-during", &[&["press a\n"]], false);
+    let (shared, seen, task) = turn_of("private-tab-during", "aperta a tecla a", mind).await;
+    let mut events = shared.lock().await.events_tx.subscribe();
+    crate::actions::tests::describe_screen(Some(common));
+    AFTER_SHOT.set(Some(Box::new(move || crate::actions::tests::describe_screen(Some(vault)))));
+    let (ok, summary) = finished(&mut events).await;
+    let _ = tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends");
+    crate::actions::tests::describe_screen(None);
+    assert!(!ok && summary.contains("uma aba ou um painel"), "{summary}");
+    assert_eq!((asked(&cli).as_str(), inputs_of(&seen)), ("", 0));
+}
+
 /// It came up while the picture was taken, or the screen was locked: the picture may have it.
 #[tokio::test]
 async fn one_that_comes_up_during_the_picture_keeps_it_from_the_model() {

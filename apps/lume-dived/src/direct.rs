@@ -438,9 +438,10 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
             // Beside each other, and the words only as long as they come in time.
             let client = shared.lock().await.scene_client.clone();
             let says = tokio::time::timeout(READS, client.page_says(&wm));
-            let lists = tokio::time::timeout(READS, crate::actions::refresh_scene(shared, "direct"));
-            let (taken, says, scene) = tokio::join!(picture(shared, longest_edge(&wm)), says, lists);
+            let (taken, says) = tokio::join!(picture(shared, longest_edge(&wm)), says);
             page = says.ok().flatten().unwrap_or_default();
+            // After the picture and the words: a tab that came up before them is in them.
+            let scene = tokio::time::timeout(READS, crate::actions::refresh_scene(shared, "direct")).await;
             if scene.is_ok_and(|scene| shows_a_kept_tab(&scene, &config_now(shared).await)) { Err(TAB.into()) } else { taken.map(|(frame, _)| frame) }
         };
         let frame = match frame {
