@@ -310,6 +310,23 @@ impl Notification {
             .collect()
     }
 
+    /// A question: it has buttons, and whoever sent it waits for one of them
+    /// (it goes through Do Not Disturb, or never expires). Not a chat, which
+    /// is answered when he likes.
+    pub fn asks(&self) -> bool {
+        self.own.is_none()
+            && (self.expire_timeout == 0 || self.hint_bool("x-lume-pierce"))
+            && !self.has_inline_reply()
+            && !self.button_actions().is_empty()
+    }
+
+    /// A question he asked to be asked: in front of the other apps too. Not one
+    /// that only never expires (a reminder, «restart to update»), which would
+    /// keep what comes from the rest out of sight for hours.
+    pub fn asks_first(&self) -> bool {
+        self.asks() && self.hint_bool("x-lume-pierce")
+    }
+
     /// True when this notification originates from a messaging/chat app (WhatsApp,
     /// Telegram, Slack, Teams, Discord, Signal).
     pub fn is_chat_app(&self) -> bool {
@@ -352,7 +369,7 @@ pub struct Popup {
     pub key: String,
     /// The monitor it shows on: the one focused when the app last notified.
     pub screen: String,
-    /// Newest first, at most 20.
+    /// The questions, then the rest, each newest first; at most 20.
     pub members: Vec<Arc<Notification>>,
     /// How many joined the pill (not capped).
     pub count: u32,
@@ -361,6 +378,11 @@ pub struct Popup {
 }
 
 impl Popup {
+    /// A question other than `id` is in it.
+    pub fn asks_besides(&self, id: Id) -> bool {
+        self.members.iter().any(|n| n.id != id && n.asks())
+    }
+
     /// How long the pill stays: as long as the member that asked for most, so
     /// that what comes after a question does not take it away. `None` = until
     /// somebody closes it.

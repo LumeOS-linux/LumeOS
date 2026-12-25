@@ -280,10 +280,16 @@ async fn idle_inhibited() -> bool {
     mgr.get_property::<String>("BlockInhibited").await.is_ok_and(|w| w.split(':').any(|k| k == "idle"))
 }
 
+fn hints() -> HashMap<&'static str, zbus::zvariant::Value<'static>> {
+    HashMap::from([
+        ("urgency", zbus::zvariant::Value::from(1u8)),
+        ("suppress-sound", zbus::zvariant::Value::from(true)),
+        // Closed once lume-idle is back, it leaves the history too.
+        ("resident", zbus::zvariant::Value::from(true)),
+    ])
+}
+
 async fn notify(conn: &zbus::Connection) -> zbus::Result<u32> {
-    let mut hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-    hints.insert("urgency", zbus::zvariant::Value::from(1u8));
-    hints.insert("suppress-sound", zbus::zvariant::Value::from(true));
     let actions: &[&str] = &[];
     let reply = conn
         .call_method(
@@ -291,7 +297,7 @@ async fn notify(conn: &zbus::Connection) -> zbus::Result<u32> {
             NOTIF_PATH,
             Some(NOTIF_DEST),
             "Notify",
-            &("System", 0u32, "system-lock-screen", SUMMARY, BODY, actions, hints, -1i32),
+            &("System", 0u32, "system-lock-screen", SUMMARY, BODY, actions, hints(), -1i32),
         )
         .await;
     reply.and_then(|m| m.body().deserialize::<u32>())
@@ -307,6 +313,11 @@ async fn close(conn: &zbus::Connection, id: u32) {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn what_it_says_leaves_the_history_with_it() {
+        assert_eq!(hints().get("resident"), Some(&zbus::zvariant::Value::from(true)));
+    }
 
     const ON: Wanted = Wanted { lume_comp: true, installed: true, lock_on: true, kept_awake: false };
     const S: Duration = Duration::from_secs(1);

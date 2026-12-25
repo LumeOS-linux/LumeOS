@@ -507,10 +507,15 @@ impl Model {
 
     fn push_popup(&mut self, id: Id, screen: &str, now: i64, fx: &mut Vec<Effect>) {
         let Some(key) = self.key_of(id).cloned() else { return };
+        let of = |is: fn(&Notification) -> bool| self.store.values().filter(|n| is(n)).map(|n| n.id).collect::<BTreeSet<Id>>();
+        let (asks, first) = (of(Notification::asks), of(Notification::asks_first));
+        let asking = |p: &PopupSlot| p.members.iter().any(|x| first.contains(x));
         if let Some(p) = self.popups.iter_mut().find(|p| p.key == key) {
             let was_in = p.members.contains(&id);
             p.members.retain(|x| *x != id);
             p.members.insert(0, id);
+            // What comes after a question goes behind it.
+            p.members.sort_by_key(|x| !asks.contains(x));
             let cut = if p.members.len() > POPUP_MEMBERS {
                 p.members.split_off(POPUP_MEMBERS)
             } else {
@@ -524,22 +529,17 @@ impl Model {
             for dropped in cut {
                 self.expire_if_transient(dropped, fx);
             }
+            self.popups.sort_by_key(|p| !asking(p));
             return;
         }
         self.popups.insert(0, PopupSlot { key: key.clone(), screen: screen.to_string(), members: vec![id], count: 1, touched: now });
+        self.popups.sort_by_key(|p| !asking(p));
         // Over the cap: the LEAST RECENTLY ACTIVE pill goes, sparing the
-        // ones being read — not whichever sits last on screen.
+        // ones being read — not whichever sits last on screen. A question he
+        // asked for is the last to go: before one does, what just came does.
         while self.popups.len() > MAX_POPUPS {
-            let others: Vec<&PopupSlot> = self.popups.iter().filter(|p| p.key != key).collect();
-            let pool: Vec<&PopupSlot> = others.iter().copied().filter(|p| !self.is_held(&p.key)).collect();
-            let cands = if pool.is_empty() { others } else { pool };
-            let mut victim = cands[0];
-            for p in &cands {
-                if p.touched < victim.touched {
-                    victim = p;
-                }
-            }
-            let victim = victim.key.clone();
+            let last = |p: &&PopupSlot| (asking(p), p.key == key, self.is_held(&p.key), p.touched);
+            let Some(victim) = self.popups.iter().min_by_key(last).map(|p| p.key.clone()) else { return };
             self.remove_popup(&victim, fx);
         }
     }
@@ -732,6 +732,96 @@ mod tests {
         assert_eq!(m.close(a, CLOSED), [Effect::Closed { id: a, reason: CLOSED }]);
         assert_eq!(m.state().list.iter().map(|n| n.summary.as_str()).collect::<Vec<_>>(), ["b"]);
         assert!(!m.is_live(a) && m.close(a, CLOSED).is_empty());
+    }
+
+    /// As a routine's «Why are you opening it?» comes.
+    fn question(app: &str, summary: &str) -> Notification {
+        let mut q = Notification { resident: true, expire_timeout: 60_000, ..n(app, summary, "") };
+        q.actions = vec![("a0".into(), "Work".into()), ("a1".into(), "Habit".into())];
+        q.hints.insert("x-lume-pierce".into(), Hint::Bool(true));
+        q
+    }
+
+    #[test]
+    fn what_asks_is_told_from_what_only_has_a_button() {
+        assert!(question("Routines", "why").asks());
+        let plain = |ms: i32| Notification { expire_timeout: ms, actions: vec![("resume".into(), "Resume Now".into())], ..n("Routines", "rests", "") };
+        assert!(plain(0).asks(), "it waits for good");
+        assert!(!plain(10_000).asks() && !plain(-1).asks());
+        assert!(!Notification { frozen: true, ..question("Routines", "why") }.asks());
+        // Only what opens it, or a line to write in: no question.
+        assert!(!Notification { expire_timeout: 0, ..n("Mail", "new", "") }.asks());
+        let mut chat = plain(0);
+        chat.actions.push(("inline-reply".into(), "Reply".into()));
+        assert!(!chat.asks());
+    }
+
+    #[test]
+    fn a_question_stays_in_front_of_what_comes_after() {
+        let mut m = Model::new();
+        let (why, _) = post(&mut m, question("Routines", "why"));
+        for i in 0..(POPUP_MEMBERS + 5) {
+            post(&mut m, n("Routines", &i.to_string(), ""));
+        }
+        let p = m.state().popups[0].clone();
+        assert_eq!((p.members.len(), p.members[0].id), (POPUP_MEMBERS, why as Id));
+        assert_eq!(p.members[1].summary, (POPUP_MEMBERS + 4).to_string(), "the rest newest first");
+        assert!(p.asks_besides(p.members[1].id) && !p.asks_besides(why as Id));
+    }
+
+    #[test]
+    fn the_group_of_a_question_is_in_front_of_the_others() {
+        let mut m = Model::new();
+        let (why, _) = post(&mut m, question("Routines", "why"));
+        post(&mut m, n("Routines", "rests", ""));
+        post(&mut m, n("Mail", "new", ""));
+        assert_eq!(keys(&m), ["routines", "mail"]);
+        // Answered, the rest is as ever.
+        m.close(why, CLOSED);
+        post(&mut m, n("Mail", "newer", ""));
+        post(&mut m, n("Chat", "hi", ""));
+        assert_eq!(keys(&m)[0], "chat");
+    }
+
+    #[test]
+    fn a_question_is_the_last_to_leave_the_screen() {
+        let shown = |m: &Model| keys(m).into_iter().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        let mut m = Model::new();
+        post(&mut m, question("Q1", "why"));
+        for (i, app) in ["A", "B", "C"].into_iter().enumerate() {
+            m.notify(n(app, "x", ""), 0, 2000 + i as i64, &[], "DP-1");
+        }
+        assert_eq!(shown(&m), ["b", "c", "q1"]);
+        // One being read goes before a question does.
+        m.command(Command::HoldPopup { key: "c".into(), screen: "DP-1".into(), held: true }, 0);
+        m.notify(question("Q2", "why"), 0, 3000, &[], "DP-1");
+        m.notify(question("Q3", "why"), 0, 3001, &[], "DP-1");
+        assert_eq!(shown(&m), ["q1", "q2", "q3"]);
+        // All of them questions: what comes is in the history only.
+        m.notify(n("D", "d", ""), 0, 4000, &[], "DP-1");
+        assert_eq!(shown(&m), ["q1", "q2", "q3"]);
+        assert_eq!(m.state().list[0].summary, "d");
+        // One more question: the oldest makes room.
+        m.notify(question("Q4", "why"), 0, 4001, &[], "DP-1");
+        assert_eq!(shown(&m), ["q2", "q3", "q4"]);
+    }
+
+    /// A reminder that waits for good keeps nobody else's news from him.
+    #[test]
+    fn one_that_only_never_expires_is_in_front_of_its_own_app_s_alone() {
+        let lasting = |app: &str| Notification { expire_timeout: 0, actions: vec![("later".into(), "Later".into())], ..n(app, "restart", "") };
+        let mut m = Model::new();
+        let (first, _) = m.notify(lasting("R1"), 0, 10, &[], "DP-1");
+        m.notify(n("R1", "news", ""), 0, 11, &[], "DP-1");
+        assert_eq!(m.state().popups[0].members[0].id, first as Id);
+        m.notify(n("Mail", "new", ""), 0, 12, &[], "DP-1");
+        assert_eq!(keys(&m), ["mail", "r1"]);
+        m.command(Command::DismissPopup("mail".into()), 0);
+        for (i, app) in ["R2", "R3"].into_iter().enumerate() {
+            m.notify(lasting(app), 0, 20 + i as i64, &[], "DP-1");
+        }
+        m.notify(n("Mail", "newer", ""), 0, 30, &[], "DP-1");
+        assert_eq!(keys(&m), ["mail", "r3", "r2"]);
     }
 
     #[test]

@@ -271,12 +271,17 @@ impl Overlay for Toasts {
                 self.send_holds(&key);
             }
             Msg::Activate { key, id } => {
-                if let Some(t) = self.toasts.get_mut(&key) {
+                if self.leave(&key, id, now) {
+                    notifications::send(Command::Activate(id));
+                } else if let Some(t) = self.toasts.get_mut(&key) {
                     t.pending_activate = Some(id);
                 }
-                self.start_exit(&key, now);
             }
-            Msg::Dismiss(key) => self.start_exit(&key, now),
+            Msg::Dismiss(key) => {
+                if let Some(id) = self.toast_of(&key).map(|(_, n)| n.id) {
+                    self.leave(&key, id, now);
+                }
+            }
             Msg::DropMember { key, id } => notifications::send(Command::DropPopupMember(key, id)),
             Msg::ToggleExpand { key, output } => {
                 let value = self.toasts.get(&key).map(|t| self.expand_t(t, now));
@@ -300,7 +305,7 @@ impl Overlay for Toasts {
             Msg::ShotAction { key, id, action } => self.shot_action(&key, id, action, now),
             Msg::InvokeAction { key, id, action } => {
                 notifications::send(Command::InvokeAction(id, action));
-                self.start_exit(&key, now);
+                self.leave(&key, id, now);
             }
             Msg::Nothing => {}
         }
@@ -725,7 +730,19 @@ impl Toasts {
                 t.touched = p.touched;
                 // Activity during the exit: cancel it instead of taking the
                 // newcomer down with the group.
-                if t.exit_at.is_some() && t.pending_activate.is_none() && t.pending_dismiss.is_none() {
+                let clicked = t.pending_activate.or(t.pending_dismiss);
+                if t.exit_at.is_some() && clicked.is_none_or(|id| p.asks_besides(id)) {
+                    // A question came in while a clicked one was going: the
+                    // click is done with, the question stays.
+                    if let Some(id) = clicked {
+                        notifications::send(Command::DropPopupMember(p.key.clone(), id));
+                    }
+                    if let Some(id) = t.pending_activate.take() {
+                        notifications::send(Command::Activate(id));
+                    }
+                    if let Some(id) = t.pending_dismiss.take() {
+                        notifications::send(Command::Dismiss(id));
+                    }
                     t.exit_at = None;
                     t.born = now;
                 }
@@ -748,6 +765,18 @@ impl Toasts {
                 t.deadline = life.map(|life| now + life);
             }
         }
+    }
+
+    /// `id` was dealt with: its group goes. But for a question it leaves
+    /// behind, not answered yet: then only it goes, and this says so.
+    fn leave(&mut self, key: &str, id: Id, now: Instant) -> bool {
+        let stays = self.state.popups.iter().any(|p| p.key == key && p.asks_besides(id));
+        if stays {
+            notifications::send(Command::DropPopupMember(key.to_string(), id));
+        } else {
+            self.start_exit(key, now);
+        }
+        stays
     }
 
     fn start_exit(&mut self, key: &str, now: Instant) {
@@ -1051,6 +1080,50 @@ mod tests {
         t.sync(now + Duration::from_millis(50));
         assert!(t.toasts["a"].exit_at.is_none());
         assert!(t.toasts["b"].exit_at.is_some());
+    }
+
+    fn asking(id: Id) -> Arc<Notification> {
+        let mut n = Notification { id, expire_timeout: 60_000, actions: vec![("a0".into(), "Work".into())], ..Notification::default() };
+        n.hints.insert("x-lume-pierce".into(), notifications::Hint::Bool(true));
+        Arc::new(n)
+    }
+
+    #[test]
+    fn a_click_on_another_leaves_the_question_there() {
+        let now = Instant::now();
+        let mut p = popup("routines", 2, 1, 10_000);
+        p.members.insert(0, asking(7));
+        let mut t = with(vec![p]);
+        t.sync(now);
+        assert!(t.leave("routines", 1, now), "the notice's button");
+        assert!(t.toasts["routines"].exit_at.is_none());
+        assert!(!t.leave("routines", 7, now), "the question's own");
+        assert!(t.toasts["routines"].exit_at.is_some());
+    }
+
+    #[test]
+    fn one_of_two_questions_answered_leaves_the_other() {
+        let now = Instant::now();
+        let mut p = popup("routines", 2, 1, 10_000);
+        p.members = vec![asking(8), asking(7)];
+        let mut t = with(vec![p]);
+        t.sync(now);
+        assert!(t.leave("routines", 8, now) && t.toasts["routines"].exit_at.is_none());
+    }
+
+    #[test]
+    fn a_question_that_comes_during_a_click_s_exit_stays() {
+        let now = Instant::now();
+        let mut t = with(vec![popup("routines", 1, 1, 10_000)]);
+        t.sync(now);
+        t.leave("routines", 1, now);
+        t.toasts.get_mut("routines").unwrap().pending_activate = Some(1);
+        let mut p = popup("routines", 2, 2, 10_000);
+        p.members.insert(0, asking(7));
+        t.state.popups = vec![p];
+        t.sync(now + Duration::from_millis(50));
+        let toast = &t.toasts["routines"];
+        assert!(toast.exit_at.is_none() && toast.pending_activate.is_none());
     }
 
     #[test]
