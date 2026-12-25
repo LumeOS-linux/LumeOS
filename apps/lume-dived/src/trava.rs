@@ -575,6 +575,36 @@ mod tests {
         }
     }
 
+    /// A talk that opens with the keyboard in its field. The model writes the same line until it ran, as it was held back and nothing on the
+    /// picture tells it to write another one: without an end the request never did what it was for.
+    #[tokio::test]
+    async fn a_field_that_has_the_keyboard_already_is_written_in_at_once() {
+        for (name, reply) in [("type", "type #1 \"oi\"\npress enter\n"), ("click", "click #1\ntype \"oi\"\npress enter\n")] {
+            let name = format!("trava-pronto-{name}");
+            let says = |text: &str| format!("printf '%s\\n' '{}'", serde_json::json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": text } } }));
+            let script = format!(
+                "n=0\nwhile read -r l; do\nprintf '%s\\n' \"$l\" >> \"$0.asked\"\nn=$((n+1))\nif [ $n -gt 4 ]; then {0}; else case \"$l\" in *'every command of your last reply ran'*) {0};; *) {1};; esac; fi\nprintf '%s\\n' '{{\"type\":\"result\",\"result\":\"\"}}'\ndone\n",
+                says("done \"Feito.\"\n"),
+                says(reply)
+            );
+            let cli = crate::model_cli::tests::FakeCli::saying(&name, &script);
+            let config = lume_dive_core::config::DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..Default::default() };
+            let (shared, seen, task) = crate::direct::tests::turn_of(&name, "manda oi", crate::direct::Mind::Lines { config }).await;
+            let mut cena = Scene::empty(1, None, "");
+            cena.window_id = "1".into();
+            cena.elements = vec![Element { id: 1, ..campo() }];
+            crate::actions::tests::describe_screen(Some(cena));
+            crate::scene::tests::OLHAR.set(Some(Box::new(|id| Some(mostra(id, SITE, Some(&campo()), &[])))));
+            let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+            crate::scene::tests::OLHAR.take();
+            crate::actions::tests::describe_screen(None);
+            let went: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).map(|op| op["type"].as_str().unwrap_or_default().to_string()).collect();
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!(went, ["pointer_click", "type_text", "key_combo"], "{name}: {summary}: {asked}");
+            assert!(ok && asked.lines().count() == 2, "{name}: {summary}");
+        }
+    }
+
     #[tokio::test]
     async fn an_act_goes_out_only_on_the_screen_of_the_picture() {
         let on = |campo: Option<&Element>, page: Option<&str>, caixas: &[&str]| Some(mostra("1", page, campo, caixas));
