@@ -590,6 +590,8 @@ mod tests {
     /// With a phone, or an emulator: `LUME_PROOF_DEVICE` by Lume Connect, or
     /// `LUME_PROOF_SERIAL` by its cable. Says what comes and when, and does what
     /// it reads: `unlock SECRET`, `panel on`, `panel off`, `end`. `LUME_PROOF_WAKES=0` does not light it.
+    /// The name of what is in front, which may be an app somebody has, only with
+    /// `LUME_PROOF_NAMES=1`: for an emulator.
     #[test]
     #[ignore = "needs a phone"]
     fn what_a_phone_says_while_it_is_locked_and_after() {
@@ -605,6 +607,7 @@ mod tests {
         let phone = find(&wanted, &Pick::Usual).unwrap();
         println!("{} WAY {}", at(), if matches!(phone.way, Way::Adb(_)) { "cable" } else { "connect" });
         let wakes = env("LUME_PROOF_WAKES").as_deref() != Some("0");
+        let names = env("LUME_PROOF_NAMES").as_deref() == Some("1");
         let again = env("LUME_PROOF_AGAIN").is_some();
         let Link { mut video, mut control, hangup } = connect(&phone, &ask(wakes, again)).unwrap();
         println!("{} CONNECTED", at());
@@ -618,6 +621,9 @@ mod tests {
                         println!("{} PICTURE", at());
                     }
                     Ok(Seen::Config(_)) => pictures = 0,
+                    Ok(Seen::StillLocked(Refusal::NotAsked(_))) if !names => {
+                        println!("{} StillLocked(NotAsked)", at());
+                    }
                     Ok(other) => println!("{} {other:?}", at()),
                     Err(e) => {
                         println!("{} OVER {e}", at());
