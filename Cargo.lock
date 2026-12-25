@@ -5927,6 +5927,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-routined"
+version = "0.1.0"
+dependencies = [
+ "cosmic-protocols",
+ "env_logger",
+ "futures-util",
+ "libc",
+ "log",
+ "lume-routines",
+ "lume-shell-core",
+ "lume-wm",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wayland-client",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "lume-routines"
 version = "0.1.0"
 dependencies = [
