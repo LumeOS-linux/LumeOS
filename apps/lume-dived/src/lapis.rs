@@ -926,7 +926,8 @@ pub(crate) mod tests {
                         let at = done.last().map_or(now, |(at, _)| now.max(*at)) + if is_move { Duration::ZERO } else { each };
                         done.push((at, at - now));
                     }
-                    drop((done, seen, page));
+                    drop(done);
+                    drop((seen, page));
                     std::thread::sleep(Duration::from_millis(1));
                 }
             });
