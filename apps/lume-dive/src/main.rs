@@ -1308,6 +1308,7 @@ const TELLS: &str = "O Dive está desligado. Antes de ligar, leia.\n\
      • uma imagem da tela, com tudo o que estiver visível nela, como mensagens, e-mails e documentos;\n\
      • os títulos das janelas abertas, também das que estão atrás;\n\
      • textos que ele lê dos programas.\n\
+     Cada pergunta gasta o limite das suas contas do Claude no Keyper.\n\
      Gerenciadores de senhas que ele conhece (Bitwarden, KeePassXC, 1Password, Enpass, Senhas e Chaves): a janela deles nunca é enviada, e com um deles à vista ele não envia nada e avisa. Outros ele não reconhece, e talvez nem a extensão deles no navegador.\n\
      A tela do celular ou do tablet espelhada (Mirror, scrcpy) também: com ela à vista, ele não envia nada.\n\
      Para parar uma resposta, use o botão de parar, na janela do Dive. Quando o balão disser, Esc duas vezes também para.\n\
@@ -3772,7 +3773,7 @@ mod tests {
         let _ = hud.update(event(status(true)));
         assert_eq!(hud.current_bubble().as_deref(), Some(tells.as_str()));
         assert!(hud.offers_control() && hud.turn_on_label() == READ_ON);
-        for part in ["pela internet", "Keyper", "o que você escreveu", "imagem da tela", "títulos das janelas", "textos que ele lê"] {
+        for part in ["pela internet", "Keyper", "o que você escreveu", "imagem da tela", "títulos das janelas", "textos que ele lê", "Cada pergunta gasta o limite das suas contas do Claude no Keyper."] {
             assert!(TELLS.contains(part), "{part}");
         }
         // In the settings there is no room for it: the click leads to it, and turns nothing on.
