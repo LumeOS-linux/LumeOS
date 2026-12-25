@@ -103,4 +103,15 @@ class UniversalMotionTest {
         app.datagrams(listOf(datagram(3, 0, at(4f))))
         assertEquals(listOf(FromDesktop.Pointer(3f, 5f, 0, 0, 0), FromDesktop.Pointer(4f, 5f, 0, 0, 0)).map { "$it" }, taken())
     }
+
+    /** Shizuku went and came back on one connection: the way before it is not gone again. */
+    @Test
+    fun theWayGoesOnFromWhereItWasPastAVisitOnTheScreen() {
+        app.datagrams(listOf(datagram(1, 0, place(1, 0, 100, 40))))
+        app.datagrams(listOf(datagram(2, 0, place(2, 0, 3f.toRawBits(), 5f.toRawBits()))))
+        app.datagrams(listOf(datagram(3, 0, place(1, 0, 107, 40))))
+        app.datagrams(listOf(datagram(4, 0, place(2, 0, 3f.toRawBits(), 5f.toRawBits()))))
+        val at = FromDesktop.Pointer(3f, 5f, 0, 0, 0).toString()
+        assertEquals(listOf("100 40 0 0 in 0, 0", at, "7 0 0 0 in 0, 0", at), taken())
+    }
 }

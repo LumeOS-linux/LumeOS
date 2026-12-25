@@ -36,8 +36,11 @@ class UniversalMotion(
     private var answeredAt = Long.MIN_VALUE / 2
 
     private var kind = NOWHERE
+    /** The way so far is of the whole connection, also past a visit of places on the screen. */
     private var wayX = 0
     private var wayY = 0
+    private var atX = 0
+    private var atY = 0
     private var wheel = 0
     private var pan = 0
     private var ms = 0
@@ -138,18 +141,21 @@ class UniversalMotion(
         ms = t
         when (now) {
             WAY -> {
-                val from = kind == WAY
-                val dx = a - if (from) wayX else 0
-                val dy = b - if (from) wayY else 0
+                val dx = a - wayX
+                val dy = b - wayY
+                wayX = a
+                wayY = b
                 if (dx != 0 || dy != 0 || dw != 0 || dp != 0) way(dx / FINE, dy / FINE, dw, dp, took, buttons)
             }
-            PX -> if (kind != PX || a != wayX || b != wayY || dw != 0 || dp != 0) {
-                move(FromDesktop.Pointer(Float.fromBits(a), Float.fromBits(b), buttons, dw, dp))
+            PX -> {
+                if (kind != PX || a != atX || b != atY || dw != 0 || dp != 0) {
+                    move(FromDesktop.Pointer(Float.fromBits(a), Float.fromBits(b), buttons, dw, dp))
+                }
+                atX = a
+                atY = b
             }
         }
         kind = now
-        wayX = a
-        wayY = b
     }
 
     companion object {
