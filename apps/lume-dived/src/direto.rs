@@ -1769,8 +1769,8 @@ pub(crate) mod tests {
             assert_eq!(told.contains("a window opened after the last picture"), goes < all, "{name}: {told}");
             let acts = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).filter(|op| {
                 op["type"] == "pointer_click" || op["type"] == "type_text" || op["type"] == "key_combo" || ["pointer_button", "key_sym"].iter().any(|kind| op["type"] == *kind) && op["pressed"] == true
-            });
-            assert_eq!(acts.count(), goes + all, "{name}");
+            }).count();
+            assert_eq!(acts, goes + all, "{name}");
         }
     }
 
