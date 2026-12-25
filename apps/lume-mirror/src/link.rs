@@ -128,6 +128,8 @@ fn clock() -> Duration {
 /// Ends the connection, whoever waits for it.
 pub struct Hangup {
     pipes: Vec<Pipe>,
+    /// Over the relay, heard from once what went through is written down.
+    counted: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     /// Goes with it.
     _forward: Option<Forward>,
 }
@@ -135,6 +137,10 @@ pub struct Hangup {
 impl Drop for Hangup {
     fn drop(&mut self) {
         self.pipes.iter().for_each(Pipe::close);
+        // The program may be about to end, and the count with it.
+        if let Some(counted) = &self.counted {
+            let _ = counted.recv_timeout(Duration::from_millis(400));
+        }
     }
 }
 
@@ -262,7 +268,7 @@ pub struct Link {
 
 impl Link {
     fn new(keys: &Keys, (video, control): (Pipe, Pipe), forward: Option<Forward>) -> io::Result<Link> {
-        let hangup = Hangup { pipes: vec![video.try_clone()?, control.try_clone()?], _forward: forward };
+        let hangup = Hangup { pipes: vec![video.try_clone()?, control.try_clone()?], counted: None, _forward: forward };
         Ok(Link {
             video: Video(Opener::new(video, keys, "video")),
             control: Control { to: Sealer::new(control, keys, "control"), since: clock() },
@@ -472,7 +478,10 @@ fn over_relay(phone: &Phone, quality: Quality, wakes: bool) -> Result<Link, Trou
         .map_err(|e| Trouble::Failed(format!("the relay: {e}")))?;
     log::info!("{} over the relay", phone.name);
     let video = Pipe::Unix(ours.try_clone()?);
-    Ok(Link { spent, ..Link::new(&keys, (video, Pipe::Unix(ours)), None)? })
+    let mut link = Link::new(&keys, (video, Pipe::Unix(ours)), None)?;
+    link.spent = spent;
+    link.hangup.counted = Some(meets);
+    Ok(link)
 }
 
 fn ring_random() -> Result<[u8; 24], Trouble> {
@@ -732,9 +741,11 @@ mod tests {
         println!("CONNECTED after {} ms", since.elapsed().as_millis());
         let connected = Instant::now();
         // Nothing may wait for ever.
+        let hangup = Arc::new(std::sync::Mutex::new(Some(hangup)));
+        let late = hangup.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(20));
-            drop(hangup);
+            late.lock().unwrap().take();
         });
         let (mut all, mut pictures, mut keys, mut size) = (Vec::new(), 0, 0, None);
         // To see the relay's allowance run out, more of them are asked for.
@@ -759,6 +770,7 @@ mod tests {
             }
         }
         println!("PICTURES {pictures}, of them whole {keys}, {size:?}, {} bytes", all.len());
+        hangup.lock().unwrap().take();
         println!("SPENT {} {} ms", spent.load(Ordering::Acquire), connected.elapsed().as_millis());
         std::fs::write(out, all).unwrap();
         assert!(keys > 0 && size.is_some());
