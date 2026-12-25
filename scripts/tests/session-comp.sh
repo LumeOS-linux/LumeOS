@@ -1033,8 +1033,67 @@ exit 0
     assert_children(proc, pids)
     proc.send_signal(signal.SIGTERM); _, err = proc.communicate(timeout=5); # Bash may say that it killed the hung one.
     assert all("Killed" in l for l in err.splitlines()), err; assert_all_dead(pids, "uislice_fb")
+
+    #    9d) a living child is never taken for a dead one while it changes its name (it did: the login
+    #        stayed in a wait for a program that does not end, with no session target);
+    churn = work / "churn.sh"
+    churn.write_text(
+        "#!/usr/bin/env bash\n" + inner.read_text().split("\n_is_live_own_child() {", 1)[1].split("\n}\n", 1)[0].join(("_is_live_own_child() {", "\n}\n"))
+        + """bash -c 'while :; do for n in setpriv systemd-run bash; do echo $n > /proc/self/comm; done; done' &
+c=$!; sleep 0.2; wrong=0
+for (( i = 0; i < 3000; i++ )); do _is_live_own_child "$c" || wrong=$(( wrong + 1 )); done
+kill -0 "$c" || { echo "it ended"; exit 2; }
+kill -KILL "$c"; sleep 0.2; _is_live_own_child "$c" && { echo "a dead one is told alive"; exit 3; }
+echo "$wrong"
+"""
+    )
+    r = subprocess.run(["bash", str(churn)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and r.stdout.strip() == "0", f"living child told dead: {r.returncode} {r.stdout!r} {r.stderr!r}"
+
+    #    9e) the interface is waited for without an end, or one in it does not go even by KILL: the
+    #        portals and the session's target come up all the same, and it gets no second copy;
+    def restarted(rec: Path) -> int:
+        ev = rec / "events.log"
+        return ev.read_text().count("restart lume-comp-session.target") if ev.exists() else 0
+
+    def stuck(name: str, srun: str, extra: str):
+        inner, env, rec, _ = setup_ui_slice(name, srun)
+        env["LUME_UI_SLICE_TICKS"] = "5"
+        src = inner.read_text()
+        assert src.count('\n_UI_DONE="') == 1
+        inner.write_text(src.replace('\n_UI_DONE="', f'\n{extra}\n_UI_DONE="'))
+        return subprocess.Popen([str(inner)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals), rec, Path(env["XDG_RUNTIME_DIR"])
+
+    no_end = '_watch_ui_slice_fallbacks() { wait "${_UI_PIDS[0]}"; }'
+    proc, rec, run = stuck("uislice_stuck", srun_ok, no_end)
+    pids = wait_for_pids(rec / "pids.log", 8)
+    dl = time.monotonic() + 8.0
+    while time.monotonic() < dl and not restarted(rec): time.sleep(0.02)
+    assert restarted(rec) == 1, "no session target: the script waits for its interface"
+    assert "after 3 s" in (run / "lume-session" / "portals.log").read_text()
+    proc.send_signal(signal.SIGTERM); proc.communicate(timeout=5); assert_all_dead(pids, "uislice_stuck")
+
+    proc, rec, run = stuck("uislice_deaf", srun_fb, "_is_live_own_child() { return 0; }")
+    dl = time.monotonic() + 8.0
+    while time.monotonic() < dl and not restarted(rec): time.sleep(0.02)
+    assert restarted(rec) == 1, "no session target: one of the interface does not go"
+    time.sleep(0.3)
+    assert " lume-bar " not in (rec / "pids.log").read_text(), "a second bar beside one that did not go"
+    pids = wait_for_pids(rec / "pids.log", 5)
+    proc.send_signal(signal.SIGKILL); proc.wait(timeout=5); assert_all_dead(pids, "uislice_deaf")
+
+    #    9f) the session ends while they are waited for: nothing is left, and its target stays down.
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        proc, rec, run = stuck(f"uislice_end{sig}", srun_ok, no_end)
+        pids = wait_for_pids(rec / "pids.log", 8)
+        kids = [int(p) for p in Path(f"/proc/{proc.pid}/task/{proc.pid}/children").read_text().split()]
+        time.sleep(0.5)
+        proc.send_signal(sig); proc.communicate(timeout=5)
+        assert_all_dead(pids + [(k, "child of the session") for k in kids], f"uislice_end{sig}")
+        time.sleep(3.5)
+        assert restarted(rec) == 0, f"signal {sig}: the target of a session that is over came up"
     for s in ui_socks: s.close()
-    print("[OK] lume-ui.slice: scoped order, no timeout leak, portals after UI, crash no-relaunch, hang/fail fallback")
+    print("[OK] lume-ui.slice: scoped order, no timeout leak, portals after UI, crash no-relaunch, hang/fail fallback, never holds back the session target")
 
     # 10. lume-desktop: scoped in lume-ui.slice like the other UIs; a crash restarts it 1 s later,
     #     a clean exit ("already running") does not, nor a crash once the Wayland socket is gone,

@@ -240,16 +240,19 @@ _cleanup_portal_dropin() {
     fi
 }
 
+# The file at once: read goes back over it for every line, and the name in its first one changes with
+# each exec on the way to the program. The lines move, and a living child was taken for a dead one.
 _is_live_own_child() {
-    local pid=$1 ppid="" state="" key val _
-    {
-        while IFS=$' \t' read -r key val _; do
-            case "$key" in
-                State:) state=$val ;;
-                PPid:)  ppid=$val ;;
-            esac
-        done < "/proc/$pid/status"
-    } 2>/dev/null
+    local pid=$1 ppid="" state="" key val _ line
+    local -a lines=()
+    { mapfile -t lines < "/proc/$pid/status"; } 2>/dev/null
+    for line in "${lines[@]}"; do
+        IFS=$' \t' read -r key val _ <<< "$line"
+        case "$key" in
+            State:) state=$val ;;
+            PPid:)  ppid=$val; break ;;
+        esac
+    done
     [[ "$ppid" == "$$" && "$state" != "Z" ]]
 }
 
@@ -356,7 +359,7 @@ _wait_ui_scope_entered() {
 
 _watch_ui_slice_fallbacks() {
     (( ${#_UI_PIDS[@]} == 0 )) && return 0
-    local ticks="${LUME_UI_SLICE_TICKS:-50}" i idx pid log mark off len done_flags=()
+    local ticks="${LUME_UI_SLICE_TICKS:-50}" i n idx pid log mark off len done_flags=()
     for (( idx = 0; idx < ${#_UI_PIDS[@]}; idx++ )); do done_flags+=(0); done
     for (( i = 0; i <= ticks; i++ )); do
         local pending=0
@@ -368,6 +371,9 @@ _watch_ui_slice_fallbacks() {
                 if (( i < ticks )); then pending=1; continue; fi
                 kill -KILL "$pid" 2>/dev/null || true; rm -f "$mark" 2>/dev/null || true
             fi
+            # Half a second for it to go. One that stays is not waited for, nor given a second copy.
+            for (( n = 0; n < 50; n++ )); do _is_live_own_child "$pid" || break; sleep 0.01 || true; done
+            if _is_live_own_child "$pid"; then done_flags[idx]=1; continue; fi
             wait "$pid" 2>/dev/null || true
             if [[ ! -e "$mark" ]]; then
                 off="${_UI_ARG_OFF[idx]}"; len="${_UI_ARG_LEN[idx]}"
@@ -732,17 +738,19 @@ want_xrd="${XDG_RUNTIME_DIR:-}"
 [[ "$want_xrd" != "/" ]] && want_xrd="${want_xrd%/}"
 
 is_stale_launcherd() {
-    local p=$1 exe="" exe_clean="" ruid="" ppid="" state="" key val _ entry xrd=""
+    local p=$1 exe="" exe_clean="" ruid="" ppid="" state="" key val _ line entry xrd=""
+    local -a lines=()
     [[ "$p" == "$$" || "$p" == "$session_pid" ]] && return 1
-    {
-        while read -r key val _; do
-            case "$key" in
-                State:) state=$val ;;
-                PPid:)  ppid=$val ;;
-                Uid:)   ruid=$val ;;
-            esac
-        done < "/proc/$p/status"
-    } 2>/dev/null
+    # At once, as in _is_live_own_child.
+    { mapfile -t lines < "/proc/$p/status"; } 2>/dev/null
+    for line in "${lines[@]}"; do
+        read -r key val _ <<< "$line"
+        case "$key" in
+            State:) state=$val ;;
+            PPid:)  ppid=$val ;;
+            Uid:)   ruid=$val; break ;;
+        esac
+    done
     [[ "$ruid" == "$UID" && "$ppid" != "$session_pid" && "$state" != "Z" && -n "$state" ]] || return 1
     exe=$(readlink "/proc/$p/exe" 2>/dev/null) || return 1
     exe_clean=${exe% (deleted)}
@@ -812,13 +820,22 @@ if command -v wl-paste >/dev/null 2>&1 && command -v cliphist >/dev/null 2>&1; t
     _spawn "$LOGDIR/cliphist-image.log" wl-paste --type image --watch cliphist store
 fi
 
-# Wait for the UI daemons to finish entering lume-ui.slice before running
-# daemon-reload so systemd --user never serializes bar startup behind a reload.
-_watch_ui_slice_fallbacks
-
 # Export session env, reload units for the portal drop-in, and restart stale
-# portals in the background after the UI daemons have entered lume-ui.slice.
+# portals in the background after the UI daemons have entered lume-ui.slice, so
+# systemd --user never serializes bar startup behind a reload. It is started before
+# they are waited for, and waits 3 s for them at most: whatever becomes of them, the
+# session has its portals and its lume-comp-session.target.
+_UI_DONE="$LOGDIR/.ui-done.$$"
+rm -f "$_UI_DONE" 2>/dev/null || true
 (
+    for (( i = 0; i < 150; i++ )); do
+        [[ -e "$_UI_DONE" ]] && break
+        kill -0 "$$" 2>/dev/null || exit 0
+        sleep 0.02 || true
+    done
+    [[ -e "$_UI_DONE" ]] || echo "lume-session: the interface is not all in lume-ui.slice after 3 s; going on"
+    # The session is over: its target is not brought back up.
+    kill -0 "$$" 2>/dev/null || exit 0
     dbus-update-activation-environment --systemd \
         WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
         LUME_COMP_SOCK LUMEOS_SCRIPTS_DIR QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE \
@@ -836,6 +853,11 @@ _watch_ui_slice_fallbacks
         systemctl --user restart lume-comp-session.target 2>/dev/null || true
     fi
 ) >"$LOGDIR/portals.log" 2>&1 &
+SESSION_PIDS+=("$!")
+
+_watch_ui_slice_fallbacks
+_UI_MARKS+=("$_UI_DONE")
+: > "$_UI_DONE" || true
 
 # Keep session child alive while compositor runs
 wait
