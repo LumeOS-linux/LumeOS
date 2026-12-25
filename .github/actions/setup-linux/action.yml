@@ -1,0 +1,74 @@
+name: Set up Linux build environment
+description: System libraries, libjpeg-turbo 3 and stable Rust, for ubuntu-24.04 on any runner provider
+
+runs:
+  using: composite
+  steps:
+    - name: Install system libraries
+      shell: bash
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo -E apt-get install -y --no-install-recommends \
+          build-essential \
+          clang \
+          cmake \
+          gettext \
+          libasound2-dev \
+          libclang-dev \
+          libdbus-1-dev \
+          libdrm-dev \
+          libegl-dev \
+          libfontconfig1-dev \
+          libfreetype-dev \
+          libgbm-dev \
+          libglib2.0-dev \
+          libgstreamer-plugins-bad1.0-dev \
+          libgstreamer-plugins-base1.0-dev \
+          libgstreamer1.0-dev \
+          libgtk-3-dev \
+          libheif-dev \
+          libinput-dev \
+          libpipewire-0.3-dev \
+          libpulse-dev \
+          libssl-dev \
+          libudev-dev \
+          libvulkan-dev \
+          libwayland-dev \
+          libxkbcommon-dev \
+          libzstd-dev \
+          nasm \
+          ninja-build \
+          pkg-config \
+          qalc \
+          wayland-protocols \
+          zstd
+
+    # turbojpeg-sys needs libturbojpeg >= 3.0; Ubuntu 24.04 and 26.04 ship 2.1.5.
+    - name: Build libjpeg-turbo 3
+      shell: bash
+      env:
+        VERSION: 3.2.2
+        SHA256: 6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a
+      run: |
+        set -euo pipefail
+        work="$(mktemp -d)"
+        curl -fsSL --retry 5 -o "$work/src.tar.gz" \
+          "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/${VERSION}/libjpeg-turbo-${VERSION}.tar.gz"
+        echo "${SHA256}  $work/src.tar.gz" | sha256sum -c -
+        mkdir "$work/src"
+        tar -xzf "$work/src.tar.gz" -C "$work/src" --strip-components=1
+        cmake -S "$work/src" -B "$work/build" -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_INSTALL_PREFIX=/usr/local \
+          -DCMAKE_INSTALL_LIBDIR=lib
+        cmake --build "$work/build"
+        sudo cmake --install "$work/build"
+        sudo ldconfig
+        echo "PKG_CONFIG_PATH=/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+        PKG_CONFIG_PATH=/usr/local/lib/pkgconfig pkg-config --modversion libturbojpeg
+
+    - name: Install Rust stable toolchain
+      uses: dtolnay/rust-toolchain@stable
