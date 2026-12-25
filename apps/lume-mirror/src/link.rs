@@ -510,6 +510,7 @@ async fn carry(
     let (mut from, mut to) = tokio::net::UnixStream::from_std(local).map_err(|e| e.to_string())?.into_split();
     let (mut out, mut frames) = ws.split();
     let carried = AtomicU64::new(0);
+    let relay_use = relay_use.map(Arc::new);
     let up = async {
         let mut buf = vec![0; 4096];
         while let Ok(n @ 1..) = from.read(&mut buf).await {
@@ -537,7 +538,10 @@ async fn carry(
     let count = async {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            let is_spent = relay_use.as_ref().is_some_and(|u| used(u, carried.swap(0, Ordering::Relaxed)));
+            // Off this thread, which carries the picture: it waits for the disk. Once begun it ends.
+            let more = carried.swap(0, Ordering::Relaxed);
+            let Some(u) = relay_use.clone().filter(|_| more > 0) else { continue };
+            let is_spent = tokio::task::spawn_blocking(move || used(&u, more)).await.unwrap_or(false);
             if let Some(ends) = ends.as_ref().filter(|_| is_spent) {
                 log::info!("the relay's allowance is spent: again, lighter");
                 ends.store(true, Ordering::Release);
