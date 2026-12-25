@@ -815,6 +815,7 @@ public final class MirrorServer {
 
         /** The person turned it off. */
         static volatile boolean isOff;
+        private static final CountDownLatch isTold = new CountDownLatch(1);
 
         private static final Binder ours = new Binder() {
             @Override
@@ -848,8 +849,19 @@ public final class MirrorServer {
                 isOff = true;
                 sLock.notifyAll();
             }
-            SystemClock.sleep(LAST_MS);
+            try {
+                isTold.await(LAST_MS, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                // Then it is over now.
+            }
             quit(0);
+        }
+
+        /** The last thing the PC hears. On the thread of the video. */
+        static void tellOff(VideoOut out) throws IOException {
+            if (isTold.getCount() == 0) return;
+            out.sendStatus(STATUS_TURNED_OFF);
+            isTold.countDown();
         }
 
         static void tell(String way, String host) {
@@ -1284,7 +1296,7 @@ public final class MirrorServer {
         }
         while (true) {
             if (App.isOff) {
-                out.sendStatus(STATUS_TURNED_OFF);
+                App.tellOff(out);
                 return;
             }
             // Nobody sees it there: the phone is as it always is.
@@ -1442,6 +1454,8 @@ public final class MirrorServer {
                     if (seen) Panel.look(out);
                 }
             }
+            // Before the encoder is let go of, which may take longer than there is.
+            if (App.isOff) App.tellOff(out);
         } finally {
             if (mirror != null) mirror.release();
             if (codec != null) {
