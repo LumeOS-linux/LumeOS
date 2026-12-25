@@ -23,6 +23,24 @@ use crate::trace;
 const KEY: Duration = Duration::from_millis(40);
 /// The app shows a tool or a colour within this, or it is not chosen.
 const SHOWS: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 600 });
+/// A page that got many clicks at once takes them one after the other, and a key comes after all of them. As long as its panel is there it is
+/// waited for: 20 polygons of 24 corners went out in 1.6 s, and the page was at them for more than 3 (24/12/2026).
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
+/// So much of what went out may wait in the page. It takes one thing after the other, and no stop takes back what is with it already: a stop
+/// has 200 ms, and this leaves some of them.
+const QUEUE: Duration = Duration::from_millis(150);
+/// A page is at one click for about so long, in ms, until it tells better: the worst that was measured (25/12/2026).
+const COST: f64 = 14.0;
+/// What a stroke counts for, in clicks.
+const STROKE: usize = 3;
+/// After so many acts the app has to tell that it took them.
+const SIGNS: usize = 20;
+/// Whether it is asked for that also in the middle of a line that goes corner by corner. Not before it is proven that no corner moves.
+const SIGNS_IN_A_LINE: bool = false;
+/// A click that asks for a sign goes out again after this.
+const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 180 } else { 1800 });
+/// What the user reads after «Parei no meio do desenho».
+pub(crate) const SILENT: &str = "a página não confirmou o que recebeu, então não sei o que saiu.";
 /// Readings that have to say the same when it is by what is not there: one that came in part would say it too.
 const TWICE: usize = 2;
 /// A shape that two points make: nothing between them, and a frame on each side.
@@ -40,6 +58,58 @@ pub(crate) struct Missed {
     /// For sure nothing of it was drawn, so it may be tried again at once.
     pub(crate) nothing: bool,
     pub(crate) why: String,
+}
+
+/// What went out and the page may not have taken yet, by what it takes for each act.
+#[derive(Debug, Clone)]
+struct Queue {
+    /// Of one act, in ms.
+    cost: f64,
+    /// When the page is through with all of it.
+    until: Instant,
+    /// Since the last sign.
+    acts: usize,
+    /// From a click to its sign on a page that has nothing else to do.
+    alone: Option<Duration>,
+}
+
+impl Queue {
+    fn new() -> Self {
+        Self { cost: COST, until: Instant::now(), acts: 0, alone: None }
+    }
+
+    fn work(&self, acts: usize) -> Duration {
+        Duration::from_secs_f64(self.cost * acts as f64 / 1000.0)
+    }
+
+    /// So many acts together stay within [`QUEUE`], and one always goes.
+    fn together(&self) -> usize {
+        ((QUEUE.as_secs_f64() * 1000.0 / self.cost) as usize).clamp(1, TOGETHER)
+    }
+
+    /// When so many more acts have room.
+    fn room(&self, acts: usize) -> Instant {
+        (self.until + self.work(acts)).checked_sub(QUEUE).unwrap_or(self.until)
+    }
+
+    fn adds(&mut self, acts: usize) {
+        self.until = self.until.max(Instant::now()) + self.work(acts);
+        self.acts += acts;
+    }
+
+    /// The page told that it took all.
+    fn ends(&mut self) {
+        (self.until, self.acts) = (Instant::now(), 0);
+    }
+
+    /// The sign took `took`, when the acts before it were to take `left`.
+    fn learns(&mut self, left: Duration, took: Duration) {
+        // Of a few acts the time tells more about the reading than about them.
+        if self.acts >= 2 * TOGETHER {
+            let took = took.saturating_sub(self.alone.unwrap_or_default());
+            self.cost = (self.cost + (took.as_secs_f64() - left.as_secs_f64()) * 1000.0 / self.acts as f64).clamp(4.0, 150.0);
+        }
+    }
 }
 
 /// Where a line that goes corner by corner may be open still.
@@ -135,6 +205,11 @@ pub(crate) struct Lapis {
     drew: usize,
     /// The shape that goes out goes corner by corner.
     by_corners: bool,
+    /// Lines went out corner by corner since the last sign, and nobody saw yet that they were closed.
+    unclosed: bool,
+    queue: Queue,
+    /// The app did not tell that it took what went out. Nothing more goes on the board.
+    stuck: bool,
 }
 
 impl Lapis {
@@ -146,7 +221,7 @@ impl Lapis {
     async fn seen_by(shared: &Arc<Mutex<SharedState>>, scene: Arc<Scene>, eyes: Eyes) -> Option<Self> {
         let board = Board::of(&scene)?;
         let window = daemon::in_front(&shared.lock().await.wm_state).filter(|w| scene.window_id.is_empty() || w.id == scene.window_id)?.id.clone();
-        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, told: false, drew: 0, by_corners: false })
+        Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, told: false, drew: 0, by_corners: false, unclosed: false, queue: Queue::new(), stuck: false })
     }
 
     /// Makes the app ready for the first shape. What the user is writing there is closed first.
@@ -259,7 +334,10 @@ impl Lapis {
         let mut ready = None;
         self.by_corners = false;
         self.told = false;
-        let went = Box::pin(self.draws(shared, shape, area, &mut ready)).await;
+        let mut went = if self.stuck { Err(before(SILENT)) } else { Box::pin(self.draws(shared, shape, area, &mut ready)).await };
+        if went.is_ok() && self.queue.acts >= SIGNS && !self.tells(shared, false).await {
+            went = Err(after(SILENT));
+        }
         self.drew = match &went {
             // Excalidraw writes down every corner by itself (`scheduleCapture` as the pointer leaves one): an undo would take the last
             // corner and leave the rest, open.
@@ -353,9 +431,15 @@ impl Lapis {
                 if !self.becomes(shared, Sign::Writes, false).await {
                     return Err(after("the text stays open"));
                 }
+                self.queue.ends();
                 Ok(())
             }
         }
+    }
+
+    /// Whether the app stopped to tell what it took.
+    pub(crate) fn is_stuck(&self) -> bool {
+        self.stuck
     }
 
     /// So many of the last shapes can be taken back, each by one undo.
@@ -393,9 +477,13 @@ impl Lapis {
     // ---- what is chosen ----
 
     async fn chooses(&mut self, shared: &Arc<Mutex<SharedState>>, tool: Tool, paint: Option<Paint>, line: Color) -> Result<(), Missed> {
-        self.takes(shared, tool).await?;
         let fill = paint.map(|paint| paint.fill).filter(|fill| self.fill != Some(*fill));
         let line = Some(line).filter(|line| self.line != Some(*line));
+        // The escape of another tool or of a colour would close a line that is open, and nobody would know of it.
+        if self.unclosed && (self.tool != Some(tool) || fill.is_some() || line.is_some()) && !self.tells(shared, false).await {
+            return Err(before(SILENT));
+        }
+        self.takes(shared, tool).await?;
         if fill.is_some() || line.is_some() {
             // A colour is for what is chosen, and neither the shape before nor one of the user must get it.
             self.proves(shared, tool).await?;
@@ -439,6 +527,8 @@ impl Lapis {
         if !self.holds(shared, tool).await || !self.helps(shared, tool).await {
             return Err(no_sign(tool));
         }
+        // The panel went away after our escape and came after our key.
+        self.queue.ends();
         (self.tool, self.told) = (Some(tool), true);
         Ok(())
     }
@@ -453,16 +543,93 @@ impl Lapis {
         Ok(())
     }
 
-    /// Gives up the tool and what is chosen. One escape closes only what is open.
+    /// Gives up the tool and what is chosen. One escape closes only what is open, and more of them change nothing.
     async fn lets_go(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), Missed> {
         self.told = false;
-        for _ in 0..3 {
+        let by = Instant::now() + if self.stuck { Duration::ZERO } else { PATIENCE };
+        let mut tries = 0;
+        // Nobody waits so long for a page that is not there any more.
+        while tries < 3 || Instant::now() < by && self.board.is_in(&self.scene) {
+            tries += 1;
             self.keys(shared, "escape").await?;
             if self.rests(shared, SHOWS).await {
                 return Ok(());
             }
         }
         Err(before("the app does not let go of its tool"))
+    }
+
+    /// Whether the page has taken all that went out to it. What it paints comes a little later.
+    pub(crate) async fn settles(&mut self, shared: &Arc<Mutex<SharedState>>) -> bool {
+        if self.tool.is_some() {
+            return self.tells(shared, false).await;
+        }
+        // A panel that closes after an escape and opens after the key that comes next is a sign as well.
+        let mut settled = false;
+        for _ in 0..2 {
+            settled = settled || !self.stuck && self.takes(shared, Tool::Rectangle).await.is_ok();
+        }
+        self.stuck |= !settled;
+        settled
+    }
+
+    /// Asks the app for a sign that it took all that went out. It takes one thing after the other, so what a click on its panel does tells
+    /// that nothing before the click is left (none of 442 came too early, 25/12/2026). `in_a_line`: one is open, and that is right.
+    async fn tells(&mut self, shared: &Arc<Mutex<SharedState>>, in_a_line: bool) -> bool {
+        if self.stuck || self.queue.acts == 0 {
+            return !self.stuck;
+        }
+        let (began, acts) = (Instant::now(), self.queue.acts);
+        let form = self.board.plain[0];
+        let by_form = !matches!(self.tool, Some(Tool::Pencil | Tool::Text));
+        let mut told = if by_form { self.tells_by_form(shared, form).await } else { self.tells_by_colors(shared).await };
+        // The words of help are those of a line that has not begun: without them the click that closes the last one was lost.
+        let is_open = told && self.unclosed && !in_a_line && !self.becomes(shared, Sign::Helps, true).await;
+        told &= !is_open;
+        if told {
+            self.queue.ends();
+            self.unclosed &= in_a_line;
+        }
+        self.stuck = !told;
+        trace::emit("lapis.tells", json!({ "ms": began.elapsed().as_millis() as u64, "acts": acts, "by_form": by_form, "told": told, "open_line": is_open, "cost": self.queue.cost }));
+        told
+    }
+
+    /// The button that is down already gets a click, which changes nothing, and has the keyboard after it. The board takes that back with the
+    /// next click there: a button that has it still tells that the page is behind.
+    async fn tells_by_form(&mut self, shared: &Arc<Mutex<SharedState>>, form: Names) -> bool {
+        let Some(at) = named(&self.scene, form).map(|e| e.rect.center()) else { return false };
+        if !self.becomes_within(shared, Sign::Took(form), false, PATIENCE).await {
+            return false;
+        }
+        let by = Instant::now() + PATIENCE;
+        let mut asked: Option<(Instant, Duration)> = None;
+        while Instant::now() < by {
+            let left = self.queue.until;
+            if self.send(shared, vec![click(at)]).await.is_err() {
+                return false;
+            }
+            let (sent, left) = *asked.get_or_insert_with(|| (Instant::now(), left.saturating_duration_since(Instant::now())));
+            if self.becomes_within(shared, Sign::Took(form), true, AGAIN).await {
+                self.queue.learns(left, sent.elapsed());
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The pencil and the text have no such button. The user sees the colours for a moment, so it is only for these.
+    async fn tells_by_colors(&mut self, shared: &Arc<Mutex<SharedState>>) -> bool {
+        let names = self.board.paints(Paints::Line).1;
+        let Some(at) = named(&self.scene, names).map(|e| e.rect.center()) else { return false };
+        if self.send(shared, vec![click(at)]).await.is_err() || !self.becomes_within(shared, Sign::Open(names), true, PATIENCE).await {
+            return false;
+        }
+        // Nothing goes on the board while they are open.
+        if self.send(shared, vec![click(at)]).await.is_ok() && self.becomes(shared, Sign::Open(names), false).await {
+            return true;
+        }
+        self.keys(shared, "escape").await.is_ok() && self.becomes(shared, Sign::Open(names), false).await
     }
 
     async fn colors(&mut self, shared: &Arc<Mutex<SharedState>>, paints: Paints, color: Color) -> Result<(), Missed> {
@@ -472,6 +639,8 @@ impl Lapis {
         if !self.becomes(shared, Sign::Open(names), true).await {
             return Err(before("the colours did not open"));
         }
+        // They were closed, and opened after our key.
+        self.queue.ends();
         for key in self.board.color(color) {
             self.keys(shared, &key).await?;
             tokio::time::sleep(KEY).await;
@@ -488,9 +657,16 @@ impl Lapis {
     async fn presses(&mut self, shared: &Arc<Mutex<SharedState>>, names: Names) -> Result<(), Missed> {
         self.told = false;
         let at = named(&self.scene, names).map(|e| e.rect.center()).ok_or_else(|| before(format!("{:?} is not in the panel", names[0])))?;
-        for _ in 0..2 {
+        let is_alone = self.queue.acts == 0 && self.is(shared, Sign::Took(names)).await == Some(false);
+        for nth in 0..2 {
             self.send(shared, vec![click(at)]).await.map_err(before)?;
+            let sent = Instant::now();
             if self.becomes(shared, Sign::Took(names), true).await {
+                if is_alone && nth == 0 {
+                    let took = sent.elapsed();
+                    self.queue.alone = Some(self.queue.alone.map_or(took, |alone| alone.min(took)));
+                    self.queue.ends();
+                }
                 return Ok(());
             }
         }
@@ -559,7 +735,11 @@ impl Lapis {
     }
 
     async fn becomes(&self, shared: &Arc<Mutex<SharedState>>, sign: Sign, wanted: bool) -> bool {
-        let by = Instant::now() + SHOWS;
+        self.becomes_within(shared, sign, wanted, SHOWS).await
+    }
+
+    async fn becomes_within(&self, shared: &Arc<Mutex<SharedState>>, sign: Sign, wanted: bool, within: Duration) -> bool {
+        let by = Instant::now() + within;
         loop {
             if self.is(shared, sign).await == Some(wanted) {
                 return true;
@@ -573,17 +753,25 @@ impl Lapis {
 
     // ---- what goes out ----
 
+    /// Until the page has room for so many more acts: see [`QUEUE`].
+    async fn waits(&mut self, acts: usize) {
+        tokio::time::sleep_until(self.queue.room(acts).into()).await;
+        self.queue.adds(acts);
+    }
+
     /// To the window of the drawing and to no other, whatever is in front by now.
-    async fn send(&self, shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>) -> Result<(), String> {
+    async fn send(&mut self, shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>) -> Result<(), String> {
+        self.waits(ops.len()).await;
         direct::send_to(shared, ops, vec![self.window.clone()]).await.map(drop)
     }
 
-    async fn keys(&self, shared: &Arc<Mutex<SharedState>>, keys: &str) -> Result<(), Missed> {
+    async fn keys(&mut self, shared: &Arc<Mutex<SharedState>>, keys: &str) -> Result<(), Missed> {
         let keys = keys.split('+').map(String::from).collect();
         self.send(shared, crate::actions::with_key_names(&[DiveInputOp::KeyCombo { keys }])).await.map_err(before)
     }
 
-    async fn strokes(&self, shared: &Arc<Mutex<SharedState>>, points: &[(f64, f64)], pace: Pace) -> Result<(), Missed> {
+    async fn strokes(&mut self, shared: &Arc<Mutex<SharedState>>, points: &[(f64, f64)], pace: Pace) -> Result<(), Missed> {
+        self.waits(STROKE).await;
         let began = Instant::now();
         let (went, elsewhere) = daemon::drag_direct(shared, points, None, &self.window, pace).await;
         trace::emit("input.sent", json!({ "backend": "direct", "ops": [{ "type": "drag", "points": points }], "ms": began.elapsed().as_millis() as u64, "error": went.as_ref().err() }));
@@ -592,14 +780,17 @@ impl Lapis {
 
     /// One click for each corner, and the last one on `closes`, or a key that ends the line.
     async fn clicks(&mut self, shared: &Arc<Mutex<SharedState>>, corners: &[(f64, f64)], closes: Option<(f64, f64)>) -> Result<(), Missed> {
-        self.by_corners = true;
+        (self.by_corners, self.unclosed) = (true, true);
         {
             let mut st = shared.lock().await;
             let title = st.wm_state.windows.iter().find(|w| w.id == self.window).map(|w| w.title.clone()).unwrap_or_default();
             st.open_line = Some(OpenLine { window: self.window.clone(), title });
         }
         let all: Vec<DiveInputOp> = corners.iter().chain(closes.iter()).map(|at| click(*at)).collect();
-        for (i, some) in all.chunks(TOGETHER).enumerate() {
+        for (i, some) in all.chunks(self.queue.together()).enumerate() {
+            if SIGNS_IN_A_LINE && i > 0 && self.queue.acts >= SIGNS && !self.tells(shared, true).await {
+                return Err(after(SILENT));
+            }
             self.send(shared, some.to_vec()).await.map_err(|why| if i == 0 { before(why) } else { after(why) })?;
         }
         if closes.is_none() {
@@ -685,22 +876,72 @@ pub(crate) mod tests {
         locked: bool,
         /// Its tree tells what was there at the reading before.
         lags: bool,
-        /// A press of this key never comes to the page: after so many inputs, and after so many more of the same key. `click`: on the panel.
+        /// It takes one input after the other, and is at each of them for so long. Without it: all of them at once.
+        page: Option<Arc<Page>>,
+        /// A press of this key never comes to the page: after so many inputs, and after so many more of the same key. `click`: on the
+        /// panel, and `corner`: on the board.
         loses: Arc<Shut<Option<(&'static str, usize, usize)>>>,
     }
 
+    struct Page {
+        each: Shut<Duration>,
+        /// When it is through with each input, and how long the last one had to wait for its turn, with all before it.
+        done: Shut<Vec<(Instant, Duration)>>,
+    }
+
+    impl Page {
+        fn done(&self) -> usize {
+            let now = Instant::now();
+            self.done.lock().unwrap().iter().filter(|(at, _)| *at <= now).count()
+        }
+
+        /// The longest that an input had to wait, of those from `from` on.
+        fn waited(&self, from: usize) -> Duration {
+            self.done.lock().unwrap().iter().skip(from).map(|(_, waited)| *waited).max().unwrap_or_default()
+        }
+
+        /// How long it is still at what it has.
+        fn left(&self) -> Duration {
+            self.done.lock().unwrap().last().map(|(at, _)| at.saturating_duration_since(Instant::now())).unwrap_or_default()
+        }
+    }
+
     impl Browser {
+        /// One that is at each input for `ms`, from the first one that goes out.
+        fn slow(ms: u64, seen: &Arc<Shut<Vec<Value>>>) -> Self {
+            let page = Arc::new(Page { each: Shut::new(Duration::from_millis(ms)), done: Shut::default() });
+            let (all, its) = (Arc::downgrade(seen), Arc::downgrade(&page));
+            std::thread::spawn(move || {
+                while let (Some(seen), Some(page)) = (all.upgrade(), its.upgrade()) {
+                    // A page takes all moves of the pointer that wait as one.
+                    let is_move: Vec<bool> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().into_iter().flatten()).map(|op| op["type"] == "pointer_move_abs").collect();
+                    let (now, each) = (Instant::now(), *page.each.lock().unwrap());
+                    let mut done = page.done.lock().unwrap();
+                    for is_move in is_move.into_iter().skip(done.len()).collect::<Vec<_>>() {
+                        let at = done.last().map_or(now, |(at, _)| now.max(*at)) + if is_move { Duration::ZERO } else { each };
+                        done.push((at, at - now));
+                    }
+                    drop((done, seen, page));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            Self { page: Some(page), ..Self::default() }
+        }
+
+        fn until(&self) -> usize {
+            self.page.as_ref().map_or(usize::MAX, |page| page.done())
+        }
+
         async fn opens(&self, shared: &Arc<Mutex<SharedState>>, seen: &Arc<Shut<Vec<Value>>>) -> Lapis {
             let (shown, how, before) = (Arc::clone(seen), self.clone(), std::cell::Cell::new(0));
             describe_app(move || {
-                let now = ops(&shown).len();
-                let until = if how.lags { before.replace(now) } else { now };
-                Light::after(&shown, &how, until).scene()
+                let last = before.replace(ops(&shown).len());
+                Light::after(&shown, &how, if how.lags { last } else { how.until() }).scene()
             });
             let (told, how) = (Arc::clone(seen), self.clone());
             daemon::as_task(shared, async {
                 let scene = crate::actions::refresh_scene(shared, "test").await;
-                Lapis::seen_by(shared, scene, Eyes::Told(Box::new(move |sign| Light::after(&told, &how, usize::MAX).tells(sign)))).await.expect("it is known")
+                Lapis::seen_by(shared, scene, Eyes::Told(Box::new(move |sign| Light::after(&told, &how, how.until()).tells(sign)))).await.expect("it is known")
             })
             .await
         }
@@ -765,13 +1006,24 @@ pub(crate) mod tests {
                             app.key(&key);
                         }
                     }
-                    "pointer_click" if op["x"].as_f64().unwrap() > Self::LEFT => app.click((op["x"].as_f64().unwrap(), op["y"].as_f64().unwrap())),
+                    "pointer_click" if op["x"].as_f64().unwrap() > Self::LEFT => {
+                        app.focus = None;
+                        if !is_lost("corner", n) {
+                            app.click((op["x"].as_f64().unwrap(), op["y"].as_f64().unwrap()));
+                        }
+                    }
                     "pointer_click" if !is_lost("click", n) => {
                         let y = op["y"].as_f64().unwrap();
                         app.focus = app.scene().elements.iter().find(|e| (e.rect.center().1 - y).abs() < 1.0).map(|e| e.name.clone());
                         app.pressed.extend(app.focus.clone());
+                        if app.focus.as_deref() == Some("Stroke") {
+                            app.open = if app.open == Some("Stroke") { None } else { Some("Stroke") };
+                        }
                     }
-                    "pointer_button" if op["pressed"] == false => app.comes_out(),
+                    "pointer_button" if op["pressed"] == false => {
+                        app.focus = None;
+                        app.comes_out();
+                    }
                     _ => {}
                 }
             }
@@ -1052,6 +1304,218 @@ pub(crate) mod tests {
         daemon::as_task(&shared, lapis.draw(&shared, &box_at(300.0, BLUE), &AREA)).await.unwrap();
         let now = Browser::default().now(&seen);
         assert_eq!((now.pressed.iter().filter(|name| *name == "Solid").count(), now.drew), (2, vec!["r".to_string()]));
+    }
+
+    fn round() -> Shape {
+        let corners = (0..24).map(|i| f64::from(i) * std::f64::consts::TAU / 24.0).map(|a| (500.0 + 200.0 * a.cos(), 300.0 + 200.0 * a.sin()));
+        Shape::Polygon { points: corners.collect(), paint: BLUE }
+    }
+
+    async fn slow(name: &str, ms: u64) -> (Arc<Mutex<SharedState>>, Arc<Shut<Vec<Value>>>, Browser, Lapis) {
+        let (sock, seen) = daemon::tests::fake_comp(&format!("lapis-{name}"), "ok");
+        let shared = daemon::tests::acting(&sock);
+        let app = Browser::slow(ms, &seen);
+        let mut lapis = app.opens(&shared, &seen).await;
+        daemon::as_task(&shared, lapis.ready(&shared)).await.unwrap();
+        (shared, seen, app, lapis)
+    }
+
+    /// Whatever the page takes for a click, what waits there is less than a stop has.
+    #[tokio::test]
+    async fn no_more_waits_in_the_page_than_a_stop_has_time_for() {
+        for (ms, most) in [(3, 200), (10, 200), (14, 200), (20, 200)] {
+            let (shared, seen, app, mut lapis) = slow(&format!("queue-{ms}"), ms).await;
+            let mut first = 0;
+            daemon::as_task(&shared, async {
+                for n in 0..10 {
+                    assert_eq!(lapis.draw(&shared, &round(), &AREA).await, Ok(()), "{ms} {n}");
+                    if n == 1 {
+                        // Two signs, and it knows the page.
+                        first = ops(&seen).len();
+                    }
+                }
+                assert!(lapis.settles(&shared).await);
+            })
+            .await;
+            assert_eq!(app.now(&seen).drew, ["l"; 10], "{ms}");
+            let page = app.page.as_ref().unwrap();
+            let from = if ms > COST as u64 { first } else { 0 };
+            assert!(page.waited(from) <= Duration::from_millis(most), "{ms}: {:?}", page.waited(from));
+        }
+    }
+
+    /// It is at 25 clicks for 75 ms, less than what may wait: they go out as fast as they can.
+    #[tokio::test]
+    async fn a_fast_page_is_not_held_back() {
+        let (shared, seen, _app, mut lapis) = slow("fast", 3).await;
+        daemon::as_task(&shared, async {
+            for _ in 0..4 {
+                lapis.draw(&shared, &round(), &AREA).await.unwrap();
+            }
+            assert!(lapis.queue.cost < 7.0, "{}", lapis.queue.cost);
+            let began = Instant::now();
+            let from = ops(&seen).len();
+            lapis.draw(&shared, &round(), &AREA).await.unwrap();
+            assert!(ops(&seen).len() - from >= 26 && began.elapsed() < Duration::from_millis(300), "{:?}", began.elapsed());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_page_that_gets_slower_is_known_after_the_next_sign() {
+        let (shared, seen, app, mut lapis) = slow("slower", 6).await;
+        let page = Arc::clone(app.page.as_ref().unwrap());
+        daemon::as_task(&shared, async {
+            for _ in 0..3 {
+                lapis.draw(&shared, &round(), &AREA).await.unwrap();
+            }
+            *page.each.lock().unwrap() = Duration::from_millis(18);
+            lapis.draw(&shared, &round(), &AREA).await.unwrap();
+            let from = ops(&seen).len();
+            for _ in 0..4 {
+                lapis.draw(&shared, &round(), &AREA).await.unwrap();
+            }
+            assert!(page.waited(from) <= Duration::from_millis(200), "{:?} at {} ms", page.waited(from), lapis.queue.cost);
+        })
+        .await;
+        assert_eq!(app.now(&seen).drew, ["l"; 8]);
+    }
+
+    /// The tree tells of the tool before for as long as the page is at the corners of the polygons.
+    #[tokio::test]
+    async fn on_a_page_that_is_behind_each_shape_comes_once_and_all_is_left_as_it_was() {
+        let (shared, seen, app, mut lapis) = slow("behind", 15).await;
+        let (at, ink) = (Rect { x: 400.0, y: 300.0, w: 200.0, h: 150.0 }, Color::new(Hue::Black, 3));
+        let wave = || (0..30).map(|i| (400.0 + 6.0 * f64::from(i), 300.0 + 20.0 * f64::from(i % 5))).collect();
+        daemon::as_task(&shared, async {
+            for shape in [
+                round(),
+                Shape::Ellipse { at, paint: BLUE },
+                round(),
+                Shape::Arrow { from: (400.0, 300.0), to: (600.0, 400.0), color: ink },
+                round(),
+                Shape::Line { points: wave(), color: ink, smooth: true },
+                round(),
+                Shape::Text { at: (600.0, 400.0), text: "nome".into(), color: ink, size: Size::Title },
+                Shape::Rectangle { at, paint: BLUE },
+            ] {
+                assert_eq!(lapis.draw(&shared, &shape, &AREA).await, Ok(()), "{shape:?}");
+            }
+            assert!(lapis.settles(&shared).await);
+            assert_eq!(app.now(&seen).drew, ["l", "o", "l", "a", "l", "p", "l", "t", "r"]);
+            lapis.undo(&shared).await.unwrap();
+            assert!(lapis.settles(&shared).await, "also after an undo, with no tool in hand for sure");
+            assert_eq!(app.page.as_ref().unwrap().left(), Duration::ZERO, "it took all");
+            lapis.ends(&shared).await;
+        })
+        .await;
+        let now = app.now(&seen);
+        assert_eq!((now.tool.as_str(), now.locked, now.open), ("v", false, None));
+        assert!(!now.repainted && !now.is_other_arrow);
+    }
+
+    /// The colours are open for a moment, and what goes on the board then would only close them.
+    #[tokio::test]
+    async fn the_pencil_and_the_text_tell_by_the_colours_which_are_closed_after_it() {
+        let ink = Color::new(Hue::Black, 3);
+        for (name, shape, tool) in [
+            ("p", Shape::Line { points: (0..30).map(|i| (400.0 + 6.0 * f64::from(i), 300.0 + 20.0 * f64::from(i % 5))).collect(), color: ink, smooth: true }, Tool::Pencil),
+            ("t", Shape::Text { at: (600.0, 400.0), text: "nome".into(), color: ink, size: Size::Name }, Tool::Text),
+        ] {
+            for lost in [None, Some(1)] {
+                let (shared, seen, app, mut lapis) = slow(&format!("colors-{name}-{}", lost.is_some()), 5).await;
+                daemon::as_task(&shared, async {
+                    lapis.draw(&shared, &shape, &AREA).await.unwrap();
+                    assert_eq!(lapis.tool, Some(tool));
+                    // The next one of the same tool.
+                    lapis.takes(&shared, tool).await.unwrap();
+                    let from = ops(&seen).len();
+                    if let Some(after) = lost {
+                        app.will_lose("click", after, &seen);
+                    }
+                    assert!(lapis.settles(&shared).await, "{name}");
+                    let sent = told(&seen, from);
+                    assert_eq!((sent.len(), sent.last().unwrap() == "escape"), if lost.is_some() { (3, true) } else { (2, false) }, "{sent:?}");
+                    assert!(app.now(&seen).open.is_none());
+                    lapis.draw(&shared, &shape, &AREA).await.unwrap();
+                })
+                .await;
+                assert_eq!(app.now(&seen).drew, [name, name]);
+            }
+        }
+    }
+
+    /// The next shape would become corners of the line, and an escape would end it as something else.
+    #[tokio::test]
+    async fn a_lost_click_that_was_to_close_a_line_stops_the_drawing() {
+        let triangle = Shape::Polygon { points: vec![(400.0, 300.0), (500.0, 300.0), (450.0, 380.0)], paint: BLUE };
+        let (at, red) = (Rect { x: 400.0, y: 300.0, w: 200.0, h: 150.0 }, Paint::plain(Color::new(Hue::Red, 3)));
+        for (n, (first, lost, then)) in [(round(), 24, None), (triangle.clone(), 3, Some(Shape::Ellipse { at, paint: BLUE })), (triangle, 3, Some(Shape::Polygon { points: vec![(300.0, 300.0), (380.0, 300.0), (350.0, 380.0)], paint: red }))].into_iter().enumerate() {
+            let (shared, seen, mut lapis) = taken(&format!("unclosed-{n}")).await;
+            let app = Browser::default();
+            let (sees, how) = (Arc::clone(&seen), app.clone());
+            lapis.eyes = Eyes::Told(Box::new(move |sign| how.now(&sees).tells(sign)));
+            app.will_lose("corner", lost, &seen);
+            daemon::as_task(&shared, async {
+                let mut went = lapis.draw(&shared, &first, &AREA).await;
+                if let Some(then) = &then {
+                    assert_eq!(went, Ok(()), "nobody has asked yet");
+                    went = lapis.draw(&shared, then, &AREA).await;
+                }
+                assert_eq!(went.unwrap_err().why, SILENT);
+                assert!(lapis.is_stuck() && !lapis.settles(&shared).await);
+                let from = ops(&seen).len();
+                assert!(lapis.draw(&shared, &box_at(300.0, BLUE), &AREA).await.is_err());
+                assert_eq!(ops(&seen).len(), from, "nothing more goes on the board");
+            })
+            .await;
+            assert!(app.now(&seen).drew.is_empty(), "{n}");
+        }
+    }
+
+    /// The wait for the sign is long, and a stop does not wait for its end.
+    #[tokio::test]
+    async fn a_stop_while_the_page_is_silent_ends_it_at_once_and_nothing_goes_out_after_it() {
+        let (shared, seen, app, mut lapis) = slow("silent", 5).await;
+        daemon::as_task(&shared, async {
+            lapis.draw(&shared, &box_at(300.0, BLUE), &AREA).await.unwrap();
+            *app.page.as_ref().unwrap().each.lock().unwrap() = Duration::from_secs(60);
+            let began = Instant::now();
+            assert!(tokio::time::timeout(Duration::from_millis(100), lapis.settles(&shared)).await.is_err());
+            assert!(began.elapsed() < Duration::from_millis(200), "{:?}", began.elapsed());
+            let from = ops(&seen).len();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert_eq!(ops(&seen).len(), from);
+            // and without a stop it gives up, once
+            assert!(!lapis.settles(&shared).await && lapis.is_stuck());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_in_the_middle_of_the_corners_leaves_less_in_the_page_than_it_has_time_for() {
+        let (shared, seen, app, mut lapis) = slow("stop-queue", 14).await;
+        let page = Arc::clone(app.page.as_ref().unwrap());
+        daemon::as_task(&shared, async {
+            lapis.draw(&shared, &round(), &AREA).await.unwrap();
+            for ms in [40, 90, 150, 230] {
+                let _ = tokio::time::timeout(Duration::from_millis(ms), async {
+                    loop {
+                        lapis.draw(&shared, &round(), &AREA).await.unwrap();
+                    }
+                })
+                .await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let sent = ops(&seen).len();
+                assert!(page.left() < Duration::from_millis(200), "{ms}: {:?}", page.left());
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                assert_eq!((ops(&seen).len(), page.done()), (sent, sent), "{ms}");
+                closes_what_was_left(&shared).await.unwrap();
+                lapis.queue.ends();
+                (lapis.tool, lapis.unclosed) = (None, false);
+            }
+        })
+        .await;
     }
 
     /// The panel of the tool before stays, and nothing says that it is an old one.

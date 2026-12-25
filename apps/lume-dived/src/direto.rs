@@ -790,6 +790,13 @@ fn small_for_a_drawing(wm: &WmState, scene: Option<&Scene>) -> Option<(String, (
     (is_of_now && BAR.contains(&map.titlebar) && width >= 480.0).then(|| (window.id.clone(), (f64::from(window.x) + width * 0.3, f64::from(window.y) + map.titlebar / 2.0)))
 }
 
+/// A browser that fills the screen without a bar of its own: its board lies under the pill, and nothing of it is free for sure.
+const FULL: &str = "Não consigo desenhar com o navegador em tela cheia. Saia dela e peça de novo.";
+
+fn is_full_screen(wm: &WmState) -> bool {
+    daemon::in_front(wm).is_some_and(|window| window.fullscreen && crate::actions::is_browser(&window.app_id))
+}
+
 /// Maximizes the window `id`. Once: the same double click takes a maximized one back. When it grew, it waits until the window and the
 /// screen are at rest, for the model takes its places from the picture that comes next.
 async fn gives_room(shared: &Arc<Mutex<SharedState>>, id: &str, at: (f64, f64)) {
@@ -897,6 +904,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     // Where the app in front takes one: a drawing, from the picture right before it.
     let mut cena: Option<Cena> = None;
     let mut takes_no_scene = false;
+    // Also when only the model says so, by a scene.
+    let mut is_to_draw_now = is_to_draw(request);
     // How high the board of the last scene was, in its units. Of one that never was, any will do: its first line fails already.
     let mut height = lume_dive_lines::scene::WIDTH;
     // The lines of a scene: of the one that is under way, and of the one that is there as a whole.
@@ -921,6 +930,10 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             Ok(look) => look,
             Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
         };
+        let is_full = { is_full_screen(&shared.lock().await.wm_state) } && cena.as_ref().is_none_or(|cena| !cena.began());
+        if is_full && is_to_draw_now {
+            return ended(false, FULL);
+        }
         // Before the first stroke, for a page puts what it has somewhere else then. The model sees the window only as it stays.
         if cena.as_ref().is_none_or(|cena| !cena.began()) && is_to_draw(request) && Allowed::here().is_some() {
             let small = { small_for_a_drawing(&shared.lock().await.wm_state, look.scene.as_deref()) };
@@ -940,7 +953,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         let scale = Scale::of(&look.frame);
         hands.volta.sees(&shared.lock().await.wm_state, look.scene.clone());
         let is_new = seen.as_ref().is_none_or(|seen| seen.base64 != look.frame.base64);
-        if !takes_no_scene && cena.as_ref().is_none_or(|cena| !cena.began()) {
+        if is_full {
+            cena = None;
+        } else if !takes_no_scene && cena.as_ref().is_none_or(|cena| !cena.began()) {
             cena = Cena::take(shared, &look.frame, look.scene.clone()).await;
         }
         let takes = cena.as_ref().map(Cena::told).unwrap_or_default();
@@ -1104,6 +1119,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         );
         history.append(&mut this.ran.clone());
         of_scene.append(&mut this.of_scene);
+        is_to_draw_now |= this.no_scene;
         remember(&mut notes, &this.notes);
         undone = match (&this.broken, this.ran.is_empty() || this.no_scene) {
             (Some(_), false) => Some(Undone::InPart),

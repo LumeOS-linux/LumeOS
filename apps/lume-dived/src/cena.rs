@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 use crate::capture::{CapturedFrame, capture_screen};
 use crate::daemon::{SharedState, refresh_windows};
 use crate::direct::open_eyed;
-use crate::lapis::{Lapis, Missed};
+use crate::lapis::{Lapis, Missed, SILENT};
 use crate::scene::Scene;
 use crate::trace;
 
@@ -25,9 +25,12 @@ const GIVES_UP: usize = 4;
 /// No picture of the board begins earlier after the last act. One that began at once was without a shape that was there in 15 of 20, and it
 /// was on the screen within 61 ms (24/12/2026). Slower are a large background (133 ms) and the pencil with a fill (155 ms).
 const SHOWN: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 100 });
-/// The picture that decides what is missing begins this long after the last act: twice the worst that was measured, 252 ms from the act to
-/// the first picture with it. Nobody waits for this unless something seems to be missing, or was taken back.
-const PAINTED: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 510 });
+/// The picture that decides what is missing begins this long after the page told that it took the last act: twice the worst that was
+/// measured, 141 ms from what it tells to the first picture with all of it (25/12/2026). See `Lapis::settles`. Nobody waits for this unless
+/// something is not seen to be right, or was taken back.
+const PAINTED: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 300 });
+/// So many shapes from the first that is missing up to the last one, and none of them seen: that is how a page looks that has not painted them yet.
+const TAIL: usize = 3;
 /// Two colours that are nearer than this are taken for one. A picture comes as a JPEG.
 const ALIKE: f64 = 48.0;
 /// The line around a shape is this wide at most, in points of the screen, with what a picture blurs.
@@ -112,6 +115,24 @@ impl Hand {
         }
     }
 
+    /// Whether the app has taken all that went out to it.
+    async fn settles(&mut self, shared: &Arc<Mutex<SharedState>>) -> bool {
+        match self {
+            Self::Lapis(lapis) => lapis.settles(shared).await,
+            #[cfg(test)]
+            Self::Fake(_) => tests::is_painted().await,
+        }
+    }
+
+    /// The app stopped to tell what it took, so nothing more goes out to it.
+    fn is_stuck(&self) -> bool {
+        match self {
+            Self::Lapis(lapis) => lapis.is_stuck(),
+            #[cfg(test)]
+            Self::Fake(_) => false,
+        }
+    }
+
     async fn ends(&mut self, shared: &Arc<Mutex<SharedState>>) {
         match self {
             Self::Lapis(lapis) => lapis.ends(shared).await,
@@ -125,8 +146,10 @@ impl Hand {
 enum Sight {
     Right,
     Wrong,
-    /// Nothing there proves it, one way or the other.
+    /// The picture has too little of it to judge: other shapes cover it, or the paper is dark.
     Unknown,
+    /// There is enough to judge, and some of it is as it should be and some is not.
+    Unclear,
 }
 
 /// What became of a shape in the hands.
@@ -284,8 +307,8 @@ impl Cena {
             self.background = false;
             // What stands on the background cannot be put on it again later.
             for _ in 0..if self.plan.is_empty() { 0 } else { 2 } {
-                self.looks(shared).await;
-                self.uncovers(shared).await;
+                self.looks(shared).await?;
+                self.uncovers(shared).await?;
                 if !self.draws_again(shared).await? {
                     break;
                 }
@@ -370,6 +393,9 @@ impl Cena {
                 }
                 Err(missed) => {
                     why = missed.why;
+                    if self.hand.is_stuck() {
+                        return Err(why);
+                    }
                     if !missed.nothing {
                         went = Went::InPart;
                         break;
@@ -450,22 +476,45 @@ impl Cena {
 
     /// Takes a picture and holds the plan against it.
     ///
-    /// The page paints a shape some time after it took it, and a picture may be of the time between. So a shape that went out is only missing
-    /// or odd when a second picture, which begins once all is painted, says it as well.
-    async fn looks(&mut self, shared: &Arc<Mutex<SharedState>>) {
-        // An early picture would show what was taken back as if it were there.
-        let long = if std::mem::take(&mut self.took_back) { PAINTED } else { SHOWN };
-        self.rests(long).await;
-        self.looks_once(shared).await;
-        if !self.plan.iter().any(|planned| planned.sight == Sight::Wrong && planned.went != Went::Nothing) {
-            return;
+    /// The page paints a shape some time after it went out, and that may be seconds when there are many. So what is not seen to be right is
+    /// only missing, odd or in doubt when a picture says it that begins once the page has taken all. `Err`: it does not tell that, so nobody
+    /// knows what is there, and nothing is drawn again nor taken back.
+    async fn looks(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+        let seems_bad = |planned: &Planned| matches!(planned.sight, Sight::Wrong | Sight::Unclear) && planned.went != Went::Nothing;
+        if std::mem::take(&mut self.took_back) {
+            // An early picture would show what was taken back as if it were there.
+            self.settles(shared).await?;
+            self.looks_once(shared).await;
+        } else {
+            self.rests(SHOWN).await;
+            self.looks_once(shared).await;
+            if !self.plan.iter().any(seems_bad) {
+                return Ok(());
+            }
+            let first: Vec<_> = self.plan.iter().map(|planned| (planned.sight, planned.there_is)).collect();
+            self.settles(shared).await?;
+            self.looks_once(shared).await;
+            for (planned, first) in self.plan.iter_mut().zip(first).filter(|(_, first)| first.0 == Sight::Right) {
+                (planned.sight, planned.there_is) = first;
+            }
         }
-        let first: Vec<_> = self.plan.iter().map(|planned| (planned.sight, planned.there_is)).collect();
+        let mut tail: Vec<&mut Planned> = self.plan.iter_mut().rev().take_while(|planned| planned.sight != Sight::Right).filter(|planned| planned.went != Went::Nothing).collect();
+        tail.truncate(tail.iter().rposition(|planned| planned.is_missing()).map_or(0, |first| first + 1));
+        if tail.len() >= TAIL {
+            // Those that are missing are told, and not drawn again.
+            tail.into_iter().filter(|planned| planned.is_missing()).for_each(|planned| planned.there_is = None);
+        }
+        Ok(())
+    }
+
+    /// Until the page has taken all, and had the time to paint it.
+    async fn settles(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+        if !self.hand.settles(shared).await {
+            return Err(SILENT.into());
+        }
+        self.acted = Some(Instant::now());
         self.rests(PAINTED).await;
-        self.looks_once(shared).await;
-        for (planned, first) in self.plan.iter_mut().zip(first).filter(|(_, first)| first.0 == Sight::Right) {
-            (planned.sight, planned.there_is) = first;
-        }
+        Ok(())
     }
 
     /// Until it is so long since the last act.
@@ -485,13 +534,15 @@ impl Cena {
         self.judges(photo);
         // Each by its place in the plan, and whether something of it is there.
         let wrong: Vec<_> = self.plan.iter().enumerate().filter(|(_, planned)| planned.sight == Sight::Wrong).map(|(at, planned)| (at, planned.there_is)).collect();
-        trace::emit("direct.scene.look", json!({ "after_ms": after, "shot_ms": shot.as_millis() as u64, "judge_ms": (began.elapsed() - shot).as_millis() as u64, "shapes": self.plan.len(), "wrong": wrong }));
+        let unclear: Vec<_> = self.plan.iter().enumerate().filter(|(_, planned)| planned.sight == Sight::Unclear).map(|(at, _)| at).collect();
+        trace::emit("direct.scene.look", json!({ "after_ms": after, "shot_ms": shot.as_millis() as u64, "judge_ms": (began.elapsed() - shot).as_millis() as u64, "shapes": self.plan.len(), "wrong": wrong, "unclear": unclear }));
     }
 
     fn judges(&mut self, photo: Option<Photo>) {
         let (Some(before), Some(now)) = (&self.before, &photo) else {
             for planned in &mut self.plan {
-                (planned.sight, planned.there_is) = (Sight::Unknown, (planned.went == Went::Nothing).then_some(false));
+                // Without a picture nothing is known of any of them.
+                (planned.sight, planned.there_is) = if planned.went == Went::Nothing { (Sight::Wrong, Some(false)) } else { (Sight::Unclear, None) };
             }
             return;
         };
@@ -504,6 +555,8 @@ impl Cena {
                 Sight::Right => Some(true),
                 // The hands know when nothing went out at all.
                 _ if planned.went == Went::Nothing => Some(false),
+                // Of what went out in part there may be something that the picture does not show, as a line without its fill.
+                _ if planned.went == Went::InPart => came(&there, at, &sights, &is_there, before, now, &letter).filter(|is_there| *is_there),
                 _ => came(&there, at, &sights, &is_there, before, now, &letter),
             });
             if planned.went != Went::Out && sights[at] != Sight::Right {
@@ -522,7 +575,7 @@ impl Cena {
         if let Some(at) = odd
             && self.takes_back(shared).await
         {
-            self.looks(shared).await;
+            self.looks(shared).await?;
             if !self.plan[at].is_gone() {
                 return Ok(false);
             }
@@ -548,17 +601,17 @@ impl Cena {
 
     /// Takes back what lies on a missing shape, one undo for each that a picture shows to be there, so that it can be drawn in its turn.
     /// Whether they went is told by a picture again.
-    async fn uncovers(&mut self, shared: &Arc<Mutex<SharedState>>) {
+    async fn uncovers(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
         let on_top: Vec<usize> = (0..self.plan.len()).filter(|at| self.plan[*at].is_missing()).flat_map(|at| self.on_it(at)).collect();
-        let Some(lowest) = on_top.into_iter().map(|at| self.plan[at].nth).min() else { return };
+        let Some(lowest) = on_top.into_iter().map(|at| self.plan[at].nth).min() else { return Ok(()) };
         let above: Vec<&Planned> = self.plan.iter().filter(|planned| planned.nth >= lowest && !planned.is_gone()).collect();
         if above.iter().any(|planned| planned.sight != Sight::Right) {
-            return;
+            return Ok(());
         }
         let (undos, began) = (above.len(), Instant::now());
         // All of them or none: what is taken back and does not come again is lost.
         if undos > self.hand.takes_back() {
-            return;
+            return Ok(());
         }
         for _ in 0..undos {
             if !self.takes_back(shared).await {
@@ -566,8 +619,9 @@ impl Cena {
             }
         }
         let ms = began.elapsed().as_millis() as u64;
-        self.looks(shared).await;
+        let looked = self.looks(shared).await;
         trace::emit("direct.scene.back", json!({ "undos": undos, "undos_ms": ms, "all_ms": began.elapsed().as_millis() as u64 }));
+        looked
     }
 
     /// What came after the shape `at`, may be on the board and touches it.
@@ -613,16 +667,16 @@ impl Cena {
     /// After the last line: looks, repairs what can be repaired without a model, and looks again. What is still missing goes to the
     /// model once, as the text that comes back.
     pub(crate) async fn ends(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<Option<String>, String> {
-        self.looks(shared).await;
+        self.looks(shared).await?;
         if self.draws_again(shared).await? {
-            self.looks(shared).await;
+            self.looks(shared).await?;
         }
         let count = |sight| self.plan.iter().filter(|planned| planned.sight == sight).count();
         trace::emit(
             "direct.scene",
             json!({
                 "kind": format!("{:?}", self.kind), "lines": self.lines.len(), "lost": self.lost.len(), "shapes": self.plan.len(), "drawn": self.drawn,
-                "right": count(Sight::Right), "wrong": count(Sight::Wrong), "unknown": count(Sight::Unknown), "asked": self.asked,
+                "right": count(Sight::Right), "wrong": count(Sight::Wrong), "unknown": count(Sight::Unknown), "unclear": count(Sight::Unclear), "asked": self.asked,
                 "skipped": self.skipped,
             }),
         );
@@ -683,6 +737,9 @@ impl Cena {
             const TOLD: usize = 5;
             let more = if names.len() > TOLD { format!(" e mais {}", names.len() - TOLD) } else { String::new() };
             return (false, format!("Desenhei, mas não saiu tudo: faltou {}{more}.", names[..names.len().min(TOLD)].join(", ")));
+        }
+        if self.plan.iter().any(|planned| planned.sight == Sight::Unclear) {
+            return (false, "Desenhei, mas não consegui conferir tudo pela foto: olhe se está como você quer.".into());
         }
         let proven = self.plan.iter().filter(|planned| planned.sight == Sight::Right).count();
         if proven * 2 < self.plan.len() {
@@ -909,7 +966,7 @@ fn sight(plan: &[Shape], at: usize, before: &Photo, now: &Photo, letter: &impl F
             () if all < least => Sight::Unknown,
             () if there * 10 >= all * 7 => Sight::Right,
             () if there * 10 <= all * 3 => Sight::Wrong,
-            () => Sight::Unknown,
+            () => Sight::Unclear,
         }
     };
     let on_the_line = |color: Color| judged(outline(shape).into_iter().filter(|point| is_free(*point, EDGE)).filter_map(|point| shows(point, color, 3)).collect(), 6);
@@ -925,8 +982,9 @@ fn sight(plan: &[Shape], at: usize, before: &Photo, now: &Photo, letter: &impl F
                 (0..ACROSS * ACROSS).map(move |i| (step(i % ACROSS, rect.x, rect.w), step(i / ACROSS, rect.y, rect.h)))
             };
             let inside = judged(grid(0.0).filter(|point| depth(shape, *point, letter) > EDGE && is_free(*point, EDGE)).filter_map(|point| shows(point, paint.fill, 1)).collect(), 3);
-            if inside == Sight::Unknown {
-                return if paint.line == paint.fill { Sight::Unknown } else { on_the_line(paint.line) };
+            if matches!(inside, Sight::Unknown | Sight::Unclear) {
+                let line = if paint.line == paint.fill { Sight::Unknown } else { on_the_line(paint.line) };
+                return if line == Sight::Unknown { inside } else { line };
             }
             // The same colour right outside, where nothing else is: it is not the shape that was to be there.
             let beside: Vec<bool> = grid(4.0 * EDGE)
@@ -949,7 +1007,8 @@ fn sight(plan: &[Shape], at: usize, before: &Photo, now: &Photo, letter: &impl F
             match now.inked(rect, color.rgb()) {
                 Some(ink) if ink >= letters * 4 => Sight::Right,
                 Some(ink) if ink <= letters => Sight::Wrong,
-                _ => Sight::Unknown,
+                Some(_) => Sight::Unclear,
+                None => Sight::Unknown,
             }
         }
     }
@@ -1109,6 +1168,12 @@ pub(crate) mod tests {
         pub(super) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// The hands draw a polygon corner by corner, and no undo takes it back whole.
         static CORNERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// So long the page is at each shape, one after the other.
+        static EACH: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+        /// The page never tells that it took all.
+        static STUCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// It tells so at once, and paints when it can.
+        static HASTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static COMING: std::cell::RefCell<Vec<(Instant, CapturedFrame)>> = const { std::cell::RefCell::new(Vec::new()) };
         pub(crate) static DREW: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -1122,6 +1187,20 @@ pub(crate) mod tests {
                 crate::capture::PICTURE.set(Some(coming.remove(0).1));
             }
         });
+    }
+
+    /// As `Lapis::settles`: once the page has taken the last shape.
+    pub(super) async fn is_painted() -> bool {
+        if STUCK.get() {
+            return false;
+        }
+        if HASTY.get() {
+            return true;
+        }
+        if let Some(last) = COMING.with_borrow(|coming| coming.last().map(|(due, _)| *due)) {
+            tokio::time::sleep_until(last.into()).await;
+        }
+        true
     }
 
     /// Hands with a paper of their own, which is what a picture of the screen shows.
@@ -1141,6 +1220,8 @@ pub(crate) mod tests {
         Fine,
         /// It says so, and it is there in another colour.
         Odd,
+        /// It says so, and only the left half of it is there.
+        Half,
         /// It says so, and nothing is there.
         Lost,
         /// It says that nothing went out.
@@ -1155,7 +1236,7 @@ pub(crate) mod tests {
             COMING.take();
             fake.shows();
             // It stands there before anybody asks for a drawing.
-            paints(Instant::now() + LATE.get());
+            paints(Instant::now() + LATE.get() + EACH.get());
             fake
         }
 
@@ -1164,8 +1245,9 @@ pub(crate) mod tests {
             let mut bytes = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&self.paper).unwrap();
             let base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-            COMING.with_borrow_mut(|coming| coming.push((Instant::now() + LATE.get(), CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, base64, ..CapturedFrame::default() })));
-            if LATE.get().is_zero() {
+            let due = COMING.with_borrow(|coming| coming.last().map(|(due, _)| *due)).into_iter().chain([Instant::now() + LATE.get()]).max().unwrap() + EACH.get();
+            COMING.with_borrow_mut(|coming| coming.push((due, CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, base64, ..CapturedFrame::default() })));
+            if LATE.get().is_zero() && EACH.get().is_zero() {
                 paints(Instant::now());
             }
         }
@@ -1210,7 +1292,12 @@ pub(crate) mod tests {
                 if let (Fate::Odd, Shape::Polygon { paint, .. }) = (fate, &mut shape) {
                     *paint = Paint::plain(Color::new(Hue::Purple, 5));
                 }
+                let was = (fate == Fate::Half).then(|| self.paper.clone());
                 paint(&mut self.paper, &shape);
+                if let Some(was) = was {
+                    let place = around(&shape, &letter);
+                    self.paper.enumerate_pixels_mut().filter(|(x, ..)| f64::from(*x) > place.x + place.w / 2.0).for_each(|(x, y, pixel)| *pixel = *was.get_pixel(x, y));
+                }
             }
             self.shows();
             Ok(())
@@ -1368,24 +1455,31 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn what_is_not_there_is_drawn_again_without_a_model() {
-        is_drawn_again(0).await;
+        is_drawn_again(0, 0).await;
     }
 
     /// What was taken back is in a picture that comes too early, as if it were there still, and would never come again.
     #[tokio::test]
     async fn what_is_taken_back_comes_again_once_when_the_page_paints_late() {
-        is_drawn_again(100).await;
+        is_drawn_again(100, 0).await;
     }
 
-    async fn is_drawn_again(late: u64) {
+    /// The page is far behind, and one that is really lost still comes once.
+    #[tokio::test]
+    async fn what_is_not_there_is_drawn_again_once_on_a_page_that_is_seconds_behind() {
+        is_drawn_again(0, 250).await;
+    }
+
+    async fn is_drawn_again(late: u64, each: u64) {
         use Fate::{Fine, Lost, Odd, Refused};
         let paper = || {
-            paints(Instant::now() + LATE.get());
+            paints(Instant::now() + Duration::from_secs(60));
             crate::capture::PICTURE.with_borrow(|shows| shows.as_ref().unwrap().base64.clone())
         };
         drawn("scene-clean", &[&[PLACE, THINGS, END]], &[]).await;
         let (clean, shapes) = (paper(), THERE.with_borrow(Vec::len));
         LATE.set(Duration::from_millis(late));
+        EACH.set(Duration::from_millis(each));
         for (name, fate, begins) in [
             // The ground, before anything stands on it. An undo would take the sky, for that is the last one there.
             ("ground", &[Fine, Lost][..], &["polygon", "polygon", "polygon", "polygon", "line"][..]),
@@ -1401,7 +1495,7 @@ pub(crate) mod tests {
             // One that did not go out is tried again in its turn.
             ("refused", &[Fine, Fine, Refused], &["polygon", "polygon", "no polygon", "polygon", "line"]),
         ] {
-            let name = format!("{name}-{late}");
+            let name = format!("{name}-{late}-{each}");
             let (ok, says, drew, asked) = drawn(&format!("scene-{name}"), &[&[PLACE, THINGS, END]], fate).await;
             assert!(ok && asked.len() == 1, "{name}: {says}");
             assert_eq!(drew[..begins.len()], *begins, "{name}: {drew:?}");
@@ -1429,6 +1523,65 @@ pub(crate) mod tests {
         let (ok, says, drew, _) = drawn("corners-last", &[&[PLACE, END]], &[Fine, Lost]).await;
         assert!(ok, "{says}");
         assert_eq!(drew, ["polygon", "polygon", "polygon", "left"]);
+    }
+
+    fn many() -> String {
+        (0..20).map(|i| format!("free red4 {0} {1} {2} {1} {2} {3} {0} {3}\n", 20 + i % 5 * 190, 60 + i / 5 * 160, 140 + i % 5 * 190, 160 + i / 5 * 160)).collect()
+    }
+
+    /// 20 polygons went out in 1.6 s, the page was at them for seconds, and 19 came twice (24/12/2026).
+    #[tokio::test]
+    async fn of_many_shapes_that_the_page_paints_seconds_later_none_is_drawn_twice() {
+        EACH.set(Duration::from_millis(200));
+        let (ok, says, drew, asked) = drawn("behind", &[&["scene ilustracao\n", &many(), END]], &[]).await;
+        assert!(ok && says == "Desenhei o lugar." && asked.len() == 1, "{says}");
+        assert_eq!(drew.len(), 21, "{drew:?}");
+    }
+
+    /// Nobody knows what is there, and the user reads that it is not over.
+    #[tokio::test]
+    async fn on_a_page_that_never_tells_that_it_took_all_the_drawing_stops() {
+        EACH.set(Duration::from_secs(20));
+        STUCK.set(true);
+        // In the middle, after the background, and at the end.
+        for (name, things, begins) in [("stuck", THINGS, &["polygon", "polygon", "left"][..]), ("stuck-end", "", &["polygon", "polygon", "left"])] {
+            let (ok, says, drew, asked) = drawn(name, &[&[PLACE, things, END]], &[]).await;
+            assert!(!ok && says.starts_with("Parei no meio do desenho") && says.contains(SILENT) && asked.len() == 1, "{says}");
+            assert_eq!(drew, begins, "nothing again, nothing taken back and nothing more");
+        }
+    }
+
+    /// The sign came before the page was at the end, which was never seen: the last ones are told as missing, and none comes twice.
+    #[tokio::test]
+    async fn a_sign_that_comes_too_early_draws_nothing_twice() {
+        EACH.set(Duration::from_millis(200));
+        HASTY.set(true);
+        let (ok, says, drew, asked) = drawn("hasty", &[&["scene ilustracao\n", &many(), END]], &[]).await;
+        assert!(!ok && says.contains("faltou uma figura") && asked.len() == 1, "{says}");
+        assert_eq!(drew.len(), 21, "{drew:?}");
+    }
+
+    /// It said that it took all, and the last ones are not there: that is a page that has not painted yet sooner than a loss.
+    #[tokio::test]
+    async fn when_all_the_last_ones_are_missing_they_are_told_and_not_drawn_again() {
+        use Fate::{Fine, Half, Lost};
+        for (name, last) in [("tail", [Lost, Lost, Lost]), ("tail-doubt", [Lost, Half, Lost])] {
+            let of = |at: usize| format!("free red4 {0} 200 {1} 200 {1} 300 {0} 300\n", at * 150, at * 150 + 100);
+            let scene: String = (0..6).map(of).collect();
+            let fate = [&[Fine; 3][..], &last].concat();
+            let (ok, says, drew, _) = drawn(name, &[&["scene ilustracao\n", &scene, END]], &fate).await;
+            assert!(!ok && says.contains("faltou"), "{name}: {says}");
+            assert_eq!(drew.len(), 7, "{name}: {drew:?}");
+        }
+    }
+
+    /// Half of it is there, and no picture tells what became of it.
+    #[tokio::test]
+    async fn what_the_last_picture_leaves_in_doubt_is_never_called_done() {
+        use Fate::{Fine, Half};
+        let (ok, says, drew, asked) = drawn("doubt", &[&[PLACE, THINGS, END]], &[Fine, Fine, Half]).await;
+        assert!(!ok && says.contains("não consegui conferir tudo") && asked.len() == 1, "{says}");
+        assert_eq!(drew.len(), 8, "{drew:?}");
     }
 
     /// Nothing is missing, and one picture tells it: after the background, and at the end.
@@ -1601,6 +1754,22 @@ pub(crate) mod tests {
         FAKE.set(Some(fake));
         let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
         assert!(ok && summary == "Desenhei o lugar." && std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap().lines().count() == 1, "{summary}");
+    }
+
+    /// The pill lies on the board there. Also when the request does not say that it is for a drawing, and only the model takes it for one.
+    #[tokio::test]
+    async fn in_a_browser_that_fills_the_screen_nothing_is_drawn_and_the_user_reads_why() {
+        for (name, request, asked) in [("full-asked", "desenha", 0), ("full-scene", "mostra como é um lugar", 1)] {
+            let (cli, mind) = crate::direct::tests::writes(name, &[&[PLACE, THINGS, END]], false);
+            let (shared, seen, task) = crate::direct::tests::turn_of(name, request, mind).await;
+            shared.lock().await.wm_state.windows[0].fullscreen = true;
+            DREW.take();
+            FAKE.set(Some(Fake::new(&[])));
+            let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+            assert!(!ok && summary == "Não consigo desenhar com o navegador em tela cheia. Saia dela e peça de novo.", "{name}: {summary}");
+            assert!(DREW.take().is_empty() && crate::daemon::tests::inputs(&seen) == 0, "{name}");
+            assert_eq!(std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap_or_default().lines().count(), asked, "{name}");
+        }
     }
 
     /// What the user has out of sight would come under the scene.

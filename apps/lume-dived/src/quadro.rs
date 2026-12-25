@@ -124,7 +124,7 @@ impl Board {
         [&EXCALIDRAW].into_iter().find(|board| board.is_in(scene))
     }
 
-    fn is_in(&self, scene: &Scene) -> bool {
+    pub(crate) fn is_in(&self, scene: &Scene) -> bool {
         scene.title.to_lowercase().contains(self.title) && self.tools.iter().all(|(_, _, names)| named(scene, names).is_some())
     }
 
