@@ -6,7 +6,7 @@
 //! The rules for the model and the way of a line are after Freefall (`src/freefall/brain/prompt.py`), and the size of the picture
 //! after `computer-use-best-practices/computer_use/image.py` of Anthropic's quickstarts. Both are MIT: their notices are in `apps/lume-dived/THIRD_PARTY.md`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
+use crate::arrival::{self, Not};
 use crate::capture::{CapturedFrame, capture_screen};
 use crate::cena::{Cena, NoScene};
 use crate::daemon::{self, SharedState, refresh_windows};
@@ -28,7 +29,7 @@ use crate::direct::{self, Allowed, Ended, Scale, takers, drag, open_eyed, send, 
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::router::normalize_pt;
-use crate::scene::{Element, Scene, Still};
+use crate::scene::{Element, PageNow, Scene, Still};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
 use crate::worker_pool::Thinks;
@@ -859,6 +860,8 @@ struct Opened {
     app: daemon::Opening,
     /// The windows right before, and the one in front.
     before: WmState,
+    /// The addresses of the pages in them, by the id of the window, of those that told.
+    pages: HashMap<String, String>,
     at: Instant,
 }
 
@@ -870,27 +873,34 @@ async fn windows_now(shared: &Arc<Mutex<SharedState>>) -> WmState {
     st.wm_state.clone()
 }
 
+/// The same, and the pages in them when one `opens`.
+async fn before_it(shared: &Arc<Mutex<SharedState>>, opens: bool) -> (WmState, HashMap<String, String>) {
+    let wm = windows_now(shared).await;
+    let client = shared.lock().await.scene_client.clone();
+    let pages = if opens { client.addresses_now(&wm).await } else { HashMap::new() };
+    (wm, pages)
+}
+
+/// Not measured. After about this long the model has a new picture for the same price.
+const COMES: Duration = Duration::from_millis(if cfg!(test) { 2500 } else { 5000 });
+/// Nor is this: how long another window of an app that was in front takes. Most apps bring none.
+const COMES_AGAIN: Duration = Duration::from_millis(2000);
+const COMES_NEXT: Duration = Duration::from_millis(40);
+
 impl Opened {
     /// Whether `w`, which is in front, shows it. What was in front before may be a talk with somebody, or a terminal, that takes the text and its
-    /// Enter. So of an app it is another window than that one, whatever its title says: a terminal changes it by itself. A page may come up in
-    /// a window that was there, also in one that was behind, and shows by another title, where a counter is none.
-    fn is_in(&self, w: &lume_wm::WmWindow) -> bool {
-        let letters = |title: &str| title.chars().filter(|c| c.is_alphabetic()).collect::<String>();
-        let is_another = match self.before.windows.iter().find(|was| was.id == w.id) {
-            Some(was) if self.app.is_a_page() => letters(&was.title) != letters(&w.title),
-            _ => daemon::in_front(&self.before).is_none_or(|front| front.id != w.id),
-        };
-        self.app.is_its(w) && is_another
+    /// Enter. So it is another window than that one, whatever its title says: a terminal changes it by itself.
+    fn is_in(&self, w: &WmWindow) -> bool {
+        self.app.is_its(w) && daemon::in_front(&self.before).is_none_or(|front| front.id != w.id)
     }
 
     /// To open an app only starts it, and what the model writes next is for its window. So that waits until the app is in front, in a new
     /// window or in one that it had. No time that went by lets anything out. An `Err` begins as in [`surely_nothing`].
     async fn comes(&self, shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
-        /// Not measured. After about this long the model has a new picture for the same price.
-        const COMES: Duration = Duration::from_millis(if cfg!(test) { 2500 } else { 5000 });
-        /// Nor is this: how long another window of an app that was in front takes. Most apps bring none.
-        const COMES_AGAIN: Duration = Duration::from_millis(2000);
-        let was_there = !self.app.is_a_page() && daemon::in_front(&self.before).is_some_and(|w| self.app.is_its(w));
+        if let Some(url) = self.app.page() {
+            return self.shows(shared, url).await;
+        }
+        let was_there = daemon::in_front(&self.before).is_some_and(|w| self.app.is_its(w));
         let (most, why) = if was_there { (COMES_AGAIN, "was in front already and nothing new came of it") } else { (COMES, "is not in front yet") };
         loop {
             let is_there = daemon::in_front(&windows_now(shared).await).is_some_and(|w| self.is_in(w));
@@ -898,8 +908,79 @@ impl Opened {
                 trace::emit("direct.opened", json!({ "came": is_there, "ms": self.at.elapsed().as_millis() as u64 }));
                 return if is_there { Ok(()) } else { Err(format!("não foi feito: the app that you opened {why}, so nothing went out. Look at the new picture, and write without opening it again")) };
             }
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::time::sleep(COMES_NEXT).await;
         }
+    }
+
+    /// The same for a page, which may come up in a window that was there, also in one that was behind. It shows by its address, once it is
+    /// ready, see [`arrival`]. In a browser that had no window it is only waited for, so that the next picture has it.
+    async fn shows(&self, shared: &Arc<Mutex<SharedState>>, url: &str) -> Result<(), String> {
+        let its: Vec<&WmWindow> = self.before.windows.iter().filter(|w| self.app.is_its(w)).collect();
+        let front = daemon::in_front(&self.before).map(|w| w.id.as_str());
+        // Then only another window or another address could do, and few pages bring one.
+        let is_there = front.and_then(|id| self.pages.get(id)).is_some_and(|page| arrival::is_same_page(page, url));
+        let is_unlikely = !its.is_empty() && (is_there || its.iter().all(|w| !self.pages.contains_key(&w.id)));
+        let most = if is_unlikely { COMES_AGAIN } else { COMES };
+        // Since when a browser is in front that had no window and tells nothing.
+        let mut mute: Option<Instant> = None;
+        let (came, there) = loop {
+            let (came, page) = self.looks(shared, url).await;
+            let is_mute = came == Err(Not::Closed) && page.is_none();
+            mute = if is_mute { mute.or_else(|| Some(Instant::now())) } else { None };
+            // Any page that is ready is one to look at. The first one of a window is of no site.
+            let is_ready = page.as_ref().is_some_and(|page| !page.is_busy && arrival::host(&page.address).is_some()) || mute.is_some_and(|since| since.elapsed() >= COMES_AGAIN);
+            if came.is_ok() || came == Err(Not::Closed) && is_ready || self.at.elapsed() >= most {
+                break (came, page.and_then(|page| arrival::host(&page.address)));
+            }
+            tokio::time::sleep(COMES_NEXT).await;
+        };
+        trace::emit(
+            "direct.opened",
+            json!({
+                "came": came.is_ok(), "ms": self.at.elapsed().as_millis() as u64, "why": came.as_ref().err().map(|not| not.name()), "asked": arrival::host(url), "there": there,
+                "windows_before": its.len(), "told_before": its.iter().filter(|w| self.pages.contains_key(&w.id)).count(),
+            }),
+        );
+        let id = came.map_err(|not| {
+            let why = not.says(arrival::host(url).as_deref(), there.as_deref());
+            format!("não foi feito: the page that you opened {why}, so nothing went out. Look at the new picture, and write without opening it again")
+        })?;
+        // Nobody saw this page: it gets a text, and no click.
+        shared.lock().await.pictured.iter_mut().for_each(|picture| picture.shows_another(&id));
+        Ok(())
+    }
+
+    /// The window in front, when its page is the one of `url`, or why it is not. And what it shows, as far as it tells.
+    async fn looks(&self, shared: &Arc<Mutex<SharedState>>, url: &str) -> (Result<String, Not>, Option<PageNow>) {
+        let wm = windows_now(shared).await;
+        let Some(w) = daemon::in_front(&wm).filter(|w| self.app.is_its(w)) else { return (Err(Not::InFront), None) };
+        let client = shared.lock().await.scene_client.clone();
+        let page = client.page_in(w, &wm).await;
+        // That took a while.
+        let now = windows_now(shared).await;
+        if daemon::in_front(&now).is_none_or(|front| front.id != w.id) {
+            return (Err(Not::InFront), None);
+        }
+        let was = |id: &str| self.before.windows.iter().any(|was| was.id == id);
+        let its = |all: &WmState| all.windows.iter().filter(|other| other.app_id == w.app_id && !was(&other.id)).count();
+        let not = if !self.before.windows.iter().any(|was| was.app_id == w.app_id) {
+            // Another browser may have had one.
+            Some(Not::Closed)
+        } else if !was(&w.id) && its(&now) > 1 {
+            Some(Not::OneWindow)
+        } else if was(&w.id) && !self.pages.contains_key(&w.id) {
+            Some(Not::ToldBefore)
+        } else if page.is_none() {
+            Some(Not::Told)
+        } else {
+            None
+        };
+        if let Some(not) = not {
+            return (Err(not), page);
+        }
+        let front = daemon::in_front(&self.before).map(|w| w.id.as_str());
+        let is = page.as_ref().map_or(Err(Not::Told), |page| arrival::is_the_one(url, page, &w.id, front, &self.pages));
+        (is.map(|()| w.id.clone()), page)
     }
 }
 
@@ -937,9 +1018,9 @@ struct Round {
 
 impl Round {
     /// The lines after this one are for what was opened since `at`, if anything was.
-    async fn waits_for(&mut self, shared: &Arc<Mutex<SharedState>>, before: WmState, at: Instant) {
+    async fn waits_for(&mut self, shared: &Arc<Mutex<SharedState>>, (before, pages): (WmState, HashMap<String, String>), at: Instant) {
         if let Some(app) = shared.lock().await.opened_since(at) {
-            self.opened = Some(Opened { app, before, at });
+            self.opened = Some(Opened { app, before, pages, at });
         }
     }
 
@@ -1605,7 +1686,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             hands.let_go(shared).await;
             let url = address(what);
             let app = if url.is_some() { None } else { Some(what.trim().to_string()) };
-            let (before, at) = (windows_now(shared).await, Instant::now());
+            let (before, at) = (before_it(shared, url.is_some()).await, Instant::now());
             daemon::open_direct(shared, url, app).await?;
             this.waits_for(shared, before, at).await;
             Ok(())
@@ -1613,7 +1694,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         Act::Sys { name, fields } => {
             hands.let_go(shared).await;
             let ato = sistema::Ato::of(name, fields)?;
-            let (before, at) = (windows_now(shared).await, Instant::now());
+            let (before, at) = (before_it(shared, ato.opens_a_page()).await, Instant::now());
             this.of_the_system.push(Box::pin(sistema::faz(shared, epoch, &ato)).await?);
             // It says whether any window came, and not whether that one is of the app and in front.
             this.waits_for(shared, before, at).await;
@@ -1671,41 +1752,133 @@ pub(crate) mod tests {
         }
     }
 
-    /// The browser has a talk with somebody in it, and the page that the Dive opened is slow. No letter and no Enter is for the talk.
+    /// The windows that a test shows, the first one in front: each by its id, its title, its address, and whether it loads. An empty address is
+    /// not told.
+    type Shown = &'static [(&'static str, &'static str, &'static str, bool)];
+
+    fn showing(all: Shown) -> WmState {
+        let app = |id: &str| if id == "text" { "editor" } else if id == "chrome" { "chromium" } else { "firefox" };
+        let window = |(i, &(id, title, ..)): (usize, &(&str, &str, &str, bool))| WmWindow { title: title.into(), ..daemon::tests::window(id, app(id), (0, 0, 800, 600), i == 0) };
+        let windows: Vec<_> = all.iter().enumerate().map(window).collect();
+        WmState { focused_window: windows.first().map(|w| w.id.clone()), windows, ..WmState::default() }
+    }
+
+    /// The browser of the test tells the pages of what is put in there.
+    fn told(all: Shown) -> Arc<std::sync::Mutex<Shown>> {
+        let now = Arc::new(std::sync::Mutex::new(all));
+        let page = Arc::clone(&now);
+        crate::scene::tests::PAGE.set(Some(Box::new(move |w| {
+            let (.., address, is_busy) = *page.lock().unwrap().iter().find(|(id, ..)| *id == w.id)?;
+            (!address.is_empty()).then(|| PageNow { address: address.into(), is_busy })
+        })));
+        now
+    }
+
+    const NEWS: &str = "https://jornal.com/";
+    const ANA: &str = "https://chat.com/c/1";
+    const LIA: &str = "https://chat.com/c/2";
+
+    /// The page that was there may be a talk with somebody. The one of [`LIA`] is asked for.
     #[tokio::test]
     async fn what_is_for_a_page_never_goes_to_the_one_that_was_there() {
-        let shows = |front: &str, talk: &str| {
-            let window = |id: &str, app: &str, title: &str| lume_wm::WmWindow { title: title.into(), ..daemon::tests::window(id, app, (0, 0, 800, 600), id == front) };
-            lume_wm::WmState { windows: vec![window("talk", "firefox", talk), window("text", "editor", "Texto")], focused_window: Some(front.into()), ..lume_wm::WmState::default() }
-        };
-        const TALK: &str = "(3) Conversa com Ana";
-        for (name, before, then, goes) in [
-            ("slow", "talk", ("talk", TALK), false),
-            // one more message is no other page
-            ("counts", "talk", ("talk", "(4) Conversa com Ana"), false),
-            ("begins-to-count", "talk", ("talk", "Conversa com Ana"), false),
-            // the browser comes to the front, and the page is not in it yet
-            ("raised", "text", ("talk", TALK), false),
-            ("comes", "talk", ("talk", "Exemplo"), true),
-            ("comes-raised", "text", ("talk", "Exemplo"), true),
-        ] {
+        // What is there one after the other, and why nothing goes out, when nothing does.
+        let cases: [(&str, &[Shown], Option<&str>); 19] = [
+            ("comes", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, false)]], None),
+            ("comes-elsewhere", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", "https://www.chat.com/entrada", false)]], None),
+            ("same-site", &[&[("1", "Ana", ANA, false)], &[("1", "Lia", LIA, false)]], None),
+            ("comes-raised", &[&[("text", "Texto", "", false), ("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, false), ("text", "Texto", "", false)]], None),
+            ("new-window", &[&[("1", "Jornal", NEWS, false)], &[("2", "Chat", LIA, false), ("1", "Jornal", NEWS, false)]], None),
+            // the title is there first, and then the page loads
+            ("loads", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", NEWS, false)], &[("1", "Chat", LIA, true)], &[("1", "Chat", LIA, false)]], None),
+            ("titles-itself", &[&[("1", "(3) Ana", ANA, false)], &[("1", "Ana está digitando", ANA, false)]], Some("the address of the one that was there")),
+            ("titled-first", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", NEWS, false)]], Some("the address of the one that was there")),
+            ("loads-on", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, true)]], Some("still loading")),
+            ("moves-itself", &[&[("1", "Ana", ANA, false)], &[("1", "Bia", "https://chat.com/c/3", false)]], Some("another one of the same site")),
+            ("raised", &[&[("text", "Texto", "", false), ("1", "Ana", ANA, false)], &[("1", "Ana", ANA, false), ("text", "Texto", "", false)]], Some("the address of the one that was there")),
+            // One address may be of all the talks, also in a new tab and in a new window.
+            ("same-page", &[&[("1", "Lia", LIA, false)], &[("1", "Bia", LIA, false)]], Some("the address of the one that was there")),
+            ("same-page-anew", &[&[("1", "Lia", LIA, false)], &[("2", "Bia", LIA, false), ("1", "Lia", LIA, false)]], Some("the address of the one that was there")),
+            ("sent-on", &[&[("1", "Jornal", NEWS, false)], &[("1", "Entrar", "https://login.outro.com/?u=chat.com", false)]], Some("asked for chat.com, and it shows login.outro.com")),
+            ("untold", &[&[("1", "Jornal", "", false)], &[("1", "Chat", LIA, false)]], Some("cannot be told from the one that was there")),
+            ("untold-then", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", "", false)]], Some("does not tell its address")),
+            ("two", &[&[("1", "Jornal", NEWS, false)], &[("2", "Chat", LIA, false), ("3", "Chat", LIA, false), ("1", "Jornal", NEWS, false)]], Some("either of two new windows")),
+            // It brings back what it had, and that may be a talk of the same site: not even the address itself is enough.
+            ("closed", &[&[("text", "Texto", "", false)], &[("1", "Chat", LIA, false), ("text", "Texto", "", false)]], Some("had no window")),
+            ("closed-beside", &[&[("1", "Jornal", NEWS, false)], &[("chrome", "Chat", LIA, false), ("1", "Jornal", NEWS, false)]], Some("had no window")),
+        ];
+        for (name, turns, why) in cases {
             let (sock, seen) = daemon::tests::fake_comp(&format!("page-{name}"), "ok");
             let shared = daemon::tests::acting(&sock);
-            shared.lock().await.wm_state = shows(before, TALK);
-            daemon::tests::after_inputs(&sock, 0, shows(before, TALK));
-            let mut this = Round { opened: Some(Opened { app: daemon::Opening::of("firefox", Some("exemplo.com")), before: shows(before, TALK), at: Instant::now() }), ..Round::default() };
+            shared.lock().await.wm_state = showing(turns[0]);
+            daemon::tests::after_inputs(&sock, 0, showing(turns[0]));
+            let pages = told(turns[0]);
+            let (before, tells) = before_it(&shared, true).await;
+            let mut this = Round { opened: Some(Opened { app: daemon::Opening::of("xdg-open", Some(LIA)), before, pages: tells, at: Instant::now() }), ..Round::default() };
             let (mut hands, mut cena) = (Hands::default(), None);
             let scale = Scale::of(&CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
-            let (at, title) = then;
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                daemon::tests::after_inputs(&sock, 0, shows(at, title));
+                for turn in &turns[1..] {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    *pages.lock().unwrap() = turn;
+                    daemon::tests::after_inputs(&sock, 0, showing(turn));
+                }
             });
+            let began = Instant::now();
             for act in [Act::Type { text: "oi".into(), wpm: None }, Act::Press { keys: vec!["enter".into()] }] {
                 let line = Read::Act(lume_dive_lines::Line { act, said: "a line".into(), index: 0 });
                 daemon::as_task(&shared, carry_out(&shared, line, &mut this, &mut hands, &mut cena, scale, None, 0, Instant::now())).await;
             }
-            assert_eq!((daemon::tests::inputs(&seen), this.broken.is_some()), if goes { (2, false) } else { (0, true) }, "{name}: {:?}", this.broken);
+            assert_eq!(daemon::tests::inputs(&seen), if why.is_none() { 2 } else { 0 }, "{name}: {:?}", this.broken);
+            assert_eq!(this.broken.is_some(), why.is_some(), "{name}");
+            assert!(this.broken.iter().all(|broken| broken.contains(why.unwrap()) && !broken.contains("/c/")), "{name}: {:?}", this.broken);
+            // The picture is all that the model waits for then.
+            assert!(!name.starts_with("closed") || began.elapsed() < Duration::from_millis(1500), "{name}: {:?}", began.elapsed());
+        }
+    }
+
+    /// Nobody saw the page that came up in a window of the picture: it gets a text, and no click and no Enter by itself. In a browser that
+    /// had no window it gets nothing before the next picture.
+    #[tokio::test]
+    async fn a_page_that_opened_gets_a_text_and_no_click() {
+        const WRITES: &str = "type \"oi\"\npress enter\n";
+        let (paper, chat): (Shown, Shown) = (&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, false)]);
+        let (text, first): (Shown, Shown) = (&[("text", "Texto", "", false)], &[("1", "Chat", LIA, false), ("text", "Texto", "", false)]);
+        // The window that the first reply reaches how often, and the second one, and what the model hears in between.
+        for (name, before, then, reply, next, goes, hears) in [
+            ("text", paper, chat, WRITES, "done \"Feito.\"\n", 2, None),
+            ("click", paper, chat, "click 100 50\n", "done \"Feito.\"\n", 0, Some("or a page in one")),
+            ("enter", paper, chat, "press enter\n", "done \"Feito.\"\n", 0, Some("or a page in one")),
+            ("text-click", paper, chat, "type \"oi\"\nclick 100 50\n", "done \"Feito.\"\n", 1, Some("or a page in one")),
+            ("same", chat, chat, WRITES, "done \"Feito.\"\n", 0, Some("the address of the one that was there")),
+            ("closed", text, first, WRITES, WRITES, 2, Some("had no window")),
+        ] {
+            let name = format!("shows-{name}");
+            let dir = std::env::temp_dir().join(format!("lume-dived-shows-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (bin, ran) = (dir.join("prova"), dir.join("ran"));
+            crate::model_cli::tests::script_at(&bin, &format!("#!/bin/sh\ntouch {}\nexec sleep 20\n", ran.display()));
+            let done: &[&str] = &["done \"Feito.\"\n"];
+            let (cli, mind) = direct::tests::writes(&name, &[&[&format!("sys abrir \"prova\" \"{LIA}\"\n"), reply], &[next], done, done], false);
+            let pages = told(before);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "prova".into(), command: bin.to_string_lossy().into_owned() }];
+            let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
+            daemon::tests::after_inputs(&sock, 0, showing(before));
+            tokio::spawn(async move {
+                while !ran.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                *pages.lock().unwrap() = then;
+                daemon::tests::after_inputs(&sock, 0, showing(then));
+            });
+            let (_, _, summary) = ends(&shared, task).await;
+            let to: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap_or_default().into()).collect();
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!(to, vec!["1"; goes], "{name}: {summary}: {asked}");
+            let heard = asked.lines().nth(1).unwrap();
+            assert_eq!(heard.contains("não foi feito"), hears.is_some(), "{name}: {heard}");
+            assert!(hears.is_none_or(|hears| heard.contains(hears)), "{name}: {heard}");
         }
     }
 

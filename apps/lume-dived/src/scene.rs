@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
+use crate::actions::is_browser;
 use crate::brake::Admitted;
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
@@ -45,6 +46,9 @@ const WORDS_TIMEOUT: Duration = Duration::from_millis(500);
 const BUILD_TIMEOUT: Duration = Duration::from_millis(1200);
 /// A click waits no longer than this for the app to say that its target is still there.
 const STILL_IN: Duration = Duration::from_millis(100);
+/// The same for the pages that are there before one opens, all of them together, and for what one app says of its windows.
+const PAGES_IN: Duration = Duration::from_millis(200);
+const FRAMES_IN: Duration = Duration::from_millis(100);
 /// Firefox tells where the things of a page are only from the second time on that it is asked: the first question
 /// wakes it, and it was there 14 to 19 ms later. It is asked again this often, and in all for this long.
 const WAKES_EVERY: Duration = Duration::from_millis(10);
@@ -1399,6 +1403,48 @@ impl SceneClient {
         Some(all.join("\n").chars().take(LETTERS).collect())
     }
 
+    /// The address of the page in each window of a browser, by the id of the window. One that does not tell in [`PAGES_IN`] is not in it, and
+    /// neither is one of two windows with the same title: the page of one is never taken for that of the other.
+    pub(crate) async fn addresses_now(&self, wm: &WmState) -> HashMap<String, String> {
+        let browsers: Vec<&WmWindow> = wm.windows.iter().filter(|w| is_browser(&w.app_id)).collect();
+        #[cfg(test)]
+        if let Some(told) = tests::PAGE.with_borrow(Option::is_some).then(|| browsers.iter().filter_map(|w| Some((w.id.clone(), tests::page(w)?.address))).collect()) {
+            return told;
+        }
+        if browsers.is_empty() {
+            return HashMap::new();
+        }
+        let until = tokio::time::Instant::now() + PAGES_IN;
+        let find = async {
+            let conn = self.connection().await.ok()?;
+            let apps = children(&conn, &ObjRef { bus: REGISTRY.into(), path: ROOT.into() }).await;
+            let told = apps.iter().map(|app| tokio::time::timeout(FRAMES_IN, frames_of(&conn, app)));
+            Some((join_all(told).await.into_iter().flatten().flatten().collect::<Vec<_>>(), conn.clone()))
+        };
+        let Ok(Some((frames, conn))) = tokio::time::timeout_at(until, find).await else { return HashMap::new() };
+        let (frames, conn) = (&frames, &conn);
+        let looks = browsers.into_iter().map(|win| async move {
+            let title = win.title.trim();
+            let mut called = frames.iter().filter(|(_, name)| name == title);
+            let frame = called.next().filter(|_| !title.is_empty() && called.next().is_none())?;
+            let is_alone = !wm.windows.iter().any(|w| w.id != win.id && w.title.trim() == title);
+            let page = tokio::time::timeout_at(until, page_of(conn, &frame.0)).await.ok()?;
+            Some((win.id.clone(), page.filter(|_| is_alone)?.address))
+        });
+        join_all(looks).await.into_iter().flatten().collect()
+    }
+
+    /// The page of `win`, the window in front. `None` when it does not tell.
+    pub(crate) async fn page_in(&self, win: &WmWindow, wm: &WmState) -> Option<PageNow> {
+        #[cfg(test)]
+        if tests::PAGE.with_borrow(Option::is_some) {
+            return tests::page(win);
+        }
+        let conn = self.connection().await.ok()?;
+        let frame = find_frame(&conn, win, wm).await.ok()??;
+        page_of(&conn, &frame).await
+    }
+
     /// An element as it is right now: its name, role and state may have changed since it was listed.
     /// `None` when it is gone or does not answer.
     pub async fn read_again(&self, scene: &Scene, element: &Element) -> Option<Element> {
@@ -2007,6 +2053,33 @@ async fn process_of(conn: &zbus::Connection, bus: &str) -> Option<u32> {
     call(conn, &daemon, "org.freedesktop.DBus", "GetConnectionUnixProcessID", &bus).await?.body().deserialize().ok()
 }
 
+/// The page of a window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageNow {
+    pub(crate) address: String,
+    /// It loads.
+    pub(crate) is_busy: bool,
+}
+
+/// The page that `frame` shows, and not what is framed in it. `None` when that is not told, and also for two side by side.
+async fn page_of(conn: &zbus::Connection, frame: &ObjRef) -> Option<PageNow> {
+    let pages = matches(conn, frame, DOCUMENT_ROLES.iter().copied(), STATE_SHOWING).await?;
+    let [page] = &pages[..] else { return None };
+    // In this order: the other way round the old page would say that it is ready, and the new one where it is.
+    let address = address(conn, page).await?;
+    let states = read_states(conn, page).await?;
+    Some(PageNow { address, is_busy: states >> STATE_BUSY & 1 == 1 })
+}
+
+/// The toplevels of an app, with their titles.
+async fn frames_of(conn: &zbus::Connection, app: &ObjRef) -> Vec<(ObjRef, String)> {
+    let named = |f: ObjRef| async move {
+        let name = property(conn, &f, "Name").await.unwrap_or_default();
+        (f, name.trim().to_string())
+    };
+    stream::iter(children(conn, app).await).map(named).buffered(8).collect().await
+}
+
 /// Finds the toplevel of `win`, the window in front, by its title. Only when another window or toplevel has the
 /// same one is anything else asked.
 async fn find_frame(conn: &zbus::Connection, win: &WmWindow, wm: &WmState) -> Result<Option<ObjRef>, String> {
@@ -2017,17 +2090,7 @@ async fn find_frame(conn: &zbus::Connection, win: &WmWindow, wm: &WmState) -> Re
     }
     let wanted = win.title.trim().to_string();
     let frames: Vec<(ObjRef, String)> = stream::iter(apps)
-        .map(|app| async move {
-            let frames = children(conn, &app).await;
-            stream::iter(frames)
-                .map(|f| async move {
-                    let name = property(conn, &f, "Name").await.unwrap_or_default();
-                    (f, name.trim().to_string())
-                })
-                .buffered(8)
-                .collect::<Vec<_>>()
-                .await
-        })
+        .map(|app| async move { frames_of(conn, &app).await })
         .buffer_unordered(16)
         .flat_map(stream::iter)
         .collect()
@@ -2807,6 +2870,15 @@ pub(crate) mod tests {
     thread_local! {
         /// What the app of the test says that its window in front is: 16 is a dialog, 23 a common window, and whether it is modal.
         pub(crate) static ROLE: std::cell::Cell<Option<(u32, bool)>> = const { std::cell::Cell::new(None) };
+    }
+
+    thread_local! {
+        /// The page of each window of a test. Without it the bus is asked.
+        pub(crate) static PAGE: std::cell::RefCell<Option<Box<dyn Fn(&WmWindow) -> Option<PageNow>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn page(win: &WmWindow) -> Option<PageNow> {
+        PAGE.with_borrow(|page| page.as_ref().and_then(|page| page(win)))
     }
 
     pub(super) fn words() -> Option<Vec<Words>> {

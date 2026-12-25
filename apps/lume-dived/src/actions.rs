@@ -6367,6 +6367,9 @@ pub(crate) mod tests {
             wrap: Option<&'static [(&'static str, &'static str)]>,
             /// The app does not answer which pages it has.
             hides_pages: bool,
+            /// How many pages it lists when it is asked for them alone, side by side, and whether they load.
+            shows: usize,
+            loads: bool,
             /// The box of `wrap` is a dialog with everything in it.
             dialog: bool,
             /// What is written on every widget that is no field, whatever its name.
@@ -6435,6 +6438,8 @@ pub(crate) mod tests {
                     crossed: false,
                     wrap: None,
                     hides_pages: false,
+                    shows: 0,
+                    loads: false,
                     dialog: false,
                     inside: "",
                     gone: false,
@@ -6760,6 +6765,10 @@ pub(crate) mod tests {
                     let about: std::collections::HashMap<&str, &str> = one.map(|w| w.about.iter().copied().collect()).unwrap_or_default();
                     reply(h, &about)
                 }
+                ("GetMatches", "/frame") if desk.lock().unwrap().shows > 0 => {
+                    let shows = desk.lock().unwrap().shows;
+                    reply(h, &refs(vec!["/page".into(); shows]))
+                }
                 // Only who has the keyboard is told: the rest of the tree is walked.
                 ("GetMatches", "/frame") if unlisted.is_some() => {
                     type Rule<'a> = (Vec<i32>, i32, std::collections::HashMap<String, String>, i32, Vec<i32>, i32, Vec<String>, i32, bool);
@@ -6835,6 +6844,9 @@ pub(crate) mod tests {
                     let mut states = 1u64 << 25 | 1 << 30;
                     if path == "/frame" && desk.lock().unwrap().framed == Framed::Active {
                         states |= 1 << 1;
+                    }
+                    if path == "/page" && desk.lock().unwrap().loads {
+                        states |= 1 << 3;
                     }
                     if let Some(w) = one.filter(Widget::is_field) {
                         states |= 1 << 7 | 1 << if w.one_line { STATE_SINGLE_LINE } else { STATE_MULTI_LINE };
@@ -7213,6 +7225,43 @@ pub(crate) mod tests {
                 }
                 assert!(client.was_of_another(&*refresh_scene(&shared, "test").await).await);
                 assert!(desk.lock().unwrap().sent.is_empty(), "it only asks");
+            });
+        }
+
+        /// The page of one window is never taken for that of another, and nobody waits long for a browser that is busy.
+        #[test]
+        fn the_address_of_a_page_is_read_from_the_browser() {
+            const CHAT: &str = "https://chat.com/c/1";
+            let desk = Desk { app: "google-chrome", title: "Conversa", paged: true, shows: 1, address: Address::Told(CHAT), ..Desk::new(None, Vec::new()) };
+            on("the_address_of_a_page_is_read_from_the_browser", desk, async |shared, desk| {
+                let client = { shared.lock().await.scene_client.clone() };
+                type Turns = fn(&mut Desk);
+                // whether it tells the page of the first window, and whether that loads
+                let cases: [(&str, Turns, bool, Option<bool>); 6] = [
+                    ("ready", |_| {}, true, Some(false)),
+                    ("loads", |desk| desk.loads = true, true, Some(true)),
+                    ("two side by side", |desk| desk.shows = 2, false, None),
+                    ("no page", |desk| desk.address = Address::Refused, false, None),
+                    // as the second window is called
+                    ("two of one title", |desk| desk.title = "Outra janela", false, None),
+                    ("silent", |desk| desk.address = Address::Silent, false, None),
+                ];
+                for (name, turns, told, loads) in cases {
+                    let wm = {
+                        let mut desk = desk.lock().unwrap();
+                        (desk.loads, desk.shows, desk.title, desk.address) = (false, 1, "Conversa", Address::Told(CHAT));
+                        turns(&mut desk);
+                        desk.windows()
+                    };
+                    let began = Instant::now();
+                    let pages = client.addresses_now(&wm).await;
+                    assert!(began.elapsed() < Duration::from_millis(400), "{name}: {:?}", began.elapsed());
+                    assert_eq!(pages, told.then(|| ("1".to_string(), CHAT.to_string())).into_iter().collect(), "{name}");
+                    if name != "two of one title" {
+                        let page = client.page_in(&wm.windows[0], &wm).await;
+                        assert_eq!(page, loads.map(|is_busy| crate::scene::PageNow { address: CHAT.into(), is_busy }), "{name}");
+                    }
+                }
             });
         }
 

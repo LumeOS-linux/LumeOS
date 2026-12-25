@@ -74,6 +74,11 @@ fn text<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
 }
 
 impl Ato {
+    /// Whether it opens an address of the web.
+    pub(crate) fn opens_a_page(&self) -> bool {
+        self.nome == "abrir" && [&self.alvo, &self.valor].iter().any(|text| text.starts_with("http://") || text.starts_with("https://"))
+    }
+
     /// As a line gives it: the name, and the fields in their order.
     pub(crate) fn of<S: AsRef<str>>(nome: &str, campos: &[S]) -> Result<Self, String> {
         let nome = normalize_pt(nome).replace(' ', "");

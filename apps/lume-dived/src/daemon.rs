@@ -771,7 +771,7 @@ impl SharedState {
     pub(crate) fn acts(&mut self, what: Brings) {
         let front = &mut self.front;
         if let Brings::Opened { bin, site } = &what {
-            front.opening = Some(Opening { at: Instant::now(), bin: bin.clone(), site: site.clone(), pid: None, came: None });
+            front.opening = Some(Opening { at: Instant::now(), bin: bin.clone(), site: site.clone(), url: None, pid: None, came: None });
         }
         if let Brings::This(id) = &what
             && let Some(w) = self.wm_state.windows.iter().find(|w| w.id == *id)
@@ -799,10 +799,10 @@ impl SharedState {
         if let Some((_, Brings::Opened { bin, site })) = &mut self.front.acted {
             *bin = program.into();
             *site = url.map(host_of);
-            self.front.opening = Some(Opening { at: Instant::now(), bin: bin.clone(), site: site.clone(), pid: None, came: None });
+            self.front.opening = Some(Opening { at: Instant::now(), bin: bin.clone(), site: site.clone(), url: url.map(String::from), pid: None, came: None });
         } else if self.is_direct() {
             // The windows were told of since it was admitted, see `follow_the_front`.
-            self.front.opening = Some(Opening { at: Instant::now(), bin: program.into(), site: url.map(host_of), pid: None, came: None });
+            self.front.opening = Some(Opening { at: Instant::now(), bin: program.into(), site: url.map(host_of), url: url.map(String::from), pid: None, came: None });
         }
     }
 
@@ -1716,6 +1716,8 @@ pub(crate) struct Opening {
     bin: String,
     /// The host, when it is a page.
     site: Option<String>,
+    /// All of the address of that page. It is never written down.
+    url: Option<String>,
     pid: Option<u32>,
     /// When its window came. Some apps show a small one first.
     came: Option<Instant>,
@@ -1723,13 +1725,13 @@ pub(crate) struct Opening {
 
 impl Opening {
     #[cfg(test)]
-    pub(crate) fn of(bin: &str, site: Option<&str>) -> Self {
-        Self { at: Instant::now(), bin: bin.into(), site: site.map(String::from), pid: None, came: None }
+    pub(crate) fn of(bin: &str, url: Option<&str>) -> Self {
+        Self { at: Instant::now(), bin: bin.into(), site: url.map(host_of), url: url.map(String::from), pid: None, came: None }
     }
 
-    /// Whether it shows a page, which may come up in a window that was there.
-    pub(crate) fn is_a_page(&self) -> bool {
-        self.site.is_some()
+    /// The address, when it shows a page. That may come up in a window that was there.
+    pub(crate) fn page(&self) -> Option<&str> {
+        self.url.as_deref().or(self.site.as_deref())
     }
 
     pub(crate) fn is_its(&self, w: &lume_wm::WmWindow) -> bool {

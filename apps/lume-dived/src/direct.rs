@@ -897,7 +897,7 @@ pub(crate) fn aims(wm: &WmState, at: Option<(f64, f64)>) -> Vec<String> {
 }
 
 /// Begins as all that surely did nothing: see `direto::surely_nothing`.
-const CAME_UP: &str = "não foi feito: a window opened after the last picture, and this was for it. Nothing went out: look at that window in the new picture first";
+const CAME_UP: &str = "não foi feito: a window opened after the last picture, or a page in one, and this was for it. Nothing went out: look at that window in the new picture first";
 
 /// The picture that the model works from.
 pub(crate) struct Pictured {
@@ -921,6 +921,12 @@ impl Pictured {
     /// To call before the first act of a reply, also before an app opens, which does not come by [`takers`].
     pub(crate) fn begins(&mut self, wm: &WmState) {
         self.thought.get_or_insert_with(|| wm.windows.iter().map(|w| w.id.clone()).collect());
+    }
+
+    /// The window `id` shows a page now that came after the picture: it is as new as a window that opened.
+    pub(crate) fn shows_another(&mut self, id: &str) {
+        self.shown.remove(id);
+        self.thought.iter_mut().for_each(|there| _ = there.remove(id));
     }
 }
 
