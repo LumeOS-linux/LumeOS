@@ -87,12 +87,8 @@ class SidecarClient(
     @Volatile
     private var relayed: SidecarRelay.Way? = null
 
-    /**
-     * Away from home something else may answer at one of the desktop's addresses. After it did not
-     * prove itself, the relay is tried without them until then ([System.nanoTime]).
-     */
-    @Volatile
-    private var strangersUntil = System.nanoTime()
+    /** Only with a relay to go over instead: without one every address is tried every time. */
+    private val strangers = SidecarStrangers()
 
     @Volatile
     private var decoder: SidecarDecoder? = null
@@ -282,7 +278,7 @@ class SidecarClient(
 
     private fun runOnce(attempt: Int): Ended {
         val byRelay = mayRelay()
-        val hosts = if (byRelay && System.nanoTime() - strangersUntil < 0) emptyList() else candidates(attempt)
+        val hosts = candidates(attempt).let { if (byRelay) strangers.forTry(it) else it }
         val straight = connectFirstAvailable(hosts, params.port)
         if (straight != null) return session(straight.first, null, straight.second, byRelay)
         if (byRelay && !closed.get()) {
@@ -291,7 +287,8 @@ class SidecarClient(
                 relay!!.meet()
             } catch (e: java.io.IOException) {
                 Log.w(TAG, "Not met at the relay: ${e.message}")
-                return Ended(e.message, retry = true, wasConnected = false)
+                val home = strangers.why()
+                return Ended(if (home == null) e.message else "${e.message}. Na rede de casa: $home", retry = true, wasConnected = false)
             }
             return session(null, way, SidecarRelay.HOST, true)
         }
@@ -383,6 +380,7 @@ class SidecarClient(
                     _stats.value = _stats.value.copy(videoWidth = w, videoHeight = h)
                 }
             )
+            strangers.forget(hostUsed)
             d.start()
             dec = d
             decoder = d
@@ -518,7 +516,7 @@ class SidecarClient(
             if (!closed.get()) Log.w(TAG, "Sidecar session ended: ${e.message}")
             val answers = e is SidecarProtocol.ClosedWhileAsking
             if (sock != null && hostUsed != SidecarTargets.USB_HOST && !connected && !answers && mayRelay) {
-                strangersUntil = System.nanoTime() + STRANGERS_FOR_MS * 1_000_000L
+                if (SidecarProtocol.isFinal(e)) strangers.refused(hostUsed, e.message) else strangers.failed(hostUsed)
                 return Ended(e.message, retry = !closed.get(), wasConnected = false)
             }
             return Ended(
@@ -544,8 +542,8 @@ class SidecarClient(
     /**
      * Over the relay everything goes on the one connection: what the person does is written here,
      * what comes back is read with the picture. It watches the link as [runDedicatedInputChannel]
-     * does, and now and then looks whether the desktop answers without the relay again (home, or
-     * the tailnet), which ends this connection for a better one.
+     * does, and looks whether the desktop answers without the relay again (the cable all the time,
+     * home and the tailnet now and then), which ends this connection for a better one.
      */
     private suspend fun runOverRelay(
         secured: SidecarProtocol.Secured,
@@ -555,8 +553,33 @@ class SidecarClient(
         onEnd: (reason: String?, back: Boolean) -> Unit
     ) {
         val on = { !closed.get() && !sessionOver.get() }
+        fun isThere(hosts: List<String>): Boolean {
+            val (sock, host) = connectFirstAvailable(hosts, params.port, quiet = true) ?: return false
+            val speaks = sock.use { SidecarProtocol.speaks(it) }
+            if (speaks) strangers.forget(host)
+            return speaks && on()
+        }
+        val cable = scope.launch {
+            while (isActive && on()) {
+                delay(CABLE_EVERY_MS)
+                val usb = candidates(1).filter { it == SidecarTargets.USB_HOST }
+                if (isThere(usb)) return@launch onEnd(null, true)
+            }
+        }
+        val home = scope.launch {
+            while (isActive && on()) {
+                delay(HOME_EVERY_MS)
+                val all = candidates(1).filter { it != SidecarTargets.USB_HOST }
+                val known = strangers.without(all)
+                for (host in all - known.toSet()) {
+                    val there = connectFirstAvailable(listOf(host), params.port, quiet = true)
+                    runCatching { there?.first?.close() }
+                    if (there == null) strangers.forget(host)
+                }
+                if (isThere(known)) return@launch onEnd(null, true)
+            }
+        }
         val watch = scope.launch {
-            var round = 0
             while (isActive && on()) {
                 val quietMs = (System.nanoTime() - lastPongNs.get()) / 1_000_000
                 if (quietMs >= RELAY_PONG_DEADLINE_MS) {
@@ -565,11 +588,6 @@ class SidecarClient(
                 }
                 enqueue(SidecarProtocol.TYPE_PING, SidecarProtocol.encodePing(System.nanoTime() / 1_000L))
                 delay(PING_EVERY_MS)
-                if (++round % HOME_EVERY == 0 && System.nanoTime() - strangersUntil >= 0) {
-                    val found = connectFirstAvailable(candidates(1), params.port, quiet = true)
-                    runCatching { found?.first?.close() }
-                    if (found != null && on()) return@launch onEnd(null, true)
-                }
             }
         }
         try {
@@ -587,6 +605,8 @@ class SidecarClient(
             if (on()) onEnd(e.message, false)
         } finally {
             watch.cancel()
+            cable.cancel()
+            home.cancel()
         }
     }
 
@@ -793,9 +813,9 @@ class SidecarClient(
         const val FIRST_RELAY_FOR_MS = 40_000L
         /** A Pong over the relay waits behind the picture that is on its way. */
         const val RELAY_PONG_DEADLINE_MS = 10_000L
-        /** Pings between two looks for the desktop without the relay. */
-        private const val HOME_EVERY = 20
-        private const val STRANGERS_FOR_MS = 5 * 60_000L
+        /** Over the relay, between two looks for the desktop at the end of the cable, and at home. */
+        private const val CABLE_EVERY_MS = 750L
+        private const val HOME_EVERY_MS = 10_000L
         /** How long it does while the desktop asks whether this device may come in: a person's time. */
         const val ASKED_FOR_MS = 60_000L
         internal const val ASKING = "Permita este aparelho no computador"

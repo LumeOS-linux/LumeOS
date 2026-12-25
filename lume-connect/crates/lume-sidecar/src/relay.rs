@@ -10,7 +10,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -46,7 +46,7 @@ pub struct Relayed {
     pub reader: ReadHalf<DuplexStream>,
     pub writer: WriteHalf<DuplexStream>,
     /// Set once the month's allowance is spent.
-    pub spent: Arc<std::sync::atomic::AtomicBool>,
+    pub spent: Arc<AtomicBool>,
 }
 
 fn socket_path() -> Option<PathBuf> {
@@ -128,16 +128,17 @@ pub async fn meet(relay: &Relay, asked: SidecarMeeting, relay_use: Option<RelayU
 
     let (ours, theirs) = tokio::io::duplex(CHUNK);
     let (reader, writer) = tokio::io::split(ours);
-    let spent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spent = Arc::new(AtomicBool::new(false));
     let carried = Arc::new(AtomicU64::new(0));
     let told = spent.clone();
+    let relay_use = relay_use.map(Arc::new);
     tokio::spawn(async move {
         tokio::select! {
             () = carry(ws, theirs, &carried) => {}
-            () = count(relay_use.as_ref(), &carried, &told) => {}
+            () = count(relay_use.clone(), &carried, &told) => {}
         }
-        if let Some(u) = &relay_use {
-            add(u, carried.swap(0, Ordering::Relaxed), &told);
+        if let Some(u) = relay_use {
+            add(u, carried.swap(0, Ordering::Relaxed), told).await;
         }
         debug!("left the relay");
     });
@@ -182,18 +183,27 @@ where
 }
 
 /// Writes down what was carried, every so often, and says so when the month's marks are reached.
-async fn count(relay_use: Option<&RelayUse>, carried: &AtomicU64, spent: &std::sync::atomic::AtomicBool) {
+async fn count(relay_use: Option<Arc<RelayUse>>, carried: &AtomicU64, spent: &Arc<AtomicBool>) {
     let Some(relay_use) = relay_use else {
         return std::future::pending().await;
     };
     // At once: the month may be spent already.
+    add(relay_use.clone(), 0, spent.clone()).await;
     loop {
-        add(relay_use, carried.swap(0, Ordering::Relaxed), spent);
         tokio::time::sleep(COUNT_EVERY).await;
+        let more = carried.swap(0, Ordering::Relaxed);
+        if more > 0 {
+            add(relay_use.clone(), more, spent.clone()).await;
+        }
     }
 }
 
-fn add(relay_use: &RelayUse, carried: u64, spent: &std::sync::atomic::AtomicBool) {
+/// Off the threads that carry the picture: it waits for the disk. Once begun it ends, whoever waits.
+async fn add(relay_use: Arc<RelayUse>, carried: u64, spent: Arc<AtomicBool>) {
+    let _ = tokio::task::spawn_blocking(move || add_now(&relay_use, carried, &spent)).await;
+}
+
+fn add_now(relay_use: &RelayUse, carried: u64, spent: &AtomicBool) {
     let month = lume_protocol::relay_use::month(std::time::SystemTime::now());
     match relay_use.add(&month, carried) {
         Ok(now) => {

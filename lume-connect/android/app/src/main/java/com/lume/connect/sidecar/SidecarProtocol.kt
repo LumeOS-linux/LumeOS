@@ -298,6 +298,19 @@ object SidecarProtocol {
         val reader: SidecarCipher.Reader
     )
 
+    /**
+     * Whether what answered on [sock] speaks the protocol: something that takes every connection
+     * (the sign-in page of a public network, `adb` with nothing behind it) does not.
+     */
+    fun speaks(sock: Socket, timeoutMs: Int = 1_500): Boolean = try {
+        sock.soTimeout = timeoutMs
+        DataOutputStream(sock.getOutputStream()).run { writePreamble(this); flush() }
+        readPreamble(DataInputStream(sock.getInputStream()))
+        true
+    } catch (e: IOException) {
+        false
+    }
+
     /** How long the whole handshake may take on a socket (see [handshakeOn]). */
     const val HANDSHAKE_TIMEOUT_MS = 6_000
 
