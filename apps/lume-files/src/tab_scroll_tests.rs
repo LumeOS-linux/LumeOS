@@ -1493,7 +1493,7 @@ fn a_title_of_two_letters_is_none() {
     }
     // Narrower than one can make it: with what the window's buttons take, there
     // is room for a short name in the narrowest there is.
-    const NARROW: f32 = 491.0;
+    const NARROW: f32 = 469.0;
     let mut sim = sim(View::List);
     let was = lume_ui::text::scale();
     let width = |title: &str| view::label_w(title, lume_ui::text::Style::Title3, true);

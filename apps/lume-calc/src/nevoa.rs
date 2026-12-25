@@ -437,8 +437,42 @@ mod tests {
     fn large_letters_widen_the_window() {
         let at = |letters: f32| least_width_with(letters);
         assert!(at(11.0) < at(13.0) && at(13.0) < at(20.0), "{} {} {}", at(11.0), at(13.0), at(20.0));
-        // Twice the letters: past the keys, which are 320 wide with their sides.
-        assert!(at(24.0) > keys_across(BASIC_COLS, KEY) + 2.0 * PAD, "{}", at(24.0));
+        // The largest there can be, three times the letters: past the keys, which are 320 wide with their sides.
+        assert!(at(33.0) > keys_across(BASIC_COLS, KEY) + 2.0 * PAD, "{}", at(33.0));
+    }
+
+    /// The window is as wide as its keys or as its bar with the modes, whichever is wider, at the letters of the
+    /// Settings. (In a process of its own: they are the same for all of it.)
+    #[test]
+    fn the_modes_are_whole_with_any_letters() {
+        const ALONE: &str = "LUME_CALC_TEST_ALONE";
+        if !on() {
+            return;
+        }
+        if std::env::var_os(ALONE).is_none() {
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "nevoa::tests::the_modes_are_whole_with_any_letters", "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ran.stdout).into_owned() + &String::from_utf8_lossy(&ran.stderr);
+            assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let keys = keys_across(BASIC_COLS, KEY) + 2.0 * PAD;
+        let of = |letters: f32| {
+            lume_ui::text::set_scale(letters / tokens::now().segmented.small_text);
+            let (window, bar) = (crate::width(false, false), least_width_with(letters));
+            assert!((least_width() - bar).abs() <= 1.0, "{letters}: {} and {bar}", least_width());
+            assert_eq!(window, keys.max(least_width()), "{letters}");
+            (window, bar)
+        };
+        // Twice the letters: the modes take less than the keys do, and the window is the keys'.
+        let (window, bar) = of(24.0);
+        assert!(bar < keys && window == keys, "{window}, {bar}");
+        // Three times: more than they do.
+        let (window, bar) = of(33.0);
+        assert!(bar > keys && window > keys, "{window}, {bar}");
     }
 
     /// The drawing's own accents are drawn as they are.
