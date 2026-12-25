@@ -181,7 +181,7 @@ pub(crate) mod tests {
     /// A CLI that writes down how it was started and answers "ok".
     pub(crate) struct FakeCli {
         pub(crate) bin: String,
-        calls: PathBuf,
+        pub(crate) calls: PathBuf,
     }
 
     struct Call {
