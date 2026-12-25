@@ -6,7 +6,8 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -17,6 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::input::Message;
 use crate::phone::{Phone, Trouble, Way, adb, relay};
+use crate::relay_use::{self, RelayUse};
 use crate::seal::{Keys, Offer, Opener, Sealer};
 
 const SERVER: &[u8] = include_bytes!("../assets/lume-mirror-server.dex");
@@ -427,7 +429,11 @@ fn over_relay(phone: &Phone, quality: Quality, wakes: bool) -> Result<Link, Trou
     let (url, token) = relay().ok_or(Trouble::Away)?;
     let offer = Offer::new()?;
     let session = STANDARD.encode(ring_random()?).replace(['+', '/', '='], "x");
-    let quality = Quality { size: quality.size.min(1280), mbps: quality.mbps.min(5), ..quality };
+    // The month's allowance spent, the least that can still be read.
+    let relay_use = RelayUse::of_the_person();
+    let is_spent = relay_use.as_ref().is_some_and(|u| used(u, 0));
+    let most = if is_spent { 1 } else { 5 };
+    let quality = Quality { size: quality.size.min(1280), mbps: quality.mbps.min(most), ..quality };
     let how = format!("relay='{url}' session={session}{}", sleeps(wakes));
     let started = start(phone, &offer, &how, quality)?;
     let keys = offer.agree(&started.key)?;
@@ -445,7 +451,7 @@ fn over_relay(phone: &Phone, quality: Quality, wakes: bool) -> Result<Link, Trou
         let _ = provider.install_default();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
         let ended = match rt {
-            Ok(rt) => rt.block_on(carry(url, join.to_string(), theirs, &met)),
+            Ok(rt) => rt.block_on(carry(url, join.to_string(), theirs, &met, relay_use)),
             Err(e) => Err(e.to_string()),
         };
         // Who waits hears why; who doesn't anymore has seen the pair close.
@@ -473,9 +479,10 @@ async fn carry(
     join: String,
     local: UnixStream,
     met: &std::sync::mpsc::Sender<Result<(), String>>,
+    relay_use: Option<RelayUse>,
 ) -> Result<(), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.map_err(|e| e.to_string())?;
+    let (mut ws, _) = tokio_tungstenite::connect_async_with_config(&url, None, true).await.map_err(|e| e.to_string())?;
     ws.send(Frame::text(join)).await.map_err(|e| e.to_string())?;
     let until = Instant::now() + Duration::from_secs(18);
     loop {
@@ -492,9 +499,11 @@ async fn carry(
 
     let (mut from, mut to) = tokio::net::UnixStream::from_std(local).map_err(|e| e.to_string())?.into_split();
     let (mut out, mut frames) = ws.split();
+    let carried = AtomicU64::new(0);
     let up = async {
         let mut buf = vec![0; 4096];
         while let Ok(n @ 1..) = from.read(&mut buf).await {
+            carried.fetch_add(n as u64, Ordering::Relaxed);
             if out.send(Frame::binary(buf[..n].to_vec())).await.is_err() {
                 break;
             }
@@ -504,17 +513,64 @@ async fn carry(
     let down = async {
         while let Some(Ok(frame)) = frames.next().await {
             match frame {
-                Frame::Binary(data) if to.write_all(&data).await.is_err() => break,
+                Frame::Binary(data) => {
+                    carried.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    if to.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
                 Frame::Close(_) => break,
                 _ => {}
+            }
+        }
+    };
+    let count = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if let Some(u) = &relay_use {
+                used(u, carried.swap(0, Ordering::Relaxed));
             }
         }
     };
     tokio::select! {
         () = up => {}
         () = down => {}
+        () = count => {}
+    }
+    if let Some(u) = &relay_use {
+        used(u, carried.swap(0, Ordering::Relaxed));
     }
     Ok(())
+}
+
+/// Writes down what went over the relay, says so when a mark of the month is reached, and gives
+/// whether its allowance is spent.
+fn used(kept: &RelayUse, carried: u64) -> bool {
+    let now = match kept.add(&relay_use::month(SystemTime::now()), carried) {
+        Ok(now) => now,
+        Err(e) => {
+            log::warn!("the use of the relay was not written down: {e}");
+            return false;
+        }
+    };
+    let gb = now.allowance / 1_000_000_000;
+    let said = match now.tell {
+        Some(100) => Some((
+            "Limite da internet do mês atingido",
+            format!("O Sidecar e o Espelho já usaram {gb} GB pela VPS. Fora de casa, a imagem fica mais simples até o mês virar."),
+        )),
+        Some(_) => Some((
+            "70% da internet do mês usada",
+            format!("O Sidecar e o Espelho podem usar {gb} GB por mês pela VPS."),
+        )),
+        None => None,
+    };
+    if let Some((title, body)) = said {
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("notify-send").args(["-a", "Lume", title, &body]).status();
+        });
+    }
+    now.spent()
 }
 
 #[cfg(test)]
