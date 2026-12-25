@@ -13,7 +13,6 @@ import android.os.Binder;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Parcel;
-import android.os.Process;
 import android.os.RemoteException;
 import android.os.SystemClock;
 import android.view.InputDevice;
@@ -897,7 +896,7 @@ public final class MirrorServer {
                 Object provider = holder.getClass().getField("provider").get(holder);
                 Bundle back = (Bundle) provider.getClass().getMethod("call", AttributionSource.class,
                         String.class, String.class, String.class, Bundle.class).invoke(provider,
-                        new AttributionSource.Builder(Process.myUid()).setPackageName("com.android.shell").build(),
+                        new AttributionSource.Builder(android.os.Process.myUid()).setPackageName("com.android.shell").build(),
                         AUTHORITY, "on", null, said);
                 return back != null && back.getBoolean("ok") ? back.getBinder("binder") : null;
             } finally {
