@@ -4,9 +4,6 @@ name: Runner benchmark
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ci/runner-fix]
-    paths: [.github/workflows/runner-bench.yml]
 
 permissions:
   contents: read

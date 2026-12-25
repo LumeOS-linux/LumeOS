@@ -1,0 +1,39 @@
+# Warm build machine for local worktrees (blacksmith testbox warmup testbox.yml).
+# The code is sent over SSH by the client; this workflow only prepares the VM.
+# The push trigger registers the workflow and validates the setup without opening a session.
+name: Testbox
+
+on:
+  workflow_dispatch:
+    inputs:
+      testbox_id:
+        description: "Testbox session ID (filled in by the Blacksmith CLI)"
+        required: false
+        type: string
+  push:
+    branches: [ci/runner-fix]
+    paths: [.github/workflows/testbox.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build-box:
+    name: Build box
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Begin Testbox
+        uses: useblacksmith/begin-testbox@v2
+        with:
+          testbox_id: ${{ inputs.testbox_id }}
+
+      - name: Set up Linux build environment
+        uses: ./.github/actions/setup-linux
+
+      - name: Run Testbox
+        if: always()
+        uses: useblacksmith/run-testbox@v2
