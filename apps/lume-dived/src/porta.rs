@@ -12,7 +12,7 @@ use lume_wm::{DiveInputOp, WmAction, WmWindow};
 use tokio::sync::Mutex;
 
 use crate::daemon::SharedState;
-use crate::{escrito, pergunta, trava};
+use crate::{escrito, muda, pergunta, trava};
 
 /// What is held down right now.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -128,6 +128,7 @@ fn solta(ops: &[DiveInputOp]) -> bool {
 /// First what the screen shows, then the question, and what the screen shows once more when somebody had to answer it.
 pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> Result<Passe, String> {
     let de = if matches!(vai, Vai::Cena { .. }) { De::Cena } else { De::Ia };
+    muda::confere(shared, vai).await?;
     trava::deixa(shared, vai, de).await?;
     let janela = match vai {
         Vai::Entrada { janela, .. } | Vai::Arrasto { janela, .. } | Vai::Texto { janela, .. } | Vai::Cena { janela } => Some(janela.to_string()),

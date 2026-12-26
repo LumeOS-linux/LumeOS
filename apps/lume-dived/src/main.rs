@@ -33,6 +33,7 @@ mod look;
 mod lumeos_apps;
 mod mcp_server;
 mod model_cli;
+mod muda;
 mod named;
 mod onde;
 mod open;

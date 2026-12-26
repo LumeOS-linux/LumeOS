@@ -51,7 +51,7 @@ pub(crate) const NO_LINE: &str = "refused: other buttons on the screen have the 
 
 /// What this module turns down by itself. The model reads these.
 pub(crate) const HELD: &str = "refused: this needs the user's yes, and nobody can answer while the Dive holds a key or a button down. Everything was let go. \
-     Do it with one click or one whole shortcut, such as ctrl+x and then ctrl+v to move something";
+     Do it with one click, or one whole shortcut, such as ctrl+x and then ctrl+v to move something";
 pub(crate) const TOGETHER: &str = "refused: two things in one step need the user's yes. Nothing was sent; do them one at a time";
 pub(crate) const LINE_UNSEEN: &str = "refused: Enter may run what is written there, and the Dive cannot show the user all of it. Write it anew: in the launcher after super+space, \
      and in a field after ctrl+a; or click what is to open";
@@ -258,7 +258,7 @@ fn lets_go(op: &DiveInputOp) -> bool {
 
 /// One press, one shortcut or one key of a batch.
 #[derive(Debug, Clone, PartialEq)]
-enum Act {
+pub(crate) enum Act {
     Press { at: Option<(f64, f64)>, button: DiveMouseButton },
     /// By the one name of each key. Empty when one of them has none.
     Keys(Vec<&'static str>),
@@ -267,7 +267,7 @@ enum Act {
 
 /// `ops` with each key as the whole shortcut that reaches the app, with what was held before them and what they hold themselves: Ctrl
 /// that is down and then S is Ctrl+S. What only goes down or up by itself is left out.
-fn as_shortcuts(ops: &[DiveInputOp], held: &Presas) -> Vec<DiveInputOp> {
+pub(crate) fn as_shortcuts(ops: &[DiveInputOp], held: &Presas) -> Vec<DiveInputOp> {
     let mut out = Vec::new();
     let mut down = held.teclas.clone();
     let with = |down: &[String], more: &[String]| DiveInputOp::KeyCombo { keys: [down, more].concat() };
@@ -294,7 +294,7 @@ fn as_shortcuts(ops: &[DiveInputOp], held: &Presas) -> Vec<DiveInputOp> {
 
 /// Each place where a wheel turns with Ctrl, Shift or Alt down, `held` before `ops` or in them, and with which: then it does more than to
 /// scroll.
-fn turns_with_a_key(ops: &[DiveInputOp], held: &Presas) -> Vec<(Option<(f64, f64)>, &'static str)> {
+pub(crate) fn turns_with_a_key(ops: &[DiveInputOp], held: &Presas) -> Vec<(Option<(f64, f64)>, &'static str)> {
     let (mut down, mut at, mut all) = (held.teclas.clone(), held.ponteiro, Vec::new());
     for op in ops {
         match op {
@@ -312,7 +312,7 @@ fn turns_with_a_key(ops: &[DiveInputOp], held: &Presas) -> Vec<(Option<(f64, f64
 }
 
 /// What `ops`, as [`as_shortcuts`] gives them, press and type, with the pointer `at`. To move, to scroll and to let go are no acts.
-fn acts_of(ops: &[DiveInputOp], mut at: Option<(f64, f64)>) -> Vec<Act> {
+pub(crate) fn acts_of(ops: &[DiveInputOp], mut at: Option<(f64, f64)>) -> Vec<Act> {
     let mut acts = Vec::new();
     for op in ops {
         match op {

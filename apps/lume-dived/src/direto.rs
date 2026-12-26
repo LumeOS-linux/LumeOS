@@ -1362,6 +1362,8 @@ struct Moving {
     place: usize,
     target: usize,
     after_a_yes: usize,
+    /// What was turned down without a question, for no yes and no other try helps: how often with nothing done in between, and what the user reads.
+    turned_down: (usize, Option<&'static str>),
 }
 
 impl Moving {
@@ -1385,8 +1387,22 @@ impl Moving {
         }
     }
 
+    /// The first time the model reads why, and may do something else. `did`: something of the reply went out.
+    fn is_turned_down(&mut self, broken: Option<&str>, did: bool) {
+        if did {
+            self.turned_down = (0, None);
+        }
+        let says = broken.and_then(|why| [(crate::muda::MUTE, crate::muda::SAYS_MUTE)].into_iter().find_map(|(is, says)| why.contains(is).then_some(says)));
+        if says.is_some() {
+            self.turned_down = (self.turned_down.0 + 1, says);
+        }
+    }
+
     /// Why it stops, for the user.
     fn ends(&self) -> Option<&'static str> {
+        if let (2.., says) = self.turned_down {
+            return says;
+        }
         // Two new looks, and it is another one still.
         (self.after_a_yes > 1).then_some(YES_CHANGES).or(self.says(EMPTY_HANDED)).or((self.target > 2).then_some(TARGET_CHANGES))
     }
@@ -1900,6 +1916,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             return ended(false, why);
         }
         moving.follows(this.broken.as_deref(), !this.ran.is_empty(), this.keyed);
+        moving.is_turned_down(this.broken.as_deref(), this.did);
         history.append(&mut this.ran.clone());
         of_scene.append(&mut this.of_scene);
         is_to_draw_now |= this.no_scene;
@@ -4264,6 +4281,70 @@ pub(crate) mod tests {
         // On a place that takes nothing away it is dropped where it was brought.
         let (at, asked) = ends_with("move 60 155\nrelease mouse").await;
         assert!((at - 310.0).abs() < 1.0 && !asked.contains("needs the user's yes"), "{at}: {asked}");
+    }
+
+    /// A browser that does not tell what is on its page: nothing goes into that, nobody is asked, and the second time it is over. What is of the
+    /// browser itself goes as ever, and a page that comes late is waited for.
+    #[tokio::test]
+    async fn a_page_that_its_browser_does_not_tell_of_takes_nothing() {
+        use crate::muda::SAYS_MUTE;
+        use crate::scene::tests::{BESIDE, OLHAR, TELLS, campo, element, mostra, of_a_browser};
+        const DONE: &str = "done \"Feito.\"\n";
+        const NEVER: u64 = u64::MAX;
+        // What the model writes in each reply; when the page tells of itself; whether the keyboard and the things of the list are of the browser; how
+        // many inputs go out, and what the user reads: nothing of it for one that just ends.
+        for (name, app, replies, tells, beside, inputs, reads) in [
+            ("text", "firefox", vec!["type \"bom dia\"\n", "type \"bom dia\"\n"], NEVER, false, 0, Some(SAYS_MUTE)),
+            ("word", "firefox", vec!["type \"oi\"\n", "click 100 50\n"], NEVER, false, 0, Some(SAYS_MUTE)),
+            ("enter", "firefox", vec!["press enter\n", "press space\n"], NEVER, false, 0, Some(SAYS_MUTE)),
+            ("keys", "firefox", vec!["press ctrl+a\n", "press ctrl+v\n"], NEVER, false, 0, Some(SAYS_MUTE)),
+            ("click", "firefox", vec!["click 100 50\n", "drag 100 50 200 90\n"], NEVER, false, 0, Some(SAYS_MUTE)),
+            ("hold", "firefox", vec!["press f5\n", "press esc\n"], NEVER, false, 0, Some(SAYS_MUTE)),
+            // The model gives up at once, and heard why.
+            ("gives-up", "firefox", vec!["type \"oi\"\n"], NEVER, false, 0, None),
+            // Something was done in between.
+            ("in-between", "firefox", vec!["press enter\n", "press ctrl+t\n", "press enter\n"], NEVER, false, 1, None),
+            ("bar", "firefox", vec!["type \"bom dia\"\n"], NEVER, true, 5, None),
+            ("tab", "firefox", vec!["press ctrl+t\n"], NEVER, false, 1, None),
+            ("wheel", "firefox", vec!["scroll 100 50 0 200\n"], NEVER, false, 1, None),
+            ("of-the-browser", "firefox", vec!["click 100 50\n"], NEVER, true, 1, None),
+            // It comes while the Dive waits, and was there all along.
+            ("late", "firefox", vec!["type \"oi\"\n"], 150, false, 1, None),
+            ("there", "firefox", vec!["type \"oi\"\n"], 0, false, 1, None),
+            // An app that is no browser is as it was.
+            ("another-app", "org.app", vec!["type \"oi\"\n"], NEVER, false, 1, None),
+        ] {
+            let name = format!("muda-{name}");
+            let insists = reads.is_some();
+            let next: Vec<[&str; 1]> = replies.into_iter().map(|one| [one]).collect();
+            let replies: Vec<&[&str]> = next.iter().map(|one| &one[..]).chain([&[DONE][..], &[DONE], &[DONE]]).collect();
+            let (cli, mind) = direct::tests::writes(&name, &replies, false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            shared.lock().await.wm_state = WmState { focused_window: Some("1".into()), windows: vec![daemon::tests::window("1", app, (0, 0, 800, 600), true)], ..WmState::default() };
+            let mut cards = crate::confirm::tests::cards(&*shared.lock().await);
+            let mut there = Scene::empty(1, None, "");
+            (there.window_id, there.app_id, there.elements) = ("1".into(), app.into(), vec![element("Guia", 200.0, 100.0, false)]);
+            crate::actions::tests::describe_screen(Some(there));
+            BESIDE.set(beside);
+            let asked_first = std::cell::Cell::new(None::<Instant>);
+            TELLS.set(Some(Box::new(move || {
+                let first = asked_first.get().unwrap_or_else(Instant::now);
+                asked_first.set(Some(first));
+                tells != NEVER && first.elapsed() >= Duration::from_millis(tells)
+            })));
+            let field = crate::scene::Element { page: (!beside).then_some(1.0), ..campo() };
+            OLHAR.set(Some(Box::new(move |id| Some(of_a_browser(mostra(id, None, Some(&field), &[]))))));
+            let (_, ok, summary) = ends(&shared, task).await;
+            (OLHAR.take(), TELLS.take());
+            BESIDE.set(false);
+            crate::actions::tests::describe_screen(None);
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!(daemon::tests::inputs(&seen), inputs, "{name}: {summary}: {asked}");
+            assert!(cards.try_recv().is_err(), "{name}: nobody is asked");
+            assert_eq!(!ok && summary == SAYS_MUTE, insists, "{name}: {summary}");
+            let hears = asked.lines().skip(1).any(|heard| heard.contains("does not tell the Dive what is on this page"));
+            assert_eq!(hears, tells == NEVER && !beside && app == "firefox" && !["muda-tab", "muda-wheel"].contains(&&*name), "{name}: {asked}");
+        }
     }
 
     /// The paper of a document of Google takes nothing from the Dive: the first act there ends the request, and the model is not asked again.
