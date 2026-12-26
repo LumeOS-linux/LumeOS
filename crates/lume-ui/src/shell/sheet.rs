@@ -79,7 +79,8 @@ impl<'a, M: 'a> Sheet<'a, M> {
         let (set, p) = (tokens::now(), self.palette);
         let content = inked(self.content, self.padding, self.width, &p);
         let bg = if p.nevoa && p.place == Place::Solid { p.sheet.solid } else { p.card.bg };
-        framed_as(set, &p, content, self.corners.unwrap_or(set.sheet.radius), bg, self.low)
+        let sheet = framed_as(set, &p, content, self.corners.unwrap_or(set.sheet.radius), bg, self.low);
+        if bg.a >= 1.0 { crate::told::hides(sheet) } else { sheet }
     }
 }
 

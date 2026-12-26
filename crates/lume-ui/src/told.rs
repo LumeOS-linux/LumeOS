@@ -56,6 +56,15 @@ pub fn chosen<'a, M: 'a>(_it_is: bool, content: impl Into<Element<'a, M>>) -> El
     content.into()
 }
 
+/// `content`, painted all over and not a drop of it clear: what is under it
+/// is not seen, so it is not told, and the window is told whole all the same.
+pub fn hides<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    #[cfg(feature = "a11y")]
+    return told(content, Said { hides: true, ..Said::default() });
+    #[cfg(not(feature = "a11y"))]
+    content.into()
+}
+
 /// What is said of a control besides what it says itself.
 #[cfg(feature = "a11y")]
 #[derive(Default)]
@@ -64,6 +73,7 @@ struct Said<'a> {
     key: Option<String>,
     ticked: Option<bool>,
     chosen: Option<bool>,
+    hides: bool,
 }
 
 #[cfg(feature = "a11y")]
@@ -80,7 +90,7 @@ mod called {
     use cosmic::iced::advanced::{Clipboard, Shell, mouse, overlay, renderer};
     use cosmic::iced::{Event, Length, Rectangle, Size, Vector};
     use cosmic::iced_accessibility::accesskit::{Action, Node, Role};
-    use cosmic::iced_accessibility::{A11yTree, Over};
+    use cosmic::iced_accessibility::{A11yTree, Cover, Over};
 
     pub struct Called<'a, M> {
         pub content: Element<'a, M>,
@@ -205,6 +215,11 @@ mod called {
         }
 
         fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<Over>) {
+            if self.said.hides {
+                let b = layout.bounds();
+                out.push(Over::new(b.x, b.y, b.width, b.height, Cover::Taken));
+                return;
+            }
             self.content.as_widget().a11y_covers(layout, tree, out);
         }
     }

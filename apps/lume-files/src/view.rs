@@ -2476,7 +2476,7 @@ pub fn selection_bar<'a>(tab: &'a Tab, content_w: f32) -> Option<Element<'a, Mes
     let bar: Element<'a, Message> = if look::nevoa() {
         lume_ui::shell::sheet::sheet(look::palette(), |_| bar).corners(lume_ui::tokens::now().control.radius).view()
     } else {
-        bar.into()
+        lume_ui::told::hides(bar)
     };
     Some(
         widget::container(bar)

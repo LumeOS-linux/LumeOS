@@ -619,15 +619,16 @@ where
     }
 
     pub fn on_clear(self, on_clear: Message) -> Self {
-        self.trailing_icon(
-            crate::widget::icon::from_name("edit-clear-symbolic")
-                .size(16)
-                .apply(crate::widget::button::custom)
-                .class(crate::theme::Button::Icon)
-                .on_press(on_clear)
-                .padding(8)
-                .into(),
-        )
+        let button = crate::widget::icon::from_name("edit-clear-symbolic")
+            .size(16)
+            .apply(crate::widget::button::custom)
+            .class(crate::theme::Button::Icon)
+            .on_press(on_clear)
+            .padding(8);
+        // lume: a drawing says no word of what it does.
+        #[cfg(feature = "a11y")]
+        let button = button.name("Clear");
+        self.trailing_icon(button.into())
     }
 
     /// Get the layout node of the actual text input
