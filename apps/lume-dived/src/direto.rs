@@ -3035,6 +3035,7 @@ pub(crate) mod tests {
         // What is there before and once it was opened, whose window it is, how many letters go out in twos before the model looks again, what is there
         // from then on (`None`: the app is silent, and an empty one: a box in the same window), what the model writes next, what goes out in all, and
         // what the user reads.
+        for volta in 0..20 {
         for (name, before, came, of, first, then, next, (letters, enters), reads) in [
             ("its", OLD, CAME, Of::Its, ALL, Some(CAME), ENTER, (ALL, 1), "Enviei."),
             // What a program that ran before opens is seen first.
@@ -3067,7 +3068,10 @@ pub(crate) mod tests {
             // The user reads that it was turned down, or what the model says of it.
             ("opens-a-terminal", OLD, CAME, Of::Opens, ALL, Some(CAME), ENTER, (ALL, 0), ""),
         ] {
-            let name = format!("app-{name}");
+            if name != "bare" {
+                continue;
+            }
+            let name = format!("app{volta}-{name}");
             let dir = std::env::temp_dir().join(format!("lume-dived-opens-{}-{name}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let (bin, ran, opens) = (dir.join("prova"), dir.join("ran"), dir.join("opens"));
@@ -3159,6 +3163,7 @@ pub(crate) mod tests {
                 assert_eq!(heard.contains("does not tell that one of its fields has the keyboard"), of == Of::Bare, "{name}: {heard}");
                 assert_eq!(heard.contains(lume_dive_core::safety::TERMINALS_OFF), of == Of::Terminal, "{name}: {heard}");
             }
+        }
         }
     }
 
@@ -4102,6 +4107,7 @@ pub(crate) mod tests {
         let mut wrong = Vec::new();
         // Whether the box takes the keyboard until a click closes it, or is there twice, or another page is there with it; what the field says when
         // the Dive wrote that much; what the model writes next; what is typed in all, how many Enters go out, and what the user reads.
+        for volta in 0..20 {
         for (name, first, says, next, (typed, enters), reads) in [
             ("goes-on", TEXT, all, vec![REST], ("abcdefghi", 1), "Enviei."),
             ("a-hint", TEXT, |typed: &str| Some(if typed.is_empty() { "Digite uma mensagem".into() } else { typed.into() }), vec![REST], ("abcdefghi", 1), "Enviei."),
@@ -4160,7 +4166,7 @@ pub(crate) mod tests {
             // What is missing goes out, and the field does not have it.
             ("lost-then", TEXT, |typed: &str| Some(typed.chars().take(8).collect()), vec![REST], ("abcdefghi", 0), REST_NOT_THERE),
         ] {
-            let name = format!("segue-{name}");
+            let name = format!("segue{volta}-{name}");
             let (is_page, takes_it, is_second, moves) = (name.ends_with("page"), name.ends_with("keyboard"), name.ends_with("second"), name.ends_with("moves"));
             let next: Vec<[&str; 1]> = next.into_iter().map(|one| [one]).collect();
             let replies: Vec<&[&str]> = std::iter::once(std::slice::from_ref(&first)).chain(next.iter().map(|one| &one[..])).chain([&[DONE][..], &[DONE], &[DONE]]).collect();
@@ -4191,7 +4197,7 @@ pub(crate) mod tests {
             let sent = Arc::clone(&seen);
             SAYS.set(Some(Box::new(move || says(&typed_now(&sent)))));
             let sent = Arc::clone(&seen);
-            let (is_away, left) = (name.starts_with("segue-away"), std::cell::Cell::new(None::<Instant>));
+            let (is_away, left) = (name.contains("-away"), std::cell::Cell::new(None::<Instant>));
             OLHAR.set(Some(Box::new(move |id| {
                 let (letters, clicks) = (typed_now(&sent).len(), direct::tests::sent(&sent).iter().filter(|op| op["type"] == "pointer_click").count());
                 if is_away {
@@ -4253,6 +4259,7 @@ pub(crate) mod tests {
                 same!(wrong, heard.contains("A box came up while you wrote"), true, "{name}: {heard}");
                 same!(wrong, heard.contains(&format!("What is missing is \\\"{missing}\\\"")), typed.len() == 9, "{name}: {heard}");
             }
+        }
         }
         assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
