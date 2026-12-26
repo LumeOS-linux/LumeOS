@@ -36,25 +36,15 @@ pub struct MouseArea<
     on_move: Option<Box<dyn Fn(Point) -> Message + 'a>>,
     on_exit: Option<Message>,
     interaction: Option<mouse::Interaction>,
+    #[cfg(feature = "a11y")]
+    id: crate::core::widget::Id,
 }
 
 impl<'a, Message, Theme, Renderer> MouseArea<'a, Message, Theme, Renderer> {
-    /// lume: of whichever button.
+    /// lume: whether one click on it does something.
     #[cfg(feature = "a11y")]
-    fn hears_a_click(&self) -> bool {
-        [
-            &self.on_drag,
-            &self.on_press,
-            &self.on_double_press,
-            &self.on_release,
-            &self.on_double_click,
-            &self.on_right_press,
-            &self.on_right_release,
-            &self.on_middle_press,
-            &self.on_middle_release,
-        ]
-        .into_iter()
-        .any(Option::is_some)
+    fn answers_a_click(&self) -> bool {
+        self.on_press.is_some() || self.on_release.is_some()
     }
 
     /// The message to emit when a drag is initiated.
@@ -213,6 +203,8 @@ impl<'a, Message, Theme, Renderer> MouseArea<'a, Message, Theme, Renderer> {
             on_move: None,
             on_exit: None,
             interaction: None,
+            #[cfg(feature = "a11y")]
+            id: crate::core::widget::Id::unique(),
         }
     }
 }
@@ -294,6 +286,26 @@ where
         );
 
         if shell.is_event_captured() {
+            return;
+        }
+
+        // lume: as a click with the mouse, press and release.
+        #[cfg(feature = "a11y")]
+        if let Event::A11y(id, asked) = event
+            && self.answers_a_click()
+            && crate::core::id::IdEq::eq(&self.id, id)
+        {
+            if matches!(
+                asked.action,
+                iced_accessibility::accesskit::Action::Click
+            ) {
+                for message in
+                    [&self.on_press, &self.on_release].into_iter().flatten()
+                {
+                    shell.publish(message.clone());
+                }
+            }
+            shell.capture_event();
             return;
         }
 
@@ -386,38 +398,59 @@ where
         state: &Tree,
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
-        let c_state = state.children.get(0);
+        use iced_accessibility::accesskit::{Action, Node, Rect, Role};
+        use iced_accessibility::{A11yNode, A11yTree};
 
-        let ret = self.content.as_widget().a11y_nodes(
-            layout,
-            c_state.unwrap_or(&Tree::empty()),
-            cursor,
-        );
-        // lume: it does not say yet that it can be clicked.
-        ret.in_part(self.hears_a_click())
+        let Some(state) = state.children.first() else {
+            return A11yTree::unsaid();
+        };
+        let inside = self.content.as_widget().a11y_nodes(layout, state, cursor);
+        if !self.answers_a_click() {
+            return inside;
+        }
+        // lume: it is a button, called by the words in it.
+        let b = layout.bounds();
+        let mut node = Node::new(Role::Button);
+        node.add_action(Action::Click);
+        node.set_bounds(Rect::new(
+            f64::from(b.x),
+            f64::from(b.y),
+            f64::from(b.x + b.width),
+            f64::from(b.y + b.height),
+        ));
+        A11yTree::node_with_child_tree(
+            A11yNode::new(node, self.id.clone()),
+            inside,
+        )
     }
 
-    /// lume: all of it, where it hears a click; else what is in it.
+    /// lume: all of it. It keeps every press of the left button, also when it
+    /// is there only to know that the pointer is.
     #[cfg(feature = "a11y")]
     fn a11y_covers(
         &self,
         layout: Layout<'_>,
-        state: &Tree,
+        _state: &Tree,
         out: &mut Vec<iced_accessibility::Over>,
     ) {
-        // Whichever button it hears, it is a click that is not of who is under.
-        if self.hears_a_click() {
-            let b = layout.bounds();
-            out.push(iced_accessibility::Over::new(
-                b.x,
-                b.y,
-                b.width,
-                b.height,
-                iced_accessibility::Cover::Taken,
-            ));
-        } else if let Some(state) = state.children.first() {
-            self.content.as_widget().a11y_covers(layout, state, out);
-        }
+        let b = layout.bounds();
+        out.push(iced_accessibility::Over::new(
+            b.x,
+            b.y,
+            b.width,
+            b.height,
+            iced_accessibility::Cover::Taken,
+        ));
+    }
+
+    #[cfg(feature = "a11y")]
+    fn id(&self) -> Option<crate::core::widget::Id> {
+        Some(self.id.clone())
+    }
+
+    #[cfg(feature = "a11y")]
+    fn set_id(&mut self, id: crate::core::widget::Id) {
+        self.id = id;
     }
 }
 

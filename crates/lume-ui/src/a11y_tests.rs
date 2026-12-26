@@ -274,14 +274,19 @@ fn clicked(view: impl Fn() -> Element<'static, &'static str>, scrolled: f32) -> 
     let of = |id: &NodeId| update.nodes.iter().find(|(n, _)| n == id).map(|(_, n)| n);
     let mut all = Vec::new();
     for (_, node) in update.nodes.iter().filter(|(_, n)| n.role() == Role::Button) {
-        let name: String = node.children().iter().filter_map(of).filter_map(|c| c.value()).collect();
+        let mut name: String = node.children().iter().filter_map(of).filter_map(|c| c.value()).collect();
         let b = node.bounds().unwrap();
         let position = cosmic::iced::Point::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
         let mut said = Vec::new();
         for event in [mouse::Event::CursorMoved { position }, mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
             let _ = ui.update(&[Event::Mouse(event)], mouse::Cursor::Available(position), &mut renderer, &mut clipboard::Null, &mut said);
         }
-        assert_eq!(said, [name.as_str()], "clicked at {position:?}");
+        // One with no words in it goes by what it answers.
+        if name.is_empty() && said.len() == 1 {
+            name = format!("<{}>", said[0]);
+        } else {
+            assert_eq!(said, [name.as_str()], "clicked at {position:?}");
+        }
         all.push((name, b.y0, b.y1));
     }
     all.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -310,8 +315,7 @@ fn away() -> Element<'static, &'static str> {
 #[test]
 fn behind_what_shuts_a_menu_there_is_nothing() {
     let (all, is_whole) = clicked(|| on_one_another(vec![four(), away()]), 0.0);
-    // It does not say of itself that it can be clicked (26/12).
-    assert!(all.is_empty() && !is_whole, "{all:?}");
+    assert_eq!((names(&all), is_whole), (vec!["<away>"], true));
 }
 
 #[test]
@@ -358,15 +362,16 @@ fn with_a_menu_open_every_button_told_is_the_one_that_answers() {
     let menu = || {
         let rows = widget::column::with_children(vec![block("copy"), block("paste")]);
         let menu = cosmic::iced::widget::opaque(rows);
-        widget::container(menu).padding([90, 0, 0, 150]).into()
+        widget::container(menu).padding([90, 0, 0, 140]).into()
     };
-    // As large as the window, and not as the list alone: the menu is beside it.
+    // As large as the window, and not as the list alone: the menu is beside it,
+    // and over the middle of what shuts it.
     let window = |layers| -> Element<'static, &'static str> {
         use cosmic::iced::Length::Fill;
         cosmic::iced::widget::Stack::with_children(layers).width(Fill).height(Fill).into()
     };
     let (all, is_whole) = clicked(|| window(vec![four(), away(), menu()]), 0.0);
-    assert_eq!((names(&all), is_whole), (vec!["copy", "paste"], false));
+    assert_eq!((names(&all), is_whole), (vec!["copy", "paste"], true));
     // Without what shuts it, those beside it too.
     let (all, _) = clicked(|| window(vec![four(), menu()]), 0.0);
     assert_eq!(all.len(), 6, "{all:?}");
@@ -406,7 +411,9 @@ fn under_what_keeps_the_press_nothing_is_said() {
     assert_eq!(through(widget::Space::new().into()), ["one"]);
     let strip = move || crate::unified::strip(room(), "drag", "double");
     let source = move || Element::from(widget::dnd_source::DndSource::<&'static str, Dragged>::new(room()));
-    for over in [&strip as &dyn Fn() -> Element<'static, &'static str>, &source] {
+    // It only wants to know that the pointer is there, and keeps the press.
+    let watched = move || Element::from(widget::mouse_area(room()).on_enter("in"));
+    for over in [&strip as &dyn Fn() -> Element<'static, &'static str>, &source, &watched] {
         assert!(!through(over()).contains(&"one"));
         let (all, is_whole) = clicked(|| on_one_another(vec![four(), over()]), 0.0);
         assert!(all.is_empty() && is_whole, "{all:?}");
@@ -446,4 +453,18 @@ fn what_is_hardly_seen_or_leaves_is_not_told() {
         told(view.into(), 100.0, |_, _| ()).unwrap().0.len()
     };
     assert_eq!([at(1.0, false), at(0.5, false), at(0.4, false), at(0.0, false), at(0.9, true)], [1, 1, 0, 0, 0]);
+}
+
+#[test]
+fn what_can_be_clicked_says_so_and_answers() {
+    let row = |name: &'static str| widget::mouse_area(widget::container(text(name)).width(100).height(40));
+    let (all, is_whole) = clicked(move || widget::column::with_children(vec![row("one").on_press("one").into(), row("two").on_release("two").into()]).into(), 0.0);
+    assert_eq!((names(&all), is_whole), (vec!["one", "two"], true));
+    let both = || widget::row::with_children(vec![row("one").on_press("one").on_release("up").into(), named("save").on_press("save").into()]).into();
+    assert_eq!(asked(both(), 2, 0, Action::Click), ["one", "up"], "as the mouse does");
+    assert_eq!(asked(both(), 2, 1, Action::Click), ["save"]);
+    // One click on these does nothing.
+    for idle in [row("one").on_enter("in"), row("one").on_double_click("twice"), row("one").on_right_press("menu")] {
+        assert!(nodes(idle.into()).iter().all(|n| n.role() != Role::Button));
+    }
 }
