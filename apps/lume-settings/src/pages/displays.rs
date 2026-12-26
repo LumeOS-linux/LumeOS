@@ -313,7 +313,8 @@ const APART: i32 = 96;
 
 /// Where they are drawn, being `at`. The lit ones move while another is off,
 /// and may be where that one was: it is drawn beside them all then, so that it is
-/// always seen and pressed. Its own place is not touched.
+/// always seen and pressed. Its own place is not touched. On purpose the same
+/// of one that mirrors another, which would else be under its source, or over it.
 fn apart(pending: &[Monitor], at: &[(i32, i32)]) -> Vec<(i32, i32)> {
     let mut out = at.to_vec();
     let of = |i: usize, (x, y): (i32, i32)| {
@@ -3403,6 +3404,17 @@ mod tests {
             lit[2] = screen("DP-2", dp.0, dp.1, 1920, 1200);
             let _ = page.update(Msg::Read(lit, None), &mut ctx);
             assert_eq!(page.woken, ["DP-2"]);
+        }
+    }
+
+    /// One that mirrors, with its home where its source is: both are seen.
+    #[test]
+    fn one_that_mirrors_is_drawn_beside_its_source() {
+        let screen = |name: &str, x| Monitor { name: name.into(), x, width: 1920, height: 1080, scale: 1.0, ..Default::default() };
+        let mirror = |x| Monitor { mirror: Some("eDP-1".into()), ..screen("DP-2", x) };
+        for (home, drawn) in [(0, 1920 + APART), (500, 1920 + APART), (1920, 1920)] {
+            let both = [screen("eDP-1", 0), mirror(home)];
+            assert_eq!(apart(&both, &[(0, 0), (home, 0)]), [(0, 0), (drawn, 0)], "home at {home}");
         }
     }
 
