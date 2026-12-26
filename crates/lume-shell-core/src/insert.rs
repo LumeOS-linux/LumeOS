@@ -25,9 +25,10 @@ use tokio::time::Instant;
 const MOST: usize = 48 * 1024;
 /// The longest line it reads: a longer one it answers by hanging up.
 const LINE: usize = 64 * 1024;
-/// How long the first line may take. The second one has no limit: a long text
-/// is typed for as long as it is.
+/// How long the first line may take.
 const ANSWER: Duration = Duration::from_secs(3);
+/// And the second: the longest text takes half a minute, by keys.
+const WHOLE: Duration = Duration::from_secs(120);
 /// How long the keyboard may be nobody's after a card of ours closes.
 const FOCUS: Duration = Duration::from_millis(500);
 const FOCUS_STEP: Duration = Duration::from_millis(50);
@@ -105,7 +106,7 @@ pub async fn begin() {
 /// that cannot be, and says so.
 pub async fn text(text: String) {
     let sent = if lume_wm::detect_compositor() == CompositorKind::LumeComp {
-        send(&lume_wm::lume_comp::socket_path(), &text).await
+        send(&lume_wm::lume_comp::socket_path(), &text, WHOLE).await
     } else {
         Sent::Unknown
     };
@@ -159,8 +160,8 @@ async fn read<T: serde::de::DeserializeOwned>(lines: &mut Lines<BufReader<OwnedR
     serde_json::from_str(&lines.next_line().await.ok()??).ok()
 }
 
-/// Asks the compositor at `path` to put `text` in the field.
-async fn send(path: &Path, text: &str) -> Sent {
+/// Asks the compositor at `path` to put `text` in the field, `whole` at most.
+async fn send(path: &Path, text: &str, whole: Duration) -> Sent {
     let request = serde_json::json!({"op": "insert_text", "text": text});
     if text.len() > MOST || request.to_string().len() >= LINE {
         return Sent::Not(Why::Refused);
@@ -180,9 +181,9 @@ async fn send(path: &Path, text: &str) -> Sent {
             return Sent::Not(Why::Unsure);
         };
         if first.ok {
-            return match read::<Second>(&mut line.0).await {
-                Some(Second { done: true, .. }) => Sent::In,
-                Some(Second { reason: Some(_), .. }) => Sent::Not(Why::InPart),
+            return match tokio::time::timeout(whole, read::<Second>(&mut line.0)).await {
+                Ok(Some(Second { done: true, .. })) => Sent::In,
+                Ok(Some(Second { reason: Some(_), .. })) => Sent::Not(Why::InPart),
                 _ => Sent::Not(Why::Unsure),
             };
         }
@@ -260,7 +261,7 @@ mod tests {
 
     async fn sent(all: &'static [Does]) -> (Sent, Vec<String>) {
         let (path, asked) = compositor(all);
-        let sent = send(&path, "olá 👍🏽").await;
+        let sent = send(&path, "olá 👍🏽", FOCUS).await;
         let asked = asked.lock().unwrap().clone();
         (sent, asked)
     }
@@ -282,6 +283,8 @@ mod tests {
             &[Says(&[r#"{"ok":true,"how":"keys"}"#])] as &[_],
             // It falls before the first.
             &[Says(&[])],
+            // Taken, and then nothing more.
+            &[SaysAndWaits(&[r#"{"ok":true,"how":"keys"}"#])],
             // Nothing for three seconds.
             &[SaysAndWaits(&[])],
             &[Says(&["no such words"])],
@@ -342,12 +345,12 @@ mod tests {
         }
         // Nobody there took anything, and nobody is asked more than it takes.
         let nobody = std::env::temp_dir().join("lume-insert-nobody.sock");
-        assert_eq!(send(&nobody, "a").await, Sent::Not(Why::Refused));
+        assert_eq!(send(&nobody, "a", WHOLE).await, Sent::Not(Why::Refused));
         let (path, asked) = compositor(&[IN]);
-        assert_eq!(send(&path, &"a".repeat(MOST + 1)).await, Sent::Not(Why::Refused));
+        assert_eq!(send(&path, &"a".repeat(MOST + 1), WHOLE).await, Sent::Not(Why::Refused));
         // Each of these is two bytes in the line.
-        assert_eq!(send(&path, &"\n".repeat(LINE / 2)).await, Sent::Not(Why::Refused));
+        assert_eq!(send(&path, &"\n".repeat(LINE / 2), WHOLE).await, Sent::Not(Why::Refused));
         assert!(asked.lock().unwrap().is_empty());
-        assert_eq!(send(&path, &"a".repeat(MOST)).await, Sent::In);
+        assert_eq!(send(&path, &"a".repeat(MOST), WHOLE).await, Sent::In);
     }
 }
