@@ -1493,14 +1493,15 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         if let Some(scene) = look.scene.take() {
             look.scene = Some(list_again(shared, &mut listed_before, scene).await);
         }
-        // The page may have gone on while the picture was taken and the list was read, and then they are of two screens.
+        // The page may have gone on while the picture was taken and the list was read, and then they are of two screens. What is only in
+        // another place or called otherwise is for `trava::lands` to find, once the model chose it: a clock changes in every picture.
         let mut listed_now = None;
         for tries in 0..3 {
             listed_now = match &look.scene {
                 Some(scene) => Some(Lista::de(shared, Arc::clone(scene)).await),
                 None => None,
             };
-            if tries == 2 || look.antes.vale(shared).await && !listed_now.as_ref().is_some_and(|now| now.mudou(look.listou.as_ref())) {
+            if tries == 2 || look.antes.vale(shared).await {
                 break;
             }
             look = match self::look(shared, None).await {

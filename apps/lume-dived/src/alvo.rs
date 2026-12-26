@@ -102,11 +102,6 @@ impl Lista {
     pub(crate) fn asks_for_the_line(&self, element: &Element) -> bool {
         !element.is_editable() && self.linhas.contains_key(&element.obj)
     }
-
-    /// Whether anything that both lists have is something else in this one, or somewhere else. Then the picture between them is of neither.
-    pub(crate) fn mudou(&self, before: Option<&Self>) -> bool {
-        self.cena.elements.iter().filter(|e| !e.offscreen && !e.menu).any(|e| self.viu(before, e, e.rect.center()) == Viu::Outro)
-    }
 }
 
 #[cfg(test)]
@@ -175,7 +170,6 @@ mod tests {
             let (before, now) = (lista(&before), lista(&now));
             let chosen = now.cena.elements_at(at.0, at.1)[0].clone();
             assert_eq!(now.viu(Some(&before), &chosen, at), says, "{name}");
-            assert_eq!(now.mudou(Some(&before)), says == Viu::Outro, "{name}: whether to look again");
         }
         // What a field is called may be its text.
         let field = |name: &str| (Element { role: "entry", states: 1 << crate::scene::STATE_EDITABLE, ..button("/f", name, 100.0) }, "");
@@ -249,18 +243,21 @@ mod tests {
         (ok, summary, daemon::tests::inputs(&seen), std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap())
     }
 
+    /// The answer is for the picture, and what it names is another one in the list: nothing goes out, and the model chooses again by a new
+    /// picture.
     #[tokio::test]
-    async fn what_changed_between_the_picture_and_the_list_is_pictured_again() {
+    async fn a_target_that_changed_with_its_picture_is_chosen_again() {
         let click: &[&str] = &["click 70 60\n"];
         let done: &[&str] = &["done \"Cliquei.\"\n"];
         let one = |name: &str| cena(&[button("/n", name, 100.0)]);
-        // It was another one right after the first picture, and stays: the model gets the picture of that one, and no click is lost.
-        let (ok, summary, clicks, asked) = over("once", &[click, done], move |shots| one(if shots == 0 { "Seguinte" } else { "Comprar" })).await;
-        assert_eq!((ok, summary.as_str(), clicks), (true, "Cliquei.", 1), "{asked}");
+        let once = move |shots| one(if shots == 0 { "Seguinte" } else { "Comprar" });
+        let (ok, summary, clicks, asked) = over("chosen-before", &[click, done, done], once).await;
+        assert_eq!((ok, clicks), (false, 0), "{summary}: {asked}");
+        // It stays from then on.
+        let (ok, summary, clicks, asked) = over("once", &[click, click, done], once).await;
+        assert_eq!((ok, summary.as_str(), clicks, asked.lines().count()), (true, "Cliquei.", 1, 3), "{asked}");
         assert!(asked.contains("Comprar") && !asked.contains("Seguinte"), "{asked}");
-        // Without that new picture the click would be turned down first, and the model asked once more.
-        assert_eq!(asked.lines().count(), 2, "{asked}");
-        // Each picture has another one: two new looks, and it stops.
+        // Each picture has another one: it is chosen three times, and then it stops.
         let (ok, summary, clicks, asked) = over("always", &[click, click, click, click, done], move |shots| one(if shots % 2 == 0 { "Seguinte" } else { "Apagar" })).await;
         assert_eq!((ok, clicks, asked.lines().count()), (false, 0, 3), "{summary}: {asked}");
         assert!(summary.contains("mudou três vezes seguidas"), "{summary}");
@@ -272,6 +269,26 @@ mod tests {
         let table = cena(&[button("/a", "Excluir", 100.0), button("/b", "Excluir", 140.0)]);
         let (ok, summary, clicks, asked) = over("table", &[click, done], move |_| Arc::clone(&table)).await;
         assert_eq!((ok, clicks, asked.lines().count()), (true, 1, 2), "{summary}: {asked}");
+    }
+
+    /// A clock on the page is no reason to look again, and what takes the place of the page is.
+    #[tokio::test]
+    async fn one_picture_is_enough_where_only_something_else_changes() {
+        let (click, done): (&[&str], &[&str]) = (&["click 70 60\n"], &["done \"Cliquei.\"\n"]);
+        // Where nothing changed since the click the second picture is taken anew, up to four times.
+        for (name, moves, turns, pictures) in [("still", false, false, 5), ("clock", true, false, 5), ("page", false, true, 6)] {
+            let taken = Rc::new(Cell::new(0));
+            let (tells, seen) = (Rc::clone(&taken), Rc::clone(&taken));
+            crate::scene::tests::OLHAR.set(Some(Box::new(move |_| Some(crate::scene::tests::mostra("1", Some(if turns && seen.get() == 0 { "https://a.com/" } else { "https://a.com/b" }), None, &[])))));
+            let (ok, summary, clicks, asked) = over(name, &[click, done], move |shots| {
+                tells.set(shots);
+                let clock = if moves { format!("Faltam {shots}") } else { "Faltam 9".into() };
+                cena(&[button("/n", "Seguinte", 100.0), button("/clock", &clock, 400.0 + if moves { shots as f64 * 50.0 } else { 0.0 })])
+            })
+            .await;
+            crate::scene::tests::OLHAR.take();
+            assert_eq!((ok, clicks, taken.get()), (true, 1, pictures), "{name}: {summary}: {asked}");
+        }
     }
 
     /// What is asked about the «Excluir» of a table, and whether it goes: `line` tells what stands in the line of each, before the question and
