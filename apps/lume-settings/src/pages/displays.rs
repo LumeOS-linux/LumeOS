@@ -188,6 +188,9 @@ pub struct Page {
     canvas_w: Cell<f32>,
     cursor: Point,
     drag: Option<Drag>,
+    /// Those that were seen off and came on with the page open: a display may
+    /// have gone to sleep meanwhile, and then it is on with nothing on it.
+    woken: Vec<String>,
 
     confirming: bool,
     confirm_left: u32,
@@ -247,6 +250,8 @@ pub enum Msg {
     Orientation(usize),
     Apply,
     Discard,
+    /// One that is off, from its row in the list of them.
+    TurnOn(String),
     Keep,
     Revert,
     Countdown(u64),
@@ -289,6 +294,43 @@ fn load_wall(have: &str) -> Task<Msg> {
         let wall = thumb.map(|t| art::Wall::new(t.width, t.height, t.rgba));
         Msg::Wall(path, wall)
     })
+}
+
+/// One that is off has the size of its mode: it is told with none, and would
+/// be drawn, and pressed, in no room at all.
+fn sized(mut monitors: Vec<Monitor>) -> Vec<Monitor> {
+    for m in monitors.iter_mut().filter(|m| m.width == 0 || m.height == 0) {
+        *m = monitors::with_mode(m, &m.mode);
+        if m.width == 0 || m.height == 0 {
+            (m.width, m.height) = (1920, 1080);
+        }
+    }
+    monitors
+}
+
+/// How far one that is off is drawn from the others, when another is in its place.
+const APART: i32 = 96;
+
+/// Where they are drawn, being `at`. The lit ones move while another is off,
+/// and may be where that one was: it is drawn beside them all then, so that it is
+/// always seen and pressed. Its own place is not touched.
+fn apart(pending: &[Monitor], at: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let mut out = at.to_vec();
+    let of = |i: usize, (x, y): (i32, i32)| {
+        let (w, h) = monitors::box_size(pending, &pending[i]);
+        monitor_solver::MonitorBox::new(x, y, w.max(1), h.max(1))
+    };
+    let lit = |m: &Monitor| !m.disabled && m.mirror.is_none();
+    let mut taken: Vec<_> = (0..pending.len()).filter(|&i| lit(&pending[i])).map(|i| of(i, at[i])).collect();
+    for i in (0..pending.len()).filter(|&i| !lit(&pending[i])) {
+        let mut one = of(i, at[i]);
+        if taken.iter().any(|b| b.overlaps(one)) {
+            one.x = taken.iter().map(|b| b.right()).max().unwrap_or(0) + APART;
+            out[i] = (one.x, one.y);
+        }
+        taken.push(one);
+    }
+    out
 }
 
 fn read() -> Task<Msg> {
@@ -466,6 +508,7 @@ impl Page {
             canvas_w: Cell::new(600.0),
             cursor: Point::ORIGIN,
             drag: None,
+            woken: Vec::new(),
             confirming: false,
             confirm_left: 0,
             confirm_gen: 0,
@@ -532,6 +575,7 @@ impl Page {
             self.confirm_left = 0;
         }
         self.drag = None;
+        self.woken.clear();
     }
 
     fn sync_monitor_labels(&mut self) {
@@ -666,15 +710,21 @@ impl Page {
         self.scale_labels = self.scales.iter().map(|&s| scale_label_for(s, sw, sh)).collect();
     }
 
+    /// Where each is drawn at rest.
+    fn places(&self) -> Vec<(i32, i32)> {
+        let at: Vec<_> = self.pending.iter().map(|m| (m.x, m.y)).collect();
+        apart(&self.pending, &at)
+    }
+
     /// Canvas geometry for a canvas `width` px wide.
     fn geom(&self, width: f32) -> Geom {
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        for m in &self.pending {
+        for (m, (x, y)) in self.pending.iter().zip(self.places()) {
             let (w, h) = monitors::box_size(&self.pending, m);
-            min_x = min_x.min(m.x as f64);
-            min_y = min_y.min(m.y as f64);
-            max_x = max_x.max((m.x + w) as f64);
-            max_y = max_y.max((m.y + h) as f64);
+            min_x = min_x.min(x as f64);
+            min_y = min_y.min(y as f64);
+            max_x = max_x.max((x + w) as f64);
+            max_y = max_y.max((y + h) as f64);
         }
         let (bw, bh) = if min_x > max_x { (min_x, min_y) = (0.0, 0.0); (1.0, 1.0) } else { (max_x - min_x, max_y - min_y) };
         let (w, h) = (width as f64, CANVAS_H as f64);
@@ -730,6 +780,14 @@ impl Page {
             }
             Msg::Universal(m) => return self.universal.update(m, &self.hypr_monitors).map(Msg::Universal),
             Msg::Read(list, hypr_monitors) => {
+                let list = sized(list);
+                for m in &list {
+                    if m.disabled {
+                        self.woken.retain(|name| *name != m.name);
+                    } else if self.current.iter().any(|was| was.disabled && was.name == m.name) {
+                        self.woken.push(m.name.clone());
+                    }
+                }
                 let changed = list != self.current;
                 self.current = list;
                 if self.drag.is_none() && (changed || self.force_reload) {
@@ -756,8 +814,9 @@ impl Page {
             Msg::Press(i) => {
                 if let Some(m) = self.pending.get(i) {
                     let g = self.geom(self.canvas_w.get());
-                    let bx = (g.ox + (m.x as f64 - g.min_x) * g.fit) as f32;
-                    let by = (g.oy + (m.y as f64 - g.min_y) * g.fit) as f32;
+                    let (mx, my) = self.places()[i];
+                    let bx = (g.ox + (mx as f64 - g.min_x) * g.fit) as f32;
+                    let by = (g.oy + (my as f64 - g.min_y) * g.fit) as f32;
                     let preview = self.pending.iter().map(|mon| (mon.x, mon.y)).collect();
                     let (_, bh) = monitors::box_size(&self.pending, m);
                     let r = Rectangle::new(Point::new(bx, by), Size::new(1.0, (bh as f64 * g.fit) as f32));
@@ -769,8 +828,8 @@ impl Page {
                         idx: i,
                         menu_bar,
                         grab: (self.cursor.x - bx, self.cursor.y - by),
-                        lx: m.x as f64,
-                        ly: m.y as f64,
+                        lx: mx as f64,
+                        ly: my as f64,
                         preview,
                         start: self.cursor,
                         moved: false,
@@ -817,7 +876,8 @@ impl Page {
                         self.selected = self.index_of(&to).unwrap_or(self.selected);
                         self.sync_options();
                     }
-                } else if let Some(d) = self.drag.take() {
+                } else if let Some(d) = self.drag.take().filter(|d| d.moved) {
+                    // Only pressed, it is chosen and stays where it is.
                     let solved = monitors::solve_drag_pending(
                         &self.pending,
                         d.idx,
@@ -842,6 +902,12 @@ impl Page {
                     monitors::set_enabled(&mut self.pending, &name, on);
                     self.pending = monitors::pack_layout(&self.pending, Some(self.selected));
                     self.sync_options();
+                }
+            }
+            Msg::TurnOn(name) => {
+                if let Some(i) = self.index_of(&name) {
+                    self.selected = i;
+                    return self.update_page(Msg::Enabled(true), ctx);
                 }
             }
             Msg::Main(on) => {
@@ -1059,6 +1125,9 @@ impl Page {
                 if self.dirty() {
                     blocks.push(self.apply_bar(look));
                 }
+                if self.pending.iter().any(|m| m.disabled) {
+                    blocks.push(self.off_card(look));
+                }
                 if let Some(sel) = self.sel() {
                     blocks.push(self.monitor_card(sel, ctx));
                 }
@@ -1151,11 +1220,12 @@ impl Page {
         let mut next_fallback_num = number_map.len() + 1;
         let mut screens = Vec::with_capacity(self.pending.len());
         let mut layers = stack![];
+        let places = match &self.drag {
+            Some(d) if !d.menu_bar && d.moved && d.preview.len() == self.pending.len() => apart(&self.pending, &d.preview),
+            _ => self.places(),
+        };
         for (i, m) in self.pending.iter().enumerate() {
-            let (lx, ly) = match &self.drag {
-                Some(d) if !d.menu_bar => d.preview.get(i).map_or((m.x as f64, m.y as f64), |&(px, py)| (px as f64, py as f64)),
-                _ => (m.x as f64, m.y as f64),
-            };
+            let (lx, ly) = (places[i].0 as f64, places[i].1 as f64);
             let (bw, bh) = monitors::box_size(&self.pending, m);
             let (w, h) = ((bw as f64 * g.fit) as f32, (bh as f64 * g.fit) as f32);
             let x = (g.ox + (lx - g.min_x) * g.fit) as f32;
@@ -1470,8 +1540,27 @@ impl Page {
         widgets::small_button(says, Some(sends), look)
     }
 
+    /// Those that are off, each with a button that turns it on: whatever the
+    /// table shows, and with the keyboard too, which goes to no switch.
+    fn off_card<'a>(&'a self, look: &'a Look) -> Element<'a, Msg> {
+        let rows = self
+            .pending
+            .iter()
+            .filter(|m| m.disabled)
+            .map(|m| {
+                let sub = tr(
+                    "Desligada. Se ficar preta depois de ligar, aperte o botão do próprio monitor",
+                    "Off. If it stays black once turned on, press the display's own power button",
+                );
+                let on = widgets::small_button(tr("Ligar", "Turn On"), Some(Msg::TurnOn(m.name.clone())), look);
+                Self::row_c(format!("{} ({})", self.screen_label(&m.name), m.name), Some((sub.to_string(), look.fg_subtle)), on, look)
+            })
+            .collect();
+        card(rows, look)
+    }
+
     fn row_c<'a>(
-        title: &'a str,
+        title: impl Into<std::borrow::Cow<'a, str>> + 'a,
         sub: Option<(String, Color)>,
         suffix: Element<'a, Msg>,
         look: &Look,
@@ -1502,6 +1591,8 @@ impl Page {
             (tr("Não dá para desligar a última tela ativa", "Can't turn off the last active display").to_string(), notice)
         } else if sel.disabled {
             (tr("Tela desligada; as janelas foram para outra", "Display is off — windows moved elsewhere").to_string(), look.fg_subtle)
+        } else if self.woken.contains(&sel.name) || self.current.iter().any(|m| m.disabled && m.name == sel.name) {
+            (tr("Se a tela ficar preta, aperte o botão do próprio monitor", "If the screen stays black, press the display's own power button").to_string(), look.fg_subtle)
         } else {
             (tr("Desligue para parar de usar esta tela", "Turn off to stop using this display").to_string(), look.fg_subtle)
         };
@@ -3260,6 +3351,59 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    /// One that is off, told as `lume-comp` tells it: with no size, and with the
+    /// lit ones moved to where it was.
+    #[test]
+    fn one_that_is_off_has_a_size_and_a_place_of_its_own() {
+        let mode = |w: u32, h: u32| format!("{w}x{h}@60.00Hz");
+        let screen = |name: &str, x, y, w, h| Monitor { name: name.into(), x, y, width: w, height: h, scale: 1.0, mode: mode(w, h), modes: vec![mode(w, h)], ..Default::default() };
+        let off = |name: &str, x, y, mode: String| Monitor { width: 0, height: 0, disabled: true, mode, ..screen(name, x, y, 1920, 1200) };
+        let dir = crate::harness::sandbox();
+        let mut ctx = Ctx {
+            store: Store::open(dir.join("displays-off.json")),
+            look: Look::new(true, Color::WHITE),
+            goto: None,
+            page_scroll: super::super::PageScroll::default(),
+        };
+        let overlaps = |page: &Page| {
+            let at = page.places();
+            let boxes: Vec<_> = page.pending.iter().zip(&at).map(|(m, &(x, y))| {
+                let (w, h) = monitors::box_size(&page.pending, m);
+                assert!(w >= 640 && h >= 360, "{}: {w}x{h}", m.name);
+                monitor_solver::MonitorBox::new(x, y, w, h)
+            }).collect();
+            (0..boxes.len()).any(|i| (0..i).any(|j| boxes[i].overlaps(boxes[j])))
+        };
+        // Beside the others, over one of them, two in one place, and with no known mode.
+        for (dp, sidecar) in [((1920, 1502), (9000, 0)), ((100, 100), (100, 100)), ((0, 0), (1920, 1502))] {
+            let (mut page, _reads) = Page::new(&ctx);
+            let told = vec![
+                screen("eDP-1", 0, 0, 1920, 1200),
+                screen("HDMI-A-1", 1920, 62, 2560, 1440),
+                off("DP-2", dp.0, dp.1, mode(1920, 1200)),
+                off("DP-3", sidecar.0, sidecar.1, "preferred".into()),
+            ];
+            let _ = page.update(Msg::Read(told.clone(), None), &mut ctx);
+            assert!(!overlaps(&page), "{dp:?}, {sidecar:?}");
+            // Pressed it is chosen, and nothing moves.
+            page.cursor = Point::new(100.0, 100.0);
+            let _ = page.update(Msg::Press(2), &mut ctx);
+            let _ = page.update(Msg::Release, &mut ctx);
+            assert_eq!((page.selected, page.dirty()), (2, false));
+            assert_eq!((page.pending[2].x, page.pending[2].y), dp);
+            // On, it is in its mode and of its size.
+            let _ = page.update(Msg::TurnOn("DP-2".into()), &mut ctx);
+            let on = page.pending[2].clone();
+            assert_eq!((on.disabled, on.width, on.height, on.mode), (false, 1920, 1200, mode(1920, 1200)));
+            assert!(page.dirty() && !overlaps(&page));
+            assert!(page.woken.is_empty());
+            let mut lit = told;
+            lit[2] = screen("DP-2", dp.0, dp.1, 1920, 1200);
+            let _ = page.update(Msg::Read(lit, None), &mut ctx);
+            assert_eq!(page.woken, ["DP-2"]);
+        }
     }
 
     #[test]
