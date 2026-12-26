@@ -1411,8 +1411,10 @@ mod told {
         update
     }
 
-    /// The card of the dialog that is open.
+    /// The card of the dialog that is open: come in, which takes a moment with
+    /// the animations off too.
     fn card(sim: &mut Sim, what: &str) -> TreeUpdate {
+        std::thread::sleep(Duration::from_millis(300));
         let dialog = Application::dialog(&sim.app).unwrap_or_else(|| panic!("{what}: no dialog"));
         let mut ui = UserInterface::build(dialog, SIZE, Cache::default(), &mut sim.renderer);
         let update = read(&mut ui, &sim.renderer, SIZE);
@@ -1562,7 +1564,7 @@ mod told {
 
             sim.send(Message::QuickLook);
             let look = window(&mut sim, &format!("{view:?}, Quick Look"));
-            buttons(&look, &["Close"], "Quick Look");
+            assert_eq!(all_of(&look, "Close").len(), 2, "the window's and its own");
             sim.app.quick_look.as_mut().expect("the look").preview = quicklook::Preview::Text("read in it".into());
             let look = window(&mut sim, &format!("{view:?}, Quick Look of a text"));
             assert!(look.nodes.iter().any(|(_, n)| n.value() == Some("read in it")), "{view:?}");
