@@ -51,6 +51,7 @@ mod sistema;
 #[cfg(test)]
 mod sources;
 mod speaker;
+mod tecla;
 mod terminals;
 mod times;
 mod titles;

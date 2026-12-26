@@ -35,7 +35,7 @@ use crate::scene::{Element, Field, PageNow, Scene, Still};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
 use crate::worker_pool::Thinks;
-use crate::{doing, keyper, refusal, sistema, terminals, trace, trava};
+use crate::{doing, keyper, refusal, sistema, tecla, terminals, trace, trava};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
 const TELLS_EVERY: usize = 25;
@@ -667,7 +667,7 @@ fn ids(wm: &WmState) -> HashSet<String> {
 }
 
 /// The screen in front, and the windows as they were then.
-async fn picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedFrame, WmState), String> {
+pub(crate) async fn picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedFrame, WmState), String> {
     refresh_windows(shared).await;
     let (wm, config) = {
         let st = shared.lock().await;
@@ -1378,6 +1378,7 @@ impl Round {
 pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, request: &str, epoch: u64, _: Allowed) -> Ended {
     let ended = |ok, say: &str| Ended { ok, say: say.into() };
     let mut hands = Hands::default();
+    shared.lock().await.tecla = None;
     // What was there before the request is not new.
     hands.meets(ids(&shared.lock().await.wm_state));
     let mut talk: Option<Talk> = None;
@@ -1711,6 +1712,21 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             }
             return ended(end.0, &end.1);
         }
+        // What the model ends with, when it does.
+        let ends_with = match (&this.done, &this.said) {
+            (Some(done), _) if this.is_over() && undone.is_none() || this.ran.is_empty() && matches!(undone, Some(Undone::Nothing | Undone::Insists)) => Some((done, true)),
+            (None, Some(said)) if this.ran.is_empty() && this.broken.is_none() && failed.is_none() && !said.trim().is_empty() => Some((said, false)),
+            _ => None,
+        };
+        if let Some((said, is_done)) = ends_with
+            && let Some(sign) = tecla::sinal(shared, true).await
+        {
+            // Of a `done` nothing is left: it says that all is there. A question or a reason is for the user to read, but never as if the
+            // Dive had seen it.
+            let asks = !is_done && said.trim_end().ends_with('?');
+            let more = if is_done || is_bare(said) { String::new() } else { format!(" A IA disse: «{}»", said.trim()) };
+            return ended(sign.is_quiet() || asks, &(sign.says() + &more));
+        }
         if let Some(done) = this.done.as_ref().filter(|_| undone.is_none() && this.is_over()) {
             if !acted {
                 return if is_to_draw(request) { ended(false, &drew_nothing(done)) } else { ended(true, &untouched(done, request, moved)) };
@@ -1883,7 +1899,10 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
         return;
     }
     hands.since = Some(Instant::now());
-    let before = shared.lock().await.sent();
+    let (before, key) = {
+        let st = shared.lock().await;
+        (st.sent(), st.tecla.clone())
+    };
     let tugs = hands.leash.as_ref().and_then(Leash::tugs);
     let went = {
         let mut goes = on_the_heap(|| one(shared, &line.act, hands, scale, scene, this, epoch));
@@ -1896,6 +1915,14 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
             }
         }
     };
+    {
+        // One that did not go out is none, and the last one that did is still the one before.
+        let mut st = shared.lock().await;
+        st.next_tecla = None;
+        if went.as_ref().is_err_and(|why| surely_nothing(why)) || went.is_err() && st.sent() == before {
+            st.tecla = key;
+        }
+    }
     hands.loose();
     if let Some(tugs) = hands.leash.as_ref().and_then(Leash::tugs) {
         let _ = tugs.send(());
@@ -2015,6 +2042,14 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         this.holds_back(shared, act).await?;
     }
     match act {
+        Act::Press { keys } if tecla::is_enter(keys) => tecla::de_novo(shared, keys).await?,
+        Act::Type { text, .. } if text.starts_with('\n') => tecla::de_novo(shared, &["enter".into()]).await?,
+        _ => {}
+    }
+    if does_something(act) {
+        shared.lock().await.tecla = None;
+    }
+    match act {
         Act::Move { x, y } => {
             let at = place(*x, *y)?;
             on_the_heap(|| hands.go(shared, at)).await
@@ -2049,7 +2084,10 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             tokio::time::sleep(Duration::from_millis(80)).await;
             on_the_heap(|| direct::write(shared, text, *wpm, false)).await
         }
-        Act::Press { keys } => on_the_heap(|| send(shared, combo(keys.clone()), None)).await,
+        Act::Press { keys } => {
+            on_the_heap(|| tecla::antes(shared, keys, this.keyed)).await;
+            on_the_heap(|| send(shared, combo(keys.clone()), None)).await
+        }
         Act::Hold { key } => {
             let key = held_key(key)?;
             if !hands.keys.contains(&key) {
