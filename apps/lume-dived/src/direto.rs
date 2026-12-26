@@ -1365,7 +1365,7 @@ struct Moving {
     target: usize,
     after_a_yes: usize,
     /// What was turned down without a question, for no yes and no other try helps: how often with nothing done in between, and what the user reads.
-    turned_down: (usize, Option<&'static str>),
+    turned_down: (usize, Option<String>),
 }
 
 impl Moving {
@@ -1394,16 +1394,16 @@ impl Moving {
         if did {
             self.turned_down = (0, None);
         }
-        let says = broken.and_then(|why| [(crate::muda::MUTE, crate::muda::SAYS_MUTE), (crate::pergunta::NO_HOLD, crate::pergunta::SAYS_NO_HOLD)].into_iter().find_map(|(is, says)| why.contains(is).then_some(says)));
+        let says = broken.and_then(|why| [(crate::muda::MUTE, crate::muda::SAYS_MUTE), (crate::pergunta::NO_HOLD, crate::pergunta::SAYS_NO_HOLD)].into_iter().find_map(|(is, says)| why.contains(is).then(|| says.to_string())).or_else(|| crate::espaco::says(why)));
         if says.is_some() {
             self.turned_down = (self.turned_down.0 + 1, says);
         }
     }
 
     /// Why it stops, for the user.
-    fn ends(&self) -> Option<&'static str> {
-        if let (2.., says) = self.turned_down {
-            return says;
+    fn ends(&self) -> Option<&str> {
+        if let (2.., Some(says)) = &self.turned_down {
+            return Some(says);
         }
         // Two new looks, and it is another one still.
         (self.after_a_yes > 1).then_some(YES_CHANGES).or(self.says(EMPTY_HANDED)).or((self.target > 2).then_some(TARGET_CHANGES))
@@ -2426,7 +2426,11 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
                 return Err("não foi feito: the field has a part of another text too, and no Enter goes to it".into());
             }
             on_the_heap(|| tecla::antes(shared, keys, this.keyed)).await;
-            on_the_heap(|| send(shared, combo(keys.clone()), None)).await
+            let went = on_the_heap(|| send(shared, combo(keys.clone()), None)).await;
+            if went.is_ok() {
+                crate::espaco::opened(&mut *shared.lock().await, keys);
+            }
+            went
         }
         Act::Hold { key } => {
             let key = held_key(key)?;
@@ -4693,14 +4697,14 @@ pub(crate) mod tests {
         let after = |rounds: &[(Option<&str>, bool, bool)]| {
             let mut moving = Moving::default();
             rounds.iter().cycle().take(EMPTY_HANDED * rounds.len()).for_each(|(broken, ran, keyed)| moving.follows(*broken, *ran, *keyed));
-            moving.ends()
+            moving.ends().map(String::from)
         };
         assert!(after(&[(Some(looks), false, false)]).is_some_and(|why| why.contains("não para de mudar") && why.contains("não me diz")));
         assert!(after(&[(Some(place), false, false)]).is_some_and(|why| why.contains("não para de mudar no lugar")));
         // the click goes out each time, and the text for it never
         assert!(after(&[(None, true, false), (Some(looks), false, false)]).is_some());
         let after_a_yes = [(Some(crate::confirm::CHANGED), false, false)];
-        assert_eq!(after(&after_a_yes), Some(YES_CHANGES));
+        assert_eq!(after(&after_a_yes).as_deref(), Some(YES_CHANGES));
         for (name, rounds) in [
             ("a text went out", &[(None, true, true), (Some(looks), false, false)][..]),
             ("a click went out", &[(None, true, false), (Some(place), false, false)]),
