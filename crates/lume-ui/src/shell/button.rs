@@ -786,4 +786,34 @@ mod tests {
         let (messages, _) = asked(list(), open, [vec![moved(below)], click(below).into()].concat(), end);
         assert_eq!(messages.len(), 1, "it is there: {messages:?}");
     }
+
+    /// An item of a list that is open is clicked, with the pointer out of the
+    /// window by the end of the batch: it is picked, and what is under the
+    /// list hears of no press and of no letting go.
+    #[test]
+    fn a_click_on_what_is_over_the_window_is_not_of_what_is_under_it() {
+        use cosmic::iced::widget::{column, mouse_area, pick_list, space, stack};
+        use cosmic::iced::{Event, Point, mouse};
+        let set = set("nevoa");
+        let p = Palette::of(&set, true, accent(&set, true), 1.0, false);
+        let window = || -> Element<'_, u8> {
+            let under = column![space().height(40), button("Press", p).on_press(1u8).view(), space().width(400).height(200)];
+            stack![mouse_area(under).on_release(2u8), pick_list([7u8, 8, 9], None::<u8>, |n| n).padding(5)].into()
+        };
+        let (on, below) = (Point::new(20.0, 15.0), Point::new(20.0, 50.0));
+        let at = |e, at| (Event::Mouse(e), at);
+        let click = |place| {
+            let left = mouse::Button::Left;
+            vec![
+                at(mouse::Event::CursorMoved { position: place }, None),
+                at(mouse::Event::ButtonPressed(left), Some(place)),
+                at(mouse::Event::ButtonReleased(left), Some(place)),
+            ]
+        };
+        let out = |place| [click(place), vec![at(mouse::Event::CursorLeft, None)]].concat();
+        let under = asked(window(), Default::default(), out(below), mouse::Cursor::Unavailable).0;
+        assert_eq!(under, [1, 2], "with the list closed it is of what is there");
+        let (_, open) = asked(window(), Default::default(), click(on), mouse::Cursor::Available(on));
+        assert_eq!(asked(window(), open, out(below), mouse::Cursor::Unavailable).0, [7]);
+    }
 }
