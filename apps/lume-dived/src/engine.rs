@@ -635,8 +635,12 @@ mod tests {
     use super::*;
     use crate::model_cli::tests::FakeCli;
 
-    #[tokio::test]
-    async fn a_model_that_hangs_is_killed_and_the_turn_ends() {
+    #[test]
+    fn a_model_that_hangs_is_killed_and_the_turn_ends() {
+        crate::daemon::tests::stack::stays_within("engine::a_model_that_hangs_is_killed_and_the_turn_ends", a_model_that_hangs_is_killed_and_the_turn_ends_now);
+    }
+
+    async fn a_model_that_hangs_is_killed_and_the_turn_ends_now() {
         let cli = FakeCli::mute("hang-deep");
         let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
         let (tx, mut rx) = mpsc::channel(8);
@@ -666,8 +670,12 @@ mod tests {
         assert_eq!(end, Some((true, "ok".to_string())));
     }
 
-    #[tokio::test]
-    async fn the_next_long_request_finds_its_model_up_and_each_has_its_own() {
+    #[test]
+    fn the_next_long_request_finds_its_model_up_and_each_has_its_own() {
+        crate::daemon::tests::stack::stays_within("engine::the_next_long_request_finds_its_model_up_and_each_has_its_own", the_next_long_request_finds_its_model_up_and_each_has_its_own_now);
+    }
+
+    async fn the_next_long_request_finds_its_model_up_and_each_has_its_own_now() {
         let asked = std::env::temp_dir().join(format!("lume-dived-deep-{}", std::process::id()));
         let _ = std::fs::remove_file(&asked);
         let cli = FakeCli::saying("warm-deep", &format!("IFS= read -r l; printf '%s %s\\n' $$ \"$l\" >> '{}'; echo '{{\"type\":\"result\",\"result\":\"ok\"}}'", asked.display()));
@@ -719,8 +727,12 @@ mod tests {
         assert!(told["first_byte_ms"].is_null() && told["tokens_in"].is_null());
     }
 
-    #[tokio::test]
-    async fn the_last_message_is_the_answer_and_an_error_is_an_error() {
+    #[test]
+    fn the_last_message_is_the_answer_and_an_error_is_an_error() {
+        crate::daemon::tests::stack::stays_within("engine::the_last_message_is_the_answer_and_an_error_is_an_error", the_last_message_is_the_answer_and_an_error_is_an_error_now);
+    }
+
+    async fn the_last_message_is_the_answer_and_an_error_is_an_error_now() {
         let (tx, mut rx) = mpsc::channel(8);
         let (mut text, mut err) = (String::new(), None);
         for line in [

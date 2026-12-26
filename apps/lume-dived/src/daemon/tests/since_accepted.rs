@@ -54,8 +54,12 @@ fn a_scroll() -> ClientRequest {
 }
 
 /// What nobody gave a moment to: a new way to act, the voice, and what the daemon would do by itself.
-#[tokio::test]
-async fn what_nobody_can_say_since_when_esc_was_heard_of_does_not_go_out() {
+#[test]
+fn what_nobody_can_say_since_when_esc_was_heard_of_does_not_go_out() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::what_nobody_can_say_since_when_esc_was_heard_of_does_not_go_out", what_nobody_can_say_since_when_esc_was_heard_of_does_not_go_out_now);
+}
+
+async fn what_nobody_can_say_since_when_esc_was_heard_of_does_not_go_out_now() {
     let (shared, seen, _) = strict("turn-since-none").await;
     let focus = lume_wm::WmAction::FocusWindow { id: "1".into() };
     for action in [Action::Window(&focus, None), Action::Shortcut(&focus, None), Action::Open(None, None)] {
@@ -87,8 +91,12 @@ async fn what_nobody_can_say_since_when_esc_was_heard_of_does_not_go_out() {
 }
 
 /// To look does nothing, so nobody has to hear Esc for it, and no controls are taken.
-#[tokio::test]
-async fn a_look_of_no_turn_asks_nobody_to_listen() {
+#[test]
+fn a_look_of_no_turn_asks_nobody_to_listen() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::a_look_of_no_turn_asks_nobody_to_listen", a_look_of_no_turn_asks_nobody_to_listen_now);
+}
+
+async fn a_look_of_no_turn_asks_nobody_to_listen_now() {
     let (shared, seen, _) = strict("turn-since-look").await;
     a_picture();
     let said = asks_as(&shared, Peer::Hud, &a_look()).await;
@@ -100,8 +108,12 @@ async fn a_look_of_no_turn_asks_nobody_to_listen() {
 
 /// lume-comp turns down what comes with a turn that it stopped, however late the daemon hears of it: so the controls and the
 /// windows are asked for with the number that it listens under, whoever asks and whatever for.
-#[tokio::test]
-async fn whatever_goes_out_goes_out_by_the_turn_that_was_opened_for_it() {
+#[test]
+fn whatever_goes_out_goes_out_by_the_turn_that_was_opened_for_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::whatever_goes_out_goes_out_by_the_turn_that_was_opened_for_it", whatever_goes_out_goes_out_by_the_turn_that_was_opened_for_it_now);
+}
+
+async fn whatever_goes_out_goes_out_by_the_turn_that_was_opened_for_it_now() {
     for (name, ask) in [("key", a_key()), ("mouse", a_scroll()), ("window", focus_on("1"))] {
         for model in [false, true] {
             let what = format!("{name}, {model}");
@@ -140,8 +152,12 @@ async fn whatever_goes_out_goes_out_by_the_turn_that_was_opened_for_it() {
 }
 
 /// It takes longer than lume-comp is asked to listen for, and it is one act all the same.
-#[tokio::test]
-async fn a_long_scroll_goes_on_under_the_turn_it_began_with() {
+#[test]
+fn a_long_scroll_goes_on_under_the_turn_it_began_with() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::a_long_scroll_goes_on_under_the_turn_it_began_with", a_long_scroll_goes_on_under_the_turn_it_began_with_now);
+}
+
+async fn a_long_scroll_goes_on_under_the_turn_it_began_with_now() {
     let (shared, seen, _) = strict("turn-since-scroll").await;
     shared.lock().await.hears_outside_for = Duration::from_millis(30);
     let (mut lines, mut write) = connect_as(&shared, Peer::Hud);
@@ -160,8 +176,12 @@ async fn a_long_scroll_goes_on_under_the_turn_it_began_with() {
 }
 
 /// The answer to a question comes from another client, and the window that it was about is brought back for the request.
-#[tokio::test]
-async fn a_window_comes_back_after_the_answer_by_the_turn_of_the_request() {
+#[test]
+fn a_window_comes_back_after_the_answer_by_the_turn_of_the_request() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::a_window_comes_back_after_the_answer_by_the_turn_of_the_request", a_window_comes_back_after_the_answer_by_the_turn_of_the_request_now);
+}
+
+async fn a_window_comes_back_after_the_answer_by_the_turn_of_the_request_now() {
     let (sock, seen) = fake_comp("turn-since-answer", "ok");
     let shared = acting(&sock);
     {
@@ -209,8 +229,12 @@ async fn a_window_comes_back_after_the_answer_by_the_turn_of_the_request() {
 
 /// A request that is of no turn, of the window or of a program outside once those may act: it has one of its own, as of when
 /// it was taken.
-#[tokio::test]
-async fn a_request_of_no_turn_is_listened_for_since_it_was_taken() {
+#[test]
+fn a_request_of_no_turn_is_listened_for_since_it_was_taken() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::a_request_of_no_turn_is_listened_for_since_it_was_taken", a_request_of_no_turn_is_listened_for_since_it_was_taken_now);
+}
+
+async fn a_request_of_no_turn_is_listened_for_since_it_was_taken_now() {
     for (name, peer) in [("hud", Peer::Hud), ("outside", Peer::Other)] {
         for escaped in [false, true] {
             let (shared, seen, sock) = strict(&format!("turn-since-{name}-{escaped}")).await;
@@ -240,8 +264,12 @@ async fn a_request_of_no_turn_is_listened_for_since_it_was_taken() {
 }
 
 /// The window says when the user asked, and the request may have waited in the socket since.
-#[tokio::test]
-async fn the_moment_the_user_asked_counts_when_it_is_the_older_one() {
+#[test]
+fn the_moment_the_user_asked_counts_when_it_is_the_older_one() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::the_moment_the_user_asked_counts_when_it_is_the_older_one", the_moment_the_user_asked_counts_when_it_is_the_older_one_now);
+}
+
+async fn the_moment_the_user_asked_counts_when_it_is_the_older_one_now() {
     let (shared, seen, sock) = strict("turn-since-asked").await;
     let now = Accepted::now().ms();
     let said = async |asked_ms: Option<u64>| {
@@ -266,8 +294,12 @@ async fn the_moment_the_user_asked_counts_when_it_is_the_older_one() {
 }
 
 /// The next request of a client may be there already while the first is carried out.
-#[tokio::test]
-async fn a_request_that_stands_in_line_behind_another_is_stopped_with_it() {
+#[test]
+fn a_request_that_stands_in_line_behind_another_is_stopped_with_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::a_request_that_stands_in_line_behind_another_is_stopped_with_it", a_request_that_stands_in_line_behind_another_is_stopped_with_it_now);
+}
+
+async fn a_request_that_stands_in_line_behind_another_is_stopped_with_it_now() {
     let (shared, seen, _) = strict("turn-since-line").await;
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let held = gate.lock().await;
@@ -285,8 +317,12 @@ async fn a_request_that_stands_in_line_behind_another_is_stopped_with_it() {
 }
 
 /// The same behind a prompt, which waits for the Dive to wake up, and lume-comp heard Esc meanwhile.
-#[tokio::test]
-async fn a_request_that_stands_in_line_behind_a_prompt_is_stopped_with_it() {
+#[test]
+fn a_request_that_stands_in_line_behind_a_prompt_is_stopped_with_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::a_request_that_stands_in_line_behind_a_prompt_is_stopped_with_it", a_request_that_stands_in_line_behind_a_prompt_is_stopped_with_it_now);
+}
+
+async fn a_request_that_stands_in_line_behind_a_prompt_is_stopped_with_it_now() {
     let (shared, seen, sock) = strict("turn-since-behind").await;
     shared.lock().await.awake.send_replace(false);
     let (mut lines, mut write) = connect_as(&shared, Peer::Hud);
@@ -304,8 +340,12 @@ async fn a_request_that_stands_in_line_behind_a_prompt_is_stopped_with_it() {
 }
 
 /// However many stand there: what is not kept is not carried out later either, and each has its answer.
-#[tokio::test]
-async fn no_request_is_too_far_behind_to_be_stopped() {
+#[test]
+fn no_request_is_too_far_behind_to_be_stopped() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::no_request_is_too_far_behind_to_be_stopped", no_request_is_too_far_behind_to_be_stopped_now);
+}
+
+async fn no_request_is_too_far_behind_to_be_stopped_now() {
     let (shared, seen, _) = strict("turn-since-crowd").await;
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let held = gate.lock().await;
@@ -328,8 +368,12 @@ async fn no_request_is_too_far_behind_to_be_stopped() {
 }
 
 /// The turn began while the Dive only looked, so lume-comp was not told of it, and then the user let the Dive act.
-#[tokio::test]
-async fn a_turn_that_may_act_only_later_is_listened_for_since_it_was_asked_for() {
+#[test]
+fn a_turn_that_may_act_only_later_is_listened_for_since_it_was_asked_for() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::a_turn_that_may_act_only_later_is_listened_for_since_it_was_asked_for", a_turn_that_may_act_only_later_is_listened_for_since_it_was_asked_for_now);
+}
+
+async fn a_turn_that_may_act_only_later_is_listened_for_since_it_was_asked_for_now() {
     for escaped in [false, true] {
         let (shared, seen, sock) = strict(&format!("turn-since-guide-{escaped}")).await;
         shared.lock().await.status.mode = DiveMode::Guide;
@@ -352,8 +396,12 @@ async fn a_turn_that_may_act_only_later_is_listened_for_since_it_was_asked_for()
 }
 
 /// lume-comp stopped the turn, and the daemon did not hear of it yet.
-#[tokio::test]
-async fn an_app_does_not_open_once_lume_comp_stopped_the_turn() {
+#[test]
+fn an_app_does_not_open_once_lume_comp_stopped_the_turn() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::an_app_does_not_open_once_lume_comp_stopped_the_turn", an_app_does_not_open_once_lume_comp_stopped_the_turn_now);
+}
+
+async fn an_app_does_not_open_once_lume_comp_stopped_the_turn_now() {
     let (shared, seen, _) = strict("turn-since-open").await;
     begins(&shared).await;
     let epoch = shared.lock().await.turn_gen;
@@ -366,8 +414,12 @@ async fn an_app_does_not_open_once_lume_comp_stopped_the_turn() {
 }
 
 /// Between the answer of lume-comp and the act somebody else had the state for too long: the user may have pressed Esc since.
-#[tokio::test]
-async fn an_old_answer_of_lume_comp_lets_nothing_out() {
+#[test]
+fn an_old_answer_of_lume_comp_lets_nothing_out() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::an_old_answer_of_lume_comp_lets_nothing_out", an_old_answer_of_lume_comp_lets_nothing_out_now);
+}
+
+async fn an_old_answer_of_lume_comp_lets_nothing_out_now() {
     let (shared, _, _) = strict("turn-since-late").await;
     begins(&shared).await;
     let epoch = shared.lock().await.turn_gen;
@@ -385,8 +437,12 @@ async fn an_old_answer_of_lume_comp_lets_nothing_out() {
 }
 
 /// It is asked once more, for whoever waits for an app has nothing to do with who had the state.
-#[tokio::test]
-async fn an_app_opens_by_a_second_answer_when_the_first_one_is_old() {
+#[test]
+fn an_app_opens_by_a_second_answer_when_the_first_one_is_old() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::an_app_opens_by_a_second_answer_when_the_first_one_is_old", an_app_opens_by_a_second_answer_when_the_first_one_is_old_now);
+}
+
+async fn an_app_opens_by_a_second_answer_when_the_first_one_is_old_now() {
     let (shared, seen, _) = strict("turn-since-again").await;
     begins(&shared).await;
     let epoch = shared.lock().await.turn_gen;
@@ -408,8 +464,12 @@ async fn an_app_opens_by_a_second_answer_when_the_first_one_is_old() {
 }
 
 /// The first of two requests was stopped while both waited for the Dive to wake up, and it comes second.
-#[tokio::test]
-async fn a_stopped_request_takes_the_place_of_nobody() {
+#[test]
+fn a_stopped_request_takes_the_place_of_nobody() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::a_stopped_request_takes_the_place_of_nobody", a_stopped_request_takes_the_place_of_nobody_now);
+}
+
+async fn a_stopped_request_takes_the_place_of_nobody_now() {
     let (shared, seen, _) = strict("turn-since-overtaken").await;
     let (at, stops) = (Accepted::now(), shared.lock().await.stops);
     assert!(dispatch_request(ClientRequest::Stop, &shared).await.ok);
@@ -432,8 +492,12 @@ async fn a_stopped_request_takes_the_place_of_nobody() {
 }
 
 /// The window repeats a stop for the turn that it was meant for, and another one may have begun since.
-#[tokio::test]
-async fn a_stop_for_one_turn_leaves_the_next_one_alone() {
+#[test]
+fn a_stop_for_one_turn_leaves_the_next_one_alone() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::a_stop_for_one_turn_leaves_the_next_one_alone", a_stop_for_one_turn_leaves_the_next_one_alone_now);
+}
+
+async fn a_stop_for_one_turn_leaves_the_next_one_alone_now() {
     let (shared, _, _) = strict("turn-since-of").await;
     let turn = begins(&shared).await;
     for (of_turn, goes_on) in [(turn - 1, true), (turn, false)] {
@@ -460,8 +524,12 @@ async fn a_stop_for_one_turn_leaves_the_next_one_alone() {
 }
 
 /// R-G4, A3: whichever way the user stops, a question about a name is not answered by what is said after it.
-#[tokio::test]
-async fn a_stop_takes_back_the_question_about_a_name() {
+#[test]
+fn a_stop_takes_back_the_question_about_a_name() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::a_stop_takes_back_the_question_about_a_name", a_stop_takes_back_the_question_about_a_name_now);
+}
+
+async fn a_stop_takes_back_the_question_about_a_name_now() {
     let (shared, _, _) = strict("stop-and-name").await;
     let turn = shared.lock().await.turns;
     for (how, of_turn, forgets) in [("escape", 0, true), ("off", 0, true), ("cancel", 0, true), ("button", turn, true), ("button", turn + 1, false)] {
@@ -488,8 +556,12 @@ async fn a_stop_takes_back_the_question_about_a_name() {
 
 /// The request is over once it asks "Qual abro?", and lume-comp tells of Esc only for a turn: it goes on listening for as long as the
 /// question stands, and the next request is not touched.
-#[tokio::test]
-async fn esc_twice_is_heard_while_a_question_about_a_name_stands() {
+#[test]
+fn esc_twice_is_heard_while_a_question_about_a_name_stands() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::esc_twice_is_heard_while_a_question_about_a_name_stands", esc_twice_is_heard_while_a_question_about_a_name_stands_now);
+}
+
+async fn esc_twice_is_heard_while_a_question_about_a_name_stands_now() {
     let home = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lume-dived-esc-name-{}", std::process::id()));
     for folder in ["a", "b"] {
         fs::create_dir_all(home.join("Documents").join(folder)).unwrap();
@@ -525,8 +597,12 @@ async fn esc_twice_is_heard_while_a_question_about_a_name_stands() {
 }
 
 /// lume-comp may tell of Esc for the turn that ended with a question when the next request has begun. That one goes on.
-#[tokio::test]
-async fn esc_twice_on_a_question_does_not_stop_the_request_after_it() {
+#[test]
+fn esc_twice_on_a_question_does_not_stop_the_request_after_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::esc_twice_on_a_question_does_not_stop_the_request_after_it", esc_twice_on_a_question_does_not_stop_the_request_after_it_now);
+}
+
+async fn esc_twice_on_a_question_does_not_stop_the_request_after_it_now() {
     let (shared, _, _) = strict("turn-esc-late-name").await;
     let old = begins(&shared).await;
     {
@@ -548,8 +624,12 @@ async fn esc_twice_on_a_question_does_not_stop_the_request_after_it() {
 }
 
 /// The daemon reads the stop before the prompt that it is for. A shortcut would be over by the time anybody could stop it again.
-#[tokio::test]
-async fn a_stop_that_is_read_first_holds_the_prompt_that_it_is_for() {
+#[test]
+fn a_stop_that_is_read_first_holds_the_prompt_that_it_is_for() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::since_accepted::a_stop_that_is_read_first_holds_the_prompt_that_it_is_for", a_stop_that_is_read_first_holds_the_prompt_that_it_is_for_now);
+}
+
+async fn a_stop_that_is_read_first_holds_the_prompt_that_it_is_for_now() {
     let (shared, seen, _) = strict("turn-since-stop-first").await;
     let ask = async |beside: Beside, req: ClientRequest| {
         let (mut lines, mut write) = connect_as(&shared, Peer::Hud);

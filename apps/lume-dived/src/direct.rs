@@ -1363,8 +1363,12 @@ pub(crate) mod tests {
     }
 
     /// lume-comp would leave it out and say that all went well.
-    #[tokio::test]
-    async fn a_text_with_what_no_key_writes_is_turned_down_before_its_first_letter() {
+    #[test]
+    fn a_text_with_what_no_key_writes_is_turned_down_before_its_first_letter() {
+        crate::daemon::tests::stack::stays_within("direct::a_text_with_what_no_key_writes_is_turned_down_before_its_first_letter", a_text_with_what_no_key_writes_is_turned_down_before_its_first_letter_now);
+    }
+
+    async fn a_text_with_what_no_key_writes_is_turned_down_before_its_first_letter_now() {
         for (name, text, sign) in [
             ("bell", "bom dia\u{7}", "U+0007"), ("escape", "a\u{1b}[0m", "U+001B"), ("return", "um\rdois", "U+000D"), ("last-return", "um\r", "U+000D"),
             ("delete", "a\u{7f}", "U+007F"), ("next-line", "a\u{85}b", "U+0085"),
@@ -1518,8 +1522,12 @@ pub(crate) mod tests {
         (cli, Mind::Lines { config })
     }
 
-    #[tokio::test]
-    async fn by_lines_each_act_goes_out_as_its_line_ends_and_done_ends_it() {
+    #[test]
+    fn by_lines_each_act_goes_out_as_its_line_ends_and_done_ends_it() {
+        crate::daemon::tests::stack::stays_within("direct::by_lines_each_act_goes_out_as_its_line_ends_and_done_ends_it", by_lines_each_act_goes_out_as_its_line_ends_and_done_ends_it_now);
+    }
+
+    async fn by_lines_each_act_goes_out_as_its_line_ends_and_done_ends_it_now() {
         let first: &[&str] = &["say \"Abrindo", " o menu\"\nclick 100", " 50\ntype \"oi\"\npress ctrl+d"];
         // What comes after the click waits for the next picture.
         let (cli, mind) = writes("lines-loop", &[first, &["type \"oi\"\npress ctrl+d"], &["done \"Está desenhado.\""]], false);
@@ -1537,8 +1545,12 @@ pub(crate) mod tests {
     }
 
     /// Nothing went out, and the user must not read that it is done.
-    #[tokio::test]
-    async fn by_lines_done_after_a_line_that_was_refused_is_not_the_end() {
+    #[test]
+    fn by_lines_done_after_a_line_that_was_refused_is_not_the_end() {
+        crate::daemon::tests::stack::stays_within("direct::by_lines_done_after_a_line_that_was_refused_is_not_the_end", by_lines_done_after_a_line_that_was_refused_is_not_the_end_now);
+    }
+
+    async fn by_lines_done_after_a_line_that_was_refused_is_not_the_end_now() {
         use lume_dive_core::protocol::DaemonEvent::TurnFinished;
         let long = format!("type \"{}\"", "a".repeat(2001));
         let refused: &[&str] = &[&long];
@@ -1568,8 +1580,12 @@ pub(crate) mod tests {
     }
 
     /// It ends with words of its own instead of `done`. The user reads that a step failed, but not when it found another way.
-    #[tokio::test]
-    async fn by_lines_words_after_a_line_that_was_refused_do_not_hide_it() {
+    #[test]
+    fn by_lines_words_after_a_line_that_was_refused_do_not_hide_it() {
+        crate::daemon::tests::stack::stays_within("direct::by_lines_words_after_a_line_that_was_refused_do_not_hide_it", by_lines_words_after_a_line_that_was_refused_do_not_hide_it_now);
+    }
+
+    async fn by_lines_words_after_a_line_that_was_refused_do_not_hide_it_now() {
         use lume_dive_core::protocol::DaemonEvent::TurnFinished;
         const FAILED: &str = "Não terminei: o último passo falhou.";
         let long = format!("type \"{}\"", "a".repeat(2001));
@@ -1603,8 +1619,12 @@ pub(crate) mod tests {
     }
 
     /// Where no scene is taken its lines are a failure that the model reads, also when another act ran before them.
-    #[tokio::test]
-    async fn by_lines_a_scene_that_nobody_takes_is_told_and_is_no_drawing() {
+    #[test]
+    fn by_lines_a_scene_that_nobody_takes_is_told_and_is_no_drawing() {
+        crate::daemon::tests::stack::stays_within("direct::by_lines_a_scene_that_nobody_takes_is_told_and_is_no_drawing", by_lines_a_scene_that_nobody_takes_is_told_and_is_no_drawing_now);
+    }
+
+    async fn by_lines_a_scene_that_nobody_takes_is_told_and_is_no_drawing_now() {
         use lume_dive_core::protocol::DaemonEvent::TurnFinished;
         let scene: &[&str] = &["click 30 40\nscene ilustracao\nfree red4 100 200 200 200 200 300 100 300\nend\ndone \"Desenhei.\""];
         let done: &[&str] = &["done \"Desenhei.\""];
@@ -1631,8 +1651,12 @@ pub(crate) mod tests {
 
     /// The model is still writing: what it wrote so far is on the screen already, what is held does not stay down, and after a stop
     /// nothing goes out.
-    #[tokio::test]
-    async fn by_lines_what_is_held_is_let_go_when_no_line_comes() {
+    #[test]
+    fn by_lines_what_is_held_is_let_go_when_no_line_comes() {
+        crate::daemon::tests::stack::stays_within("direct::by_lines_what_is_held_is_let_go_when_no_line_comes", by_lines_what_is_held_is_let_go_when_no_line_comes_now);
+    }
+
+    async fn by_lines_what_is_held_is_let_go_when_no_line_comes_now() {
         let (_cli, mind) = writes("lines-held", &[&["move 10 10\nhold mouse left\nmove 300 200\nmove 20 2"]], true);
         let (shared, seen, task) = turn_of("lines-held", "desenha", mind).await;
         let is = |op: &serde_json::Value, pressed: bool| op["type"] == "pointer_button" && op["pressed"] == pressed;
@@ -1658,8 +1682,12 @@ pub(crate) mod tests {
     }
 
     /// Alt of a line is given to the drag, which presses it once the button is down, and is held again after it.
-    #[tokio::test]
-    async fn by_lines_alt_that_is_held_goes_with_the_drag() {
+    #[test]
+    fn by_lines_alt_that_is_held_goes_with_the_drag() {
+        crate::daemon::tests::stack::stays_within("direct::by_lines_alt_that_is_held_goes_with_the_drag", by_lines_alt_that_is_held_goes_with_the_drag_now);
+    }
+
+    async fn by_lines_alt_that_is_held_goes_with_the_drag_now() {
         let (_cli, mind) = writes("lines-alt", &[&["hold alt\npath 10 10 200 10 200 100\nrelease alt\n"], &["done \"Copiei.\""]], false);
         let (_shared, seen, task) = turn_of("lines-alt", "desenha", mind).await;
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
@@ -1679,8 +1707,12 @@ pub(crate) mod tests {
     }
 
     /// To let go of Super opens the launcher, whatever comes after it: then the stroke is not for what the model saw.
-    #[tokio::test]
-    async fn by_lines_a_drag_does_not_go_out_where_super_was_let_go_for_it() {
+    #[test]
+    fn by_lines_a_drag_does_not_go_out_where_super_was_let_go_for_it() {
+        crate::daemon::tests::stack::stays_within("direct::by_lines_a_drag_does_not_go_out_where_super_was_let_go_for_it", by_lines_a_drag_does_not_go_out_where_super_was_let_go_for_it_now);
+    }
+
+    async fn by_lines_a_drag_does_not_go_out_where_super_was_let_go_for_it_now() {
         let (cli, mind) = writes("lines-super", &[&["hold super\nhold alt\npath 10 10 200 10 200 100\n"], &["done \"Feito.\""], &["done \"Feito.\""]], false);
         let (_shared, seen, task) = turn_of("lines-super", "desenha", mind).await;
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
@@ -1689,8 +1721,12 @@ pub(crate) mod tests {
     }
 
     /// «Tente novamente» once ran at the usual speed: nothing told the model of the request before.
-    #[tokio::test]
-    async fn by_lines_the_first_question_tells_of_the_request_before_and_how_it_went_about_it() {
+    #[test]
+    fn by_lines_the_first_question_tells_of_the_request_before_and_how_it_went_about_it() {
+        crate::daemon::tests::stack::stays_within("direct::by_lines_the_first_question_tells_of_the_request_before_and_how_it_went_about_it", by_lines_the_first_question_tells_of_the_request_before_and_how_it_went_about_it_now);
+    }
+
+    async fn by_lines_the_first_question_tells_of_the_request_before_and_how_it_went_about_it_now() {
         let (cli, mind) = writes("lines-again", &[&["say \"Digitando o texto\"\ntype 600wpm \"oi\"\n"], &["done \"Pronto.\""]], false);
         let (shared, _seen, task) = turn_of("lines-again", "tente novamente", mind).await;
         shared.lock().await.before.keep("faz a corrida a 120 palavras por minuto", "typed at 120wpm", "Terminei.");
@@ -1702,8 +1738,12 @@ pub(crate) mod tests {
         assert!(told.contains("typed at 600wpm") && told.contains("Digitando o texto") && !told.contains("\"oi\""), "{told}");
     }
 
-    #[tokio::test]
-    async fn by_lines_a_text_goes_at_the_pace_that_was_asked_for() {
+    #[test]
+    fn by_lines_a_text_goes_at_the_pace_that_was_asked_for() {
+        crate::daemon::tests::stack::stays_within("direct::by_lines_a_text_goes_at_the_pace_that_was_asked_for", by_lines_a_text_goes_at_the_pace_that_was_asked_for_now);
+    }
+
+    async fn by_lines_a_text_goes_at_the_pace_that_was_asked_for_now() {
         const TEXT: &str = "the quick brown fox jumps over the dog";
         let delta = |text: &str| json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": text } } });
         let (types, done) = (delta(&format!("type 600wpm \"{TEXT}\"\n")), delta("done \"Pronto.\""));
@@ -1722,8 +1762,12 @@ pub(crate) mod tests {
     }
 
     /// At the limit of its length the answer has no end of its own, and neither has its last line.
-    #[tokio::test]
-    async fn by_lines_a_reply_cut_at_its_length_does_not_run_its_last_line() {
+    #[test]
+    fn by_lines_a_reply_cut_at_its_length_does_not_run_its_last_line() {
+        crate::daemon::tests::stack::stays_within("direct::by_lines_a_reply_cut_at_its_length_does_not_run_its_last_line", by_lines_a_reply_cut_at_its_length_does_not_run_its_last_line_now);
+    }
+
+    async fn by_lines_a_reply_cut_at_its_length_does_not_run_its_last_line_now() {
         let cut = json!({ "type": "stream_event", "event": { "type": "message_delta", "delta": { "stop_reason": "max_tokens" } } });
         let part = json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "click 100 50\nclick 20" } } });
         let done = json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "done \"Pronto.\"" } } });
@@ -1748,8 +1792,12 @@ pub(crate) mod tests {
         seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).collect()
     }
 
-    #[tokio::test]
-    async fn a_request_goes_from_picture_to_picture_until_the_model_says_done() {
+    #[test]
+    fn a_request_goes_from_picture_to_picture_until_the_model_says_done() {
+        crate::daemon::tests::stack::stays_within("direct::a_request_goes_from_picture_to_picture_until_the_model_says_done", a_request_goes_from_picture_to_picture_until_the_model_says_done_now);
+    }
+
+    async fn a_request_goes_from_picture_to_picture_until_the_model_says_done_now() {
         // The text waits for the picture after the click.
         let first = acts(vec![
             Act::Click { x: 100.0, y: 50.0, button: DiveMouseButton::Left, count: 1 },
@@ -1771,8 +1819,12 @@ pub(crate) mod tests {
         assert!(shared.lock().await.lease.is_none());
     }
 
-    #[tokio::test]
-    async fn a_stop_ends_it_while_the_model_thinks_and_in_the_middle_of_a_drag() {
+    #[test]
+    fn a_stop_ends_it_while_the_model_thinks_and_in_the_middle_of_a_drag() {
+        crate::daemon::tests::stack::stays_within("direct::a_stop_ends_it_while_the_model_thinks_and_in_the_middle_of_a_drag", a_stop_ends_it_while_the_model_thinks_and_in_the_middle_of_a_drag_now);
+    }
+
+    async fn a_stop_ends_it_while_the_model_thinks_and_in_the_middle_of_a_drag_now() {
         let long = Act::Drag { points: vec![(10.0, 10.0), (390.0, 290.0), (10.0, 290.0)], hold: Some(Held::Alt) };
         for (name, answers, first) in [("direct-thinks", vec![], 0), ("direct-drags", vec![acts(vec![long])], 4)] {
             let (shared, seen, task) = turn(name, answers).await;
@@ -1796,8 +1848,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn it_ends_when_nothing_it_sends_goes_out() {
+    #[test]
+    fn it_ends_when_nothing_it_sends_goes_out() {
+        crate::daemon::tests::stack::stays_within("direct::it_ends_when_nothing_it_sends_goes_out", it_ends_when_nothing_it_sends_goes_out_now);
+    }
+
+    async fn it_ends_when_nothing_it_sends_goes_out_now() {
         let nowhere = || acts(vec![Act::Wait { ms: 1 }, Act::Click { x: 5000.0, y: 1.0, button: DiveMouseButton::Left, count: 1 }]);
         let (shared, seen, task) = turn("direct-stuck", (0..STUCK + 2).map(|_| nowhere()).collect()).await;
         let mut events = shared.lock().await.events_tx.subscribe();
@@ -1848,8 +1904,12 @@ pub(crate) mod tests {
     }
 
     /// The word of before is still in the field when the race asks for it back.
-    #[tokio::test]
-    async fn it_takes_back_nothing_of_the_user() {
+    #[test]
+    fn it_takes_back_nothing_of_the_user() {
+        crate::daemon::tests::stack::stays_within("direct::it_takes_back_nothing_of_the_user", it_takes_back_nothing_of_the_user_now);
+    }
+
+    async fn it_takes_back_nothing_of_the_user_now() {
         let letters: Vec<char> = "the quick brown".chars().collect();
         let (sock, seen) = daemon::tests::fake_comp("direct-back", "ok");
         let shared = daemon::tests::acting(&sock);
@@ -1927,8 +1987,12 @@ pub(crate) mod tests {
     }
 
     /// Three times on one point, and each time an advertisement. A click that only counts goes on.
-    #[tokio::test]
-    async fn a_click_that_led_somewhere_wrong_goes_out_once_and_a_good_one_each_time() {
+    #[test]
+    fn a_click_that_led_somewhere_wrong_goes_out_once_and_a_good_one_each_time() {
+        crate::daemon::tests::stack::stays_within("direct::a_click_that_led_somewhere_wrong_goes_out_once_and_a_good_one_each_time", a_click_that_led_somewhere_wrong_goes_out_once_and_a_good_one_each_time_now);
+    }
+
+    async fn a_click_that_led_somewhere_wrong_goes_out_once_and_a_good_one_each_time_now() {
         let shows = |title: &str| {
             let window = lume_wm::WmWindow { title: title.into(), ..daemon::tests::window("1", "firefox", (0, 0, 800, 600), true) };
             WmState { windows: vec![window], focused_window: Some("1".into()), ..WmState::default() }
@@ -1960,8 +2024,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_race_goes_on_after_a_letter_that_got_lost() {
+    #[test]
+    fn a_race_goes_on_after_a_letter_that_got_lost() {
+        crate::daemon::tests::stack::stays_within("direct::a_race_goes_on_after_a_letter_that_got_lost", a_race_goes_on_after_a_letter_that_got_lost_now);
+    }
+
+    async fn a_race_goes_on_after_a_letter_that_got_lost_now() {
         const TEXT: &str = "the quick brown fox jumps over the lazy dog and then it sleeps for a while";
         let words: Vec<&'static str> = TEXT.split(' ').collect();
         let (sock, seen) = daemon::tests::fake_comp("direct-race", "ok");
@@ -1979,8 +2047,12 @@ pub(crate) mod tests {
     }
 
     /// A browser draws about a hundred letters a second: what was sent and is not drawn yet comes after a stop.
-    #[tokio::test]
-    async fn a_stop_leaves_few_letters_on_their_way() {
+    #[test]
+    fn a_stop_leaves_few_letters_on_their_way() {
+        crate::daemon::tests::stack::stays_within("direct::a_stop_leaves_few_letters_on_their_way", a_stop_leaves_few_letters_on_their_way_now);
+    }
+
+    async fn a_stop_leaves_few_letters_on_their_way_now() {
         let (sock, seen) = daemon::tests::fake_comp("direct-behind", "ok");
         let shared = daemon::tests::acting(&sock);
         let began = Instant::now();
@@ -1994,8 +2066,12 @@ pub(crate) mod tests {
     }
 
     /// Two acts of the system: one question, no picture, and what the user reads is what the system says of itself.
-    #[tokio::test]
-    async fn what_the_system_does_itself_needs_no_picture() {
+    #[test]
+    fn what_the_system_does_itself_needs_no_picture() {
+        crate::daemon::tests::stack::stays_within("direct::what_the_system_does_itself_needs_no_picture", what_the_system_does_itself_needs_no_picture_now);
+    }
+
+    async fn what_the_system_does_itself_needs_no_picture_now() {
         let ato = |nome: &str, campos: &[&str]| Act::Sistema(sistema::Ato::of(nome, campos).unwrap());
         let first = Answer { done: true, say: Some("Feito, fechei tudo.".into()), ..acts(vec![ato("focar", &["1"]), ato("restaurar", &["1"])]) };
         let (shared, seen, task) = turn_of("direct-system", "traz a janela para a frente", script(vec![first])).await;
@@ -2012,8 +2088,12 @@ pub(crate) mod tests {
     }
 
     /// By lines too: the same function, and `done` counts in the same reply, for there is nothing to look at.
-    #[tokio::test]
-    async fn by_lines_the_system_does_its_acts_and_done_ends_it_at_once() {
+    #[test]
+    fn by_lines_the_system_does_its_acts_and_done_ends_it_at_once() {
+        crate::daemon::tests::stack::stays_within("direct::by_lines_the_system_does_its_acts_and_done_ends_it_at_once", by_lines_the_system_does_its_acts_and_done_ends_it_at_once_now);
+    }
+
+    async fn by_lines_the_system_does_its_acts_and_done_ends_it_at_once_now() {
         let (_cli, mind) = writes("lines-system", &[&["sys focar 1\nsys restaurar 1\ndone \"Feito, fechei tudo.\"\n"]], true);
         let (shared, seen, task) = turn_of("lines-system", "desenha", mind).await;
         let mut events = shared.lock().await.events_tx.subscribe();
@@ -2027,8 +2107,12 @@ pub(crate) mod tests {
     }
 
     /// An act that is not one holds back the lines after it, and the model reads why.
-    #[tokio::test]
-    async fn by_lines_a_wrong_act_of_the_system_holds_back_the_rest() {
+    #[test]
+    fn by_lines_a_wrong_act_of_the_system_holds_back_the_rest() {
+        crate::daemon::tests::stack::stays_within("direct::by_lines_a_wrong_act_of_the_system_holds_back_the_rest", by_lines_a_wrong_act_of_the_system_holds_back_the_rest_now);
+    }
+
+    async fn by_lines_a_wrong_act_of_the_system_holds_back_the_rest_now() {
         let (_cli, mind) = writes("lines-wrong", &[&["sys voar alto\nclick 10 10\n"], &["done \"Não deu.\""]], false);
         let (_shared, seen, task) = turn_of("lines-wrong", "desenha", mind).await;
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
@@ -2036,8 +2120,12 @@ pub(crate) mod tests {
     }
 
     /// A model that wants to see the screen after all gets it, and nothing goes out before.
-    #[tokio::test]
-    async fn nothing_goes_out_on_a_picture_that_nobody_took() {
+    #[test]
+    fn nothing_goes_out_on_a_picture_that_nobody_took() {
+        crate::daemon::tests::stack::stays_within("direct::nothing_goes_out_on_a_picture_that_nobody_took", nothing_goes_out_on_a_picture_that_nobody_took_now);
+    }
+
+    async fn nothing_goes_out_on_a_picture_that_nobody_took_now() {
         let click = || Act::Click { x: 100.0, y: 50.0, button: DiveMouseButton::Left, count: 1 };
         let end = Answer { done: true, say: Some("Pronto.".into()), ..Answer::default() };
         let (_, seen, task) = turn_of("direct-blind", "traz a janela para a frente", script(vec![acts(vec![click()]), acts(vec![click()]), end])).await;
@@ -2046,8 +2134,12 @@ pub(crate) mod tests {
     }
 
     /// The user goes to another window in the middle of a text.
-    #[tokio::test]
-    async fn a_text_stays_with_the_window_it_began_in() {
+    #[test]
+    fn a_text_stays_with_the_window_it_began_in() {
+        crate::daemon::tests::stack::stays_within("direct::a_text_stays_with_the_window_it_began_in", a_text_stays_with_the_window_it_began_in_now);
+    }
+
+    async fn a_text_stays_with_the_window_it_began_in_now() {
         let window = |id: &str, focused| lume_wm::WmWindow { id: id.into(), width: 800, height: 600, focused, ..Default::default() };
         let front = |id: &str| WmState { windows: vec![window("loses-focus", id == "loses-focus"), window("2", id == "2")], focused_window: Some(id.into()), ..WmState::default() };
         for wpm in [None, Some(600)] {
@@ -2085,8 +2177,12 @@ pub(crate) mod tests {
         (went, to)
     }
 
-    #[tokio::test]
-    async fn what_no_window_takes_is_for_the_bar_or_the_desktop() {
+    #[test]
+    fn what_no_window_takes_is_for_the_bar_or_the_desktop() {
+        crate::daemon::tests::stack::stays_within("direct::what_no_window_takes_is_for_the_bar_or_the_desktop", what_no_window_takes_is_for_the_bar_or_the_desktop_now);
+    }
+
+    async fn what_no_window_takes_is_for_the_bar_or_the_desktop_now() {
         let click = || Act::Click { x: 400.0, y: 10.0, button: DiveMouseButton::Left, count: 1 };
         let drag = || Act::Drag { points: vec![(400.0, 10.0), (500.0, 200.0)], hold: None };
         let keys = || Act::Keys { keys: "ctrl+a".into() };
@@ -2111,8 +2207,12 @@ pub(crate) mod tests {
     }
 
     /// The launcher opens in the middle of a text, and lume-comp would give it the rest.
-    #[tokio::test]
-    async fn a_text_that_began_in_a_window_never_goes_on_in_the_launcher() {
+    #[test]
+    fn a_text_that_began_in_a_window_never_goes_on_in_the_launcher() {
+        crate::daemon::tests::stack::stays_within("direct::a_text_that_began_in_a_window_never_goes_on_in_the_launcher", a_text_that_began_in_a_window_never_goes_on_in_the_launcher_now);
+    }
+
+    async fn a_text_that_began_in_a_window_never_goes_on_in_the_launcher_now() {
         let (sock, seen) = daemon::tests::fake_comp("has-screen-text", "ok");
         let shared = daemon::tests::acting(&sock);
         shared.lock().await.wm_state = WmState {
@@ -2133,8 +2233,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_text_that_began_in_the_launcher_stops_when_it_closes() {
+    #[test]
+    fn a_text_that_began_in_the_launcher_stops_when_it_closes() {
+        crate::daemon::tests::stack::stays_within("direct::a_text_that_began_in_the_launcher_stops_when_it_closes", a_text_that_began_in_the_launcher_stops_when_it_closes_now);
+    }
+
+    async fn a_text_that_began_in_the_launcher_stops_when_it_closes_now() {
         let (sock, seen) = daemon::tests::fake_comp("has-screen-closes", "ok");
         let shared = daemon::tests::acting(&sock);
         shared.lock().await.wm_state = behind_the_launcher();
@@ -2155,8 +2259,12 @@ pub(crate) mod tests {
     }
 
     /// The same race that takes a word back in a window, typed where no window has the keyboard.
-    #[tokio::test]
-    async fn nothing_is_taken_back_where_no_window_is() {
+    #[test]
+    fn nothing_is_taken_back_where_no_window_is() {
+        crate::daemon::tests::stack::stays_within("direct::nothing_is_taken_back_where_no_window_is", nothing_is_taken_back_where_no_window_is_now);
+    }
+
+    async fn nothing_is_taken_back_where_no_window_is_now() {
         const TEXT: &str = "the quick brown fox jumps over the lazy dog and then it sleeps for a while";
         let words: Vec<&'static str> = TEXT.split(' ').collect();
         let (sock, seen) = daemon::tests::fake_comp("has-screen-race", "ok");

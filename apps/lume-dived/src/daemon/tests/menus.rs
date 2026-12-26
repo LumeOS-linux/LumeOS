@@ -63,8 +63,12 @@ fn points(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<(f64, f64)> {
     sent(seen).iter().filter_map(point).collect()
 }
 
-#[tokio::test]
-async fn an_entry_is_clicked_where_the_picture_shows_it_and_never_where_the_list_says() {
+#[test]
+fn an_entry_is_clicked_where_the_picture_shows_it_and_never_where_the_list_says() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::an_entry_is_clicked_where_the_picture_shows_it_and_never_where_the_list_says", an_entry_is_clicked_where_the_picture_shows_it_and_never_where_the_list_says_now);
+}
+
+async fn an_entry_is_clicked_where_the_picture_shows_it_and_never_where_the_list_says_now() {
     for (name, raw) in [
         ("id", json!({ "type": "click", "element": 2 })),
         ("name", json!({ "type": "click", "target": "Reload" })),
@@ -88,8 +92,12 @@ async fn an_entry_is_clicked_where_the_picture_shows_it_and_never_where_the_list
     }
 }
 
-#[tokio::test]
-async fn an_entry_whose_listed_place_is_the_one_of_another_entry_never_opens_that_one() {
+#[test]
+fn an_entry_whose_listed_place_is_the_one_of_another_entry_never_opens_that_one() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::an_entry_whose_listed_place_is_the_one_of_another_entry_never_opens_that_one", an_entry_whose_listed_place_is_the_one_of_another_entry_never_opens_that_one_now);
+}
+
+async fn an_entry_whose_listed_place_is_the_one_of_another_entry_never_opens_that_one_now() {
     // F89: told to choose "Print", with the menu near the corner, it clicked "Reload", and said that it was done
     let (print, reload_on_screen) = ((24.0, 148.0), (44.0, 158.0));
     for (name, answer, expected) in [
@@ -129,8 +137,12 @@ async fn print(name: &str, screen: Scene, by: Option<u32>) -> (DaemonReply, Vec<
     (reply, only_clicks(&seen, "1"), fs::read_to_string(question).unwrap_or_default())
 }
 
-#[tokio::test]
-async fn an_entry_is_looked_for_in_the_menu_only() {
+#[test]
+fn an_entry_is_looked_for_in_the_menu_only() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::an_entry_is_looked_for_in_the_menu_only", an_entry_is_looked_for_in_the_menu_only_now);
+}
+
+async fn an_entry_is_looked_for_in_the_menu_only_now() {
     // the page behind has the same words, and then no name is clear
     let page = || element("Print", 300.0, 300.0, false);
     let all = || listed(vec![page(), entry("Reload", 24.0, 88.0), entry("Print", 24.0, 148.0)]);
@@ -154,8 +166,12 @@ async fn an_entry_is_looked_for_in_the_menu_only() {
     assert!(reply.ok && clicked == [(320.0, 310.0)] && question.is_empty(), "{reply:?} {clicked:?} {question}");
 }
 
-#[tokio::test]
-async fn two_entries_with_the_same_name_are_asked_about() {
+#[test]
+fn two_entries_with_the_same_name_are_asked_about() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::two_entries_with_the_same_name_are_asked_about", two_entries_with_the_same_name_are_asked_about_now);
+}
+
+async fn two_entries_with_the_same_name_are_asked_about_now() {
     let twice = || listed(vec![entry("Print", 24.0, 88.0), entry("print ", 24.0, 148.0)]);
     for (name, by) in [("by-name", None), ("by-id", Some(1))] {
         let (reply, clicked, question) = print(&format!("menu-twice-{name}"), twice(), by).await;
@@ -164,8 +180,12 @@ async fn two_entries_with_the_same_name_are_asked_about() {
     }
 }
 
-#[tokio::test]
-async fn a_point_of_the_picture_stays_where_it_is_over_a_button_under_the_menu() {
+#[test]
+fn a_point_of_the_picture_stays_where_it_is_over_a_button_under_the_menu() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_point_of_the_picture_stays_where_it_is_over_a_button_under_the_menu", a_point_of_the_picture_stays_where_it_is_over_a_button_under_the_menu_now);
+}
+
+async fn a_point_of_the_picture_stays_where_it_is_over_a_button_under_the_menu_now() {
     for (name, menu) in [("open", true), ("none", false)] {
         let name = format!("menu-snap-{name}");
         let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(here())]);
@@ -186,8 +206,12 @@ async fn a_point_of_the_picture_stays_where_it_is_over_a_button_under_the_menu()
     }
 }
 
-#[tokio::test]
-async fn what_is_not_in_an_open_menu_is_still_clicked_by_its_name() {
+#[test]
+fn what_is_not_in_an_open_menu_is_still_clicked_by_its_name() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::what_is_not_in_an_open_menu_is_still_clicked_by_its_name", what_is_not_in_an_open_menu_is_still_clicked_by_its_name_now);
+}
+
+async fn what_is_not_in_an_open_menu_is_still_clicked_by_its_name_now() {
     let of = |name: &str, role: &'static str| Element { role, ..element(name, 100.0, 40.0, false) };
     for (name, role) in [("Arquivo", "menu"), ("Editar", "menuitem"), ("Cidade", "combo"), ("Santos", "item")] {
         let (sock, seen) = fake_comp_showing(&format!("menu-bar-{name}"), "ok", vec![Some(here())]);
@@ -199,13 +223,21 @@ async fn what_is_not_in_an_open_menu_is_still_clicked_by_its_name() {
     }
 }
 
-#[tokio::test]
-async fn a_menu_that_left_the_list_leaves_the_click_out() {
+#[test]
+fn a_menu_that_left_the_list_leaves_the_click_out() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_menu_that_left_the_list_leaves_the_click_out", a_menu_that_left_the_list_leaves_the_click_out_now);
+}
+
+async fn a_menu_that_left_the_list_leaves_the_click_out_now() {
     went_away([("chromium", here(), here(), with_menu(), listed(vec![]), false), ("chromium-open", here(), here(), with_menu(), with_menu(), true)]).await;
 }
 
-#[tokio::test]
-async fn a_menu_that_gave_the_keyboard_back_leaves_the_click_out() {
+#[test]
+fn a_menu_that_gave_the_keyboard_back_leaves_the_click_out() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_menu_that_gave_the_keyboard_back_leaves_the_click_out", a_menu_that_gave_the_keyboard_back_leaves_the_click_out_now);
+}
+
+async fn a_menu_that_gave_the_keyboard_back_leaves_the_click_out_now() {
     let none = || listed(vec![]);
     went_away([("gtk", in_a_menu(), here(), none(), none(), false), ("gtk-open", in_a_menu(), in_a_menu(), none(), none(), true)]).await;
 }
@@ -229,8 +261,12 @@ async fn went_away(cases: [(&str, WmState, WmState, Scene, Scene, bool); 2]) {
     }
 }
 
-#[tokio::test]
-async fn choosing_in_a_menu_that_the_same_batch_opens_waits_for_a_look() {
+#[test]
+fn choosing_in_a_menu_that_the_same_batch_opens_waits_for_a_look() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::choosing_in_a_menu_that_the_same_batch_opens_waits_for_a_look", choosing_in_a_menu_that_the_same_batch_opens_waits_for_a_look_now);
+}
+
+async fn choosing_in_a_menu_that_the_same_batch_opens_waits_for_a_look_now() {
     let click = |x: u32, button: &str| json!({ "type": "click", "x": x, "y": 200, "button": button });
     let more = Element { states: 1 << 42 | 1 << 25, ..element("Mais", 190.0, 190.0, false) };
     let gtk = || listed(vec![]);
@@ -265,8 +301,12 @@ async fn choosing_in_a_menu_that_the_same_batch_opens_waits_for_a_look() {
     }
 }
 
-#[tokio::test]
-async fn a_click_that_took_the_keyboard_away_holds_the_next_point_without_a_wait() {
+#[test]
+fn a_click_that_took_the_keyboard_away_holds_the_next_point_without_a_wait() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_click_that_took_the_keyboard_away_holds_the_next_point_without_a_wait", a_click_that_took_the_keyboard_away_holds_the_next_point_without_a_wait_now);
+}
+
+async fn a_click_that_took_the_keyboard_away_holds_the_next_point_without_a_wait_now() {
     // the app lists the button, and does not say that it opens something
     let two = |front: Option<&str>| {
         let mut both = here();
@@ -307,13 +347,21 @@ async fn a_click_that_took_the_keyboard_away_holds_the_next_point_without_a_wait
 }
 
 /// GTK 4 opens a submenu inside of the same menu: no window comes, the keyboard stays, and lume-comp says nothing.
-#[tokio::test]
-async fn a_click_in_an_open_menu_holds_the_next_point_with_no_news_at_all() {
+#[test]
+fn a_click_in_an_open_menu_holds_the_next_point_with_no_news_at_all() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_click_in_an_open_menu_holds_the_next_point_with_no_news_at_all", a_click_in_an_open_menu_holds_the_next_point_with_no_news_at_all_now);
+}
+
+async fn a_click_in_an_open_menu_holds_the_next_point_with_no_news_at_all_now() {
     no_news([("keyboard", in_a_menu(), listed(vec![]), None), ("listed", here(), with_menu(), None)]).await;
 }
 
-#[tokio::test]
-async fn a_key_after_a_click_in_a_menu_goes_no_more_than_the_next_point() {
+#[test]
+fn a_key_after_a_click_in_a_menu_goes_no_more_than_the_next_point() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_key_after_a_click_in_a_menu_goes_no_more_than_the_next_point", a_key_after_a_click_in_a_menu_goes_no_more_than_the_next_point_now);
+}
+
+async fn a_key_after_a_click_in_a_menu_goes_no_more_than_the_next_point_now() {
     // a menu that took the keyboard stops at the key, which has no window to go to
     no_news([("key", here(), with_menu(), Some(json!({ "type": "key", "key": "Down" })))]).await;
 }
@@ -336,8 +384,12 @@ async fn no_news<const N: usize>(cases: [(&str, WmState, Scene, Option<Value>); 
 }
 
 /// An app that never shows that its menu closed. Each try clicks once, and the tries have an end.
-#[tokio::test]
-async fn a_menu_that_never_shows_that_it_closed_is_not_clicked_for_ever() {
+#[test]
+fn a_menu_that_never_shows_that_it_closed_is_not_clicked_for_ever() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_menu_that_never_shows_that_it_closed_is_not_clicked_for_ever", a_menu_that_never_shows_that_it_closed_is_not_clicked_for_ever_now);
+}
+
+async fn a_menu_that_never_shows_that_it_closed_is_not_clicked_for_ever_now() {
     let click = |x: u32| json!({ "type": "click", "x": x, "y": 200 });
     // who asks through MCP, or the slower model
     let (sock, seen) = fake_comp_showing("menu-ever", "ok", vec![Some(in_a_menu())]);
@@ -359,8 +411,12 @@ async fn a_menu_that_never_shows_that_it_closed_is_not_clicked_for_ever() {
 }
 
 /// `lets-go` turns down the first three, and `grabbed` all of them.
-#[tokio::test]
-async fn a_button_that_the_user_holds_is_waited_for() {
+#[test]
+fn a_button_that_the_user_holds_is_waited_for() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_button_that_the_user_holds_is_waited_for", a_button_that_the_user_holds_is_waited_for_now);
+}
+
+async fn a_button_that_the_user_holds_is_waited_for_now() {
     let at = |kind: &str| json!({ "type": kind, "x": 100, "y": 100 });
     let ask = |step: Value| ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: Some("global".into()) };
     for kind in ["click", "hover"] {
@@ -380,8 +436,12 @@ async fn a_button_that_the_user_holds_is_waited_for() {
 
 /// A window that the user drags takes no key. The same one goes once it is let go; it is never let go of, or another window has
 /// the keyboard by then, and nobody insists.
-#[tokio::test]
-async fn a_window_that_the_user_drags_is_waited_for() {
+#[test]
+fn a_window_that_the_user_drags_is_waited_for() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_window_that_the_user_drags_is_waited_for", a_window_that_the_user_drags_is_waited_for_now);
+}
+
+async fn a_window_that_the_user_drags_is_waited_for_now() {
     let ask = || ClientRequest::McpSteps { steps: vec![json!({ "type": "key", "key": "Tab" })], reason: None, coord_space: None };
     let sent = |seen: &std::sync::Mutex<Vec<Value>>| seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["ops"].to_string()).collect::<Vec<_>>();
     for (id, tries) in [("dropped-here", Some((true, 4))), ("dropped-behind", Some((false, 4))), ("in-hand", None)] {
@@ -407,8 +467,12 @@ async fn a_window_that_the_user_drags_is_waited_for() {
     }
 }
 
-#[tokio::test]
-async fn a_stop_ends_the_wait_for_a_window_in_the_hand() {
+#[test]
+fn a_stop_ends_the_wait_for_a_window_in_the_hand() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_stop_ends_the_wait_for_a_window_in_the_hand", a_stop_ends_the_wait_for_a_window_in_the_hand_now);
+}
+
+async fn a_stop_ends_the_wait_for_a_window_in_the_hand_now() {
     let (sock, seen) = fake_comp_showing("drags-stop", "ok", vec![Some(alone("in-hand", "firefox", PLACE))]);
     let shared = acting(&sock);
     shared.lock().await.looked = Some("in-hand".into());
@@ -428,8 +492,12 @@ async fn a_stop_ends_the_wait_for_a_window_in_the_hand() {
     assert!(inputs(&seen) <= by_then + 1, "{} after {by_then}", inputs(&seen));
 }
 
-#[tokio::test]
-async fn a_pointer_that_lume_comp_does_not_give_is_told_by_what_holds_it() {
+#[test]
+fn a_pointer_that_lume_comp_does_not_give_is_told_by_what_holds_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_pointer_that_lume_comp_does_not_give_is_told_by_what_holds_it", a_pointer_that_lume_comp_does_not_give_is_told_by_what_holds_it_now);
+}
+
+async fn a_pointer_that_lume_comp_does_not_give_is_told_by_what_holds_it_now() {
     let ask = |raw: Value| ClientRequest::McpSteps { steps: vec![raw], reason: None, coord_space: Some("global".into()) };
     let steps = [
         json!({ "type": "click", "x": 100, "y": 100 }),
@@ -461,8 +529,12 @@ async fn a_pointer_that_lume_comp_does_not_give_is_told_by_what_holds_it() {
     }
 }
 
-#[tokio::test]
-async fn a_stop_ends_the_wait_for_a_button() {
+#[test]
+fn a_stop_ends_the_wait_for_a_button() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_stop_ends_the_wait_for_a_button", a_stop_ends_the_wait_for_a_button_now);
+}
+
+async fn a_stop_ends_the_wait_for_a_button_now() {
     let (sock, seen) = fake_comp_showing("holds-stop", "ok", vec![Some(alone("grabbed", "firefox", PLACE))]);
     let shared = acting(&sock);
     let click = json!({ "type": "click", "x": 100, "y": 100 });
@@ -477,8 +549,12 @@ async fn a_stop_ends_the_wait_for_a_button() {
     assert!(inputs(&seen) <= by_then + 1, "{} after {by_then}", inputs(&seen));
 }
 
-#[tokio::test]
-async fn a_window_that_was_dragged_with_the_button_leaves_the_picture_old() {
+#[test]
+fn a_window_that_was_dragged_with_the_button_leaves_the_picture_old() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_window_that_was_dragged_with_the_button_leaves_the_picture_old", a_window_that_was_dragged_with_the_button_leaves_the_picture_old_now);
+}
+
+async fn a_window_that_was_dragged_with_the_button_leaves_the_picture_old_now() {
     // the picture is from the middle of the drag, and the window behind is not what it shows there
     let [_, out, dropped] = dragged("grabbed");
     let (sock, seen) = fake_comp_showing("holds-drag", "ok", vec![Some(out)]);
@@ -490,8 +566,12 @@ async fn a_window_that_was_dragged_with_the_button_leaves_the_picture_old() {
     assert_eq!((reply.error.as_deref(), targets(&seen).len()), (Some(PICTURE_OLD), 2));
 }
 
-#[tokio::test]
-async fn an_old_picture_is_not_tried_for_ever() {
+#[test]
+fn an_old_picture_is_not_tried_for_ever() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::an_old_picture_is_not_tried_for_ever", an_old_picture_is_not_tried_for_ever_now);
+}
+
+async fn an_old_picture_is_not_tried_for_ever_now() {
     let [_, out, dropped] = dragged("behind");
     let (sock, seen) = fake_comp_showing("old-ever", "ok", vec![Some(out)]);
     let shared = acting(&sock);
@@ -509,8 +589,12 @@ async fn an_old_picture_is_not_tried_for_ever() {
 }
 
 /// R-INSTALA, P3: three points of one answer, all on a picture that is old by then, and a new picture.
-#[tokio::test]
-async fn an_old_picture_in_one_answer_is_one_try_and_a_new_one_goes_on() {
+#[test]
+fn an_old_picture_in_one_answer_is_one_try_and_a_new_one_goes_on() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::an_old_picture_in_one_answer_is_one_try_and_a_new_one_goes_on", an_old_picture_in_one_answer_is_one_try_and_a_new_one_goes_on_now);
+}
+
+async fn an_old_picture_in_one_answer_is_one_try_and_a_new_one_goes_on_now() {
     let [_, out, dropped] = dragged("behind");
     let (sock, seen) = fake_comp_showing("old-burst", "ok", vec![Some(out)]);
     let shared = acting(&sock);
@@ -528,8 +612,12 @@ async fn an_old_picture_in_one_answer_is_one_try_and_a_new_one_goes_on() {
 }
 
 /// R-INSTALA, P2: the menus of Chrome, which only the app lists.
-#[tokio::test]
-async fn a_menu_that_only_the_app_lists_is_counted_by_looks_and_given_back_too() {
+#[test]
+fn a_menu_that_only_the_app_lists_is_counted_by_looks_and_given_back_too() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_menu_that_only_the_app_lists_is_counted_by_looks_and_given_back_too", a_menu_that_only_the_app_lists_is_counted_by_looks_and_given_back_too_now);
+}
+
+async fn a_menu_that_only_the_app_lists_is_counted_by_looks_and_given_back_too_now() {
     let key = |key: &str| json!({ "type": "key", "key": key });
     for told in [None, Some(None)] {
         let name = format!("menu-listed-{}", told.is_some());
@@ -561,8 +649,12 @@ async fn steps_of(shared: &Arc<Mutex<SharedState>>, steps: Vec<Value>) -> Daemon
 }
 
 /// The menu of the right button takes the first key, and most apps do not list it in time.
-#[tokio::test]
-async fn no_key_follows_the_right_button_in_the_same_batch() {
+#[test]
+fn no_key_follows_the_right_button_in_the_same_batch() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::no_key_follows_the_right_button_in_the_same_batch", no_key_follows_the_right_button_in_the_same_batch_now);
+}
+
+async fn no_key_follows_the_right_button_in_the_same_batch_now() {
     let right = || json!({ "type": "click", "x": 200, "y": 200, "button": "right" });
     let more = || Element { states: 1 << 42 | 1 << 25, ..element("Mais", 190.0, 190.0, false) };
     let page = || listed(vec![more()]);
@@ -592,8 +684,12 @@ async fn no_key_follows_the_right_button_in_the_same_batch() {
     }
 }
 
-#[tokio::test]
-async fn an_ordinary_click_costs_no_look_and_neither_do_the_keys_after_it() {
+#[test]
+fn an_ordinary_click_costs_no_look_and_neither_do_the_keys_after_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::an_ordinary_click_costs_no_look_and_neither_do_the_keys_after_it", an_ordinary_click_costs_no_look_and_neither_do_the_keys_after_it_now);
+}
+
+async fn an_ordinary_click_costs_no_look_and_neither_do_the_keys_after_it_now() {
     let click = |x: u32, button: &str| json!({ "type": "click", "x": x, "y": 200, "button": button });
     let key = |key: &str| json!({ "type": "key", "key": key });
     for (name, steps, reads) in [
@@ -621,8 +717,12 @@ async fn an_ordinary_click_costs_no_look_and_neither_do_the_keys_after_it() {
     }
 }
 
-#[tokio::test]
-async fn a_menu_that_only_closed_is_not_said_to_be_done() {
+#[test]
+fn a_menu_that_only_closed_is_not_said_to_be_done() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_menu_that_only_closed_is_not_said_to_be_done", a_menu_that_only_closed_is_not_said_to_be_done_now);
+}
+
+async fn a_menu_that_only_closed_is_not_said_to_be_done_now() {
     let page = || element("Apagar tudo", 20.0, 80.0, false);
     let unseen = "nothing shows that the entry was chosen";
     for (name, before, after, said) in [
@@ -672,8 +772,12 @@ fn a_list_from_before_the_window_moved_is_read_again() {
     }
 }
 
-#[tokio::test]
-async fn a_scroll_without_a_place_needs_a_picture_of_windows_that_stand_still() {
+#[test]
+fn a_scroll_without_a_place_needs_a_picture_of_windows_that_stand_still() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_scroll_without_a_place_needs_a_picture_of_windows_that_stand_still", a_scroll_without_a_place_needs_a_picture_of_windows_that_stand_still_now);
+}
+
+async fn a_scroll_without_a_place_needs_a_picture_of_windows_that_stand_still_now() {
     let scrolls = r#"{"say":"Pronto.","ops":[{"type":"scroll","dy":300}],"continue_loop":false}"#;
     // they stand still from the first answer on: the model decided by a picture of nobody knows which windows
     let ended = interrupted_by("scroll-restless", &[scrolls, scrolls, r#"{"done":true}"#], restless(), vec![here()]).await;
@@ -682,8 +786,12 @@ async fn a_scroll_without_a_place_needs_a_picture_of_windows_that_stand_still() 
 }
 
 /// With the menu of most apps open no window has the keyboard: that it is back in the window is that the menu closed.
-#[tokio::test]
-async fn the_keyboard_that_a_menu_gives_back_is_no_proof_that_the_entry_was_chosen() {
+#[test]
+fn the_keyboard_that_a_menu_gives_back_is_no_proof_that_the_entry_was_chosen() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::the_keyboard_that_a_menu_gives_back_is_no_proof_that_the_entry_was_chosen", the_keyboard_that_a_menu_gives_back_is_no_proof_that_the_entry_was_chosen_now);
+}
+
+async fn the_keyboard_that_a_menu_gives_back_is_no_proof_that_the_entry_was_chosen_now() {
     let of = |id: &str, elements| {
         let mut screen = listed(elements);
         screen.window_id = id.into();
@@ -721,8 +829,12 @@ async fn the_keyboard_that_a_menu_gives_back_is_no_proof_that_the_entry_was_chos
 }
 
 /// F89 and R-MENUS, N2: lume-comp takes a point of the window under a menu and a key for the menu itself.
-#[tokio::test]
-async fn with_a_menu_open_nothing_but_an_entry_or_escape_goes_out() {
+#[test]
+fn with_a_menu_open_nothing_but_an_entry_or_escape_goes_out() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::with_a_menu_open_nothing_but_an_entry_or_escape_goes_out", with_a_menu_open_nothing_but_an_entry_or_escape_goes_out_now);
+}
+
+async fn with_a_menu_open_nothing_but_an_entry_or_escape_goes_out_now() {
     // a button, and the field that has the keyboard: with the menu closed the user's text and Enter go there
     let page = || {
         let search = Element { states: 1 << 7 | 1 << 12 | 1 << 26, page: Some(1.0), ..element("Buscar", 80.0, 200.0, false) };
@@ -789,8 +901,12 @@ async fn with_a_menu_open_nothing_but_an_entry_or_escape_goes_out() {
 }
 
 /// The suggestions of the address bar are a list and no menu, and so is what a page draws by itself.
-#[tokio::test]
-async fn a_list_that_is_no_menu_holds_nothing_back() {
+#[test]
+fn a_list_that_is_no_menu_holds_nothing_back() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_list_that_is_no_menu_holds_nothing_back", a_list_that_is_no_menu_holds_nothing_back_now);
+}
+
+async fn a_list_that_is_no_menu_holds_nothing_back_now() {
     for role in ["item", "combo", "menuitem", "menu"] {
         let screen = || listed(vec![element("Endereço", 100.0, 20.0, true), Element { role, ..element("mercadolivre.com.br", 100.0, 60.0, false) }]);
         for asked in [json!({ "type": "key", "key": "Down" }), json!({ "type": "click", "target": "mercadolivre.com.br" })] {
@@ -804,8 +920,12 @@ async fn a_list_that_is_no_menu_holds_nothing_back() {
     }
 }
 
-#[tokio::test]
-async fn escape_closes_the_menu_and_the_rest_of_the_batch_goes_on() {
+#[test]
+fn escape_closes_the_menu_and_the_rest_of_the_batch_goes_on() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::escape_closes_the_menu_and_the_rest_of_the_batch_goes_on", escape_closes_the_menu_and_the_rest_of_the_batch_goes_on_now);
+}
+
+async fn escape_closes_the_menu_and_the_rest_of_the_batch_goes_on_now() {
     let page = || listed(vec![element("Ver detalhes", 20.0, 80.0, false)]);
     let open = || listed(vec![element("Ver detalhes", 20.0, 80.0, false), entry("Reload", 24.0, 88.0), entry("Print", 24.0, 148.0)]);
     for (name, closes, sends) in [("closes", true, 2), ("stays", false, 1)] {
@@ -824,8 +944,12 @@ async fn escape_closes_the_menu_and_the_rest_of_the_batch_goes_on() {
 }
 
 /// Where the picture shows the menu there is something else once it is closed.
-#[tokio::test]
-async fn a_picture_of_a_menu_is_not_clicked_by_once_escape_closed_it() {
+#[test]
+fn a_picture_of_a_menu_is_not_clicked_by_once_escape_closed_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_picture_of_a_menu_is_not_clicked_by_once_escape_closed_it", a_picture_of_a_menu_is_not_clicked_by_once_escape_closed_it_now);
+}
+
+async fn a_picture_of_a_menu_is_not_clicked_by_once_escape_closed_it_now() {
     let (sock, seen) = fake_comp_showing("menu-escape-point", "ok", vec![Some(here())]);
     let shared = acting(&sock);
     a_picture();
@@ -840,8 +964,12 @@ async fn a_picture_of_a_menu_is_not_clicked_by_once_escape_closed_it() {
 }
 
 /// A picture of before the menu shows what is under it.
-#[tokio::test]
-async fn a_picture_from_before_the_menu_opened_is_not_clicked_by() {
+#[test]
+fn a_picture_from_before_the_menu_opened_is_not_clicked_by() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_picture_from_before_the_menu_opened_is_not_clicked_by", a_picture_from_before_the_menu_opened_is_not_clicked_by_now);
+}
+
+async fn a_picture_from_before_the_menu_opened_is_not_clicked_by_now() {
     let page = || listed(vec![element("Apagar tudo", 20.0, 80.0, false)]);
     let (sock, seen) = fake_comp_showing("menu-older-picture", "ok", vec![Some(here())]);
     let shared = acting(&sock);
@@ -863,8 +991,12 @@ async fn a_picture_from_before_the_menu_opened_is_not_clicked_by() {
 }
 
 /// The app of an open menu says nothing of it, and the widget under the point has a place of its own.
-#[tokio::test]
-async fn a_point_in_a_menu_that_nobody_lists_is_not_moved_to_the_widget_under_it() {
+#[test]
+fn a_point_in_a_menu_that_nobody_lists_is_not_moved_to_the_widget_under_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_point_in_a_menu_that_nobody_lists_is_not_moved_to_the_widget_under_it", a_point_in_a_menu_that_nobody_lists_is_not_moved_to_the_widget_under_it_now);
+}
+
+async fn a_point_in_a_menu_that_nobody_lists_is_not_moved_to_the_widget_under_it_now() {
     for (name, windows, at, touched) in [("gtk", in_a_menu(), (200.0, 200.0), 0), ("none", here(), (205.0, 195.0), 1)] {
         let name = format!("menu-snap-silent-{name}");
         let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(windows)]);
@@ -880,8 +1012,12 @@ async fn a_point_in_a_menu_that_nobody_lists_is_not_moved_to_the_widget_under_it
 }
 
 /// R-MENUS, I5: with the menu of most apps open no window is in front, and nobody knows whose the element is.
-#[tokio::test]
-async fn an_element_is_not_touched_while_no_window_has_the_keyboard() {
+#[test]
+fn an_element_is_not_touched_while_no_window_has_the_keyboard() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::an_element_is_not_touched_while_no_window_has_the_keyboard", an_element_is_not_touched_while_no_window_has_the_keyboard_now);
+}
+
+async fn an_element_is_not_touched_while_no_window_has_the_keyboard_now() {
     let (sock, _) = fake_comp_showing("menu-element", "ok", vec![Some(in_a_menu())]);
     let shared = acting(&sock);
     let field = element("Nome", 100.0, 100.0, true);
@@ -893,8 +1029,12 @@ async fn an_element_is_not_touched_while_no_window_has_the_keyboard() {
 
 /// The user holds the button and goes to another window: the wait for the button and the one for the window add up to no
 /// more than one of each, Esc twice cuts both, and nothing goes to the other window.
-#[tokio::test]
-async fn a_button_held_and_a_window_in_doubt_have_one_end() {
+#[test]
+fn a_button_held_and_a_window_in_doubt_have_one_end() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_button_held_and_a_window_in_doubt_have_one_end", a_button_held_and_a_window_in_doubt_have_one_end_now);
+}
+
+async fn a_button_held_and_a_window_in_doubt_have_one_end_now() {
     for esc in [true, false] {
         let name = if esc { "holds-doubt-esc" } else { "holds-doubt" };
         let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["grabbed", "2"], Some("grabbed")))]);
@@ -930,8 +1070,12 @@ async fn a_button_held_and_a_window_in_doubt_have_one_end() {
 }
 
 /// R-PILHA, N2: the second step stays in, and the click before it proves no more for that.
-#[tokio::test]
-async fn a_batch_that_stops_after_a_click_in_a_menu_does_not_say_that_it_was_chosen() {
+#[test]
+fn a_batch_that_stops_after_a_click_in_a_menu_does_not_say_that_it_was_chosen() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_batch_that_stops_after_a_click_in_a_menu_does_not_say_that_it_was_chosen", a_batch_that_stops_after_a_click_in_a_menu_does_not_say_that_it_was_chosen_now);
+}
+
+async fn a_batch_that_stops_after_a_click_in_a_menu_does_not_say_that_it_was_chosen_now() {
     let submenu = || listed(vec![element("Apagar tudo", 20.0, 80.0, false), entry("Reload", 24.0, 88.0), entry("Print", 24.0, 148.0), entry("Cor", 200.0, 88.0)]);
     let nobody = || {
         let mut screen = listed(vec![]);
@@ -1068,8 +1212,12 @@ fn an_entry_is_known_by_its_name_and_its_place() {
 
 /// The window lost the keyboard, and lume-comp says that no menu is open: what is at that place is the button that was
 /// pressed. With a menu of GTK over it, it is an entry.
-#[tokio::test]
-async fn a_window_without_the_keyboard_is_no_menu() {
+#[test]
+fn a_window_without_the_keyboard_is_no_menu() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_window_without_the_keyboard_is_no_menu", a_window_without_the_keyboard_is_no_menu_now);
+}
+
+async fn a_window_without_the_keyboard_is_no_menu_now() {
     let ok = || listed(vec![element("OK", 100.0, 200.0, false)]);
     let (x, y) = ok().elements[0].rect.center();
     let plan = |op: Value| json!({ "ops": [op], "continue_loop": true }).to_string();
@@ -1085,8 +1233,12 @@ async fn a_window_without_the_keyboard_is_no_menu() {
 }
 
 /// J1: what a menu covers, or what is beside its opener, is not the entry. The name is, wherever the menu came up.
-#[tokio::test]
-async fn an_entry_is_not_what_is_behind_its_menu() {
+#[test]
+fn an_entry_is_not_what_is_behind_its_menu() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::an_entry_is_not_what_is_behind_its_menu", an_entry_is_not_what_is_behind_its_menu_now);
+}
+
+async fn an_entry_is_not_what_is_behind_its_menu_now() {
     let wide = |y: f64| {
         let mut file = element("relatório.pdf", 20.0, y, false);
         (file.rect.w, file.rect.h) = (400.0, 30.0);
@@ -1123,8 +1275,12 @@ async fn an_entry_is_not_what_is_behind_its_menu() {
 }
 
 /// An entry that ends in "…" opens a box, whose button does what was asked for.
-#[tokio::test]
-async fn the_button_of_a_box_is_not_the_entry_that_opened_it() {
+#[test]
+fn the_button_of_a_box_is_not_the_entry_that_opened_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::the_button_of_a_box_is_not_the_entry_that_opened_it", the_button_of_a_box_is_not_the_entry_that_opened_it_now);
+}
+
+async fn the_button_of_a_box_is_not_the_entry_that_opened_it_now() {
     let plan = |target: &str| json!({ "ops": [{ "type": "click", "target": target }], "continue_loop": true }).to_string();
     for (name, prompt) in [("Excluir", "exclui este arquivo"), ("Renomear", "renomeia este arquivo"), ("Imprimir", "imprime este arquivo")] {
         let bar = || Element { role: "menu", ..element("Arquivo", 20.0, 10.0, false) };
@@ -1142,8 +1298,12 @@ async fn the_button_of_a_box_is_not_the_entry_that_opened_it() {
 }
 
 /// R-PILHA2, N3: a menu that is still open is not the request carried out, whoever opened it.
-#[tokio::test]
-async fn a_menu_that_is_still_open_ends_no_request_as_done() {
+#[test]
+fn a_menu_that_is_still_open_ends_no_request_as_done() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_menu_that_is_still_open_ends_no_request_as_done", a_menu_that_is_still_open_ends_no_request_as_done_now);
+}
+
+async fn a_menu_that_is_still_open_ends_no_request_as_done_now() {
     const EXPANDED: u64 = 1 << 10;
     let file = |states: u64| Element { role: "menu", states, ..element("Arquivo", 20.0, 80.0, false) };
     let page = || listed(vec![file(0)]);
@@ -1184,8 +1344,12 @@ fn gtk() -> WmState {
 
 /// What the Dive opened is told of as it is, after one more look, and never as the request carried out. What was asked
 /// does not count: the sentences are those of the reviews, and all of them get the same.
-#[tokio::test]
-async fn an_open_menu_ends_every_request_in_the_same_way() {
+#[test]
+fn an_open_menu_ends_every_request_in_the_same_way() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::an_open_menu_ends_every_request_in_the_same_way", an_open_menu_ends_every_request_in_the_same_way_now);
+}
+
+async fn an_open_menu_ends_every_request_in_the_same_way_now() {
     let file = || Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) };
     let open = || listed(vec![file(), entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)]);
     let opens = json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": "Arquivo" }], "continue_loop": false }).to_string();
@@ -1215,8 +1379,12 @@ async fn an_open_menu_ends_every_request_in_the_same_way() {
 }
 
 /// The other ways that a request ends with a menu that came up.
-#[tokio::test]
-async fn the_look_at_an_open_menu_may_choose_in_it() {
+#[test]
+fn the_look_at_an_open_menu_may_choose_in_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::the_look_at_an_open_menu_may_choose_in_it", the_look_at_an_open_menu_may_choose_in_it_now);
+}
+
+async fn the_look_at_an_open_menu_may_choose_in_it_now() {
     let file = || Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) };
     let open = || listed(vec![file(), entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)]);
     let done = || listed(vec![file(), element("Relatório exportado", 300.0, 300.0, false)]);
@@ -1235,8 +1403,12 @@ async fn the_look_at_an_open_menu_may_choose_in_it() {
 
 /// R-INSTALA on 62aad051, L1: what was done before the menu opened is told too, and a press that nobody saw work is no
 /// success because a menu opened after it.
-#[tokio::test]
-async fn an_open_menu_does_not_hide_what_was_done_before_it() {
+#[test]
+fn an_open_menu_does_not_hide_what_was_done_before_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::an_open_menu_does_not_hide_what_was_done_before_it", an_open_menu_does_not_hide_what_was_done_before_it_now);
+}
+
+async fn an_open_menu_does_not_hide_what_was_done_before_it_now() {
     let page = |more: Vec<Element>| listed([vec![Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) }, element("Negrito", 300.0, 80.0, false)], more].concat());
     let entries = || vec![entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)];
     let on = || element("Negrito ligado", 300.0, 300.0, false);
@@ -1265,8 +1437,12 @@ async fn an_open_menu_does_not_hide_what_was_done_before_it() {
 }
 
 /// A file has the name of the menu: the Dive asks, and "o menu" is the request of before, for the model.
-#[tokio::test]
-async fn a_menu_and_a_file_of_one_name_are_asked_about() {
+#[test]
+fn a_menu_and_a_file_of_one_name_are_asked_about() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_menu_and_a_file_of_one_name_are_asked_about", a_menu_and_a_file_of_one_name_are_asked_about_now);
+}
+
+async fn a_menu_and_a_file_of_one_name_are_asked_about_now() {
     let home = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lume-dived-either-{}", std::process::id()));
     fs::create_dir_all(home.join("Documents")).unwrap();
     fs::write(home.join("Documents/menu.txt"), "x").unwrap();
@@ -1304,8 +1480,12 @@ async fn a_menu_and_a_file_of_one_name_are_asked_about() {
 }
 
 /// L2: the menu of before is no answer once an app or a window was asked for.
-#[tokio::test]
-async fn a_menu_is_not_told_of_after_something_else_was_opened() {
+#[test]
+fn a_menu_is_not_told_of_after_something_else_was_opened() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_menu_is_not_told_of_after_something_else_was_opened", a_menu_is_not_told_of_after_something_else_was_opened_now);
+}
+
+async fn a_menu_is_not_told_of_after_something_else_was_opened_now() {
     let page = |more: Vec<Element>| listed([vec![Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) }], more].concat());
     let opens = json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": "Arquivo" }], "continue_loop": false }).to_string();
     for (name, plan) in [("app", json!({ "say": "Abrindo.", "open": { "app": "notas" } })), ("window", json!({ "say": "Indo.", "window": { "type": "focus_window", "id": "1" } }))] {
@@ -1316,8 +1496,12 @@ async fn a_menu_is_not_told_of_after_something_else_was_opened() {
 }
 
 /// L3: the right button on a field opens a menu, and nothing is written there.
-#[tokio::test]
-async fn the_menu_of_the_right_button_on_a_field_is_a_menu() {
+#[test]
+fn the_menu_of_the_right_button_on_a_field_is_a_menu() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::the_menu_of_the_right_button_on_a_field_is_a_menu", the_menu_of_the_right_button_on_a_field_is_a_menu_now);
+}
+
+async fn the_menu_of_the_right_button_on_a_field_is_a_menu_now() {
     let plan = json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": "Buscar", "button": "right" }], "continue_loop": false }).to_string();
     let says = [&plan[..], r#"{"say":"","done":true}"#];
     let page = listed(vec![field()]);
@@ -1330,8 +1514,12 @@ fn field() -> Element {
 }
 
 /// J2: what comes up under a field while the Dive types, or once it clicked there, is a list of suggestions.
-#[tokio::test]
-async fn suggestions_under_a_field_are_no_menu() {
+#[test]
+fn suggestions_under_a_field_are_no_menu() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::suggestions_under_a_field_are_no_menu", suggestions_under_a_field_are_no_menu_now);
+}
+
+async fn suggestions_under_a_field_are_no_menu_now() {
     let page = || listed(vec![field()]);
     for (name, op) in [("types", json!({ "type": "type_text", "text": "sapato", "target": "Buscar" })), ("clicks", json!({ "type": "click", "target": "Buscar" }))] {
         let plan = json!({ "say": "Pronto.", "ops": [op], "continue_loop": false }).to_string();
@@ -1343,8 +1531,12 @@ async fn suggestions_under_a_field_are_no_menu() {
 }
 
 /// D2: the menu that is open in the end counts, and not that this plan opened it.
-#[tokio::test]
-async fn pointing_at_an_entry_or_scrolling_in_a_menu_carries_nothing_out() {
+#[test]
+fn pointing_at_an_entry_or_scrolling_in_a_menu_carries_nothing_out() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::pointing_at_an_entry_or_scrolling_in_a_menu_carries_nothing_out", pointing_at_an_entry_or_scrolling_in_a_menu_carries_nothing_out_now);
+}
+
+async fn pointing_at_an_entry_or_scrolling_in_a_menu_carries_nothing_out_now() {
     let file = || Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) };
     let page = || listed(vec![file()]);
     let open = || listed(vec![file(), entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)]);
@@ -1400,8 +1592,12 @@ fn whether_a_menu_is_open_is_told_by_the_list_or_by_lume_comp() {
 }
 
 /// R-INSTALA, A4: the Escape that did not go out is still to come.
-#[tokio::test]
-async fn the_last_escape_is_not_spent_when_the_window_in_front_changed() {
+#[test]
+fn the_last_escape_is_not_spent_when_the_window_in_front_changed() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::the_last_escape_is_not_spent_when_the_window_in_front_changed", the_last_escape_is_not_spent_when_the_window_in_front_changed_now);
+}
+
+async fn the_last_escape_is_not_spent_when_the_window_in_front_changed_now() {
     let (sock, seen) = fake_comp_showing("menu-escape-kept", "ok", vec![Some(here())]);
     let shared = acting(&sock);
     describe_screen(Some(with_menu()));
@@ -1423,8 +1619,12 @@ async fn the_last_escape_is_not_spent_when_the_window_in_front_changed() {
 }
 
 /// Its turn comes back three times at most: one that can never go out has an end before the one of all batches.
-#[tokio::test]
-async fn an_escape_that_never_goes_out_is_tried_three_times() {
+#[test]
+fn an_escape_that_never_goes_out_is_tried_three_times() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::an_escape_that_never_goes_out_is_tried_three_times", an_escape_that_never_goes_out_is_tried_three_times_now);
+}
+
+async fn an_escape_that_never_goes_out_is_tried_three_times_now() {
     let (sock, seen) = fake_comp_showing("menu-escape-never", "ok", vec![Some(here())]);
     let shared = acting(&sock);
     describe_screen(Some(with_menu()));
@@ -1451,8 +1651,12 @@ async fn an_escape_that_never_goes_out_is_tried_three_times() {
 }
 
 /// After the last try one Escape goes out, so that the menu does not stay on the screen.
-#[tokio::test]
-async fn one_escape_goes_out_after_the_last_try_and_gives_no_more_of_them() {
+#[test]
+fn one_escape_goes_out_after_the_last_try_and_gives_no_more_of_them() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::one_escape_goes_out_after_the_last_try_and_gives_no_more_of_them", one_escape_goes_out_after_the_last_try_and_gives_no_more_of_them_now);
+}
+
+async fn one_escape_goes_out_after_the_last_try_and_gives_no_more_of_them_now() {
     let key = |key: &str| json!({ "type": "key", "key": key });
     let (sock, seen) = fake_comp_showing("menu-last-escape", "ok", vec![Some(here())]);
     let shared = acting(&sock);
@@ -1487,8 +1691,12 @@ async fn one_escape_goes_out_after_the_last_try_and_gives_no_more_of_them() {
 }
 
 /// R-PILHA2, n2: a try that lume-comp turned down is nothing that the Dive did.
-#[tokio::test]
-async fn a_try_while_the_button_is_held_does_not_make_the_next_window_the_dives() {
+#[test]
+fn a_try_while_the_button_is_held_does_not_make_the_next_window_the_dives() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_try_while_the_button_is_held_does_not_make_the_next_window_the_dives", a_try_while_the_button_is_held_does_not_make_the_next_window_the_dives_now);
+}
+
+async fn a_try_while_the_button_is_held_does_not_make_the_next_window_the_dives_now() {
     let (sock, seen) = fake_comp_showing("holds-no-act", "ok", vec![Some(showing(&["grabbed", "2"], Some("grabbed")))]);
     let shared = acting(&sock);
     shared.lock().await.config.claude_bin = Some(FakeCli::mute("holds-no-act").bin);
@@ -1515,8 +1723,12 @@ async fn only_asks(shared: &Arc<Mutex<SharedState>>, asked: &str) {
 
 /// In a menu that nobody lists what is under it does not count, whatever it is called. What the model calls the entry tells,
 /// and without a name, or with one of something that is asked about, the user is asked.
-#[tokio::test]
-async fn an_entry_that_nobody_lists_is_judged_by_what_it_is_called() {
+#[test]
+fn an_entry_that_nobody_lists_is_judged_by_what_it_is_called() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::an_entry_that_nobody_lists_is_judged_by_what_it_is_called", an_entry_that_nobody_lists_is_judged_by_what_it_is_called_now);
+}
+
+async fn an_entry_that_nobody_lists_is_judged_by_what_it_is_called_now() {
     for (i, (asked, name, under, goes)) in [
         ("exporta o relatório", Some("Exportar"), "Ver detalhes", true),
         ("exporta o relatório", Some("Exportar"), "Apagar tudo", true),
@@ -1563,8 +1775,12 @@ async fn an_entry_that_nobody_lists_is_judged_by_what_it_is_called() {
 
 /// Nobody knows the name of such an entry, and the question says so. The yes is for the menu that was open: once it is
 /// closed the click would land on what was under it, and the menu of another window is another menu.
-#[tokio::test]
-async fn a_yes_to_an_entry_that_nobody_lists_is_for_the_menu_that_is_open() {
+#[test]
+fn a_yes_to_an_entry_that_nobody_lists_is_for_the_menu_that_is_open() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::a_yes_to_an_entry_that_nobody_lists_is_for_the_menu_that_is_open", a_yes_to_an_entry_that_nobody_lists_is_for_the_menu_that_is_open_now);
+}
+
+async fn a_yes_to_an_entry_that_nobody_lists_is_for_the_menu_that_is_open_now() {
     let two = |of: &str| {
         let mut wm = gtk();
         wm.windows.push(window("2", "gimp", (900, 0, 300, 600), false));
@@ -1605,8 +1821,12 @@ async fn a_yes_to_an_entry_that_nobody_lists_is_for_the_menu_that_is_open() {
 }
 
 /// An entry that the app lists is judged by its name, as any button is.
-#[tokio::test]
-async fn an_entry_that_is_listed_is_judged_by_its_name() {
+#[test]
+fn an_entry_that_is_listed_is_judged_by_its_name() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::an_entry_that_is_listed_is_judged_by_its_name", an_entry_that_is_listed_is_judged_by_its_name_now);
+}
+
+async fn an_entry_that_is_listed_is_judged_by_its_name_now() {
     let menu = |more: Vec<Element>| listed([vec![element("Ver detalhes", 20.0, 80.0, false), entry("Exportar", 24.0, 88.0), entry("Excluir", 24.0, 148.0)], more].concat());
     for (i, (asked, target, more, goes)) in [
         ("exporta o relatório", "Exportar", vec![], true),
@@ -1632,8 +1852,12 @@ async fn an_entry_that_is_listed_is_judged_by_its_name() {
 
 /// "Excluir…" only opens the box that asks, so the order is still there for the button in it. "Excluir" does it, and the
 /// order is spent, but for the button of the box that this very click brought up in the same program.
-#[tokio::test]
-async fn an_order_to_erase_is_spent_by_the_entry_that_does_it_and_not_by_the_one_that_asks() {
+#[test]
+fn an_order_to_erase_is_spent_by_the_entry_that_does_it_and_not_by_the_one_that_asks() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::an_order_to_erase_is_spent_by_the_entry_that_does_it_and_not_by_the_one_that_asks", an_order_to_erase_is_spent_by_the_entry_that_does_it_and_not_by_the_one_that_asks_now);
+}
+
+async fn an_order_to_erase_is_spent_by_the_entry_that_does_it_and_not_by_the_one_that_asks_now() {
     let other = start(Path::new("cat"), &[]);
     let own = window("3", "chromium", PLACE, false).pid;
     let both = |pid: u32, front: &str| {
@@ -1688,8 +1912,12 @@ async fn an_order_to_erase_is_spent_by_the_entry_that_does_it_and_not_by_the_one
 }
 
 /// The entry erased at once, and its menu is open again.
-#[tokio::test]
-async fn an_entry_that_erases_at_once_erases_one_thing_for_one_order() {
+#[test]
+fn an_entry_that_erases_at_once_erases_one_thing_for_one_order() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::an_entry_that_erases_at_once_erases_one_thing_for_one_order", an_entry_that_erases_at_once_erases_one_thing_for_one_order_now);
+}
+
+async fn an_entry_that_erases_at_once_erases_one_thing_for_one_order_now() {
     let (sock, seen) = fake_comp_showing("menu-spends-twice", "ok", vec![Some(here())]);
     let shared = acting(&sock);
     // The same process is asked about each picture.
@@ -1711,8 +1939,12 @@ async fn an_entry_that_erases_at_once_erases_one_thing_for_one_order() {
 
 /// Nobody lists the entry, and the user says yes to it. The box that it brings up is the rest of that act: one question in all,
 /// whatever the model called the entry.
-#[tokio::test]
-async fn the_box_of_an_entry_that_nobody_lists_asks_no_second_time() {
+#[test]
+fn the_box_of_an_entry_that_nobody_lists_asks_no_second_time() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menus::the_box_of_an_entry_that_nobody_lists_asks_no_second_time", the_box_of_an_entry_that_nobody_lists_asks_no_second_time_now);
+}
+
+async fn the_box_of_an_entry_that_nobody_lists_asks_no_second_time_now() {
     for (name, said) in [("named", Some("Excluir")), ("unnamed", None)] {
         let name = format!("menu-box-of-{name}");
         let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(gtk())]);

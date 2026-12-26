@@ -64,8 +64,12 @@ async fn in_time(shared: &Arc<Mutex<SharedState>>, is: impl Fn(&SharedState) -> 
     false
 }
 
-#[tokio::test]
-async fn a_file_that_says_on_brings_the_dive_up_on_with_no_click_and_the_apps_are_asked_to_describe_themselves() {
+#[test]
+fn a_file_that_says_on_brings_the_dive_up_on_with_no_click_and_the_apps_are_asked_to_describe_themselves() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::at_the_start::a_file_that_says_on_brings_the_dive_up_on_with_no_click_and_the_apps_are_asked_to_describe_themselves", a_file_that_says_on_brings_the_dive_up_on_with_no_click_and_the_apps_are_asked_to_describe_themselves_now);
+}
+
+async fn a_file_that_says_on_brings_the_dive_up_on_with_no_click_and_the_apps_are_asked_to_describe_themselves_now() {
     let (file, socket) = session_with("start-on", &on_now());
     comp_at(&socket, &lume_wm::lume_comp::NEEDED);
     let shared = go("start-on", &file, &socket).await;
@@ -85,8 +89,12 @@ async fn a_file_that_says_on_brings_the_dive_up_on_with_no_click_and_the_apps_ar
     }
 }
 
-#[tokio::test]
-async fn a_daemon_that_starts_before_lume_comp_stays_on_and_needs_no_click_once_it_is_there() {
+#[test]
+fn a_daemon_that_starts_before_lume_comp_stays_on_and_needs_no_click_once_it_is_there() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::at_the_start::a_daemon_that_starts_before_lume_comp_stays_on_and_needs_no_click_once_it_is_there", a_daemon_that_starts_before_lume_comp_stays_on_and_needs_no_click_once_it_is_there_now);
+}
+
+async fn a_daemon_that_starts_before_lume_comp_stays_on_and_needs_no_click_once_it_is_there_now() {
     let (file, socket) = session_with("start-first", &on_now());
     let shared = go("start-first", &file, &socket).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
@@ -102,8 +110,12 @@ async fn a_daemon_that_starts_before_lume_comp_stays_on_and_needs_no_click_once_
     assert!(shared.lock().await.config.enabled && saved(&file)["enabled"] == true);
 }
 
-#[tokio::test]
-async fn a_file_that_says_on_with_an_older_lume_comp_there_already_is_turned_off_and_says_why() {
+#[test]
+fn a_file_that_says_on_with_an_older_lume_comp_there_already_is_turned_off_and_says_why() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::at_the_start::a_file_that_says_on_with_an_older_lume_comp_there_already_is_turned_off_and_says_why", a_file_that_says_on_with_an_older_lume_comp_there_already_is_turned_off_and_says_why_now);
+}
+
+async fn a_file_that_says_on_with_an_older_lume_comp_there_already_is_turned_off_and_says_why_now() {
     for (name, features) in [("start-comp26", &["pinned_target", "dive_turn"][..]), ("start-comp25", &[][..])] {
         let (file, socket) = session_with(name, &on_now());
         comp_at(&socket, features);

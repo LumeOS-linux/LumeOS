@@ -43,8 +43,12 @@ async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
     assert!(tokio::time::timeout(Duration::from_secs(5), waits).await.is_ok(), "{what}");
 }
 
-#[tokio::test]
-async fn esc_twice_between_two_batches_turns_the_second_down() {
+#[test]
+fn esc_twice_between_two_batches_turns_the_second_down() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::esc_between::esc_twice_between_two_batches_turns_the_second_down", esc_twice_between_two_batches_turns_the_second_down_now);
+}
+
+async fn esc_twice_between_two_batches_turns_the_second_down_now() {
     let (shared, seen, mark) = begins("turn-between", LONG);
     assert!(asks_as(&shared, Peer::Other, &a_key()).await.ok);
     let number = ear(&shared).await.expect("it listens");
@@ -62,8 +66,12 @@ async fn esc_twice_between_two_batches_turns_the_second_down() {
 }
 
 /// The next batch is there before the daemon hears of it: lume-comp turns it down by the turn it is asked for with.
-#[tokio::test]
-async fn esc_twice_that_the_daemon_did_not_hear_of_yet_turns_the_next_batch_down() {
+#[test]
+fn esc_twice_that_the_daemon_did_not_hear_of_yet_turns_the_next_batch_down() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::esc_between::esc_twice_that_the_daemon_did_not_hear_of_yet_turns_the_next_batch_down", esc_twice_that_the_daemon_did_not_hear_of_yet_turns_the_next_batch_down_now);
+}
+
+async fn esc_twice_that_the_daemon_did_not_hear_of_yet_turns_the_next_batch_down_now() {
     let (shared, seen, _) = begins("turn-unheard", LONG);
     for sent in 1..=2 {
         assert!(asks_as(&shared, Peer::Other, &a_key()).await.ok && inputs(&seen) == sent);
@@ -76,8 +84,12 @@ async fn esc_twice_that_the_daemon_did_not_hear_of_yet_turns_the_next_batch_down
     assert!(shared.lock().await.status.outside_shut && inputs(&seen) == 2);
 }
 
-#[tokio::test]
-async fn a_request_of_the_user_begins_while_esc_is_listened_for() {
+#[test]
+fn a_request_of_the_user_begins_while_esc_is_listened_for() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::esc_between::a_request_of_the_user_begins_while_esc_is_listened_for", a_request_of_the_user_begins_while_esc_is_listened_for_now);
+}
+
+async fn a_request_of_the_user_begins_while_esc_is_listened_for_now() {
     let (shared, seen, _) = begins("turn-users", LONG);
     assert!(asks_as(&shared, Peer::Other, &a_key()).await.ok);
     let number = ear(&shared).await.expect("it listens");
@@ -112,8 +124,12 @@ async fn a_request_of_the_user_begins_while_esc_is_listened_for() {
     assert_eq!(st.stopped_by, Some(ESCAPED));
 }
 
-#[tokio::test]
-async fn after_a_while_without_an_act_it_is_over_and_nothing_is_left() {
+#[test]
+fn after_a_while_without_an_act_it_is_over_and_nothing_is_left() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::esc_between::after_a_while_without_an_act_it_is_over_and_nothing_is_left", after_a_while_without_an_act_it_is_over_and_nothing_is_left_now);
+}
+
+async fn after_a_while_without_an_act_it_is_over_and_nothing_is_left_now() {
     let (shared, seen, mark) = begins("turn-ends", Duration::from_millis(250));
     assert!(asks_as(&shared, Peer::Other, &a_key()).await.ok);
     let number = ear(&shared).await.expect("it listens");
@@ -130,8 +146,12 @@ async fn after_a_while_without_an_act_it_is_over_and_nothing_is_left() {
     assert!(asks_as(&shared, Peer::Other, &a_key()).await.ok);
 }
 
-#[tokio::test]
-async fn only_what_went_out_is_listened_after_and_no_program_ends_it() {
+#[test]
+fn only_what_went_out_is_listened_after_and_no_program_ends_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::esc_between::only_what_went_out_is_listened_after_and_no_program_ends_it", only_what_went_out_is_listened_after_and_no_program_ends_it_now);
+}
+
+async fn only_what_went_out_is_listened_after_and_no_program_ends_it_now() {
     let (shared, seen, _) = begins("turn-only-acts", LONG);
     let quiet = [turned_down(), ClientRequest::McpContext { include_a11y: false }, ClientRequest::GetStatus];
     for req in &quiet {
@@ -162,8 +182,12 @@ async fn only_what_went_out_is_listened_after_and_no_program_ends_it() {
 }
 
 /// Where nobody would hear Esc no program outside acts until the user lets it.
-#[tokio::test]
-async fn what_cannot_be_listened_to_counts_as_stopped() {
+#[test]
+fn what_cannot_be_listened_to_counts_as_stopped() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::esc_between::what_cannot_be_listened_to_counts_as_stopped", what_cannot_be_listened_to_counts_as_stopped_now);
+}
+
+async fn what_cannot_be_listened_to_counts_as_stopped_now() {
     // lume-comp turns it down, as with the screen locked, or goes away a moment later
     for name in ["turn-refused", "turn-cut"] {
         let (shared, seen, mark) = begins(name, LONG);
@@ -188,8 +212,12 @@ async fn what_cannot_be_listened_to_counts_as_stopped() {
     }
 }
 
-#[tokio::test]
-async fn a_dive_turned_off_listens_to_nothing() {
+#[test]
+fn a_dive_turned_off_listens_to_nothing() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::esc_between::a_dive_turned_off_listens_to_nothing", a_dive_turned_off_listens_to_nothing_now);
+}
+
+async fn a_dive_turned_off_listens_to_nothing_now() {
     let (shared, _, mark) = begins("turn-off", LONG);
     assert!(asks_as(&shared, Peer::Other, &a_key()).await.ok && ear(&shared).await.is_some());
     shared.lock().await.allow(DiveMode::Act, false);
@@ -197,8 +225,12 @@ async fn a_dive_turned_off_listens_to_nothing() {
 }
 
 /// A program may ask through the Dive itself, one request after the other.
-#[tokio::test]
-async fn a_request_that_a_program_makes_is_listened_after_as_well() {
+#[test]
+fn a_request_that_a_program_makes_is_listened_after_as_well() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::esc_between::a_request_that_a_program_makes_is_listened_after_as_well", a_request_that_a_program_makes_is_listened_after_as_well_now);
+}
+
+async fn a_request_that_a_program_makes_is_listened_after_as_well_now() {
     for (peer, listens) in [(Peer::Other, true), (Peer::Hud, false)] {
         let (shared, seen, _) = begins(&format!("turn-asked-{listens}"), LONG);
         assert!(asks_as(&shared, peer, &a_prompt("rola pra baixo")).await.ok);
@@ -217,8 +249,12 @@ async fn a_request_that_a_program_makes_is_listened_after_as_well() {
 }
 
 /// R-PILHA, N1: however the request of a program ends, Esc twice after it is heard, or nobody outside acts.
-#[tokio::test]
-async fn a_request_of_a_program_that_is_cut_short_is_listened_after_as_well() {
+#[test]
+fn a_request_of_a_program_that_is_cut_short_is_listened_after_as_well() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::esc_between::a_request_of_a_program_that_is_cut_short_is_listened_after_as_well", a_request_of_a_program_that_is_cut_short_is_listened_after_as_well_now);
+}
+
+async fn a_request_of_a_program_that_is_cut_short_is_listened_after_as_well_now() {
     for (name, shuts) in [("stop", false), ("replaced", false), ("users", false), ("left", false), ("locked", true), ("lost", true), ("on-its-way", false)] {
         let (shared, seen, _) = begins(&format!("turn-short-{name}"), LONG);
         let slow = FakeCli::mute(&format!("turn-short-{name}"));
@@ -269,8 +305,12 @@ async fn a_request_of_a_program_that_is_cut_short_is_listened_after_as_well() {
 }
 
 /// R-PILHA, m1.
-#[tokio::test]
-async fn a_program_that_takes_pictures_all_along_does_not_make_it_longer() {
+#[test]
+fn a_program_that_takes_pictures_all_along_does_not_make_it_longer() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::esc_between::a_program_that_takes_pictures_all_along_does_not_make_it_longer", a_program_that_takes_pictures_all_along_does_not_make_it_longer_now);
+}
+
+async fn a_program_that_takes_pictures_all_along_does_not_make_it_longer_now() {
     let (shared, _, _) = begins("turn-pictures", Duration::from_millis(250));
     assert!(asks_as(&shared, Peer::Other, &a_key()).await.ok);
     let began = Instant::now();

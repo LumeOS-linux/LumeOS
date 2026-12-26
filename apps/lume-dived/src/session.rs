@@ -153,8 +153,12 @@ mod tests {
         DiveInputOp::KeyCombo { keys: vec!["Tab".into()] }
     }
 
-    #[tokio::test]
-    async fn a_test_gives_no_input_to_the_compositor_of_the_session() {
+    #[test]
+    fn a_test_gives_no_input_to_the_compositor_of_the_session() {
+        crate::daemon::tests::stack::stays_within("session::a_test_gives_no_input_to_the_compositor_of_the_session", a_test_gives_no_input_to_the_compositor_of_the_session_now);
+    }
+
+    async fn a_test_gives_no_input_to_the_compositor_of_the_session_now() {
         let shared = unprepared();
         let comp = shared.lock().await.comp.clone();
         assert_ne!(comp.socket_path(), LumeCompBackend::new().socket_path());
@@ -166,8 +170,12 @@ mod tests {
     }
 
     /// The input itself, for who comes past the reading of the windows: it goes to the socket of the daemon.
-    #[tokio::test]
-    async fn a_test_gets_no_controls_from_the_compositor_of_the_session() {
+    #[test]
+    fn a_test_gets_no_controls_from_the_compositor_of_the_session() {
+        crate::daemon::tests::stack::stays_within("session::a_test_gets_no_controls_from_the_compositor_of_the_session", a_test_gets_no_controls_from_the_compositor_of_the_session_now);
+    }
+
+    async fn a_test_gets_no_controls_from_the_compositor_of_the_session_now() {
         let shared = unprepared();
         let refused = take_lease(&shared).await.err().expect("no controls").to_string();
         assert!(![crate::daemon::STOPPED, crate::daemon::DIVE_OFF].contains(&refused.as_str()), "asked for, and refused: {refused}");
@@ -203,8 +211,12 @@ mod tests {
         std::fs::remove_dir_all(&own).unwrap();
     }
 
-    #[tokio::test]
-    async fn a_test_leaves_what_is_the_users_alone() {
+    #[test]
+    fn a_test_leaves_what_is_the_users_alone() {
+        crate::daemon::tests::stack::stays_within("session::a_test_leaves_what_is_the_users_alone", a_test_leaves_what_is_the_users_alone_now);
+    }
+
+    async fn a_test_leaves_what_is_the_users_alone_now() {
         // the home of a test is a temporary one, so this names a real place
         for file in [settings_file(), "/home/somebody/.config/lumeos/dive.json".into()] {
             assert!(save_config(&DiveConfig::default(), &file).is_err());

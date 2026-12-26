@@ -27,8 +27,12 @@ fn ask(steps: Vec<Value>) -> ClientRequest {
 }
 
 /// R-FREIO4, N1: another window came in front after the look, and the batch begins by pointing at the one that was seen.
-#[tokio::test]
-async fn a_key_after_pointing_is_for_the_window_that_was_seen() {
+#[test]
+fn a_key_after_pointing_is_for_the_window_that_was_seen() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::after_a_step::a_key_after_pointing_is_for_the_window_that_was_seen", a_key_after_pointing_is_for_the_window_that_was_seen_now);
+}
+
+async fn a_key_after_pointing_is_for_the_window_that_was_seen_now() {
     let at = |kind: &str| json!({ "type": kind, "x": 100, "y": 100, "dy": 300 });
     describes_nothing("1");
     for (name, first) in [("hover", vec![at("hover")]), ("scroll", vec![at("scroll")]), ("both", vec![at("hover"), at("scroll")])] {
@@ -53,8 +57,12 @@ async fn a_key_after_pointing_is_for_the_window_that_was_seen() {
 }
 
 /// N2: a call comes in right as the address bar is asked for.
-#[tokio::test]
-async fn a_window_that_comes_up_after_a_shortcut_of_the_page_gets_nothing() {
+#[test]
+fn a_window_that_comes_up_after_a_shortcut_of_the_page_gets_nothing() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::after_a_step::a_window_that_comes_up_after_a_shortcut_of_the_page_gets_nothing", a_window_that_comes_up_after_a_shortcut_of_the_page_gets_nothing_now);
+}
+
+async fn a_window_that_comes_up_after_a_shortcut_of_the_page_gets_nothing_now() {
     for (name, keys, opens) in [
         ("address", vec!["ctrl", "l"], false),
         ("find", vec!["Control", "F"], false),
@@ -76,8 +84,12 @@ async fn a_window_that_comes_up_after_a_shortcut_of_the_page_gets_nothing() {
 }
 
 /// n1: nothing is waited for after a stop.
-#[tokio::test]
-async fn a_stop_ends_the_wait_for_a_window() {
+#[test]
+fn a_stop_ends_the_wait_for_a_window() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::after_a_step::a_stop_ends_the_wait_for_a_window", a_stop_ends_the_wait_for_a_window_now);
+}
+
+async fn a_stop_ends_the_wait_for_a_window_now() {
     describes_nothing("1");
     // the dialog never comes; and another window came in front, so the one of the shortcut is waited for
     for (name, now, after) in [("dialog", all_ruled(&["1", "2"], "1"), 300), ("back", all_ruled(&["1", "2"], "2"), 60)] {
@@ -102,8 +114,12 @@ async fn a_stop_ends_the_wait_for_a_window() {
 }
 
 /// n2: it came up while the text was typed, and got the keyboard after its Enter.
-#[tokio::test]
-async fn a_window_from_before_the_enter_is_not_opened_by_it() {
+#[test]
+fn a_window_from_before_the_enter_is_not_opened_by_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::after_a_step::a_window_from_before_the_enter_is_not_opened_by_it", a_window_from_before_the_enter_is_not_opened_by_it_now);
+}
+
+async fn a_window_from_before_the_enter_is_not_opened_by_it_now() {
     for (name, typed, opens) in [("before", all_ruled(&["1", "3"], "1"), false), ("by-it", all_ruled(&["1"], "1"), true)] {
         describes_nothing("1");
         let (sock, seen) = fake_comp_showing(&format!("enter-opens-{name}"), "ok", vec![Some(all_ruled(&["1"], "1"))]);
@@ -117,8 +133,12 @@ async fn a_window_from_before_the_enter_is_not_opened_by_it() {
 }
 
 /// n3: the Enter closes the dialog that the batch opened, and the window it came from has the keyboard again.
-#[tokio::test]
-async fn a_dialog_that_closes_leaves_the_keyboard_to_the_window_it_came_from() {
+#[test]
+fn a_dialog_that_closes_leaves_the_keyboard_to_the_window_it_came_from() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::after_a_step::a_dialog_that_closes_leaves_the_keyboard_to_the_window_it_came_from", a_dialog_that_closes_leaves_the_keyboard_to_the_window_it_came_from_now);
+}
+
+async fn a_dialog_that_closes_leaves_the_keyboard_to_the_window_it_came_from_now() {
     for (name, now, back) in [
         ("closed", all_ruled(&["1", "2"], "1"), true),
         ("still-there", all_ruled(&["1", "2", "3"], "1"), false),

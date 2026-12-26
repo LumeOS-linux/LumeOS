@@ -58,8 +58,12 @@ fn it_is_off_and_no_setting_turns_it_on() {
     assert_eq!((POPUP_RULE, SharedState::new(config, broadcast::channel(4).0).popup_rule), (false, false));
 }
 
-#[tokio::test]
-async fn a_menu_that_the_app_does_not_list_gets_nothing_once_the_rule_is_on() {
+#[test]
+fn a_menu_that_the_app_does_not_list_gets_nothing_once_the_rule_is_on() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::a_menu_that_the_app_does_not_list_gets_nothing_once_the_rule_is_on", a_menu_that_the_app_does_not_list_gets_nothing_once_the_rule_is_on_now);
+}
+
+async fn a_menu_that_the_app_does_not_list_gets_nothing_once_the_rule_is_on_now() {
     let click = || vec![DiveInputOp::PointerClick { x: Some(100.0), y: Some(100.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
     let text = || vec![DiveInputOp::TypeText { text: "segredo".into() }];
     let hover = || vec![DiveInputOp::PointerMoveAbs { x: 100.0, y: 100.0 }];
@@ -112,8 +116,12 @@ async fn a_menu_that_the_app_does_not_list_gets_nothing_once_the_rule_is_on() {
     }
 }
 
-#[tokio::test]
-async fn whose_menu_it_is_comes_from_the_snapshot_before_the_input_and_not_from_the_subscription() {
+#[test]
+fn whose_menu_it_is_comes_from_the_snapshot_before_the_input_and_not_from_the_subscription() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::whose_menu_it_is_comes_from_the_snapshot_before_the_input_and_not_from_the_subscription", whose_menu_it_is_comes_from_the_snapshot_before_the_input_and_not_from_the_subscription_now);
+}
+
+async fn whose_menu_it_is_comes_from_the_snapshot_before_the_input_and_not_from_the_subscription_now() {
     let click = vec![DiveInputOp::PointerClick { x: Some(100.0), y: Some(100.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
     for (name, heard, now) in [("late", None, Some("1")), ("gone", Some("1"), None)] {
         let (sock, seen) = fake_comp_showing(&format!("hidden-news-{name}"), "ok", vec![Some(with_popup(Some(now)))]);
@@ -155,8 +163,12 @@ fn a_click() -> Vec<DiveInputOp> {
 }
 
 /// F88: the click came to the menu that the Escape before it had not closed yet, and lume-comp said that all went well.
-#[tokio::test]
-async fn what_comes_after_an_escape_waits_until_the_menu_is_gone() {
+#[test]
+fn what_comes_after_an_escape_waits_until_the_menu_is_gone() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::what_comes_after_an_escape_waits_until_the_menu_is_gone", what_comes_after_an_escape_waits_until_the_menu_is_gone_now);
+}
+
+async fn what_comes_after_an_escape_waits_until_the_menu_is_gone_now() {
     let (open, none) = (|| Some(with_popup(Some(Some("1")))), || Some(with_popup(Some(None))));
     let escape = || press(&["Escape"]);
     let hover = || vec![DiveInputOp::PointerMoveAbs { x: 9.0, y: 9.0 }];
@@ -200,8 +212,12 @@ async fn what_comes_after_an_escape_waits_until_the_menu_is_gone() {
     }
 }
 
-#[tokio::test]
-async fn until_a_menu_that_an_escape_did_not_close_is_gone_only_another_escape_goes_out() {
+#[test]
+fn until_a_menu_that_an_escape_did_not_close_is_gone_only_another_escape_goes_out() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::until_a_menu_that_an_escape_did_not_close_is_gone_only_another_escape_goes_out", until_a_menu_that_an_escape_did_not_close_is_gone_only_another_escape_goes_out_now);
+}
+
+async fn until_a_menu_that_an_escape_did_not_close_is_gone_only_another_escape_goes_out_now() {
     let (sock, seen) = fake_comp_showing("escape-stays", "ok", vec![Some(with_popup(Some(Some("1"))))]);
     let shared = acting(&sock);
     let window = pin(&a_click());
@@ -226,8 +242,12 @@ async fn until_a_menu_that_an_escape_did_not_close_is_gone_only_another_escape_g
     assert_eq!(inputs(&seen), 3);
 }
 
-#[tokio::test]
-async fn a_menu_that_stayed_holds_nothing_back_once_it_is_gone() {
+#[test]
+fn a_menu_that_stayed_holds_nothing_back_once_it_is_gone() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::a_menu_that_stayed_holds_nothing_back_once_it_is_gone", a_menu_that_stayed_holds_nothing_back_once_it_is_gone_now);
+}
+
+async fn a_menu_that_stayed_holds_nothing_back_once_it_is_gone_now() {
     // the user closes it, or lume-comp does not tell any more
     for (name, then) in [("gone", Some(None)), ("untold", None)] {
         let (sock, seen) = fake_comp_showing(&format!("escape-then-{name}"), "ok", vec![Some(with_popup(Some(Some("1"))))]);
@@ -241,8 +261,12 @@ async fn a_menu_that_stayed_holds_nothing_back_once_it_is_gone() {
     }
 }
 
-#[tokio::test]
-async fn a_stop_does_not_wait_for_a_menu_to_close() {
+#[test]
+fn a_stop_does_not_wait_for_a_menu_to_close() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::a_stop_does_not_wait_for_a_menu_to_close", a_stop_does_not_wait_for_a_menu_to_close_now);
+}
+
+async fn a_stop_does_not_wait_for_a_menu_to_close_now() {
     let (sock, seen) = fake_comp_showing("escape-stop", "ok", vec![Some(with_popup(Some(Some("1"))))]);
     let shared = acting(&sock);
     dispatch_to(&shared, &press(&["Escape"]), &Pinned::anywhere("1")).await.unwrap();
@@ -296,8 +320,12 @@ async fn escape_and(shared: &Arc<Mutex<SharedState>>, then: &Value, in_one: bool
 }
 
 /// The user opened it, by hand, while the Dive went through its steps.
-#[tokio::test]
-async fn a_menu_of_another_window_holds_back_what_comes_after_an_escape() {
+#[test]
+fn a_menu_of_another_window_holds_back_what_comes_after_an_escape() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::a_menu_of_another_window_holds_back_what_comes_after_an_escape", a_menu_of_another_window_holds_back_what_comes_after_an_escape_now);
+}
+
+async fn a_menu_of_another_window_holds_back_what_comes_after_an_escape_now() {
     for (gesture, step) in gestures() {
         for in_one in [true, false] {
             let name = format!("escape-another-{gesture}-{in_one}");
@@ -326,8 +354,12 @@ fn batches(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<String> {
     sent(seen).iter().map(|r| r["ops"].to_string()).filter(|ops| ops != "[]").collect()
 }
 
-#[tokio::test]
-async fn whatever_is_asked_after_an_escape_goes_out_by_itself_once_the_menu_is_gone() {
+#[test]
+fn whatever_is_asked_after_an_escape_goes_out_by_itself_once_the_menu_is_gone() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::whatever_is_asked_after_an_escape_goes_out_by_itself_once_the_menu_is_gone", whatever_is_asked_after_an_escape_goes_out_by_itself_once_the_menu_is_gone_now);
+}
+
+async fn whatever_is_asked_after_an_escape_goes_out_by_itself_once_the_menu_is_gone_now() {
     for (gesture, step) in gestures() {
         for in_one in [true, false] {
             let name = format!("escape-then-{gesture}-{in_one}");
@@ -353,8 +385,12 @@ async fn whatever_is_asked_after_an_escape_goes_out_by_itself_once_the_menu_is_g
     }
 }
 
-#[tokio::test]
-async fn nothing_that_is_asked_after_an_escape_goes_out_or_is_said_to_be_done_while_the_menu_stays() {
+#[test]
+fn nothing_that_is_asked_after_an_escape_goes_out_or_is_said_to_be_done_while_the_menu_stays() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::nothing_that_is_asked_after_an_escape_goes_out_or_is_said_to_be_done_while_the_menu_stays", nothing_that_is_asked_after_an_escape_goes_out_or_is_said_to_be_done_while_the_menu_stays_now);
+}
+
+async fn nothing_that_is_asked_after_an_escape_goes_out_or_is_said_to_be_done_while_the_menu_stays_now() {
     for (gesture, step) in gestures() {
         for in_one in [true, false] {
             let name = format!("escape-stays-{gesture}-{in_one}");
@@ -367,8 +403,12 @@ async fn nothing_that_is_asked_after_an_escape_goes_out_or_is_said_to_be_done_wh
     }
 }
 
-#[tokio::test]
-async fn an_escape_never_shares_a_batch() {
+#[test]
+fn an_escape_never_shares_a_batch() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::an_escape_never_shares_a_batch", an_escape_never_shares_a_batch_now);
+}
+
+async fn an_escape_never_shares_a_batch_now() {
     let (sock, seen) = fake_comp_showing("escape-shares", "ok", vec![Some(with_popup(Some(None)))]);
     let shared = acting(&sock);
     for ops in [[press(&["Escape"]), a_click()].concat(), [a_click(), press(&["esc"])].concat(), [press(&["Escape"]), press(&["Escape"])].concat()] {
@@ -382,8 +422,12 @@ fn key(key: &str) -> Value {
 }
 
 /// R-INSTALA, A2: no window has the keyboard while a menu of GTK or Qt is open, and the Escape that closes it stayed in.
-#[tokio::test]
-async fn an_escape_goes_to_the_menu_that_has_the_keyboard_and_nothing_else_does() {
+#[test]
+fn an_escape_goes_to_the_menu_that_has_the_keyboard_and_nothing_else_does() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::an_escape_goes_to_the_menu_that_has_the_keyboard_and_nothing_else_does", an_escape_goes_to_the_menu_that_has_the_keyboard_and_nothing_else_does_now);
+}
+
+async fn an_escape_goes_to_the_menu_that_has_the_keyboard_and_nothing_else_does_now() {
     for (name, then, steps, why, goes_out) in [
         ("escape", Some(Some("1")), vec![key("Escape")], None, 1),
         ("down", Some(Some("1")), vec![key("Down")], Some(MENU_OPEN), 0),
@@ -415,8 +459,12 @@ async fn an_escape_goes_to_the_menu_that_has_the_keyboard_and_nothing_else_does(
     assert_eq!((reply.error.as_deref(), batches(&seen).len()), (Some(LOOK_AGAIN), 1));
 }
 
-#[tokio::test]
-async fn an_escape_goes_to_a_menu_that_the_step_before_it_opened_or_that_was_there_from_the_beginning() {
+#[test]
+fn an_escape_goes_to_a_menu_that_the_step_before_it_opened_or_that_was_there_from_the_beginning() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::an_escape_goes_to_a_menu_that_the_step_before_it_opened_or_that_was_there_from_the_beginning", an_escape_goes_to_a_menu_that_the_step_before_it_opened_or_that_was_there_from_the_beginning_now);
+}
+
+async fn an_escape_goes_to_a_menu_that_the_step_before_it_opened_or_that_was_there_from_the_beginning_now() {
     let (sock, seen) = fake_comp_showing("menu-key-same", "ok", vec![Some(with_popup(Some(None)))]);
     let shared = acting(&sock);
     after_inputs(&sock, 1, with_popup(Some(Some("1"))));
@@ -448,8 +496,12 @@ fn an_escape_goes_to_no_menu_of_a_window_that_the_dive_leaves_alone() {
 }
 
 /// The one after the last try finds the menu of GTK or Qt as well, whose app lists nothing.
-#[tokio::test]
-async fn one_escape_goes_out_after_the_last_try_to_a_menu_that_nobody_lists() {
+#[test]
+fn one_escape_goes_out_after_the_last_try_to_a_menu_that_nobody_lists() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::one_escape_goes_out_after_the_last_try_to_a_menu_that_nobody_lists", one_escape_goes_out_after_the_last_try_to_a_menu_that_nobody_lists_now);
+}
+
+async fn one_escape_goes_out_after_the_last_try_to_a_menu_that_nobody_lists_now() {
     let (sock, seen) = fake_comp_showing("menu-key-last", "ok", vec![Some(with_popup(Some(None)))]);
     let shared = opens_a_menu(&sock).await;
     for _ in 0..3 {
@@ -465,8 +517,12 @@ async fn one_escape_goes_out_after_the_last_try_to_a_menu_that_nobody_lists() {
 }
 
 /// R-INSTALA, B1: the last Escape of a request says nothing of the menu that the user opens before the next one.
-#[tokio::test]
-async fn what_an_escape_left_behind_ends_with_its_request() {
+#[test]
+fn what_an_escape_left_behind_ends_with_its_request() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::what_an_escape_left_behind_ends_with_its_request", what_an_escape_left_behind_ends_with_its_request_now);
+}
+
+async fn what_an_escape_left_behind_ends_with_its_request_now() {
     let (sock, seen) = fake_comp_showing("escape-request", "ok", vec![Some(with_popup(Some(Some("1"))))]);
     let shared = acting(&sock);
     shared.lock().await.config.claude_bin = Some(FakeCli::mute("escape-request").bin);
@@ -482,8 +538,12 @@ async fn what_an_escape_left_behind_ends_with_its_request() {
 
 /// What the look after a menu came leans on: with no window in front the screen that is read is of none, so the model has
 /// seen none, and what it asks next waits for a look.
-#[tokio::test]
-async fn a_screen_with_a_menu_open_is_the_screen_of_no_window() {
+#[test]
+fn a_screen_with_a_menu_open_is_the_screen_of_no_window() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::a_screen_with_a_menu_open_is_the_screen_of_no_window", a_screen_with_a_menu_open_is_the_screen_of_no_window_now);
+}
+
+async fn a_screen_with_a_menu_open_is_the_screen_of_no_window_now() {
     let (sock, _) = fake_comp_showing("menu-unread", "ok", vec![Some(with_popup(Some(None)))]);
     let shared = acting(&sock);
     for (now, of) in [(with_popup(Some(None)), "1"), (with_popup(Some(Some("2"))), ""), (with_popup(Some(Some("1"))), ""), (between(), "")] {
@@ -497,8 +557,12 @@ async fn a_screen_with_a_menu_open_is_the_screen_of_no_window() {
 }
 
 /// R-INSTALA, B5, and D15: the user opens a menu of another app between two steps of a batch.
-#[tokio::test]
-async fn a_menu_that_the_user_opens_in_the_middle_of_a_batch_costs_a_look_and_not_the_request() {
+#[test]
+fn a_menu_that_the_user_opens_in_the_middle_of_a_batch_costs_a_look_and_not_the_request() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::a_menu_that_the_user_opens_in_the_middle_of_a_batch_costs_a_look_and_not_the_request", a_menu_that_the_user_opens_in_the_middle_of_a_batch_costs_a_look_and_not_the_request_now);
+}
+
+async fn a_menu_that_the_user_opens_in_the_middle_of_a_batch_costs_a_look_and_not_the_request_now() {
     let text = json!({ "type": "type", "text": "oi" });
     for (what, last) in [("key", key("Down")), ("text", text)] {
         for closes in [true, false] {
@@ -548,8 +612,12 @@ async fn a_menu_that_the_user_opens_in_the_middle_of_a_batch_costs_a_look_and_no
 }
 
 /// R-INSTALA, E-M2 and N1: a menu that stays has an end, and one that closes gives everything back.
-#[tokio::test]
-async fn what_a_menu_holds_back_has_an_end_only_while_the_menu_is_there() {
+#[test]
+fn what_a_menu_holds_back_has_an_end_only_while_the_menu_is_there() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::what_a_menu_holds_back_has_an_end_only_while_the_menu_is_there", what_a_menu_holds_back_has_an_end_only_while_the_menu_is_there_now);
+}
+
+async fn what_a_menu_holds_back_has_an_end_only_while_the_menu_is_there_now() {
     let click = json!({ "type": "click", "x": 200, "y": 200 });
     let down = || key("Down");
     let stopped = |reply: &DaemonReply| reply.error.as_deref().is_some_and(|why| why.starts_with("stopped: "));
@@ -605,8 +673,12 @@ async fn what_a_menu_holds_back_has_an_end_only_while_the_menu_is_there() {
 }
 
 /// Three times turned down, and then the Escape: it goes out once more than the rest, and closes the menu.
-#[tokio::test]
-async fn after_three_times_turned_down_an_escape_still_closes_the_menu() {
+#[test]
+fn after_three_times_turned_down_an_escape_still_closes_the_menu() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::after_three_times_turned_down_an_escape_still_closes_the_menu", after_three_times_turned_down_an_escape_still_closes_the_menu_now);
+}
+
+async fn after_three_times_turned_down_an_escape_still_closes_the_menu_now() {
     let (sock, seen) = fake_comp_showing("menu-tries-escape", "ok", vec![Some(with_popup(Some(None)))]);
     let shared = opens_a_menu(&sock).await;
     for _ in 0..3 {
@@ -625,8 +697,12 @@ async fn after_three_times_turned_down_an_escape_still_closes_the_menu() {
 }
 
 /// N2: whoever reads a menu of another app for a while does not lose the request, and nobody waits the first time.
-#[tokio::test]
-async fn a_menu_of_another_window_has_its_time_to_close_the_second_time() {
+#[test]
+fn a_menu_of_another_window_has_its_time_to_close_the_second_time() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::a_menu_of_another_window_has_its_time_to_close_the_second_time", a_menu_of_another_window_has_its_time_to_close_the_second_time_now);
+}
+
+async fn a_menu_of_another_window_has_its_time_to_close_the_second_time_now() {
     for closes in [true, false] {
         let (sock, seen) = fake_comp_showing(&format!("menu-reads-{closes}"), "ok", vec![Some(with_popup(Some(Some("2"))))]);
         let shared = acting(&sock);
@@ -673,8 +749,12 @@ async fn a_menu_of_another_window_has_its_time_to_close_the_second_time() {
 }
 
 /// R-INSTALA, E-m3: after an app was opened, a menu that turns up is of whoever opened it.
-#[tokio::test]
-async fn a_menu_is_taken_for_seen_only_from_the_beginning_of_a_request() {
+#[test]
+fn a_menu_is_taken_for_seen_only_from_the_beginning_of_a_request() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::a_menu_is_taken_for_seen_only_from_the_beginning_of_a_request", a_menu_is_taken_for_seen_only_from_the_beginning_of_a_request_now);
+}
+
+async fn a_menu_is_taken_for_seen_only_from_the_beginning_of_a_request_now() {
     let (sock, seen) = fake_comp_showing("menu-adopted", "ok", vec![Some(with_popup(Some(Some("2"))))]);
     let shared = acting(&sock);
     {
@@ -688,8 +768,12 @@ async fn a_menu_is_taken_for_seen_only_from_the_beginning_of_a_request() {
 }
 
 /// R-INSTALA, P1: what was meant for the menu, or for the launcher, does not go to the window underneath.
-#[tokio::test]
-async fn a_key_for_what_was_over_the_window_does_not_fall_on_it_once_that_is_gone() {
+#[test]
+fn a_key_for_what_was_over_the_window_does_not_fall_on_it_once_that_is_gone() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::a_key_for_what_was_over_the_window_does_not_fall_on_it_once_that_is_gone", a_key_for_what_was_over_the_window_does_not_fall_on_it_once_that_is_gone_now);
+}
+
+async fn a_key_for_what_was_over_the_window_does_not_fall_on_it_once_that_is_gone_now() {
     let text = json!({ "type": "type", "text": "firefox" });
     // a menu of the window itself, and a layer: no window in front, and no menu told of either
     for (name, over) in [("menu", with_popup(Some(Some("1")))), ("layer", between())] {
@@ -717,8 +801,12 @@ async fn a_key_for_what_was_over_the_window_does_not_fall_on_it_once_that_is_gon
 
 /// R-INSTALA, Q1 and Q2: a menu of another app held a step back, and the user closed it. What the model asks for next goes
 /// out only after a look, whatever came between.
-#[tokio::test]
-async fn nothing_goes_by_the_keyboard_without_a_look_after_a_menu_of_another_app() {
+#[test]
+fn nothing_goes_by_the_keyboard_without_a_look_after_a_menu_of_another_app() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::nothing_goes_by_the_keyboard_without_a_look_after_a_menu_of_another_app", nothing_goes_by_the_keyboard_without_a_look_after_a_menu_of_another_app_now);
+}
+
+async fn nothing_goes_by_the_keyboard_without_a_look_after_a_menu_of_another_app_now() {
     let text = json!({ "type": "type", "text": "Reunião" });
     let of_step = |sent: &str| sent.contains("type_text") || sent.contains("key");
     for between_them in ["nothing", "a click held", "an app opened", "another window focused", "a picture"] {
@@ -769,8 +857,12 @@ async fn nothing_goes_by_the_keyboard_without_a_look_after_a_menu_of_another_app
 }
 
 /// N2: whoever opens a menu in another window mostly goes on there.
-#[tokio::test]
-async fn a_menu_of_another_window_that_leaves_that_one_in_front_gets_no_key() {
+#[test]
+fn a_menu_of_another_window_that_leaves_that_one_in_front_gets_no_key() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::a_menu_of_another_window_that_leaves_that_one_in_front_gets_no_key", a_menu_of_another_window_that_leaves_that_one_in_front_gets_no_key_now);
+}
+
+async fn a_menu_of_another_window_that_leaves_that_one_in_front_gets_no_key_now() {
     let (sock, seen) = fake_comp_showing("menu-there", "ok", vec![Some(with_popup(Some(Some("2"))))]);
     let shared = acting(&sock);
     assert_eq!(dispatch_request(act(vec![key("Down")]), &shared).await.error.as_deref(), Some(LOOK_AGAIN));
@@ -784,8 +876,12 @@ async fn a_menu_of_another_window_that_leaves_that_one_in_front_gets_no_key() {
 }
 
 /// P4: the model looked, and clicks in the window of that menu. Nobody waits for the menu to close then.
-#[tokio::test]
-async fn a_click_in_the_window_of_the_menu_does_not_wait_for_it() {
+#[test]
+fn a_click_in_the_window_of_the_menu_does_not_wait_for_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::a_click_in_the_window_of_the_menu_does_not_wait_for_it", a_click_in_the_window_of_the_menu_does_not_wait_for_it_now);
+}
+
+async fn a_click_in_the_window_of_the_menu_does_not_wait_for_it_now() {
     let (sock, seen) = fake_comp_showing("menu-meant", "ok", vec![Some(with_popup(Some(Some("2"))))]);
     let shared = acting(&sock);
     assert_eq!(dispatch_request(act(vec![key("Down")]), &shared).await.error.as_deref(), Some(LOOK_AGAIN));
@@ -806,8 +902,12 @@ fn each_kind() -> [(&'static str, Vec<DiveInputOp>); 3] {
     [("click", a_click()), ("key", press(&["Down"])), ("text", vec![DiveInputOp::TypeText { text: "oi".into() }])]
 }
 
-#[tokio::test]
-async fn no_input_of_any_kind_goes_to_a_window_that_is_not_of_the_request() {
+#[test]
+fn no_input_of_any_kind_goes_to_a_window_that_is_not_of_the_request() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::no_input_of_any_kind_goes_to_a_window_that_is_not_of_the_request", no_input_of_any_kind_goes_to_a_window_that_is_not_of_the_request_now);
+}
+
+async fn no_input_of_any_kind_goes_to_a_window_that_is_not_of_the_request_now() {
     let (sock, _) = fake_comp_showing("each-input-elsewhere", "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
     let shared = acting(&sock);
     shared.lock().await.config.claude_bin = Some(FakeCli::mute("each-input-elsewhere").bin);
@@ -847,8 +947,12 @@ async fn no_input_of_any_kind_goes_to_a_window_that_is_not_of_the_request() {
     }
 }
 
-#[tokio::test]
-async fn no_click_of_any_kind_goes_into_a_menu_that_the_app_does_not_list() {
+#[test]
+fn no_click_of_any_kind_goes_into_a_menu_that_the_app_does_not_list() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::no_click_of_any_kind_goes_into_a_menu_that_the_app_does_not_list", no_click_of_any_kind_goes_into_a_menu_that_the_app_does_not_list_now);
+}
+
+async fn no_click_of_any_kind_goes_into_a_menu_that_the_app_does_not_list_now() {
     let (ops, looked) = (a_click(), crate::actions::Seen::of("1"));
     let only = pin(&ops);
     for (way, action) in each_input(&ops, &only, &looked) {
@@ -863,8 +967,12 @@ async fn no_click_of_any_kind_goes_into_a_menu_that_the_app_does_not_list() {
     }
 }
 
-#[tokio::test]
-async fn every_input_waits_for_the_menu_that_an_escape_is_to_close() {
+#[test]
+fn every_input_waits_for_the_menu_that_an_escape_is_to_close() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::every_input_waits_for_the_menu_that_an_escape_is_to_close", every_input_waits_for_the_menu_that_an_escape_is_to_close_now);
+}
+
+async fn every_input_waits_for_the_menu_that_an_escape_is_to_close_now() {
     let looked = crate::actions::Seen::of("1");
     for (kind, ops) in &each_kind() {
         let only = pin(ops);
@@ -881,8 +989,12 @@ async fn every_input_waits_for_the_menu_that_an_escape_is_to_close() {
 
 /// What looks a last time before it goes out ([`crate::actions::gate`]) knows of the menu as the brake does: it took the
 /// Escape for one that came after another window did.
-#[tokio::test]
-async fn an_escape_passes_the_last_look_for_the_menu_of_its_own_window_alone() {
+#[test]
+fn an_escape_passes_the_last_look_for_the_menu_of_its_own_window_alone() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::an_escape_passes_the_last_look_for_the_menu_of_its_own_window_alone", an_escape_passes_the_last_look_for_the_menu_of_its_own_window_alone_now);
+}
+
+async fn an_escape_passes_the_last_look_for_the_menu_of_its_own_window_alone_now() {
     let escape = || press(&["Escape"]);
     for (name, of, ops, goes) in [
         ("own", "1", escape(), true),
@@ -909,8 +1021,12 @@ async fn an_escape_passes_the_last_look_for_the_menu_of_its_own_window_alone() {
 
 /// Another window is in front of the one that had the menu, which would get the Escape: lume-comp tells of no menu then, and
 /// it is the same if it still did.
-#[tokio::test]
-async fn no_escape_goes_out_once_another_window_is_in_front_of_the_menu() {
+#[test]
+fn no_escape_goes_out_once_another_window_is_in_front_of_the_menu() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::no_escape_goes_out_once_another_window_is_in_front_of_the_menu", no_escape_goes_out_once_another_window_is_in_front_of_the_menu_now);
+}
+
+async fn no_escape_goes_out_once_another_window_is_in_front_of_the_menu_now() {
     let menu = || with_popup(Some(Some("1")));
     let (escape, only) = (press(&["Escape"]), Pinned::anywhere("1"));
     for (told, of) in [("no-menu", None), ("menu", Some("1"))] {
@@ -940,8 +1056,12 @@ async fn no_escape_goes_out_once_another_window_is_in_front_of_the_menu() {
 
 /// The Dive still sees the menu, and lume-comp, which looks at the keyboard before the key, turns the Escape down: nothing
 /// went out, and nobody is told that the menu closed.
-#[tokio::test]
-async fn an_escape_that_lume_comp_turns_down_closed_no_menu() {
+#[test]
+fn an_escape_that_lume_comp_turns_down_closed_no_menu() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::an_escape_that_lume_comp_turns_down_closed_no_menu", an_escape_that_lume_comp_turns_down_closed_no_menu_now);
+}
+
+async fn an_escape_that_lume_comp_turns_down_closed_no_menu_now() {
     let late = || {
         let mut now = with_popup(Some(Some("menu-elsewhere")));
         now.windows[0].id = "menu-elsewhere".into();
@@ -965,8 +1085,12 @@ async fn an_escape_that_lume_comp_turns_down_closed_no_menu() {
 }
 
 /// While the Escape is on its way that window became one that is left alone: this is what is said, and not that another came.
-#[tokio::test]
-async fn an_escape_that_is_turned_down_with_its_menu_open_says_the_reason() {
+#[test]
+fn an_escape_that_is_turned_down_with_its_menu_open_says_the_reason() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::hidden_menu::an_escape_that_is_turned_down_with_its_menu_open_says_the_reason", an_escape_that_is_turned_down_with_its_menu_open_says_the_reason_now);
+}
+
+async fn an_escape_that_is_turned_down_with_its_menu_open_says_the_reason_now() {
     let mut private = with_popup(Some(Some("1")));
     private.windows[0].app_id = "org.keepassxc.KeePassXC".into();
     let own = input_target(&private, &DiveConfig::default(), &press(&["Escape"])).unwrap_err();

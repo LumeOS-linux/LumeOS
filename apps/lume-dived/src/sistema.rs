@@ -1315,8 +1315,12 @@ pub(crate) mod tests {
         assert_eq!((vcp_in("VCP 10 C 30 120\n"), vcp_in("VCP 10 ERR\n")), (Some(25), None));
     }
 
-    #[tokio::test]
-    async fn the_brightness_is_told_as_it_is_read_back() {
+    #[test]
+    fn the_brightness_is_told_as_it_is_read_back() {
+        crate::daemon::tests::stack::stays_within("sistema::the_brightness_is_told_as_it_is_read_back", the_brightness_is_told_as_it_is_read_back_now);
+    }
+
+    async fn the_brightness_is_told_as_it_is_read_back_now() {
         // It obeys, and then it does not.
         let dir = system("light", &[("brightnessctl", "echo $1 $2 $3 >> asked; case $2 in 40%) echo 80 > light/panel/brightness;; *) echo no permission >&2; exit 1;; esac")]);
         panel(&dir, 160);
@@ -1329,8 +1333,12 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("asked")).unwrap(), "set 40% -q\nset 60% -q\n");
     }
 
-    #[tokio::test]
-    async fn a_monitor_outside_is_asked_by_its_bus() {
+    #[test]
+    fn a_monitor_outside_is_asked_by_its_bus() {
+        crate::daemon::tests::stack::stays_within("sistema::a_monitor_outside_is_asked_by_its_bus", a_monitor_outside_is_asked_by_its_bus_now);
+    }
+
+    async fn a_monitor_outside_is_asked_by_its_bus_now() {
         let ddcutil = "case $1 in detect) printf 'Display 1\\n   I2C bus:  /dev/i2c-5\\n   DRM connector:  card1-DP-1\\n   Monitor:  DEL:DELL:A\\n';; getvcp) echo VCP 10 C $(cat now) 100;; setvcp) echo $3 > now;; esac";
         let dir = system("ddc", &[("ddcutil", ddcutil)]);
         std::fs::write(dir.join("now"), "70").unwrap();
@@ -1342,8 +1350,12 @@ pub(crate) mod tests {
     }
 
     /// The program and everything that it started go, when it takes too long and when the user stops it.
-    #[tokio::test]
-    async fn a_program_ends_with_all_that_it_started() {
+    #[test]
+    fn a_program_ends_with_all_that_it_started() {
+        crate::daemon::tests::stack::stays_within("sistema::a_program_ends_with_all_that_it_started", a_program_ends_with_all_that_it_started_now);
+    }
+
+    async fn a_program_ends_with_all_that_it_started_now() {
         let dir = system("ends", &[("slow", "sleep 60 & echo $! > child; echo $$ > own; wait")]);
         let gone = async |what: &str| {
             for file in ["own", "child"] {
@@ -1386,8 +1398,12 @@ pub(crate) mod tests {
     }
 
     /// What changes something needs the pass of its act, and only the two questions about a monitor go without.
-    #[tokio::test]
-    async fn a_program_that_changes_something_does_not_run_without_a_pass() {
+    #[test]
+    fn a_program_that_changes_something_does_not_run_without_a_pass() {
+        crate::daemon::tests::stack::stays_within("sistema::a_program_that_changes_something_does_not_run_without_a_pass", a_program_that_changes_something_does_not_run_without_a_pass_now);
+    }
+
+    async fn a_program_that_changes_something_does_not_run_without_a_pass_now() {
         let dir = system("no-pass", &[("brightnessctl", "touch ran"), ("ddcutil", "touch ran")]);
         let (sock, _) = fake_comp("sistema-no-pass", "ok");
         let shared = acting(&sock);
@@ -1399,8 +1415,12 @@ pub(crate) mod tests {
         assert!(by.run("ddcutil", &["detect"], Duration::from_secs(5), None).await.is_ok() && dir.join("ran").exists());
     }
 
-    #[tokio::test]
-    async fn a_program_gets_no_more_of_the_environment_than_it_needs() {
+    #[test]
+    fn a_program_gets_no_more_of_the_environment_than_it_needs() {
+        crate::daemon::tests::stack::stays_within("sistema::a_program_gets_no_more_of_the_environment_than_it_needs", a_program_gets_no_more_of_the_environment_than_it_needs_now);
+    }
+
+    async fn a_program_gets_no_more_of_the_environment_than_it_needs_now() {
         system("env", &[("tells", "env | cut -d= -f1; echo \"$1\"")]);
         let (sock, _) = fake_comp("sistema-env", "ok");
         let shared = acting(&sock);
@@ -1413,8 +1433,12 @@ pub(crate) mod tests {
         assert!(lines.contains(&"PATH") && lines.iter().all(|name| ENVIRONMENT.contains(name) || own.contains(name)), "{lines:?}");
     }
 
-    #[tokio::test]
-    async fn a_window_does_what_is_asked_and_is_read_again() {
+    #[test]
+    fn a_window_does_what_is_asked_and_is_read_again() {
+        crate::daemon::tests::stack::stays_within("sistema::a_window_does_what_is_asked_and_is_read_again", a_window_does_what_is_asked_and_is_read_again_now);
+    }
+
+    async fn a_window_does_what_is_asked_and_is_read_again_now() {
         system("focus", &[]);
         let state = |front: &str| showing(vec![titled("1", "firefox", "Loja", front == "1"), titled("2", "org.telegram.desktop", "Ana", front == "2")]);
         let mut states = vec![state("1"); 4];
@@ -1429,8 +1453,12 @@ pub(crate) mod tests {
         assert_eq!(none.unwrap_err(), "não foi feito: não achei a janela «gimp». Abertas: Loja; Ana");
     }
 
-    #[tokio::test]
-    async fn closing_asks_nothing_and_tells_what_stays() {
+    #[test]
+    fn closing_asks_nothing_and_tells_what_stays() {
+        crate::daemon::tests::stack::stays_within("sistema::closing_asks_nothing_and_tells_what_stays", closing_asks_nothing_and_tells_what_stays_now);
+    }
+
+    async fn closing_asks_nothing_and_tells_what_stays_now() {
         system("close", &[]);
         let one = || titled("1", "firefox", "Loja", true);
         let two = || titled("2", "org.lumeos.Edit", "● texto", false);
@@ -1445,8 +1473,12 @@ pub(crate) mod tests {
         assert!(!shared.lock().await.confirm.is_open());
     }
 
-    #[tokio::test]
-    async fn a_program_is_killed_only_when_the_user_says_so() {
+    #[test]
+    fn a_program_is_killed_only_when_the_user_says_so() {
+        crate::daemon::tests::stack::stays_within("sistema::a_program_is_killed_only_when_the_user_says_so", a_program_is_killed_only_when_the_user_says_so_now);
+    }
+
+    async fn a_program_is_killed_only_when_the_user_says_so_now() {
         system("kill", &[]);
         let mut child = std::process::Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
         let (pid, held) = (child.id(), child.stdin.take());
@@ -1477,8 +1509,12 @@ pub(crate) mod tests {
         drop(held);
     }
 
-    #[tokio::test]
-    async fn what_cannot_be_done_yet_is_said() {
+    #[test]
+    fn what_cannot_be_done_yet_is_said() {
+        crate::daemon::tests::stack::stays_within("sistema::what_cannot_be_done_yet_is_said", what_cannot_be_done_yet_is_said_now);
+    }
+
+    async fn what_cannot_be_done_yet_is_said_now() {
         system("not-yet", &[]);
         let (sock, seen) = fake_comp("sistema-not-yet", "ok");
         let shared = acting(&sock);
@@ -1515,8 +1551,12 @@ pub(crate) mod tests {
     const CALCULATOR: &str = "[Desktop Entry]\nType=Application\nName=Calculator\nExec=lume-calc\nStartupWMClass=org.lumeos.Calc\n";
 
     /// Whatever name the Dive shows for a window, or the model finds in its list, is one that every act takes.
-    #[tokio::test]
-    async fn a_name_that_was_told_can_be_used() {
+    #[test]
+    fn a_name_that_was_told_can_be_used() {
+        crate::daemon::tests::stack::stays_within("sistema::a_name_that_was_told_can_be_used", a_name_that_was_told_can_be_used_now);
+    }
+
+    async fn a_name_that_was_told_can_be_used_now() {
         let dir = system("told", &[]);
         std::fs::write(dir.join("apps/lume-calc.desktop"), CALCULATOR).unwrap();
         let calc = |focused: bool, workspace_id: i32| WmWindow { workspace_id, ..titled("2", "org.lumeos.Calc", "", focused) };
@@ -1554,8 +1594,12 @@ pub(crate) mod tests {
     }
 
     /// A private window of the user is not brought to the front, and no title of one is told.
-    #[tokio::test]
-    async fn a_private_window_of_the_user_stays_where_it_is() {
+    #[test]
+    fn a_private_window_of_the_user_stays_where_it_is() {
+        crate::daemon::tests::stack::stays_within("sistema::a_private_window_of_the_user_stays_where_it_is", a_private_window_of_the_user_stays_where_it_is_now);
+    }
+
+    async fn a_private_window_of_the_user_stays_where_it_is_now() {
         system("private", &[]);
         for (n, act) in ["focar", "restaurar"].into_iter().enumerate() {
             let open = || showing(vec![titled("1", "firefox", "Loja", true), titled("2", "org.exemplo.Diario", "segredo", false)]);
@@ -1569,8 +1613,12 @@ pub(crate) mod tests {
     }
 
     /// A name of signs alone is that name or none: never the window in front, and never all of them.
-    #[tokio::test]
-    async fn a_name_of_signs_is_no_window_in_front() {
+    #[test]
+    fn a_name_of_signs_is_no_window_in_front() {
+        crate::daemon::tests::stack::stays_within("sistema::a_name_of_signs_is_no_window_in_front", a_name_of_signs_is_no_window_in_front_now);
+    }
+
+    async fn a_name_of_signs_is_no_window_in_front_now() {
         system("signs", &[]);
         let two = |sign_in_front: bool| showing(vec![titled("1", "firefox", "Loja", !sign_in_front), titled("2", "x", "●", sign_in_front)]);
         for (n, act) in ["focar", "minimizar", "mover", "fechar"].into_iter().enumerate() {

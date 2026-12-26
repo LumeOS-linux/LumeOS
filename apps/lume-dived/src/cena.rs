@@ -1706,8 +1706,12 @@ pub(crate) mod tests {
     const THINGS: &str = "free red4 100 200 200 200 200 300 100 300\nline brown5 500 550 700 600\narrow 300 450 600 450 \"vai\"\ntitle \"Um lugar\"\n";
     const END: &str = "end\ndone \"Desenhei o lugar.\"\n";
 
-    #[tokio::test]
-    async fn a_scene_is_drawn_and_looked_at_in_one_answer() {
+    #[test]
+    fn a_scene_is_drawn_and_looked_at_in_one_answer() {
+        crate::daemon::tests::stack::stays_within("cena::a_scene_is_drawn_and_looked_at_in_one_answer", a_scene_is_drawn_and_looked_at_in_one_answer_now);
+    }
+
+    async fn a_scene_is_drawn_and_looked_at_in_one_answer_now() {
         // in pieces, as it comes
         let (ok, says, drew, asked) = drawn("scene-whole", &[&[PLACE, &THINGS[..30], &THINGS[30..], END]], &[]).await;
         assert_eq!((ok, says.as_str()), (true, "Desenhei o lugar."), "{drew:?}");
@@ -1715,8 +1719,12 @@ pub(crate) mod tests {
         assert!(asked.len() == 1 && asked[0].contains("This app takes a scene. Its free area is 1000 wide and 750 high."), "{asked:?}");
     }
 
-    #[tokio::test]
-    async fn every_figure_of_the_catalogue_comes_out_of_a_scene() {
+    #[test]
+    fn every_figure_of_the_catalogue_comes_out_of_a_scene() {
+        crate::daemon::tests::stack::stays_within("cena::every_figure_of_the_catalogue_comes_out_of_a_scene", every_figure_of_the_catalogue_comes_out_of_a_scene_now);
+    }
+
+    async fn every_figure_of_the_catalogue_comes_out_of_a_scene_now() {
         for (nth, names) in figuras::names().chunks(12).enumerate() {
             let lines: String = names.iter().enumerate().map(|(i, name)| format!("fig {name} {} {} 200 180 red4\n", 20 + i % 4 * 250, 20 + i / 4 * 240)).collect();
             let (ok, says, _, asked) = drawn(&format!("scene-figures-{nth}"), &[&["scene ilustracao\n", &lines, END]], &[]).await;
@@ -1724,20 +1732,32 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn what_is_not_there_is_drawn_again_without_a_model() {
+    #[test]
+    fn what_is_not_there_is_drawn_again_without_a_model() {
+        crate::daemon::tests::stack::stays_within("cena::what_is_not_there_is_drawn_again_without_a_model", what_is_not_there_is_drawn_again_without_a_model_now);
+    }
+
+    async fn what_is_not_there_is_drawn_again_without_a_model_now() {
         is_drawn_again(0, 0).await;
     }
 
     /// What was taken back is in a picture that comes too early, as if it were there still, and would never come again.
-    #[tokio::test]
-    async fn what_is_taken_back_comes_again_once_when_the_page_paints_late() {
+    #[test]
+    fn what_is_taken_back_comes_again_once_when_the_page_paints_late() {
+        crate::daemon::tests::stack::stays_within("cena::what_is_taken_back_comes_again_once_when_the_page_paints_late", what_is_taken_back_comes_again_once_when_the_page_paints_late_now);
+    }
+
+    async fn what_is_taken_back_comes_again_once_when_the_page_paints_late_now() {
         is_drawn_again(100, 0).await;
     }
 
     /// The page is far behind, and one that is really lost still comes once.
-    #[tokio::test]
-    async fn what_is_not_there_is_drawn_again_once_on_a_page_that_is_seconds_behind() {
+    #[test]
+    fn what_is_not_there_is_drawn_again_once_on_a_page_that_is_seconds_behind() {
+        crate::daemon::tests::stack::stays_within("cena::what_is_not_there_is_drawn_again_once_on_a_page_that_is_seconds_behind", what_is_not_there_is_drawn_again_once_on_a_page_that_is_seconds_behind_now);
+    }
+
+    async fn what_is_not_there_is_drawn_again_once_on_a_page_that_is_seconds_behind_now() {
         is_drawn_again(0, 250).await;
     }
 
@@ -1776,8 +1796,12 @@ pub(crate) mod tests {
     }
 
     /// Excalidraw takes a polygon back corner by corner, and the rest of it would stay open on the board.
-    #[tokio::test]
-    async fn a_polygon_by_corners_and_what_lies_under_one_are_told_and_not_taken_back() {
+    #[test]
+    fn a_polygon_by_corners_and_what_lies_under_one_are_told_and_not_taken_back() {
+        crate::daemon::tests::stack::stays_within("cena::a_polygon_by_corners_and_what_lies_under_one_are_told_and_not_taken_back", a_polygon_by_corners_and_what_lies_under_one_are_told_and_not_taken_back_now);
+    }
+
+    async fn a_polygon_by_corners_and_what_lies_under_one_are_told_and_not_taken_back_now() {
         use Fate::{Fine, Lost, Odd};
         CORNERS.set(true);
         for (name, fate, begins) in [
@@ -1797,8 +1821,12 @@ pub(crate) mod tests {
     }
 
     /// Others cover them, so no picture shows them. A few of these are in every drawing.
-    #[tokio::test]
-    async fn a_drawing_of_which_most_was_not_seen_is_never_called_done() {
+    #[test]
+    fn a_drawing_of_which_most_was_not_seen_is_never_called_done() {
+        crate::daemon::tests::stack::stays_within("cena::a_drawing_of_which_most_was_not_seen_is_never_called_done", a_drawing_of_which_most_was_not_seen_is_never_called_done_now);
+    }
+
+    async fn a_drawing_of_which_most_was_not_seen_is_never_called_done_now() {
         let of = |more: usize, color: &str| format!("free {color} {0} {0} {1} {0} {1} {1} {0} {1}\n", 300 - more, 500 + more);
         let (small, middle, large) = (of(0, "red4"), of(20, "green3"), of(40, "blue3"));
         let (ok, says, drew, asked) = drawn("hidden-most", &[&["scene ilustracao\n", &small, &middle, &large, END]], &[]).await;
@@ -1813,8 +1841,12 @@ pub(crate) mod tests {
     }
 
     /// 20 polygons went out in 1.6 s, the page was at them for seconds, and 19 came twice (24/12/2026).
-    #[tokio::test]
-    async fn of_many_shapes_that_the_page_paints_seconds_later_none_is_drawn_twice() {
+    #[test]
+    fn of_many_shapes_that_the_page_paints_seconds_later_none_is_drawn_twice() {
+        crate::daemon::tests::stack::stays_within("cena::of_many_shapes_that_the_page_paints_seconds_later_none_is_drawn_twice", of_many_shapes_that_the_page_paints_seconds_later_none_is_drawn_twice_now);
+    }
+
+    async fn of_many_shapes_that_the_page_paints_seconds_later_none_is_drawn_twice_now() {
         EACH.set(Duration::from_millis(200));
         let (ok, says, drew, asked) = drawn("behind", &[&["scene ilustracao\n", &many(), END]], &[]).await;
         assert!(ok && says == "Desenhei o lugar." && asked.len() == 1, "{says}");
@@ -1823,8 +1855,12 @@ pub(crate) mod tests {
     }
 
     /// Nobody knows what is there, and the user reads that it is not over.
-    #[tokio::test]
-    async fn on_a_page_that_never_tells_that_it_took_all_the_drawing_stops() {
+    #[test]
+    fn on_a_page_that_never_tells_that_it_took_all_the_drawing_stops() {
+        crate::daemon::tests::stack::stays_within("cena::on_a_page_that_never_tells_that_it_took_all_the_drawing_stops", on_a_page_that_never_tells_that_it_took_all_the_drawing_stops_now);
+    }
+
+    async fn on_a_page_that_never_tells_that_it_took_all_the_drawing_stops_now() {
         EACH.set(Duration::from_secs(20));
         STUCK.set(true);
         // In the middle, after the background, and at the end.
@@ -1836,8 +1872,12 @@ pub(crate) mod tests {
     }
 
     /// The sign came before the page was at the end, which was never seen: the last ones are told as missing, and none comes twice.
-    #[tokio::test]
-    async fn a_sign_that_comes_too_early_draws_nothing_twice() {
+    #[test]
+    fn a_sign_that_comes_too_early_draws_nothing_twice() {
+        crate::daemon::tests::stack::stays_within("cena::a_sign_that_comes_too_early_draws_nothing_twice", a_sign_that_comes_too_early_draws_nothing_twice_now);
+    }
+
+    async fn a_sign_that_comes_too_early_draws_nothing_twice_now() {
         EACH.set(Duration::from_millis(200));
         HASTY.set(true);
         let (ok, says, drew, asked) = drawn("hasty", &[&["scene ilustracao\n", &many(), END]], &[]).await;
@@ -1847,8 +1887,12 @@ pub(crate) mod tests {
     }
 
     /// It said that it took all, and the last ones are not there: that is a page that has not painted yet sooner than a loss.
-    #[tokio::test]
-    async fn when_all_the_last_ones_are_missing_they_are_told_and_not_drawn_again() {
+    #[test]
+    fn when_all_the_last_ones_are_missing_they_are_told_and_not_drawn_again() {
+        crate::daemon::tests::stack::stays_within("cena::when_all_the_last_ones_are_missing_they_are_told_and_not_drawn_again", when_all_the_last_ones_are_missing_they_are_told_and_not_drawn_again_now);
+    }
+
+    async fn when_all_the_last_ones_are_missing_they_are_told_and_not_drawn_again_now() {
         use Fate::{Fine, Half, Lost};
         for (name, last) in [("tail", [Lost, Lost, Lost]), ("tail-doubt", [Lost, Half, Lost])] {
             let of = |at: usize| format!("free red4 {0} 200 {1} 200 {1} 300 {0} 300\n", at * 150, at * 150 + 100);
@@ -1861,8 +1905,12 @@ pub(crate) mod tests {
     }
 
     /// Half of it is there, and no picture tells what became of it.
-    #[tokio::test]
-    async fn what_the_last_picture_leaves_in_doubt_is_never_called_done() {
+    #[test]
+    fn what_the_last_picture_leaves_in_doubt_is_never_called_done() {
+        crate::daemon::tests::stack::stays_within("cena::what_the_last_picture_leaves_in_doubt_is_never_called_done", what_the_last_picture_leaves_in_doubt_is_never_called_done_now);
+    }
+
+    async fn what_the_last_picture_leaves_in_doubt_is_never_called_done_now() {
         use Fate::{Fine, Half};
         let (ok, says, drew, asked) = drawn("doubt", &[&[PLACE, THINGS, END]], &[Fine, Fine, Half]).await;
         assert!(!ok && says.contains("não consegui conferir tudo") && asked.len() == 1, "{says}");
@@ -1870,8 +1918,12 @@ pub(crate) mod tests {
     }
 
     /// Nothing is missing, and one picture tells it: after the background, and at the end.
-    #[tokio::test]
-    async fn a_page_that_paints_soon_costs_no_second_picture() {
+    #[test]
+    fn a_page_that_paints_soon_costs_no_second_picture() {
+        crate::daemon::tests::stack::stays_within("cena::a_page_that_paints_soon_costs_no_second_picture", a_page_that_paints_soon_costs_no_second_picture_now);
+    }
+
+    async fn a_page_that_paints_soon_costs_no_second_picture_now() {
         LATE.set(Duration::from_millis(20));
         let (ok, says, ..) = drawn("soon", &[&[PLACE, THINGS, END]], &[]).await;
         assert!(ok, "{says}");
@@ -1886,18 +1938,30 @@ pub(crate) mod tests {
     }
 
     /// In the t5 a picture that began 2 ms after the last shape was without it (24/12/2026).
-    #[tokio::test]
-    async fn a_last_shape_that_the_page_paints_late_is_not_drawn_twice() {
+    #[test]
+    fn a_last_shape_that_the_page_paints_late_is_not_drawn_twice() {
+        crate::daemon::tests::stack::stays_within("cena::a_last_shape_that_the_page_paints_late_is_not_drawn_twice", a_last_shape_that_the_page_paints_late_is_not_drawn_twice_now);
+    }
+
+    async fn a_last_shape_that_the_page_paints_late_is_not_drawn_twice_now() {
         comes_late("late-last", "", &["polygon", "polygon", "left"]).await;
     }
 
-    #[tokio::test]
-    async fn of_a_background_that_the_page_paints_late_nothing_is_taken_back() {
+    #[test]
+    fn of_a_background_that_the_page_paints_late_nothing_is_taken_back() {
+        crate::daemon::tests::stack::stays_within("cena::of_a_background_that_the_page_paints_late_nothing_is_taken_back", of_a_background_that_the_page_paints_late_nothing_is_taken_back_now);
+    }
+
+    async fn of_a_background_that_the_page_paints_late_nothing_is_taken_back_now() {
         comes_late("late-ground", THINGS, &["polygon", "polygon", "polygon", "line", "arrow", "text", "text", "left"]).await;
     }
 
-    #[tokio::test]
-    async fn a_background_that_is_missing_at_the_end_is_told_and_covers_nothing() {
+    #[test]
+    fn a_background_that_is_missing_at_the_end_is_told_and_covers_nothing() {
+        crate::daemon::tests::stack::stays_within("cena::a_background_that_is_missing_at_the_end_is_told_and_covers_nothing", a_background_that_is_missing_at_the_end_is_told_and_covers_nothing_now);
+    }
+
+    async fn a_background_that_is_missing_at_the_end_is_told_and_covers_nothing_now() {
         use Fate::{Fine, Lost};
         let (ok, says, drew, asked) = drawn("scene-no-sky", &[&[PLACE, THINGS, END]], &[Lost, Fine, Lost, Fine, Lost, Fine]).await;
         assert!(!ok && says.contains("faltou uma figura") && asked.len() == 1, "{says}");
@@ -1905,8 +1969,12 @@ pub(crate) mod tests {
     }
 
     /// Whichever shape is lost or comes out odd, and also when the model writes all of the scene again instead of what is missing.
-    #[tokio::test]
-    async fn no_shape_is_on_the_board_twice() {
+    #[test]
+    fn no_shape_is_on_the_board_twice() {
+        crate::daemon::tests::stack::stays_within("cena::no_shape_is_on_the_board_twice", no_shape_is_on_the_board_twice_now);
+    }
+
+    async fn no_shape_is_on_the_board_twice_now() {
         let scene = "scene ilustracao\nfree blue2 0 0 1000 0 1000 500 0 500\nfree green3 0 500 1000 500 1000 750 0 750\nfig casa 350 250 300 350 red4 brown4\nfig sol 750 40 150 150 yellow3\nlabel 500 680 \"casa\"\nend\ndone \"Pronto.\"\n";
         let (ok, says, clean, _) = drawn("twice-clean", &[&[scene]], &[]).await;
         assert!(ok, "{says}");
@@ -1923,8 +1991,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn what_the_hands_cannot_repair_goes_to_the_model_once() {
+    #[test]
+    fn what_the_hands_cannot_repair_goes_to_the_model_once() {
+        crate::daemon::tests::stack::stays_within("cena::what_the_hands_cannot_repair_goes_to_the_model_once", what_the_hands_cannot_repair_goes_to_the_model_once_now);
+    }
+
+    async fn what_the_hands_cannot_repair_goes_to_the_model_once_now() {
         let odd = "fig xyzzy 700 100 100 100 red\nwobble 3 4\n";
         let (ok, says, drew, asked) = drawn("scene-asks", &[&[PLACE, odd, THINGS, END], &["scene ilustracao\nfree red4 700 100 800 100 750 200\nline black 850 300 900 350\nend\ndone \"Agora sim.\"\n"]], &[]).await;
         assert_eq!((ok, says.as_str()), (true, "Agora sim."));
@@ -1935,8 +2007,12 @@ pub(crate) mod tests {
         assert!(!ok && says.contains("faltou xyzzy") && asked.len() == 2, "{says}");
     }
 
-    #[tokio::test]
-    async fn what_the_model_leaves_out_when_it_is_asked_is_still_missing() {
+    #[test]
+    fn what_the_model_leaves_out_when_it_is_asked_is_still_missing() {
+        crate::daemon::tests::stack::stays_within("cena::what_the_model_leaves_out_when_it_is_asked_is_still_missing", what_the_model_leaves_out_when_it_is_asked_is_still_missing_now);
+    }
+
+    async fn what_the_model_leaves_out_when_it_is_asked_is_still_missing_now() {
         let odd = "fig xyzzy 700 100 100 100 red\nfig plugh 400 100 100 100 red\n";
         for (name, then, missing) in [
             // one of the two, also in several pieces
@@ -2001,8 +2077,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn half_a_drawing_is_never_called_done() {
+    #[test]
+    fn half_a_drawing_is_never_called_done() {
+        crate::daemon::tests::stack::stays_within("cena::half_a_drawing_is_never_called_done", half_a_drawing_is_never_called_done_now);
+    }
+
+    async fn half_a_drawing_is_never_called_done_now() {
         let (ok, says, _, _) = drawn("scene-half", &[&[PLACE, THINGS, "done \"Pronto.\"\n"]], &[]).await;
         assert!(!ok && says.contains("pela metade"), "{says}");
         // hands that do nothing here stop at the fourth
@@ -2011,8 +2091,12 @@ pub(crate) mod tests {
         assert!(drew.len() == 2 * GIVES_UP + 1 && drew.last().unwrap() == "left", "{drew:?}");
     }
 
-    #[tokio::test]
-    async fn an_answer_without_what_it_was_asked_for_is_no_success() {
+    #[test]
+    fn an_answer_without_what_it_was_asked_for_is_no_success() {
+        crate::daemon::tests::stack::stays_within("cena::an_answer_without_what_it_was_asked_for_is_no_success", an_answer_without_what_it_was_asked_for_is_no_success_now);
+    }
+
+    async fn an_answer_without_what_it_was_asked_for_is_no_success_now() {
         let odd = "fig xyzzy 700 100 100 100 red\n";
         for (name, then) in [("scene-owes", "done \"Pronto.\"\n"), ("scene-owes-says", "say \"Pronto.\"\n")] {
             let (ok, says, drew, asked) = drawn(name, &[&[PLACE, odd, THINGS, END], &[then]], &[]).await;
@@ -2021,8 +2105,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn where_the_app_does_not_get_ready_the_model_hears_so_and_goes_on_by_hand() {
+    #[test]
+    fn where_the_app_does_not_get_ready_the_model_hears_so_and_goes_on_by_hand() {
+        crate::daemon::tests::stack::stays_within("cena::where_the_app_does_not_get_ready_the_model_hears_so_and_goes_on_by_hand", where_the_app_does_not_get_ready_the_model_hears_so_and_goes_on_by_hand_now);
+    }
+
+    async fn where_the_app_does_not_get_ready_the_model_hears_so_and_goes_on_by_hand_now() {
         let (cli, mind) = crate::direct::tests::writes("scene-unready", &[&[PLACE, THINGS, END], &["press a"], &["done \"Feito à mão.\"\n"]], false);
         let (shared, seen, task) = crate::direct::tests::turn_of("scene-unready", "desenha", mind).await;
         DREW.take();
@@ -2035,8 +2123,12 @@ pub(crate) mod tests {
         assert_eq!(DREW.take(), ["left"]);
     }
 
-    #[tokio::test]
-    async fn a_detail_that_is_too_small_is_left_out_and_a_thing_that_is_goes_missing() {
+    #[test]
+    fn a_detail_that_is_too_small_is_left_out_and_a_thing_that_is_goes_missing() {
+        crate::daemon::tests::stack::stays_within("cena::a_detail_that_is_too_small_is_left_out_and_a_thing_that_is_goes_missing", a_detail_that_is_too_small_is_left_out_and_a_thing_that_is_goes_missing_now);
+    }
+
+    async fn a_detail_that_is_too_small_is_left_out_and_a_thing_that_is_goes_missing_now() {
         let dot = Shape::Ellipse { at: Rect { x: 10.0, y: 10.0, w: 4.0, h: 4.0 }, paint: Paint::plain(INK) };
         let large = Shape::Ellipse { at: Rect { x: 10.0, y: 10.0, w: 90.0, h: 90.0 }, paint: Paint::plain(INK) };
         let mut cena = empty_board();
@@ -2046,8 +2138,12 @@ pub(crate) mod tests {
         assert_eq!(cena.fitting(vec![large, dot], "uma caixa", false), None);
     }
 
-    #[tokio::test]
-    async fn a_scene_is_only_for_a_board_that_is_empty() {
+    #[test]
+    fn a_scene_is_only_for_a_board_that_is_empty() {
+        crate::daemon::tests::stack::stays_within("cena::a_scene_is_only_for_a_board_that_is_empty", a_scene_is_only_for_a_board_that_is_empty_now);
+    }
+
+    async fn a_scene_is_only_for_a_board_that_is_empty_now() {
         let pale = Color::new(Hue::Gray, 2);
         let stroke = Shape::Line { points: vec![(960.0, 700.0), (985.0, 720.0)], color: INK, smooth: false };
         let grid: Vec<Shape> = (1..10).map(|n| Shape::Line { points: vec![(100.0 * f64::from(n), 0.0), (100.0 * f64::from(n), 750.0)], color: pale, smooth: false }).collect();
@@ -2086,8 +2182,12 @@ pub(crate) mod tests {
     }
 
     /// The pill lies on the board there. Also when the request does not say that it is for a drawing, and only the model takes it for one.
-    #[tokio::test]
-    async fn in_a_browser_that_fills_the_screen_nothing_is_drawn_and_the_user_reads_why() {
+    #[test]
+    fn in_a_browser_that_fills_the_screen_nothing_is_drawn_and_the_user_reads_why() {
+        crate::daemon::tests::stack::stays_within("cena::in_a_browser_that_fills_the_screen_nothing_is_drawn_and_the_user_reads_why", in_a_browser_that_fills_the_screen_nothing_is_drawn_and_the_user_reads_why_now);
+    }
+
+    async fn in_a_browser_that_fills_the_screen_nothing_is_drawn_and_the_user_reads_why_now() {
         for (name, request, asked) in [("full-asked", "desenha", 0), ("full-scene", "mostra como é um lugar", 1)] {
             let (cli, mind) = crate::direct::tests::writes(name, &[&[PLACE, THINGS, END]], false);
             let (shared, seen, task) = crate::direct::tests::turn_of(name, request, mind).await;
@@ -2102,8 +2202,12 @@ pub(crate) mod tests {
     }
 
     /// The model hears why, for it may draw with the pointer next to it. When it does nothing at all, the user hears it.
-    #[tokio::test]
-    async fn on_a_board_that_has_something_the_model_and_the_user_hear_so() {
+    #[test]
+    fn on_a_board_that_has_something_the_model_and_the_user_hear_so() {
+        crate::daemon::tests::stack::stays_within("cena::on_a_board_that_has_something_the_model_and_the_user_hear_so", on_a_board_that_has_something_the_model_and_the_user_hear_so_now);
+    }
+
+    async fn on_a_board_that_has_something_the_model_and_the_user_hear_so_now() {
         let done: &[&str] = &["done \"Desenhei.\"\n"];
         const SCENE: &[&str] = &[PLACE, THINGS, END];
         let stroke = Shape::Line { points: vec![(960.0, 700.0), (985.0, 720.0)], color: INK, smooth: false };
@@ -2140,8 +2244,12 @@ pub(crate) mod tests {
     }
 
     /// What the user has out of sight would come under the scene.
-    #[tokio::test]
-    async fn nothing_moves_the_view_while_a_scene_is_drawn_and_the_rest_of_the_task_comes_after_it() {
+    #[test]
+    fn nothing_moves_the_view_while_a_scene_is_drawn_and_the_rest_of_the_task_comes_after_it() {
+        crate::daemon::tests::stack::stays_within("cena::nothing_moves_the_view_while_a_scene_is_drawn_and_the_rest_of_the_task_comes_after_it", nothing_moves_the_view_while_a_scene_is_drawn_and_the_rest_of_the_task_comes_after_it_now);
+    }
+
+    async fn nothing_moves_the_view_while_a_scene_is_drawn_and_the_rest_of_the_task_comes_after_it_now() {
         let moves = "scroll 100 100 0 300\npress ctrl+0\ndrag 10 10 200 200\nclick 50 50\n";
         let (cli, mind) = crate::direct::tests::writes("scene-moves", &[&[PLACE, moves, THINGS, END], &["press ctrl+s\n"], &["done \"Desenhado e salvo.\"\n"]], false);
         let (shared, seen, task) = crate::direct::tests::turn_of("scene-moves", "desenha e salva", mind).await;
@@ -2158,8 +2266,12 @@ pub(crate) mod tests {
         assert!(second.contains("your scene is drawn") && second.contains("4 command(s)"), "{second}");
     }
 
-    #[tokio::test]
-    async fn a_scene_that_comes_again_once_it_is_drawn_is_left_out_and_is_no_failure() {
+    #[test]
+    fn a_scene_that_comes_again_once_it_is_drawn_is_left_out_and_is_no_failure() {
+        crate::daemon::tests::stack::stays_within("cena::a_scene_that_comes_again_once_it_is_drawn_is_left_out_and_is_no_failure", a_scene_that_comes_again_once_it_is_drawn_is_left_out_and_is_no_failure_now);
+    }
+
+    async fn a_scene_that_comes_again_once_it_is_drawn_is_left_out_and_is_no_failure_now() {
         let (_cli, mind) = crate::direct::tests::writes("scene-again", &[&[PLACE, "press ctrl+s\n", THINGS, END], &[PLACE, THINGS, END]], false);
         let (shared, _seen, task) = crate::direct::tests::turn_of("scene-again", "desenha e salva", mind).await;
         DREW.take();
@@ -2169,8 +2281,12 @@ pub(crate) mod tests {
         assert_eq!(DREW.take().len(), 8, "once");
     }
 
-    #[tokio::test]
-    async fn another_scene_after_the_first_is_told_to_be_for_the_pointer() {
+    #[test]
+    fn another_scene_after_the_first_is_told_to_be_for_the_pointer() {
+        crate::daemon::tests::stack::stays_within("cena::another_scene_after_the_first_is_told_to_be_for_the_pointer", another_scene_after_the_first_is_told_to_be_for_the_pointer_now);
+    }
+
+    async fn another_scene_after_the_first_is_told_to_be_for_the_pointer_now() {
         let other = "scene ilustracao\nfree red4 700 100 800 100 750 200\nend\ndone \"Desenhei os dois.\"\n";
         for (name, replies, fine) in [
             ("scene-other", vec![&[PLACE, "press ctrl+s\n", THINGS, END][..], &[other], &["press a\n"], &["done \"Os dois.\"\n"]], true),
@@ -2189,8 +2305,12 @@ pub(crate) mod tests {
     }
 
     /// An act before it changes nothing in that: the hands never got ready, and nothing was drawn.
-    #[tokio::test]
-    async fn a_scene_that_never_began_is_not_called_done() {
+    #[test]
+    fn a_scene_that_never_began_is_not_called_done() {
+        crate::daemon::tests::stack::stays_within("cena::a_scene_that_never_began_is_not_called_done", a_scene_that_never_began_is_not_called_done_now);
+    }
+
+    async fn a_scene_that_never_began_is_not_called_done_now() {
         let done: &[&str] = &["done \"Desenhei.\"\n"];
         for (name, first) in [("scene-never", ""), ("scene-never-acts", "press v\n")] {
             let (_cli, mind) = crate::direct::tests::writes(name, &[&[first, PLACE, THINGS, END], done, done], false);
@@ -2202,8 +2322,12 @@ pub(crate) mod tests {
     }
 
     /// Only a drawing that is there as a whole goes on to the rest of the task: of one with something missing the user reads that.
-    #[tokio::test]
-    async fn a_scene_that_came_out_in_part_is_not_called_done_by_the_same_scene_again() {
+    #[test]
+    fn a_scene_that_came_out_in_part_is_not_called_done_by_the_same_scene_again() {
+        crate::daemon::tests::stack::stays_within("cena::a_scene_that_came_out_in_part_is_not_called_done_by_the_same_scene_again", a_scene_that_came_out_in_part_is_not_called_done_by_the_same_scene_again_now);
+    }
+
+    async fn a_scene_that_came_out_in_part_is_not_called_done_by_the_same_scene_again_now() {
         use Fate::{Fine, Lost};
         let fate = [Lost, Fine, Lost, Fine, Lost, Fine];
         let (ok, says, _, asked) = drawn("scene-part-again", &[&[PLACE, "press ctrl+s\n", THINGS, END], &[PLACE, THINGS, END]], &fate).await;
@@ -2211,8 +2335,12 @@ pub(crate) mod tests {
     }
 
     /// Only when the app says so: the second Esc of the user may have closed it.
-    #[tokio::test]
-    async fn after_a_stop_the_user_reads_of_a_line_that_is_open_still_and_only_then() {
+    #[test]
+    fn after_a_stop_the_user_reads_of_a_line_that_is_open_still_and_only_then() {
+        crate::daemon::tests::stack::stays_within("cena::after_a_stop_the_user_reads_of_a_line_that_is_open_still_and_only_then", after_a_stop_the_user_reads_of_a_line_that_is_open_still_and_only_then_now);
+    }
+
+    async fn after_a_stop_the_user_reads_of_a_line_that_is_open_still_and_only_then_now() {
         use lume_dive_core::protocol::DaemonEvent;
         let waits = "Library\nClick on last point or press or to finish\nHelp";
         for (name, left, words, other, tells) in [
@@ -2244,8 +2372,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_stop_ends_a_drawing_at_once() {
+    #[test]
+    fn a_stop_ends_a_drawing_at_once() {
+        crate::daemon::tests::stack::stays_within("cena::a_stop_ends_a_drawing_at_once", a_stop_ends_a_drawing_at_once_now);
+    }
+
+    async fn a_stop_ends_a_drawing_at_once_now() {
         let (_cli, mind) = crate::direct::tests::writes("scene-stop", &[&[PLACE]], true);
         let (shared, _seen, task) = crate::direct::tests::turn_of("scene-stop", "desenha", mind).await;
         DREW.take();

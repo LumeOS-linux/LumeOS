@@ -29,8 +29,12 @@ async fn in_time(shared: &Arc<Mutex<SharedState>>, is: impl Fn(&SharedState) -> 
     false
 }
 
-#[tokio::test]
-async fn the_click_turns_it_on_only_where_lume_comp_can_do_all_that_it_needs() {
+#[test]
+fn the_click_turns_it_on_only_where_lume_comp_can_do_all_that_it_needs() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::another_comp::the_click_turns_it_on_only_where_lume_comp_can_do_all_that_it_needs", the_click_turns_it_on_only_where_lume_comp_can_do_all_that_it_needs_now);
+}
+
+async fn the_click_turns_it_on_only_where_lume_comp_can_do_all_that_it_needs_now() {
     for (kind, said) in [
         ("comp25", Some(NEEDS_UPDATE)),
         ("comp26", Some(NEEDS_UPDATE)),
@@ -65,8 +69,12 @@ async fn the_click_turns_it_on_only_where_lume_comp_can_do_all_that_it_needs() {
     assert!(NEEDS_UPDATE.contains("Update LumeOS") && NEEDS_UPDATE.contains("Turn on"));
 }
 
-#[tokio::test]
-async fn the_last_click_counts_when_lume_comp_takes_its_time() {
+#[test]
+fn the_last_click_counts_when_lume_comp_takes_its_time() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::another_comp::the_last_click_counts_when_lume_comp_takes_its_time", the_last_click_counts_when_lume_comp_takes_its_time_now);
+}
+
+async fn the_last_click_counts_when_lume_comp_takes_its_time_now() {
     let (shared, file) = started_with("last-click", "{}");
     let socket = file.with_file_name("slow.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -89,8 +97,12 @@ async fn the_last_click_counts_when_lume_comp_takes_its_time() {
     assert_ne!(saved(&file)["enabled"], true);
 }
 
-#[tokio::test]
-async fn an_older_lume_comp_in_the_place_of_the_one_it_was_turned_on_with_turns_it_off() {
+#[test]
+fn an_older_lume_comp_in_the_place_of_the_one_it_was_turned_on_with_turns_it_off() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::another_comp::an_older_lume_comp_in_the_place_of_the_one_it_was_turned_on_with_turns_it_off", an_older_lume_comp_in_the_place_of_the_one_it_was_turned_on_with_turns_it_off_now);
+}
+
+async fn an_older_lume_comp_in_the_place_of_the_one_it_was_turned_on_with_turns_it_off_now() {
     let state = || DiveStreamEvent::State(alone("1", "firefox", PLACE));
     for (after, stays) in [("ok", true), ("comp26", false), ("comp25", false)] {
         let name = format!("swapped-{after}");
@@ -137,8 +149,12 @@ async fn an_older_lume_comp_in_the_place_of_the_one_it_was_turned_on_with_turns_
     }
 }
 
-#[tokio::test]
-async fn a_lume_comp_that_does_not_say_what_it_can_do_is_asked_again_and_nothing_acts_meanwhile() {
+#[test]
+fn a_lume_comp_that_does_not_say_what_it_can_do_is_asked_again_and_nothing_acts_meanwhile() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::another_comp::a_lume_comp_that_does_not_say_what_it_can_do_is_asked_again_and_nothing_acts_meanwhile", a_lume_comp_that_does_not_say_what_it_can_do_is_asked_again_and_nothing_acts_meanwhile_now);
+}
+
+async fn a_lume_comp_that_does_not_say_what_it_can_do_is_asked_again_and_nothing_acts_meanwhile_now() {
     let (shared, file) = started_with("unsaid", &on_now());
     let (sock, seen) = fake_comp("unsaid", "refused: session locked");
     shared.lock().await.comp = LumeCompBackend::with_socket(&sock);
@@ -166,8 +182,12 @@ async fn a_lume_comp_that_does_not_say_what_it_can_do_is_asked_again_and_nothing
     listens.abort();
 }
 
-#[tokio::test]
-async fn asking_what_lume_comp_can_do_does_not_look_like_acting() {
+#[test]
+fn asking_what_lume_comp_can_do_does_not_look_like_acting() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::another_comp::asking_what_lume_comp_can_do_does_not_look_like_acting", asking_what_lume_comp_can_do_does_not_look_like_acting_now);
+}
+
+async fn asking_what_lume_comp_can_do_does_not_look_like_acting_now() {
     let (sock, _) = fake_comp("looks-like", "ok");
     let shared = acting(&sock);
     let mut st = shared.lock().await;
@@ -187,8 +207,12 @@ fn ask(step: Value) -> ClientRequest {
 }
 
 /// F88: lume-comp looks where the pointer really is, right before it presses or scrolls.
-#[tokio::test]
-async fn a_click_over_something_else_is_no_act_of_the_dive_and_may_be_tried_again() {
+#[test]
+fn a_click_over_something_else_is_no_act_of_the_dive_and_may_be_tried_again() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::another_comp::a_click_over_something_else_is_no_act_of_the_dive_and_may_be_tried_again", a_click_over_something_else_is_no_act_of_the_dive_and_may_be_tried_again_now);
+}
+
+async fn a_click_over_something_else_is_no_act_of_the_dive_and_may_be_tried_again_now() {
     let down = json!({ "type": "scroll", "x": 100, "y": 100, "dy": 300 });
     for (id, step) in [("astray", json!({ "type": "click", "x": 100, "y": 100 })), ("astray", json!({ "type": "hover", "x": 100, "y": 100 })), ("astray", down.clone()), ("slips", down.clone())] {
         let name = format!("nothing-{id}-{}", step["type"]).replace('"', "");
@@ -290,8 +314,12 @@ async fn looks_again_after_a_click_over_something_else() {
 }
 
 /// The first click of a plan went out ("Enviar"), and the next one was turned down with nothing sent.
-#[tokio::test]
-async fn a_click_that_went_out_is_not_repeated_for_the_next_one_that_did_not() {
+#[test]
+fn a_click_that_went_out_is_not_repeated_for_the_next_one_that_did_not() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::another_comp::a_click_that_went_out_is_not_repeated_for_the_next_one_that_did_not", a_click_that_went_out_is_not_repeated_for_the_next_one_that_did_not_now);
+}
+
+async fn a_click_that_went_out_is_not_repeated_for_the_next_one_that_did_not_now() {
     let click = |x: i32| json!({ "type": "click", "x": x, "y": 200 });
     let both = json!({ "say": "Pronto.", "ops": [click(200), click(300)], "continue_loop": false }).to_string();
     let next = json!({ "say": "Pronto.", "ops": [click(300)], "continue_loop": false }).to_string();
@@ -327,8 +355,12 @@ fn only_a_step_of_which_nothing_went_out_may_be_the_same_one_again() {
 
 /// What an order or a yes let out is given back only when lume-comp says that nothing of it went out, and counts it. In
 /// doubt, without an answer, and where some of it went, the message may be sent, and the next one is asked about.
-#[tokio::test]
-async fn only_what_surely_never_went_out_gives_the_order_back() {
+#[test]
+fn only_what_surely_never_went_out_gives_the_order_back() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::another_comp::only_what_surely_never_went_out_gives_the_order_back", only_what_surely_never_went_out_gives_the_order_back_now);
+}
+
+async fn only_what_surely_never_went_out_gives_the_order_back_now() {
     let click = a_click();
     // no count, a count of zero with a doubt, a part, a reason of tomorrow, and nobody that answers
     for (id, back) in [("astray", true), ("uncounted", false), ("unsure-zero", false), ("half", false), ("unsure-new", false), ("hangs-up", false)] {

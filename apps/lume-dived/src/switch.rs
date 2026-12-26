@@ -109,8 +109,12 @@ pub(crate) fn refusal(req: &ClientRequest) -> &'static str {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn off_ends_the_work_and_on_again_does_not_bring_it_back() {
+    #[test]
+    fn off_ends_the_work_and_on_again_does_not_bring_it_back() {
+        crate::daemon::tests::stack::stays_within("switch::off_ends_the_work_and_on_again_does_not_bring_it_back", off_ends_the_work_and_on_again_does_not_bring_it_back_now);
+    }
+
+    async fn off_ends_the_work_and_on_again_does_not_bring_it_back_now() {
         let switch = Switch::new(false);
         assert_eq!(switch.while_on(async { 1 }).await, None);
         switch.set(true);

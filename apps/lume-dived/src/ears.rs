@@ -423,8 +423,12 @@ mod tests {
     use super::*;
 
     /// The two places that open the microphone, whoever asks them.
-    #[tokio::test]
-    async fn the_microphone_does_not_open_where_the_dive_only_looks() {
+    #[test]
+    fn the_microphone_does_not_open_where_the_dive_only_looks() {
+        crate::daemon::tests::stack::stays_within("ears::the_microphone_does_not_open_where_the_dive_only_looks", the_microphone_does_not_open_where_the_dive_only_looks_now);
+    }
+
+    async fn the_microphone_does_not_open_where_the_dive_only_looks_now() {
         use crate::onde::{Lock, SHUT};
         let tries = async || [Recorder::open(None, 16_000, "x").err().unwrap().to_string(), start_canceller(None).await.err().unwrap()];
         assert!(tries().await.iter().all(|why| why.contains("in tests")), "with the machine open only the test holds it");
@@ -536,8 +540,12 @@ mod tests {
         assert!(!canceller_config("ear", None).contains("target.object"));
     }
 
-    #[tokio::test]
-    async fn a_test_never_opens_the_microphone() {
+    #[test]
+    fn a_test_never_opens_the_microphone() {
+        crate::daemon::tests::stack::stays_within("ears::a_test_never_opens_the_microphone", a_test_never_opens_the_microphone_now);
+    }
+
+    async fn a_test_never_opens_the_microphone_now() {
         assert!(Recorder::open(None, 16_000, "test").err().unwrap().to_string().contains("in tests"));
         assert_eq!(start_canceller(None).await.err().as_deref(), Some("no microphone in tests"));
     }

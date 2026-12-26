@@ -52,8 +52,12 @@ fn a_prompt() -> ClientRequest {
     ClientRequest::Prompt { text: "minimiza a janela".into(), mode: None, engine: None }
 }
 
-#[tokio::test]
-async fn it_is_on_only_once_lume_comp_listens() {
+#[test]
+fn it_is_on_only_once_lume_comp_listens() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::comes_on::it_is_on_only_once_lume_comp_listens", it_is_on_only_once_lume_comp_listens_now);
+}
+
+async fn it_is_on_only_once_lume_comp_listens_now() {
     let (shared, file, seen) = off_with("comes-late", 3, json!(NAMES)).await;
     let mut events = shared.lock().await.events_tx.subscribe();
     let on = clicks(&shared, true);
@@ -70,8 +74,12 @@ async fn it_is_on_only_once_lume_comp_listens() {
     assert_eq!(asked_to_act(&seen), Vec::<Value>::new());
 }
 
-#[tokio::test]
-async fn what_is_asked_while_it_comes_on_is_told_to_ask_again() {
+#[test]
+fn what_is_asked_while_it_comes_on_is_told_to_ask_again() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::comes_on::what_is_asked_while_it_comes_on_is_told_to_ask_again", what_is_asked_while_it_comes_on_is_told_to_ask_again_now);
+}
+
+async fn what_is_asked_while_it_comes_on_is_told_to_ask_again_now() {
     let (shared, file, seen) = off_with("comes-asked", NEVER, json!(NAMES)).await;
     let on = clicks(&shared, true);
     is_waiting(&file).await;
@@ -88,8 +96,12 @@ async fn what_is_asked_while_it_comes_on_is_told_to_ask_again() {
     assert_eq!((shared.lock().await.turns, asked_to_act(&seen)), (0, Vec::<Value>::new()), "nothing of it is left for later");
 }
 
-#[tokio::test]
-async fn the_first_request_after_it_came_on_is_carried_out() {
+#[test]
+fn the_first_request_after_it_came_on_is_carried_out() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::comes_on::the_first_request_after_it_came_on_is_carried_out", the_first_request_after_it_came_on_is_carried_out_now);
+}
+
+async fn the_first_request_after_it_came_on_is_carried_out_now() {
     let (shared, file, seen) = off_with("comes-first", 2, json!(NAMES)).await;
     let socket = shared.lock().await.comp.socket_path().to_path_buf();
     MIRRORED.lock().unwrap().push((socket.clone(), Arc::downgrade(&shared)));
@@ -116,8 +128,12 @@ async fn the_first_request_after_it_came_on_is_carried_out() {
     listens.abort();
 }
 
-#[tokio::test]
-async fn it_stays_off_where_lume_comp_does_not_begin_to_listen() {
+#[test]
+fn it_stays_off_where_lume_comp_does_not_begin_to_listen() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::comes_on::it_stays_off_where_lume_comp_does_not_begin_to_listen", it_stays_off_where_lume_comp_does_not_begin_to_listen_now);
+}
+
+async fn it_stays_off_where_lume_comp_does_not_begin_to_listen_now() {
     let (shared, file, seen) = off_with("comes-never", NEVER, json!(NAMES)).await;
     let began = Instant::now();
     let reply = tokio::time::timeout(LONG, clicks(&shared, true)).await.expect("not for long").unwrap();
@@ -137,8 +153,12 @@ async fn it_stays_off_where_lume_comp_does_not_begin_to_listen() {
 }
 
 /// The refusal says what lume-comp can do, and only the click turns the Dive on.
-#[tokio::test]
-async fn a_refusal_that_does_not_name_all_turns_nothing_on() {
+#[test]
+fn a_refusal_that_does_not_name_all_turns_nothing_on() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::comes_on::a_refusal_that_does_not_name_all_turns_nothing_on", a_refusal_that_does_not_name_all_turns_nothing_on_now);
+}
+
+async fn a_refusal_that_does_not_name_all_turns_nothing_on_now() {
     let mut lacks = NAMES.to_vec();
     lacks.retain(|name| *name != "dive_turn_since");
     for (name, names, said) in [
@@ -161,8 +181,12 @@ async fn a_refusal_that_does_not_name_all_turns_nothing_on() {
     assert!(!shared.lock().await.config.enabled && saved(&file)["enabled"] == false && seen.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn off_does_not_wait_for_it_and_the_last_click_counts() {
+#[test]
+fn off_does_not_wait_for_it_and_the_last_click_counts() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::comes_on::off_does_not_wait_for_it_and_the_last_click_counts", off_does_not_wait_for_it_and_the_last_click_counts_now);
+}
+
+async fn off_does_not_wait_for_it_and_the_last_click_counts_now() {
     let (shared, file, _) = off_with("comes-off", NEVER, json!(NAMES)).await;
     let on = clicks(&shared, true);
     is_waiting(&file).await;
@@ -197,8 +221,12 @@ async fn off_does_not_wait_for_it_and_the_last_click_counts() {
 }
 
 /// The settings are saved whole, and there the Dive is still off.
-#[tokio::test]
-async fn a_setting_that_changes_meanwhile_does_not_turn_it_off() {
+#[test]
+fn a_setting_that_changes_meanwhile_does_not_turn_it_off() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::comes_on::a_setting_that_changes_meanwhile_does_not_turn_it_off", a_setting_that_changes_meanwhile_does_not_turn_it_off_now);
+}
+
+async fn a_setting_that_changes_meanwhile_does_not_turn_it_off_now() {
     let (shared, file, _) = off_with("comes-setting", 8, json!(NAMES)).await;
     let on = clicks(&shared, true);
     is_waiting(&file).await;
@@ -212,8 +240,12 @@ async fn a_setting_that_changes_meanwhile_does_not_turn_it_off() {
 }
 
 /// Somebody wrote "off" in the file, or lume-comp cannot read it: the Dive does not ask for ever, and says that it is off.
-#[tokio::test]
-async fn a_dive_that_lume_comp_has_as_off_goes_off_and_asks_no_more() {
+#[test]
+fn a_dive_that_lume_comp_has_as_off_goes_off_and_asks_no_more() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::comes_on::a_dive_that_lume_comp_has_as_off_goes_off_and_asks_no_more", a_dive_that_lume_comp_has_as_off_goes_off_and_asks_no_more_now);
+}
+
+async fn a_dive_that_lume_comp_has_as_off_goes_off_and_asks_no_more_now() {
     let on = json!({ "enabled": true, "enabled_for": SAFETY_VERSION, "default_mode": "act" }).to_string();
     let (shared, file) = started_with("comes-went", &on);
     let (sock, seen) = goes_by("comes-went", &file, NEVER, json!(NAMES));
@@ -238,8 +270,12 @@ async fn a_dive_that_lume_comp_has_as_off_goes_off_and_asks_no_more() {
 
 /// The daemon dies, or the computer goes off, after the file says on and before lume-comp listens. What comes up then is on
 /// only with a lume-comp that listens: until that says so nothing acts, and one that does not turns the Dive off.
-#[tokio::test]
-async fn a_daemon_that_died_while_it_came_on_comes_back_on_for_real_or_off() {
+#[test]
+fn a_daemon_that_died_while_it_came_on_comes_back_on_for_real_or_off() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::comes_on::a_daemon_that_died_while_it_came_on_comes_back_on_for_real_or_off", a_daemon_that_died_while_it_came_on_comes_back_on_for_real_or_off_now);
+}
+
+async fn a_daemon_that_died_while_it_came_on_comes_back_on_for_real_or_off_now() {
     for (name, late, stays) in [("comes-back", 0, true), ("comes-back-late", 2, true), ("comes-back-never", NEVER, false)] {
         let (shared, file, _) = off_with(name, NEVER, json!(NAMES)).await;
         let on = clicks(&shared, true);
@@ -292,8 +328,12 @@ fn told_of_coming(events: &mut broadcast::Receiver<DaemonEvent>, shown: &mut boo
     changes
 }
 
-#[tokio::test]
-async fn the_window_is_told_that_it_comes_on_until_it_is_on_or_off() {
+#[test]
+fn the_window_is_told_that_it_comes_on_until_it_is_on_or_off() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::comes_on::the_window_is_told_that_it_comes_on_until_it_is_on_or_off", the_window_is_told_that_it_comes_on_until_it_is_on_or_off_now);
+}
+
+async fn the_window_is_told_that_it_comes_on_until_it_is_on_or_off_now() {
     for (name, late, last) in [("coming-on", 3, None), ("coming-never", NEVER, None), ("coming-off", NEVER, Some(false))] {
         let (shared, file, _) = off_with(name, late, json!(NAMES)).await;
         assert!(!shared.lock().await.status.coming_on, "{name}: off is off");
@@ -338,8 +378,12 @@ async fn the_window_is_told_that_it_comes_on_until_it_is_on_or_off() {
 }
 
 /// A session that begins with the screen locked: the Dive is on in its file, and nobody can say yet that Esc is heard.
-#[tokio::test]
-async fn a_dive_that_begins_on_a_locked_screen_says_that_it_comes_on() {
+#[test]
+fn a_dive_that_begins_on_a_locked_screen_says_that_it_comes_on() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::comes_on::a_dive_that_begins_on_a_locked_screen_says_that_it_comes_on", a_dive_that_begins_on_a_locked_screen_says_that_it_comes_on_now);
+}
+
+async fn a_dive_that_begins_on_a_locked_screen_says_that_it_comes_on_now() {
     let on = json!({ "enabled": true, "enabled_for": SAFETY_VERSION, "default_mode": "act" }).to_string();
     let (shared, file) = started_with("coming-locked", &on);
     let (sock, seen) = fake_comp("coming-locked", "refused: session locked");

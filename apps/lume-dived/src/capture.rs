@@ -642,8 +642,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn only_a_private_window_in_front_keeps_the_picture_from_being_taken() {
+    #[test]
+    fn only_a_private_window_in_front_keeps_the_picture_from_being_taken() {
+        crate::daemon::tests::stack::stays_within("capture::only_a_private_window_in_front_keeps_the_picture_from_being_taken", only_a_private_window_in_front_keeps_the_picture_from_being_taken_now);
+    }
+
+    async fn only_a_private_window_in_front_keeps_the_picture_from_being_taken_now() {
         let config = DiveConfig::default();
         let shot = |front: &str, asked: Option<&'static str>, vault: (i32, i32, i32, i32), workspace: i32| {
             let wm = WmState {
@@ -675,15 +679,23 @@ mod tests {
         PICTURE.set(None);
     }
 
-    #[tokio::test]
-    async fn looking_turned_off_takes_no_picture() {
+    #[test]
+    fn looking_turned_off_takes_no_picture() {
+        crate::daemon::tests::stack::stays_within("capture::looking_turned_off_takes_no_picture", looking_turned_off_takes_no_picture_now);
+    }
+
+    async fn looking_turned_off_takes_no_picture_now() {
         let off = DiveConfig { share_pictures: false, ..DiveConfig::default() };
         let refused = capture_screen(&WmState::default(), &off, None, None).await;
         assert!(refused.unwrap_err().contains("turned off"));
     }
 
-    #[tokio::test]
-    async fn a_test_takes_no_picture_of_the_session_that_runs_it() {
+    #[test]
+    fn a_test_takes_no_picture_of_the_session_that_runs_it() {
+        crate::daemon::tests::stack::stays_within("capture::a_test_takes_no_picture_of_the_session_that_runs_it", a_test_takes_no_picture_of_the_session_that_runs_it_now);
+    }
+
+    async fn a_test_takes_no_picture_of_the_session_that_runs_it_now() {
         let (wm, config) = (WmState::default(), DiveConfig::default());
         assert!(config.share_pictures, "allowed, so nothing else refuses it");
         assert_eq!(capture_screen(&wm, &config, None, None).await.unwrap_err(), "no pictures in tests");

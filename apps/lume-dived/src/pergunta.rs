@@ -1640,8 +1640,12 @@ pub(crate) mod tests {
         Seen { client: st.scene_client.clone(), wm: st.wm_state.clone(), window, scene: None, runs, never: false, asked: String::new() }
     }
 
-    #[tokio::test]
-    async fn the_question_of_a_terminal_shows_what_the_dive_wrote() {
+    #[test]
+    fn the_question_of_a_terminal_shows_what_the_dive_wrote() {
+        crate::daemon::tests::stack::stays_within("pergunta::the_question_of_a_terminal_shows_what_the_dive_wrote", the_question_of_a_terminal_shows_what_the_dive_wrote_now);
+    }
+
+    async fn the_question_of_a_terminal_shows_what_the_dive_wrote_now() {
         let shared = room("terminal", When::Always).await;
         let there = seen(&shared, Some(terminal()), true).await;
         let enter = combo(&["enter"]);
@@ -1668,8 +1672,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_text_is_asked_about_where_a_line_sends_or_a_letter_is_a_shortcut() {
+    #[test]
+    fn a_text_is_asked_about_where_a_line_sends_or_a_letter_is_a_shortcut() {
+        crate::daemon::tests::stack::stays_within("pergunta::a_text_is_asked_about_where_a_line_sends_or_a_letter_is_a_shortcut", a_text_is_asked_about_where_a_line_sends_or_a_letter_is_a_shortcut_now);
+    }
+
+    async fn a_text_is_asked_about_where_a_line_sends_or_a_letter_is_a_shortcut_now() {
         let shared = room("text", When::Always).await;
         let page = WmWindow { id: "2".into(), app_id: "firefox".into(), title: "Correio".into(), ..WmWindow::default() };
         let there = seen(&shared, Some(page), false).await;
@@ -1687,8 +1695,12 @@ pub(crate) mod tests {
     }
 
     /// What no yes lets out, with the questions on and off.
-    #[tokio::test]
-    async fn some_things_are_turned_down_and_not_asked_about() {
+    #[test]
+    fn some_things_are_turned_down_and_not_asked_about() {
+        crate::daemon::tests::stack::stays_within("pergunta::some_things_are_turned_down_and_not_asked_about", some_things_are_turned_down_and_not_asked_about_now);
+    }
+
+    async fn some_things_are_turned_down_and_not_asked_about_now() {
         for asks in [When::Always, When::Never] {
             let shared = room(&format!("down-{asks:?}"), asks).await;
             let own = WmWindow { id: "9".into(), app_id: "org.lumeos.Dive".into(), title: "Lume Dive".into(), ..WmWindow::default() };
@@ -1706,8 +1718,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn nothing_is_asked_with_a_key_held() {
+    #[test]
+    fn nothing_is_asked_with_a_key_held() {
+        crate::daemon::tests::stack::stays_within("pergunta::nothing_is_asked_with_a_key_held", nothing_is_asked_with_a_key_held_now);
+    }
+
+    async fn nothing_is_asked_with_a_key_held_now() {
         let shared = room("held", When::Always).await;
         let mut cards = cards(&*shared.lock().await);
         let held = Presas { teclas: vec!["Control_L".into()], ..Presas::default() };
@@ -1742,29 +1758,49 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_shortcut_asks_the_same_with_ctrl_held() {
+    #[test]
+    fn a_shortcut_asks_the_same_with_ctrl_held() {
+        crate::daemon::tests::stack::stays_within("pergunta::a_shortcut_asks_the_same_with_ctrl_held", a_shortcut_asks_the_same_with_ctrl_held_now);
+    }
+
+    async fn a_shortcut_asks_the_same_with_ctrl_held_now() {
         asks_the_same_held("ctrl").await;
     }
 
-    #[tokio::test]
-    async fn a_shortcut_asks_the_same_with_shift_held() {
+    #[test]
+    fn a_shortcut_asks_the_same_with_shift_held() {
+        crate::daemon::tests::stack::stays_within("pergunta::a_shortcut_asks_the_same_with_shift_held", a_shortcut_asks_the_same_with_shift_held_now);
+    }
+
+    async fn a_shortcut_asks_the_same_with_shift_held_now() {
         asks_the_same_held("shift").await;
     }
 
-    #[tokio::test]
-    async fn a_shortcut_asks_the_same_with_alt_held() {
+    #[test]
+    fn a_shortcut_asks_the_same_with_alt_held() {
+        crate::daemon::tests::stack::stays_within("pergunta::a_shortcut_asks_the_same_with_alt_held", a_shortcut_asks_the_same_with_alt_held_now);
+    }
+
+    async fn a_shortcut_asks_the_same_with_alt_held_now() {
         asks_the_same_held("alt").await;
     }
 
-    #[tokio::test]
-    async fn a_shortcut_asks_the_same_with_super_held() {
+    #[test]
+    fn a_shortcut_asks_the_same_with_super_held() {
+        crate::daemon::tests::stack::stays_within("pergunta::a_shortcut_asks_the_same_with_super_held", a_shortcut_asks_the_same_with_super_held_now);
+    }
+
+    async fn a_shortcut_asks_the_same_with_super_held_now() {
         asks_the_same_held("super").await;
     }
 
     /// What asks as a shortcut is turned down with the key held, and what only selects or copies goes.
-    #[tokio::test]
-    async fn a_held_key_saves_and_pastes_nothing_in_the_apps_of_lumeos() {
+    #[test]
+    fn a_held_key_saves_and_pastes_nothing_in_the_apps_of_lumeos() {
+        crate::daemon::tests::stack::stays_within("pergunta::a_held_key_saves_and_pastes_nothing_in_the_apps_of_lumeos", a_held_key_saves_and_pastes_nothing_in_the_apps_of_lumeos_now);
+    }
+
+    async fn a_held_key_saves_and_pastes_nothing_in_the_apps_of_lumeos_now() {
         let shared = room("held-lumeos", When::Always).await;
         let mut cards = cards(&*shared.lock().await);
         let window = |id: &str, app_id: &str, title: &str| WmWindow { id: id.into(), app_id: app_id.into(), title: title.into(), ..WmWindow::default() };
@@ -1783,8 +1819,12 @@ pub(crate) mod tests {
     }
 
     /// The box of the editor that asks whether to save has buttons that nobody sees, and one of them throws the text away.
-    #[tokio::test]
-    async fn enter_and_space_may_press_a_button_of_the_editor_that_asks_whether_to_save() {
+    #[test]
+    fn enter_and_space_may_press_a_button_of_the_editor_that_asks_whether_to_save() {
+        crate::daemon::tests::stack::stays_within("pergunta::enter_and_space_may_press_a_button_of_the_editor_that_asks_whether_to_save", enter_and_space_may_press_a_button_of_the_editor_that_asks_whether_to_save_now);
+    }
+
+    async fn enter_and_space_may_press_a_button_of_the_editor_that_asks_whether_to_save_now() {
         const TITLE: &str = "\u{2022} lista.txt";
         const ASKS: &str = "Clico no editor";
         let shared = room("editor-closes", When::Always).await;
@@ -1850,8 +1890,12 @@ pub(crate) mod tests {
     }
 
     /// One page of Settings keeps the commands of the shortcuts, and all of them can be reached with Tab and Enter.
-    #[tokio::test]
-    async fn settings_asks_before_each_text_and_each_enter() {
+    #[test]
+    fn settings_asks_before_each_text_and_each_enter() {
+        crate::daemon::tests::stack::stays_within("pergunta::settings_asks_before_each_text_and_each_enter", settings_asks_before_each_text_and_each_enter_now);
+    }
+
+    async fn settings_asks_before_each_text_and_each_enter_now() {
         const COMMAND: &str = "sh -c \"rm -r fotos\"";
         // With a program behind it, or nobody could tell which one it is and nothing would go there.
         let runs = Runs::new();
@@ -1935,8 +1979,12 @@ pub(crate) mod tests {
     }
 
     /// The launcher is no window, and Enter there opens what is written. The user reads all of it, or it does not go.
-    #[tokio::test]
-    async fn enter_in_the_launcher_shows_all_that_the_dive_wrote_there() {
+    #[test]
+    fn enter_in_the_launcher_shows_all_that_the_dive_wrote_there() {
+        crate::daemon::tests::stack::stays_within("pergunta::enter_in_the_launcher_shows_all_that_the_dive_wrote_there", enter_in_the_launcher_shows_all_that_the_dive_wrote_there_now);
+    }
+
+    async fn enter_in_the_launcher_shows_all_that_the_dive_wrote_there_now() {
         const SHOWS: &str = "Aperto Enter em «lançador ou barra»? Ali o que está escrito pode rodar como comando. Eu escrevi: «firefox». Confira na tela.";
         let (enter, click) = (key(&["enter"]), DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: DiveMouseButton::Left, count: 1 });
         // The shortcut goes to the window in front, and what is typed after it to the launcher.
@@ -1972,8 +2020,12 @@ pub(crate) mod tests {
     }
 
     /// Files runs a program or an entry of an app that is opened, and its window that saves gives a file the name that is written.
-    #[tokio::test]
-    async fn files_opens_and_names_only_what_the_user_reads() {
+    #[test]
+    fn files_opens_and_names_only_what_the_user_reads() {
+        crate::daemon::tests::stack::stays_within("pergunta::files_opens_and_names_only_what_the_user_reads", files_opens_and_names_only_what_the_user_reads_now);
+    }
+
+    async fn files_opens_and_names_only_what_the_user_reads_now() {
         let enter = key(&["enter"]);
         let click = DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: DiveMouseButton::Left, count: 1 };
         let shows = |name: &str, place: &str| format!("Aperto Enter em «{place}»? Ali o que está escrito pode rodar como comando. Eu escrevi: «{name}». Confira na tela.");
@@ -2003,8 +2055,12 @@ pub(crate) mod tests {
     }
 
     /// "Open With" is a menu of programs, with no field to write in: the menu opens, and the click on a program is asked about.
-    #[tokio::test]
-    async fn open_with_asks_before_the_click_on_a_program() {
+    #[test]
+    fn open_with_asks_before_the_click_on_a_program() {
+        crate::daemon::tests::stack::stays_within("pergunta::open_with_asks_before_the_click_on_a_program", open_with_asks_before_the_click_on_a_program_now);
+    }
+
+    async fn open_with_asks_before_the_click_on_a_program_now() {
         let shared = room("open-with", When::Always).await;
         shared.lock().await.wm_state.windows.push(WmWindow { id: "f".into(), app_id: "test:lume-files".into(), title: "Documentos".into(), ..WmWindow::default() });
         let click = |button| DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button, count: 1 };
@@ -2014,8 +2070,12 @@ pub(crate) mod tests {
     }
 
     /// By its title, a file that a shell, the session or a click runs: nothing is written there, and nothing saved.
-    #[tokio::test]
-    async fn nothing_is_written_in_a_file_that_the_system_runs() {
+    #[test]
+    fn nothing_is_written_in_a_file_that_the_system_runs() {
+        crate::daemon::tests::stack::stays_within("pergunta::nothing_is_written_in_a_file_that_the_system_runs", nothing_is_written_in_a_file_that_the_system_runs_now);
+    }
+
+    async fn nothing_is_written_in_a_file_that_the_system_runs_now() {
         let shared = room("runs-later", When::Always).await;
         let window = |id: &str, app_id: &str, title: &str| WmWindow { id: id.into(), app_id: app_id.into(), title: title.into(), ..WmWindow::default() };
         let run = [("test:lume-edit", "\u{2022} .zshrc"), ("test:lume-edit", "lume.service"), ("test:lume-edit", "abrir.desktop"), ("org.lumeos.Edit", "copia.sh"), ("org.gnome.gedit", "*.zshrc (~/) - gedit"), ("org.xfce.mousepad", "~/jogo.desktop - Mousepad")];
@@ -2043,8 +2103,12 @@ pub(crate) mod tests {
     }
 
     /// In the bar of a browser only a page of the web, an address without a scheme and a search go without a question.
-    #[tokio::test]
-    async fn an_address_that_is_more_than_a_page_is_shown_first() {
+    #[test]
+    fn an_address_that_is_more_than_a_page_is_shown_first() {
+        crate::daemon::tests::stack::stays_within("pergunta::an_address_that_is_more_than_a_page_is_shown_first", an_address_that_is_more_than_a_page_is_shown_first_now);
+    }
+
+    async fn an_address_that_is_more_than_a_page_is_shown_first_now() {
         let free = [
             "https://a.com", "HTTP://a.com/x?y=z:w", "a.com:8080/x", "localhost:3000", "a.com:443", "Nota: pão", "receita de pão", "receita: bolo", "receita de bolo:fácil", "site:vfr.com.br boleto", "10:30 em Lisboa", "www.a.com/x:y", "",
         ];
@@ -2074,8 +2138,12 @@ pub(crate) mod tests {
     }
 
     /// The same in pieces, in the bar and in a field of the page.
-    #[tokio::test]
-    async fn an_address_in_pieces_is_shown_whole() {
+    #[test]
+    fn an_address_in_pieces_is_shown_whole() {
+        crate::daemon::tests::stack::stays_within("pergunta::an_address_in_pieces_is_shown_whole", an_address_in_pieces_is_shown_whole_now);
+    }
+
+    async fn an_address_in_pieces_is_shown_whole_now() {
         let shared = room("address-pieces", When::Always).await;
         let there = seen(&shared, Some(WmWindow { id: "2".into(), app_id: "firefox".into(), title: "Loja".into(), ..WmWindow::default() }), false).await;
         let click = || DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: DiveMouseButton::Left, count: 1 };
@@ -2124,8 +2192,12 @@ pub(crate) mod tests {
     }
 
     /// Where a page may have a terminal the user reads all of the text too.
-    #[tokio::test]
-    async fn what_does_not_fit_in_the_question_does_not_go_to_a_page_with_a_terminal() {
+    #[test]
+    fn what_does_not_fit_in_the_question_does_not_go_to_a_page_with_a_terminal() {
+        crate::daemon::tests::stack::stays_within("pergunta::what_does_not_fit_in_the_question_does_not_go_to_a_page_with_a_terminal", what_does_not_fit_in_the_question_does_not_go_to_a_page_with_a_terminal_now);
+    }
+
+    async fn what_does_not_fit_in_the_question_does_not_go_to_a_page_with_a_terminal_now() {
         let shared = room("long-in-a-page", When::Always).await;
         let there = seen(&shared, Some(WmWindow { id: "2".into(), app_id: "firefox".into(), title: "Painel".into(), ..WmWindow::default() }), false).await;
         let long = "a".repeat(FORM_MAX + 1);
@@ -2140,8 +2212,12 @@ pub(crate) mod tests {
     }
 
     /// The door let it through, and then the lock turned it down: the box is still there, and so is what was selected.
-    #[tokio::test]
-    async fn what_did_not_go_out_makes_nothing_harmless() {
+    #[test]
+    fn what_did_not_go_out_makes_nothing_harmless() {
+        crate::daemon::tests::stack::stays_within("pergunta::what_did_not_go_out_makes_nothing_harmless", what_did_not_go_out_makes_nothing_harmless_now);
+    }
+
+    async fn what_did_not_go_out_makes_nothing_harmless_now() {
         let shows = |page| Some(crate::scene::tests::mostra("1", Some(page), None, &[]));
         let (enter, written) = (combo(&["enter"]), [typed("novo")]);
         for (name, first, second, then, says) in [("box", combo(&["ctrl", "w"]), combo(&["esc"]), &enter[..], "Clico no editor"), ("all", combo(&["ctrl", "a"]), combo(&["down"]), &written[..], "apague ou troque o texto todo")] {
@@ -2179,8 +2255,12 @@ pub(crate) mod tests {
     }
 
     /// The same all the way: the shortcut goes out after a yes, and what comes next is another question.
-    #[tokio::test]
-    async fn the_enter_after_the_one_that_closes_a_text_asks_again() {
+    #[test]
+    fn the_enter_after_the_one_that_closes_a_text_asks_again() {
+        crate::daemon::tests::stack::stays_within("pergunta::the_enter_after_the_one_that_closes_a_text_asks_again", the_enter_after_the_one_that_closes_a_text_asks_again_now);
+    }
+
+    async fn the_enter_after_the_one_that_closes_a_text_asks_again_now() {
         let shared = room("editor-closes-all-the-way", When::Always).await;
         shared.lock().await.wm_state = WmState {
             windows: vec![WmWindow { id: "e".into(), app_id: "test:lume-edit".into(), title: "\u{2022} lista.txt".into(), focused: true, ..WmWindow::default() }],
@@ -2217,8 +2297,12 @@ pub(crate) mod tests {
     }
 
     /// A page that does not say whether it has a terminal: nothing goes there without a question, and the question says why.
-    #[tokio::test]
-    async fn where_a_page_may_have_a_terminal_everything_is_asked_about() {
+    #[test]
+    fn where_a_page_may_have_a_terminal_everything_is_asked_about() {
+        crate::daemon::tests::stack::stays_within("pergunta::where_a_page_may_have_a_terminal_everything_is_asked_about", where_a_page_may_have_a_terminal_everything_is_asked_about_now);
+    }
+
+    async fn where_a_page_may_have_a_terminal_everything_is_asked_about_now() {
         let shared = room("may-be-terminal", When::AlwaysNeverTerminal).await;
         let runs = Runs::new();
         let page = WmWindow { id: "2".into(), app_id: "firefox".into(), title: "Painel".into(), pid: runs.0.id(), ..WmWindow::default() };
@@ -2244,8 +2328,12 @@ pub(crate) mod tests {
     }
 
     /// The setting that keeps the Dive out of terminals turns down what gives a command, and never asks about it.
-    #[tokio::test]
-    async fn where_the_user_wants_it_out_of_terminals_it_is_turned_down_without_a_question() {
+    #[test]
+    fn where_the_user_wants_it_out_of_terminals_it_is_turned_down_without_a_question() {
+        crate::daemon::tests::stack::stays_within("pergunta::where_the_user_wants_it_out_of_terminals_it_is_turned_down_without_a_question", where_the_user_wants_it_out_of_terminals_it_is_turned_down_without_a_question_now);
+    }
+
+    async fn where_the_user_wants_it_out_of_terminals_it_is_turned_down_without_a_question_now() {
         let shared = room("never-terminal", When::AlwaysNeverTerminal).await;
         let mut cards = cards(&*shared.lock().await);
         let box_ = WmWindow { id: "2".into(), app_id: "org.kde.krunner".into(), title: "KRunner".into(), ..WmWindow::default() };
@@ -2287,8 +2375,12 @@ pub(crate) mod tests {
     }
 
     /// To end a program is asked every time. The yes is for these windows, and a no ends the request.
-    #[tokio::test]
-    async fn a_program_ends_only_after_a_yes() {
+    #[test]
+    fn a_program_ends_only_after_a_yes() {
+        crate::daemon::tests::stack::stays_within("pergunta::a_program_ends_only_after_a_yes", a_program_ends_only_after_a_yes_now);
+    }
+
+    async fn a_program_ends_only_after_a_yes_now() {
         for go in [true, false] {
             let shared = room(&format!("kill-{go}"), When::Always).await;
             let mut cards = cards(&*shared.lock().await);

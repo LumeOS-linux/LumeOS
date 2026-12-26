@@ -90,8 +90,12 @@ async fn esc_at(name: &str, asks: Asks, ask: &ClientRequest, at: Option<usize>) 
     Told { said, went: carried_out(&seen).len(), late, over, in_line, counted }
 }
 
-#[tokio::test]
-async fn wherever_esc_finds_a_request_nothing_of_it_goes_out() {
+#[test]
+fn wherever_esc_finds_a_request_nothing_of_it_goes_out() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::esc_anywhere::wherever_esc_finds_a_request_nothing_of_it_goes_out", wherever_esc_finds_a_request_nothing_of_it_goes_out_now);
+}
+
+async fn wherever_esc_finds_a_request_nothing_of_it_goes_out_now() {
     let cases = [
         ("outside-key", Asks::Outside, a_key()),
         ("outside-window", Asks::Outside, focus_on("1")),
@@ -125,8 +129,12 @@ async fn wherever_esc_finds_a_request_nothing_of_it_goes_out() {
 
 /// The Dive was turned on just now, and a request in its window waits until it is awake. lume-comp knows of Esc all that time.
 /// Stopped meanwhile, the request never begins; the next one does.
-#[tokio::test]
-async fn a_request_that_waits_for_the_dive_to_wake_up_can_be_stopped() {
+#[test]
+fn a_request_that_waits_for_the_dive_to_wake_up_can_be_stopped() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::esc_anywhere::a_request_that_waits_for_the_dive_to_wake_up_can_be_stopped", a_request_that_waits_for_the_dive_to_wake_up_can_be_stopped_now);
+}
+
+async fn a_request_that_waits_for_the_dive_to_wake_up_can_be_stopped_now() {
     for name in ["button", "esc", "locked", "restarted", "gone", "nobody"] {
         let (sock, seen) = fake_comp(&format!("turn-asleep-{name}"), "ok");
         let shared = acting(&sock);
@@ -167,8 +175,12 @@ async fn a_request_that_waits_for_the_dive_to_wake_up_can_be_stopped() {
 }
 
 /// lume-comp does not listen as the turn begins: the screen is locked, or it is too busy to answer. The turn does not begin.
-#[tokio::test]
-async fn a_request_with_nobody_listening_does_not_begin() {
+#[test]
+fn a_request_with_nobody_listening_does_not_begin() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::esc_anywhere::a_request_with_nobody_listening_does_not_begin", a_request_with_nobody_listening_does_not_begin_now);
+}
+
+async fn a_request_with_nobody_listening_does_not_begin_now() {
     for name in ["turn-first-locked", "turn-first-busy"] {
         let (sock, seen) = fake_comp(name, "ok");
         let shared = acting(&sock);
@@ -185,8 +197,12 @@ async fn a_request_with_nobody_listening_does_not_begin() {
 }
 
 /// It went to another terminal between the turn and the controls: the request ends, and nobody asks again by themselves.
-#[tokio::test]
-async fn a_lume_comp_that_stopped_listening_gives_no_controls_and_is_not_asked_again() {
+#[test]
+fn a_lume_comp_that_stopped_listening_gives_no_controls_and_is_not_asked_again() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::esc_anywhere::a_lume_comp_that_stopped_listening_gives_no_controls_and_is_not_asked_again", a_lume_comp_that_stopped_listening_gives_no_controls_and_is_not_asked_again_now);
+}
+
+async fn a_lume_comp_that_stopped_listening_gives_no_controls_and_is_not_asked_again_now() {
     let (sock, seen) = fake_comp("turn-elsewhere", "refused: lume-comp is not listening");
     let shared = acting(&sock);
     let mut events = shared.lock().await.events_tx.subscribe();
