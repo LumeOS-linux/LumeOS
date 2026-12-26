@@ -202,10 +202,7 @@ pub fn lume_comp_binds(here: Here) -> Vec<BindGroup> {
         );
     }
     if here.dive {
-        to(
-            "APPLICATIONS & SHELL",
-            vec![bind("Super + Alt + D", "Toggle Dive", false), bind("Super + Alt + V", "Talk to Dive", false)],
-        );
+        to("APPLICATIONS & SHELL", vec![bind("Super + Alt + D", "Toggle Dive", false)]);
     }
     groups
 }
@@ -660,6 +657,49 @@ hl.bind("SUPER + J", CustomFn, { description = "desc first", repeating = true })
             assert!(actions.insert(b.action.to_lowercase()), "duplicate action: {}", b.action);
             assert!(keys.insert(b.keys.to_lowercase()), "duplicate keys: {}", b.keys);
         }
+    }
+
+    /// The combinations of a line as `lume-comp` writes them. Not those it has as a family (arrows, digits, Tab).
+    fn as_lume_comp(keys: &str) -> Vec<String> {
+        let mut all = Vec::new();
+        for one in keys.split(" or ") {
+            let (mods, last) = one.rsplit_once(" + ").map_or(("", one), |(mods, last)| (mods, last));
+            if last.contains("..") || ["Arrows", "Left/Right", "Tab", "-/+", "I/J/K/L"].contains(&last) {
+                continue;
+            }
+            for key in last.split('/').filter(|key| !key.is_empty()) {
+                let key = match key {
+                    "," => "Comma",
+                    "." => "Period",
+                    "-" => "Minus",
+                    "+" => "Equal",
+                    key => key,
+                };
+                all.push(if mods.is_empty() { key.to_string() } else { format!("{}+{key}", mods.replace(' ', "")) });
+            }
+        }
+        all
+    }
+
+    /// Every shortcut shown is one that the lume-comp of `LUME_COMP_DIR` has. Without that nothing is compared.
+    #[test]
+    fn what_is_shown_is_what_lume_comp_has() {
+        assert_eq!(as_lume_comp("Super + Alt + J/L"), ["Super+Alt+J", "Super+Alt+L"]);
+        assert_eq!(as_lume_comp("Super + Alt + +"), ["Super+Alt+Equal"]);
+        let Some(dir) = std::env::var_os("LUME_COMP_DIR") else {
+            eprintln!("Skipping: no LUME_COMP_DIR, nothing compared");
+            return;
+        };
+        let file = std::path::Path::new(&dir).join("src/lume/shortcuts.rs");
+        let source = std::fs::read_to_string(&file).unwrap();
+        let start = source.find("pub static TABLE").expect("the table");
+        let table = &source[start..start + source[start..].find("\n];").expect("its end")];
+        let groups = lume_comp_binds(Here { super_tab_overview: false, plume: true, dive: true });
+        let shown = groups.iter().flat_map(|group| &group.binds).flat_map(|bind| as_lume_comp(&bind.keys).into_iter().map(|keys| (keys, bind.action.clone())));
+        let shown = shown.collect::<Vec<_>>();
+        assert!(shown.len() > 40, "{}", shown.len());
+        let missing = shown.iter().filter(|(keys, _)| !table.contains(&format!("\"{keys}\""))).collect::<Vec<_>>();
+        assert!(missing.is_empty(), "lume-comp has none of {missing:?}");
     }
 
     #[test]
