@@ -91,7 +91,17 @@ fn answer(call: &zbus::Message, all: &[Thing], searches: bool) -> zbus::Message 
             let (_, what): (String, String) = call.body().deserialize().unwrap();
             match what.as_str() {
                 "Name" => reply(h, &zbus::zvariant::Value::from(this.name.as_str())),
-                "Parent" => reply(h, &zbus::zvariant::Value::from(refs(vec![if this.role == FRAME { "/app" } else { &this.up }]).remove(0))),
+                // What has parts has a sign for each of them.
+                "CharacterCount" => reply(h, &zbus::zvariant::Value::from(match below(&path).len() {
+                    0 => this.name.chars().count() as i32,
+                    parts => parts as i32,
+                })),
+                "Parent" => reply(h, &zbus::zvariant::Value::from(refs(vec![match this.role {
+                    FRAME => "/app",
+                    // Found from the window of the browser, and in another one that says nothing.
+                    _ if this.address.starts_with("chrome://omnibox-popup") => "/fora",
+                    _ => &this.up,
+                }]).remove(0))),
                 _ => refuse(),
             }
         }
@@ -504,4 +514,93 @@ fn a_part_is_a_drawing_by_what_it_is_and_what_it_is_in() {
     assert!(is_drawn(&[part(IMAGE, true)], true) && !is_drawn(&[part(IMAGE, true)], false), "the pictures of a folder");
     assert!(!is_drawn(&[part(IMAGE, true), part(PART, false), part(LINK, true)], true) && !is_drawn(&[], true));
     assert!(is_drawn(&[part(IMAGE, true), part(LINK, false)], true), "a link that is not called anything");
+}
+
+/// The «Excluir» of the first line of a list: what its question says, or why there is none.
+async fn erases(lines: Vec<Thing>, first: &str) -> Result<Option<String>, String> {
+    let mut things = vec![page("/page", "https://padaria.test/", WHOLE), thing("/page/lista", 31, "", WHOLE)];
+    things.extend(lines);
+    let shared = browser("", "Padaria", things.clone()).await;
+    let at = things.iter().find(|thing| thing.path == first).unwrap().at;
+    let click = [DiveInputOp::PointerClick { x: Some(f64::from(at.0 + at.2 / 2)), y: Some(f64::from(at.1 + at.3 / 2)), button: DiveMouseButton::Left, count: 1 }];
+    asked_about(&shared, &Vai::Entrada { ops: &click, presas: &NOBODY_HOLDS, janela: "1" }).await
+}
+
+/// Of buttons of one name only what stands in the line of each tells which it is. What the others are called does not, and neither does what
+/// every line has.
+#[tokio::test]
+async fn a_line_that_the_page_does_not_tell_is_none() {
+    const ITEM: u32 = 32;
+    let line = |i: i32, name: Option<(&str, u32)>, buttons: &[&str]| {
+        let (up, y) = (format!("/page/lista/l{i}"), 100 + 50 * i);
+        let mut all = vec![thing(&up, ITEM, "", (0, y, 800, 40))];
+        all.extend(name.map(|(name, role)| thing(&format!("{up}/nome"), role, name, (0, y, 300, 40))));
+        all.extend(buttons.iter().enumerate().map(|(n, name)| thing(&format!("{up}/b{n}"), BUTTON, name, (400 + 120 * n as i32, y, 100, 40))));
+        all
+    };
+    let list = |names: [Option<(&str, u32)>; 3], buttons: &[&str]| (0..3).flat_map(|i| line(i, names[i as usize], buttons)).collect::<Vec<_>>();
+    let none = [None; 3];
+    for (name, lines, button, says) in [
+        ("nothing", list(none, &["Excluir"]), 0, None),
+        ("another-button", list(none, &["Editar", "Excluir"]), 1, None),
+        ("the-same-in-each", list([Some(("Pão", PARAGRAPH)); 3], &["Excluir"]), 0, None),
+        ("names", list([Some(("Ana", PARAGRAPH)), Some(("Bia", PARAGRAPH)), Some(("Caio", PARAGRAPH))], &["Editar", "Excluir"]), 1, Some("Ana")),
+        ("links", list([Some(("Ana", LINK)), Some(("Bia", LINK)), Some(("Caio", LINK))], &["Excluir"]), 0, Some("Ana")),
+    ] {
+        let went = erases(lines, &format!("/page/lista/l0/b{button}")).await;
+        match says {
+            Some(says) => assert!(went.as_ref().is_ok_and(|line| line.as_ref().is_some_and(|line| line.contains("«Excluir»") && line.contains(says) && !line.contains("Bia"))), "{name}: {went:?}"),
+            None => assert_eq!(went, Err(pergunta::NO_LINE.into()), "{name}"),
+        }
+    }
+    // One that is out of sight has its name too, and what holds both is no line of either.
+    let away = Thing { at: (400, 900, 100, 40), ..thing("/page/lista/l1/b0", BUTTON, "Excluir", WHOLE) };
+    let went = erases(vec![thing("/page/lista/l0", ITEM, "", (0, 100, 800, 40)), thing("/page/lista/l0/b0", BUTTON, "Excluir", (400, 100, 100, 40)), thing("/page/lista/l1", ITEM, "", (0, 900, 800, 40)), away], "/page/lista/l0/b0").await;
+    assert!(went.as_ref().is_ok_and(|line| line.as_ref().is_some_and(|line| line.contains("«Excluir»") && !line.contains("ao lado"))), "{went:?}");
+    // The only one of its name is asked about as ever.
+    let went = erases(line(0, None, &["Excluir"]), "/page/lista/l0/b0").await;
+    assert!(went.as_ref().is_ok_and(|line| line.as_ref().is_some_and(|line| line.contains("«Excluir»"))), "{went:?}");
+}
+
+/// The same where nothing is asked: with no line to tell two apart, the lists say that they do not know, and the picture decides.
+#[tokio::test]
+async fn the_lists_do_not_tell_lines_that_the_page_does_not() {
+    let things = |names: [&str; 2]| {
+        let mut all = vec![page("/page", "https://padaria.test/", WHOLE), thing("/page/lista", 31, "", WHOLE)];
+        for (i, name) in names.iter().enumerate() {
+            let (up, y) = (format!("/page/lista/l{i}"), 100 + 50 * i as i32);
+            all.push(thing(&up, 32, "", (0, y, 800, 40)));
+            all.push(thing(&format!("{up}/nome"), PARAGRAPH, name, (0, y, 300, 40)));
+            all.extend(["Editar", "Abrir"].iter().enumerate().map(|(n, name)| thing(&format!("{up}/b{n}"), BUTTON, name, (400 + 120 * n as i32, y, 100, 40))));
+        }
+        all
+    };
+    for (names, tells) in [(["", ""], false), (["Ana", "Bia"], true)] {
+        let shared = browser("", "Padaria", things(names)).await;
+        let wm = shared.lock().await.wm_state.clone();
+        let list = crate::alvo::Lista::le(&shared, &wm).await.expect("it is read");
+        assert_eq!(list.lines(), if tells { 4 } else { 0 }, "{names:?}");
+        assert_eq!(list.viu_at(&list, (570.0, 120.0)), if tells { crate::alvo::Viu::Mesmo } else { crate::alvo::Viu::NaoDiz }, "{names:?}");
+    }
+}
+
+/// What the browser lists below its address bar is a page beside the page. Another site may take its name, and is a second page all the same.
+#[tokio::test]
+async fn the_list_of_the_address_bar_hides_no_page() {
+    for (name, address, wanted) in [("Omnibox Popup", "chrome://omnibox-popup.top-chrome/", true), ("Omnibox Popup", "https://outro.net/", false), ("Notícias", "https://outro.net/", false)] {
+        let beside = Thing { name: name.into(), ..page("/lista", address, (0, 60, 400, 100)) };
+        let shared = browser("", "Padaria", vec![page("/page", "https://padaria.test/", WHOLE), beside]).await;
+        let (client, wm) = { let st = shared.lock().await; (st.scene_client.clone(), st.wm_state.clone()) };
+        let found = client.page_in(&wm.windows[0], &wm).await.map(|page| page.address);
+        assert_eq!(found, wanted.then(|| "https://padaria.test/".into()), "{name} {address}");
+    }
+}
+
+/// An editor has a paragraph for each line, and only what is in them are letters: a new line is one or two more, and never three.
+#[tokio::test]
+async fn only_the_letters_of_a_field_are_counted() {
+    let shared = browser("", "Conversa", vec![page("/page", "https://padaria.test/", WHOLE), focused(thing("/page/campo", ENTRY, "", (0, 500, 800, 60))), thing("/page/campo/p", PARAGRAPH, "", (0, 500, 800, 20)), thing("/page/campo/p/t", 116, "bom dia", (0, 500, 60, 20)), thing("/page/campo/q", PARAGRAPH, "", (0, 520, 800, 20)), thing("/page/campo/q/t", 116, "\n", (0, 520, 1, 20))]).await;
+    let (client, wm) = { let st = shared.lock().await; (st.scene_client.clone(), st.wm_state.clone()) };
+    let olhar = client.olha(&wm.windows[0], &wm).await.expect("it tells of itself");
+    assert_eq!(client.letters_at(&olhar).await, Some(8));
 }

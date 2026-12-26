@@ -27,12 +27,14 @@ use tokio::sync::Mutex;
 use crate::capture::CapturedFrame;
 use crate::cena::Photo;
 use crate::daemon::{self, SharedState};
-use crate::scene::{Olhar, SceneClient};
+use crate::scene::{ObjRef, Olhar, SceneClient};
 use crate::trava::Antes;
 use crate::{direto, trace};
 
 /// How long a program has to draw a text, before the picture that has to show it.
 const DRAWS_IN: Duration = Duration::from_millis(60);
+/// The same once its field tells of the text: a frame or two of the slowest screen.
+const DRAWN_IN: Duration = Duration::from_millis(25);
 /// How long after a key a slow page may show nothing yet. Only a task that would end there waits for it.
 const COMES_IN: Duration = Duration::from_millis(if cfg!(test) { 900 } else { 3000 });
 /// Whether a window moves by itself: so long after a picture comes the next one, and so many of them. The pill counts the seconds: where it
@@ -74,13 +76,14 @@ pub(crate) async fn escreve(shared: &Arc<Mutex<SharedState>>) -> Option<Entram> 
         let st = shared.lock().await;
         (st.scene_client.clone(), st.visto.as_ref().filter(|visto| visto.turn() == st.turns).and_then(|visto| visto.olhar())?, st.turns)
     };
-    let letters = tokio::time::timeout(EMPTY_IN, client.letters_at(&olhar)).await.ok().flatten();
+    let parts = tokio::time::timeout(EMPTY_IN, client.parts_at(&olhar)).await.ok().flatten();
+    let letters = parts.as_ref().map(|parts| parts.iter().map(|(_, letters)| *letters).sum());
     let mut st = shared.lock().await;
     // What was written first counts as long as it is the same field.
     if !st.vazio.as_ref().is_some_and(|vazio| vazio.turn == turn && vazio.olhar.same_field(&olhar)) {
         st.vazio = letters.map(|letters| Vazio { turn, olhar: olhar.clone(), letters });
     }
-    Some(Entram { client, olhar, letters: letters?, late: 0 })
+    Some(Entram { client, olhar, parts: parts?, grows: None, late: 0 })
 }
 
 /// Whether each part of a text is in its field before the next one goes out. A box that opens takes the keyboard before it tells that it is
@@ -88,7 +91,9 @@ pub(crate) async fn escreve(shared: &Arc<Mutex<SharedState>>) -> Option<Entram> 
 pub(crate) struct Entram {
     client: SceneClient,
     olhar: Olhar,
-    letters: i32,
+    parts: Vec<(ObjRef, i32)>,
+    /// The part that the last letters came to. Of a long text only this one is asked, so that the end of it costs no more than the beginning.
+    grows: Option<usize>,
     late: usize,
 }
 
@@ -98,19 +103,50 @@ impl Entram {
     /// So many parts in a row that did not show up, and this field does not tell of them.
     const LATE: usize = 3;
 
+    /// Whether anything came to the field since `sent`, within the time of a part.
+    pub(crate) async fn um(&mut self, sent: Instant) -> bool {
+        self.chegou(sent).await && self.is_in()
+    }
+
+    pub(crate) fn is_in(&self) -> bool {
+        self.late == 0
+    }
+
     /// Whether the last part, which went out at `sent`, is in the field too. `None`: it does not tell any more.
     pub(crate) async fn todas(&mut self, sent: Instant) -> Option<bool> {
         let tells = self.chegou(sent).await;
-        (tells || self.late > 0).then_some(self.late == 0)
+        (tells || self.late > 0).then_some(self.is_in())
     }
 
     /// `false`: there is no use in asking again.
     pub(crate) async fn chegou(&mut self, sent: Instant) -> bool {
+        let mut asked = 0;
         loop {
-            match tokio::time::timeout(EMPTY_IN, self.client.letters_at(&self.olhar)).await.ok().flatten() {
+            let one = self.grows.and_then(|grows| self.parts.get_mut(grows));
+            // Now and then the letters begin another part, as on a new line.
+            let came = match one.filter(|_| asked % 3 != 2) {
+                Some((obj, letters)) => match tokio::time::timeout(EMPTY_IN, self.client.letters_of(obj)).await.ok().flatten() {
+                    Some(now) => Some(std::mem::replace(letters, now) != now),
+                    // An editor may make its parts anew.
+                    None => Some(false),
+                },
+                None => match tokio::time::timeout(EMPTY_IN, self.client.parts_at(&self.olhar)).await.ok().flatten() {
+                    Some(now) => {
+                        let is_other = now != self.parts;
+                        if is_other {
+                            self.grows = now.iter().position(|part| !self.parts.contains(part));
+                        }
+                        self.parts = now;
+                        Some(is_other)
+                    }
+                    None => None,
+                },
+            };
+            asked += 1;
+            match came {
                 None => return false,
-                Some(now) if now != self.letters => {
-                    (self.letters, self.late) = (now, 0);
+                Some(true) => {
+                    self.late = 0;
                     return true;
                 }
                 Some(_) if sent.elapsed() >= Self::IN => {
@@ -162,15 +198,21 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, keys: &[String], wro
     }
     let began = Instant::now();
     if wrote {
-        tokio::time::sleep(DRAWS_IN).await;
+        // What the field tells that it has is on the screen a moment later. Where it does not tell, that has its time.
+        let is_in = shared.lock().await.entrou == Some(true);
+        tokio::time::sleep(if is_in { DRAWN_IN } else { DRAWS_IN }).await;
     }
-    let shot = direto::picture(shared).await;
-    trace::emit("direct.before_key", json!({ "ms": began.elapsed().as_millis() as u64, "seen": shot.is_ok() }));
-    // Without a picture the next one fails too, and that ends the task.
-    if let Ok((foto, wm)) = shot {
+    // Both are of the same moment, and neither waits for the other.
+    let fields = async {
         let antes = Antes::le(shared).await;
         // Only an Enter sends what stands in a field.
         let letters = if is_enter(keys) { antes.letras(shared).await } else { None };
+        (antes, letters)
+    };
+    let (shot, (antes, letters)) = tokio::join!(direto::picture(shared), fields);
+    trace::emit("direct.before_key", json!({ "ms": began.elapsed().as_millis() as u64, "seen": shot.is_ok() }));
+    // Without a picture the next one fails too, and that ends the task.
+    if let Ok((foto, wm)) = shot {
         let mut st = shared.lock().await;
         // What is written after an Enter comes to a field that holds something else.
         let vazio = if is_enter(keys) { st.vazio.take() } else { None };

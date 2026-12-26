@@ -38,6 +38,9 @@ use crate::trava;
 /// To read the window may not hold the act longer: what is not known by then is asked about.
 const READS_WITHIN: Duration = Duration::from_millis(300);
 
+/// How many of one name are compared, and how long the app has for their lines.
+const MOST_TWINS: usize = 60;
+const LINES_IN: Duration = Duration::from_millis(250);
 /// The text of one line of a list, as a mail or a file.
 const LINE_MAX: usize = 160;
 /// How long an app has to say what stands in the line of a button that is asked about.
@@ -911,7 +914,16 @@ impl Seen {
         };
         // Of several of one name only the line tells which it is, and nothing but its own line.
         let (mut near, mut heads) = (text.near.clone(), text.heads.clone());
-        let line = if text.dialog { None } else { self.client.lines_of(&[&element], LINE_IN).await.remove(&element.obj) };
+        let line = match () {
+            () if text.dialog => None,
+            // Of several it has to be one that none of the others has.
+            () if twins > 1 => {
+                let others = scene.elements.iter().filter(|e| !e.offscreen && !e.is_editable() && e.obj != element.obj && risk::plain(&e.name) == name);
+                let all: Vec<&Element> = std::iter::once(&element).chain(others).take(MOST_TWINS).collect();
+                self.client.lines_apart(&all, LINES_IN).await.remove(&element.obj)
+            }
+            () => self.client.lines_of(&[&element], LINE_IN).await.remove(&element.obj),
+        };
         // What takes up more than that is no line of a list, but all that the page says beside it.
         let is_line = line.as_ref().is_some_and(|line| line.chars().count() <= LINE_MAX);
         let names_its_line = twins > 1 || is_line && kind == Kind::Erase;

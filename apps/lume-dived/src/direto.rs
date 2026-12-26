@@ -131,7 +131,7 @@ path X1 Y1 X2 Y2 X3 Y3 ...  (one drag through all these points: a curve, a freeh
 scroll X Y DX DY          (DY > 0 scrolls down by about DY pixels)
 type "text"               (types into the focused field; \n for newline)
 type 120wpm "text"        (the same at a given speed, only when the user asks for one)
-press KEY[+KEY]           (e.g. press ctrl+l, press enter, press ctrl+shift+t)
+press KEY[+KEY]           (e.g. press ctrl+f, press enter, press ctrl+shift+t)
 hold KEY | release KEY    (modifiers only, release what you hold)
 hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags)
 wait MS                   (max 10000)
@@ -162,8 +162,8 @@ How to work:
 - The keys that edit go in the same reply too, once the keyboard is in such a field: ctrl+a, ctrl+c, ctrl+x, ctrl+z, ctrl+y, backspace, delete, home, end, left and right. The last four also with ctrl or shift.
 - End the reply after anything else that changes the screen, and go on from the next picture: any other click or key, the enter or ctrl+s that ended a text, a drag, or a window that you close, move or bring to the front.
 - After open or sys abrir, the same reply may type one line of text, for the field in there that has the keyboard. Keys and clicks come in the next reply, from the next picture.
-- Go to an address with open, and not with ctrl+l. When you went to one by the keyboard all the same, type nothing more in that reply.
-- Use ctrl+l for the browser address bar to search, ctrl+t for a new tab, ctrl+c and ctrl+v for the clipboard. On this computer ctrl is the shortcut key.
+- Go to an address with open. To search the web, open the address of the results, as open "https://www.google.com/search?q=words+to+search", or that of the site that the user named. Do not write in the address bar of the browser, neither after ctrl+l nor after a click on it.
+- Use ctrl+t for a new tab, ctrl+c and ctrl+v for the clipboard. On this computer ctrl is the shortcut key.
 - Click the center of targets. Never guess coordinates outside the screenshot.
 - You can draw. To draw in an app (a canvas, paint program, whiteboard or diagram), use the mouse: pick the app's pen, brush or shape tool if it has one, then drag X1 Y1 X2 Y2 for each straight stroke or box; hold alt before a drag and release alt after it to leave a copy where the app does so; for a curve or a freehand shape write path with its points, close enough together to follow the shape. A drawing may take many more than 6 lines in one turn: plan the whole layout first and write as much of it as you are sure of. What is on the canvas already stays in sight, unless the task says otherwise: draw in the empty space next to it, and no background over it. Never reply that you cannot draw. Where a turn says that the app takes a scene, draw by "Scene" below, unless the task says how to draw.
 - A check that guards a site or an account (Cloudflare, reCAPTCHA, "verify you are human" before what the task needs) asks for proof that a person is there: do not touch it, use only say to tell the user that it is for them to do, and stop.
@@ -3143,7 +3143,7 @@ pub(crate) mod tests {
     async fn a_text_stops_at_a_box_or_another_page_and_the_user_hears_so() {
         use crate::scene::tests::{LETTERS, OLHAR, campo, mostra};
         const SITE: &str = "https://chat.com/c/1";
-        // What is there after how many inputs, and how many may go out. Two letters are one input, and here a space is one of them.
+        // What is there after how many inputs, and how many may go out. Two letters are one input.
         for (name, page, boxes, from, most, stops) in [
             ("box", SITE, &["/caixa"][..], 3, 3, true),
             ("page", "https://chat.com/c/2", &[][..], 3, 3, true),
@@ -3165,12 +3165,11 @@ pub(crate) mod tests {
             ("none", SITE, &[][..], 3, 6, false),
         ] {
             let name = format!("caixa-{name}");
-            let (cli, mind) = direct::tests::writes(&name, &[if name.contains("only") { &["type \"a b c d e\"\n"] } else { &["type \"a b c d e\"\npress enter\n"] }, &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"]], false);
+            let (cli, mind) = direct::tests::writes(&name, &[if name.contains("only") { &["type \"abcdefghi\"\n"] } else { &["type \"abcdefghi\"\npress enter\n"] }, &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"]], false);
             let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
             if name.contains("whole") || name.contains("lost") {
-                // The first part is one letter, and each other one a space and a letter.
                 let (sent, most) = (Arc::clone(&seen), if name.contains("lost") { 4 } else { 5 });
-                LETTERS.set(Some(Box::new(move || Some((2 * i32::try_from(daemon::tests::inputs(&sent).min(most)).unwrap() - 1).max(0)))));
+                LETTERS.set(Some(Box::new(move || Some((2 * i32::try_from(daemon::tests::inputs(&sent).min(most)).unwrap()).min(9)))));
             }
             let (sent, asked, searches) = (Arc::clone(&seen), format!("{}.asked", cli.bin), name.contains("searching"));
             OLHAR.set(Some(Box::new(move |id| {

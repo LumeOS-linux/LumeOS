@@ -1558,8 +1558,17 @@ impl SceneClient {
         let by = tokio::time::Instant::now() + most;
         let Ok(conn) = self.connection().await else { return HashMap::new() };
         let conn = &conn;
-        let looks = elements.iter().map(|e| async move { Some((e.obj.clone(), tokio::time::timeout_at(by, line_of(conn, &e.obj)).await.ok()??)) });
+        let looks = elements.iter().map(|e| async move { Some((e.obj.clone(), tokio::time::timeout_at(by, line_of(conn, e)).await.ok()??)) });
         join_all(looks).await.into_iter().flatten().collect()
+    }
+
+    /// The same of `twins`, which are called the same: a line that two of them have tells of neither.
+    pub(crate) async fn lines_apart(&self, twins: &[&Element], most: Duration) -> HashMap<ObjRef, String> {
+        let mut lines = self.lines_of(twins, most).await;
+        let mut count: HashMap<String, usize> = HashMap::new();
+        lines.values().for_each(|line| *count.entry(line.clone()).or_default() += 1);
+        lines.retain(|_, line| count[line] == 1);
+        lines
     }
 
     /// Whether an element is part of a page. The list of a scene may have missed the page it is in, some
@@ -1622,36 +1631,53 @@ impl SceneClient {
 
     /// The same of what `olhar` says has the keyboard, when that is one field.
     pub(crate) async fn letters_at(&self, olhar: &Olhar) -> Option<i32> {
+        Some(self.parts_at(olhar).await?.iter().fold(0, |all: i32, (_, letters)| all.saturating_add(*letters)))
+    }
+
+    /// How many letters each part of that field has that has no other parts in it. An editor has one for each line.
+    pub(crate) async fn parts_at(&self, olhar: &Olhar) -> Option<Vec<(ObjRef, i32)>> {
         // Of a password not even that.
         if olhar.foco.iter().any(|has| has.role == ROLE_PASSWORD) {
             return None;
         }
         #[cfg(test)]
         if let Some(letters) = tests::LETTERS.with_borrow(|letters| letters.as_ref().map(|letters| letters())) {
+            tests::WALKS.set(tests::WALKS.get() + 1);
             // One that says nothing does not say so.
-            return if letters.is_some() { letters } else { std::future::pending().await };
+            return if let Some(letters) = letters { Some(vec![(olhar.campo()?.0, letters)]) } else { std::future::pending().await };
         }
-        // An editor has a part for each line, and each part tells of itself. One that does not answer may hold any number.
+        // One that does not answer may hold any number.
         const MOST: usize = 400;
         let conn = &self.connection().await.ok()?;
-        let (mut level, mut read, mut all) = (vec![olhar.campo()?.0], 0, 0i32);
+        let (mut level, mut read, mut all) = (vec![olhar.campo()?.0], 0, Vec::new());
         while !level.is_empty() {
             read += level.len();
             if read > MOST {
                 return None;
             }
-            let looks = level.iter().map(|obj| async move { tokio::join!(self.letters_of(obj), call(conn, obj, ACCESSIBLE, "GetChildren", &())) });
+            let looks = level.into_iter().map(|obj| async move {
+                let (letters, kids) = tokio::join!(self.letters_of(&obj), call(conn, &obj, ACCESSIBLE, "GetChildren", &()));
+                (obj, letters, kids)
+            });
             let answers = join_all(looks).await;
-            level.clear();
-            for (letters, kids) in answers {
-                all = all.saturating_add(letters?);
-                level.extend(to_refs(kids?.body().deserialize::<Vec<(String, OwnedObjectPath)>>().ok()?));
+            level = Vec::new();
+            for (obj, letters, kids) in answers {
+                let kids = to_refs(kids?.body().deserialize::<Vec<(String, OwnedObjectPath)>>().ok()?);
+                if kids.is_empty() {
+                    all.push((obj, letters?));
+                }
+                level.extend(kids);
             }
         }
         Some(all)
     }
 
-    async fn letters_of(&self, obj: &ObjRef) -> Option<i32> {
+    pub(crate) async fn letters_of(&self, obj: &ObjRef) -> Option<i32> {
+        #[cfg(test)]
+        if let Some(letters) = tests::LETTERS.with_borrow(|letters| letters.as_ref().map(|letters| letters())) {
+            tests::PARTS.set(tests::PARTS.get() + 1);
+            return if letters.is_some() { letters } else { std::future::pending().await };
+        }
         let conn = self.connection().await.ok()?;
         let reply = call(&conn, obj, "org.freedesktop.DBus.Properties", "Get", &(TEXT, "CharacterCount")).await?;
         let value: OwnedValue = reply.body().deserialize().ok()?;
@@ -2403,9 +2429,19 @@ const MOST_UP: usize = 100;
 /// Of the pages that `frame` shows the one that is in no other.
 async fn outer_page(conn: &zbus::Connection, frame: &ObjRef) -> Option<ObjRef> {
     const MOST: usize = 32;
-    let pages = matches(conn, frame, DOCUMENT_ROLES.iter().copied(), STATE_SHOWING).await?;
+    let mut pages = matches(conn, frame, DOCUMENT_ROLES.iter().copied(), STATE_SHOWING).await?;
     if pages.len() > MOST {
         return None;
+    }
+    if pages.len() > 1 {
+        // It may be in a window of its own, and then nothing above it is known here.
+        let of_the_bar = join_all(pages.iter().map(|page| async move {
+            let (name, address) = tokio::join!(property(conn, page, "Name"), address(conn, page));
+            is_of_the_bar(&name.unwrap_or_default(), address.as_deref())
+        }))
+        .await;
+        let mut own = of_the_bar.into_iter();
+        pages.retain(|_| !own.next().unwrap_or(false));
     }
     if let [page] = &pages[..] {
         return Some(page.clone());
@@ -2423,16 +2459,7 @@ async fn outer_page(conn: &zbus::Connection, frame: &ObjRef) -> Option<ObjRef> {
         }
     };
     let framed = join_all(pages.iter().map(is_framed)).await.into_iter().collect::<Option<Vec<_>>>()?;
-    let mut outer: Vec<&ObjRef> = pages.iter().zip(framed).filter(|(_, framed)| !framed).map(|(page, _)| page).collect();
-    if outer.len() > 1 {
-        let of_the_browser = join_all(outer.iter().map(|page| async move {
-            let (name, address) = tokio::join!(property(conn, page, "Name"), address(conn, page));
-            is_of_the_bar(&name.unwrap_or_default(), address.as_deref())
-        }))
-        .await;
-        let mut own = of_the_browser.into_iter();
-        outer.retain(|_| !own.next().unwrap_or(false));
-    }
+    let outer: Vec<&ObjRef> = pages.iter().zip(framed).filter(|(_, framed)| !framed).map(|(page, _)| page).collect();
     if let [page] = outer[..] { Some(page.clone()) } else { None }
 }
 
@@ -2664,14 +2691,48 @@ async fn attributes(conn: &zbus::Connection, obj: &ObjRef) -> Option<HashMap<Str
     call(conn, obj, ACCESSIBLE, "GetAttributes", &()).await?.body().deserialize().ok()
 }
 
+/// Whether something else in `root` has the role and the name of `of`. `None` when that is not told.
+async fn has_a_twin(conn: &zbus::Connection, root: &ObjRef, of: &Element, role: u32) -> Option<bool> {
+    const MOST: usize = 120;
+    let name = crate::risk::plain(&of.name);
+    let found = match matches(conn, root, std::iter::once(role), STATE_VISIBLE).await {
+        Some(found) => found,
+        // It does not search by itself.
+        None => {
+            let (mut all, mut level, mut read) = (Vec::new(), vec![root.clone()], 0);
+            while !level.is_empty() {
+                read += level.len();
+                if read > MOST {
+                    return None;
+                }
+                level = join_all(level.iter().map(|obj| children(conn, obj))).await.into_iter().flatten().collect();
+                let roles = join_all(level.iter().map(|obj| read_role(conn, obj))).await;
+                all.extend(level.iter().zip(roles).filter(|(_, is)| *is == Some(role)).map(|(obj, _)| obj.clone()));
+            }
+            all
+        }
+    };
+    if found.len() > MOST {
+        return None;
+    }
+    let names = join_all(found.iter().filter(|obj| **obj != of.obj).map(|obj| property(conn, obj, "Name"))).await;
+    Some(names.into_iter().flatten().any(|is| crate::risk::plain(&is) == name))
+}
+
 /// What is said beside `element` in its line: what the first box about it says that says anything but it.
-async fn line_of(conn: &zbus::Connection, element: &ObjRef) -> Option<String> {
+async fn line_of(conn: &zbus::Connection, of: &Element) -> Option<String> {
     const LEVELS: usize = 6;
+    let element = &of.obj;
+    let own = read_role(conn, element).await?;
     let mut below = element.clone();
     for _ in 0..LEVELS {
         let up = parent(conn, &below).await?;
         let role = read_role(conn, &up).await?;
         if role == ROLE_FRAME || DOCUMENT_ROLES.contains(&role) {
+            return None;
+        }
+        // What has another one of that name in it is the list, and no line of it.
+        if has_a_twin(conn, &up, of, own).await? {
             return None;
         }
         let (texts, _) = texts_below(conn, children(conn, &up).await, element).await;
@@ -3308,6 +3369,12 @@ pub(crate) mod tests {
     thread_local! {
         /// What stands in the line of an element of a test. Without it the bus is asked.
         pub(crate) static LINES: std::cell::RefCell<Option<Box<dyn Fn(&Element) -> Option<String>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// How often all parts of a field were asked for their letters, and one of them.
+        pub(crate) static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(crate) static PARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     thread_local! {

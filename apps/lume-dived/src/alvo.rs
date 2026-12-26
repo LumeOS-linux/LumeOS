@@ -61,7 +61,7 @@ impl Lista {
     pub(crate) async fn de(shared: &Arc<Mutex<SharedState>>, cena: Arc<Scene>) -> Self {
         let client = shared.lock().await.scene_client.clone();
         let twins: Vec<&Element> = cena.elements.iter().filter(|e| !e.offscreen && !e.is_editable() && has_twins(&cena, e)).take(MOST_LINES).collect();
-        let linhas = if twins.is_empty() { HashMap::new() } else { client.lines_of(&twins, LINES_IN).await };
+        let linhas = if twins.is_empty() { HashMap::new() } else { client.lines_apart(&twins, LINES_IN).await };
         Self { cena, linhas }
     }
 
@@ -87,6 +87,16 @@ impl Lista {
             (Some(_), Some(_)) => Viu::Outro,
             _ => Viu::NaoDiz,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lines(&self) -> usize {
+        self.linhas.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn viu_at(&self, before: &Self, at: (f64, f64)) -> Viu {
+        self.viu(Some(before), self.cena.elements_at(at.0, at.1)[0], at)
     }
 
     pub(crate) fn asks_for_the_line(&self, element: &Element) -> bool {
@@ -248,6 +258,8 @@ mod tests {
         let (ok, summary, clicks, asked) = over("once", &[click, done], move |shots| one(if shots == 0 { "Seguinte" } else { "Comprar" })).await;
         assert_eq!((ok, summary.as_str(), clicks), (true, "Cliquei.", 1), "{asked}");
         assert!(asked.contains("Comprar") && !asked.contains("Seguinte"), "{asked}");
+        // Without that new picture the click would be turned down first, and the model asked once more.
+        assert_eq!(asked.lines().count(), 2, "{asked}");
         // Each picture has another one: two new looks, and it stops.
         let (ok, summary, clicks, asked) = over("always", &[click, click, click, click, done], move |shots| one(if shots % 2 == 0 { "Seguinte" } else { "Apagar" })).await;
         assert_eq!((ok, clicks, asked.lines().count()), (false, 0, 3), "{summary}: {asked}");

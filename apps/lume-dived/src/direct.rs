@@ -32,6 +32,8 @@ const BETWEEN: Duration = Duration::from_millis(25);
 /// not drawn yet still comes after a stop.
 const TOGETHER: usize = 2;
 const RHYTHM: Duration = Duration::from_micros(12_500);
+/// So many letters may a text be behind its pace, and catch up with it.
+const MAKES_UP_FOR: usize = 16;
 /// What the window says in its own words may take this long, counted from when the picture was asked for.
 const READS: Duration = Duration::from_millis(300);
 /// Rounds in a row in which no act went out: it is stuck.
@@ -687,16 +689,25 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
     }
     while at < letters.len() {
         tokio::time::sleep_until((start + gaps(at)).into()).await;
-        if let (Some(all), Some(last)) = (&mut entram, record.last)
+        // Of a space it is known already.
+        if let (Some(all), Some(last)) = (entram.as_mut().filter(|_| at > 0 && letters[at - 1] != ' '), record.last)
             && !all.chegou(record.began + last).await
         {
             entram = None;
         }
         // Without a pace nothing is made up for: a program that was slow gets no pile of letters.
         if wpm.is_none() {
-            start = start.max(Instant::now().checked_sub(gaps(at + together)).unwrap_or(start));
+            // One that shows what came gets the next letters only then, and so it makes up for a slow moment.
+            let behind = if entram.is_some() { MAKES_UP_FOR } else { together };
+            start = start.max(Instant::now().checked_sub(gaps(at + behind)).unwrap_or(start));
         }
-        let (ops, count) = piece(&letters[at..], together);
+        // A space that a button got presses it once the key comes up. So it goes down, and comes up when it is known where it went.
+        let is_space = !is_of_a_scene && letters[at] == ' ';
+        let (ops, count) = if is_space { (vec![space(true)], 1) } else { piece(&letters[at..], together) };
+        if !is_of_a_scene && at > 0 && matches!(letters[at], '\n' | '\t') {
+            // Such a key does what it does when it goes down. The letters before it may have opened something that nobody tells of yet.
+            tokio::time::sleep(SHOWS_UP).await;
+        }
         if !is_of_a_scene && letters[at..] == ['\n'] {
             tecla::antes(shared, &["enter".into()], at > 0).await;
         }
@@ -734,6 +745,13 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
                 return Err(if at == 0 { why } else { format!("only the first {at} of {} characters were typed, and then: {why}", letters.len()) });
             }
         }
+        if let (true, Some(one), Some(id)) = (is_space, &passe, &window)
+            && let Err(why) = lets_go_of_the_space(shared, one, id, entram.as_mut(), Instant::now()).await
+        {
+            (record.end, record.error) = ("refused", Some(why.clone()));
+            shared.lock().await.half = true;
+            return Err(format!("only the first {at} of {} characters were typed, and then: {why}", letters.len()));
+        }
         at += count;
         record.sent += count;
         record.last = Some(record.began.elapsed());
@@ -756,13 +774,47 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
     if !is_of_a_scene {
         // A line break at the end may have sent it all, and then nothing of it is in the field.
         let all = entram.as_mut().filter(|_| letters.last() != Some(&'\n')).zip(record.last);
-        let entrou = if let Some((all, last)) = all { all.todas(record.began + last).await } else { None };
+        let entrou = match all {
+            Some((all, _)) if letters.last() == Some(&' ') => Some(all.is_in()),
+            Some((all, last)) => all.todas(record.began + last).await,
+            None => None,
+        };
         shared.lock().await.entrou = entrou;
     }
     if let Some(passe) = &passe {
         passe.foi(shared).await;
     }
     Ok(())
+}
+
+/// How long after a key a box that it opened, or that took the keyboard from it, shows up in what the app tells: up to 9 ms were measured.
+const SHOWS_UP: Duration = Duration::from_millis(15);
+
+fn space(pressed: bool) -> DiveInputOp {
+    DiveInputOp::KeySym { keysym: "space".into(), pressed }
+}
+
+/// The space that went down at `sent` comes up. Where the field does not show it, the window has to be as it was. If it is not, the space may
+/// be on a button that nobody saw: the keyboard goes on to the next thing first, and that one the key does not press.
+async fn lets_go_of_the_space(shared: &Arc<Mutex<SharedState>>, passe: &Passe, id: &str, entram: Option<&mut tecla::Entram>, sent: Instant) -> Result<(), String> {
+    let is_in = match entram {
+        Some(all) => all.um(sent).await,
+        None => false,
+    };
+    let stands = if is_in {
+        Ok(())
+    } else {
+        tokio::time::sleep_until((sent + SHOWS_UP).into()).await;
+        let presas = shared.lock().await.presas.clone();
+        trava::deixa(shared, &Vai::Entrada { ops: &[DiveInputOp::TypeText { text: " ".into() }], presas: &presas, janela: id }, De::Texto(passe)).await
+    };
+    let ops = match &stands {
+        Ok(()) => vec![space(false)],
+        Err(_) => vec![DiveInputOp::KeyCombo { keys: vec!["Tab".into()] }, space(false)],
+    };
+    let went = first_of(shared, ops, vec![id.to_string()], De::Larga(passe)).await;
+    stands?;
+    went.map(|_| ())
 }
 
 /// The first part of `text`, and which window took it, with the pass for the rest.
@@ -1100,7 +1152,7 @@ async fn first_of(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windo
     for id in &windows {
         let (one, presas);
         let passe = match de {
-            De::Texto(passe) | De::TextoDaCena(passe) => {
+            De::Texto(passe) | De::TextoDaCena(passe) | De::Larga(passe) => {
                 // What it was let out for, once more before each part.
                 presas = shared.lock().await.presas.clone();
                 trava::deixa(shared, &Vai::Entrada { ops: &ops, presas: &presas, janela: id }, de).await?;
@@ -1523,7 +1575,7 @@ pub(crate) mod tests {
         let began = Instant::now();
         let (_shared, seen, task) = turn_of("lines-pace", "desenha", Mind::Lines { config }).await;
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
-        let letters: Vec<String> = sent(&seen).iter().filter_map(|op| op["text"].as_str().map(String::from)).collect();
+        let letters: Vec<String> = sent(&seen).iter().filter_map(typed).collect();
         assert!(letters.iter().all(|letter| letter.chars().count() == 1), "one at a time");
         assert_eq!(letters.concat(), TEXT);
         // 600 words of five letters a minute are 20 ms a letter
@@ -1553,7 +1605,7 @@ pub(crate) mod tests {
         Answer { acts, ..Answer::default() }
     }
 
-    fn sent(seen: &std::sync::Mutex<Vec<serde_json::Value>>) -> Vec<serde_json::Value> {
+    pub(crate) fn sent(seen: &std::sync::Mutex<Vec<serde_json::Value>>) -> Vec<serde_json::Value> {
         seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).collect()
     }
 
@@ -1708,6 +1760,12 @@ pub(crate) mod tests {
         assert_eq!(backs(), BACK_TOGETHER);
     }
 
+    /// The letters of one input. A space goes down as a key.
+    pub(crate) fn typed(op: &serde_json::Value) -> Option<String> {
+        let is_space = op["type"] == "key_sym" && op["keysym"] == "space" && op["pressed"] == true;
+        if is_space { Some(" ".into()) } else { op["text"].as_str().map(String::from) }
+    }
+
     /// What a race shows in its field after the input so far: right words leave it. The letter `lost` is one that never arrived.
     fn race_shows(seen: &std::sync::Mutex<Vec<serde_json::Value>>, words: &[&str], lost: usize) -> (String, usize) {
         let (mut field, mut done, mut letters) = (String::new(), 0, 0);
@@ -1716,7 +1774,7 @@ pub(crate) mod tests {
                 field.pop();
                 continue;
             }
-            for letter in op["text"].as_str().unwrap_or_default().chars() {
+            for letter in typed(&op).unwrap_or_default().chars() {
                 letters += 1;
                 if letters != lost {
                     field.push(letter);
@@ -1790,7 +1848,7 @@ pub(crate) mod tests {
         let text = "a".repeat(3000);
         let typing = daemon::as_task(&shared, write(&shared, &text, None, false));
         let _ = tokio::time::timeout(Duration::from_secs(2), typing).await;
-        let went: usize = sent(&seen).iter().map(|op| op["text"].as_str().unwrap_or_default().len()).sum();
+        let went: usize = sent(&seen).iter().filter_map(typed).map(|text| text.len()).sum();
         let drawn = (began.elapsed().as_secs_f64() * 100.0) as usize;
         assert!(went > 60, "{went}");
         assert!(went <= drawn + 10, "{went} sent, {drawn} drawn");
@@ -1952,7 +2010,7 @@ pub(crate) mod tests {
             shared.lock().await.wm_state = wm;
         };
         let (went, ()) = tokio::join!(daemon::as_task(&shared, write(&shared, "um texto que ainda vai longe", None, false)), goes);
-        assert_eq!(went.unwrap_err(), "only the first 6 of 28 characters were typed, and then: what they went to, as the launcher, closed or lost the keyboard");
+        assert_eq!(went.unwrap_err(), "only the first 3 of 28 characters were typed, and then: what they went to, as the launcher, closed or lost the keyboard");
         let to: Vec<_> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap().to_string()).collect();
         assert_eq!(to, ["menu-elsewhere", SCREEN, SCREEN, SCREEN, SCREEN], "none for the window that is there now");
     }

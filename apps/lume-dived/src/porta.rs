@@ -84,6 +84,8 @@ pub(crate) enum De<'a> {
     Texto(&'a Passe),
     /// The same of a text in a scene.
     TextoDaCena(&'a Passe),
+    /// Lets go of the space of a text, see `direct::space`.
+    Larga(&'a Passe),
 }
 
 /// Why an act may go out.

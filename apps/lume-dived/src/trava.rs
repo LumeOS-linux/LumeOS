@@ -284,6 +284,7 @@ pub(crate) fn sai(st: &mut SharedState, vai: &Vai<'_>, de: De<'_>) {
         Vai::Entrada { ops, presas, .. } => match muda(ops, presas) {
             None => return,
             // A line break in a text, where the field takes more than one.
+            Some(_) if matches!(de, De::Texto(_)) && is_a_space(ops) => return,
             Some(_) if matches!(de, De::Texto(_)) && is_a_break(ops) && visto.olhar.as_ref().is_some_and(Olhar::tem_linhas) => return,
             Some(Some(at)) => visto.campo_em(at),
             Some(None) if edita(ops, presas) => visto.olhar.as_ref().and_then(Olhar::campo),
@@ -360,6 +361,16 @@ fn edita(ops: &[DiveInputOp], presas: &Presas) -> bool {
 
 fn is_a_break(ops: &[DiveInputOp]) -> bool {
     matches!(ops, [DiveInputOp::KeyCombo { keys }] if matches!(&keys[..], [key] if key == "Return"))
+}
+
+/// A space of a text, which goes down and up by itself.
+fn is_a_space(ops: &[DiveInputOp]) -> bool {
+    matches!(ops, [DiveInputOp::KeySym { keysym, pressed: true }] if keysym == "space")
+}
+
+/// Whether `ops` only take the keyboard away from what got a space, and let go of it.
+fn is_a_way_out(ops: &[DiveInputOp]) -> bool {
+    matches!(ops, [DiveInputOp::KeyCombo { keys }, DiveInputOp::KeySym { keysym, pressed: false }] if *keys == ["Tab"] && keysym == "space")
 }
 
 /// Whether nothing of `ops` is pressed or typed. The wheel is a key of its own with another one held.
@@ -458,8 +469,15 @@ fn toma(vai: &Vai<'_>) -> Toma {
 
 async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) -> Result<(), Mudou> {
     let is_scene = matches!(de, De::Cena | De::TextoDaCena(_));
+    let takes = match vai {
+        Vai::Entrada { ops, .. } if matches!(de, De::Texto(_)) && is_a_space(ops) => Toma::Letras,
+        _ => toma(vai),
+    };
     let at = match vai {
         Vai::Entrada { ops, presas, .. } if is_harmless(ops, presas) => return Ok(()),
+        // It is for what nobody saw, and that is why.
+        Vai::Entrada { ops, .. } if matches!(de, De::Larga(_)) && is_a_way_out(ops) => return Ok(()),
+        Vai::Entrada { ops, presas, .. } if presas.com_atalho() && matches!(de, De::Texto(_)) && is_a_space(ops) => return Err(Mudou::Presa),
         Vai::Entrada { ops, presas, .. } if presas.com_atalho() && ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { .. })) => return Err(Mudou::Presa),
         Vai::Texto { presas, .. } if presas.com_atalho() => return Err(Mudou::Presa),
         Vai::Entrada { ops, .. } => aperta(ops),
@@ -488,12 +506,12 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) ->
     // Once the field is proved the rest is asked as ever: a click that comes next is on something else.
     let is_proved = preso.is_some();
     let (now, wm, client) = match preso {
-        Some(preso) => prova(shared, &janela, olhar.as_ref(), &preso.campo.ok_or(Mudou::Ato)?, toma(vai)).await?,
+        Some(preso) => prova(shared, &janela, olhar.as_ref(), &preso.campo.ok_or(Mudou::Ato)?, takes).await?,
         None => agora(shared, &janela, olhar.as_ref()).await?,
     };
     keeps(&mut *shared.lock().await, &now);
     if let (Some(was), Some(now), false) = (&olhar, &now, is_proved) {
-        was.compara(now, is_scene, toma(vai))?;
+        was.compara(now, is_scene, takes)?;
         if at.is_none() && !is_scene && !was.same_keyboard(now) {
             return Err(Mudou::Foco);
         }
@@ -1182,6 +1200,52 @@ pub(crate) mod tests {
             assert!(went.is_err() && daemon::tests::inputs(&seen) <= most, "{name}: {went:?}, {} parts", daemon::tests::inputs(&seen));
             assert!(tells || daemon::tests::inputs(&seen) > 2, "{name}: nothing waits for a field that says nothing");
         }
+    }
+
+    /// A button takes a space when the key comes up. One that is there by then, and that nobody saw, loses the keyboard before that.
+    #[tokio::test]
+    async fn a_space_comes_up_only_where_the_field_got_it() {
+        for (name, tells, opens) in [("in", true, false), ("in-and-not-told", false, false), ("box", true, true), ("box-and-not-told", false, true)] {
+            let (shared, tela, _sock, seen) = vista(&format!("space-{name}"), Some(mostra("1", SITE, Some(&campo()), &[]))).await;
+            let sent = Arc::clone(&seen);
+            let letters = move || crate::direct::tests::sent(&sent).iter().filter_map(crate::direct::tests::typed).map(|text| text.len()).sum::<usize>();
+            let field = letters.clone();
+            // The box came right before the space, and the app tells of it a moment later.
+            crate::scene::tests::LETTERS.set(Some(Box::new(move || tells.then(|| i32::try_from(if opens { field().min(2) } else { field() }).unwrap()))));
+            let box_opens = tokio::spawn(async move {
+                while opens && letters() < 3 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(9)).await;
+                if opens {
+                    *tela.lock().unwrap() = Some(mostra("1", SITE, None, &["/caixa"]));
+                }
+            });
+            let went = daemon::as_task(&shared, crate::direct::write(&shared, "bo dia", None, false)).await;
+            box_opens.await.unwrap();
+            crate::scene::tests::LETTERS.take();
+            let ways: Vec<String> = crate::direct::tests::sent(&seen).iter().map(|op| op["text"].as_str().or(op["keys"][0].as_str()).map_or_else(|| format!("{} {}", op["keysym"].as_str().unwrap(), op["pressed"]), String::from)).collect();
+            let wanted: &[&str] = if opens { &["bo", "space true", "Tab", "space false"] } else { &["bo", "space true", "space false", "di", "a"] };
+            assert_eq!((went.is_ok(), ways.iter().map(String::as_str).collect::<Vec<_>>()), (!opens, wanted.to_vec()), "{name}: {went:?}");
+        }
+    }
+
+    /// What a part of a text costs does not depend on how much is there: the whole field is asked at the beginning, and then one part of it.
+    #[tokio::test]
+    async fn the_end_of_a_long_text_costs_what_its_beginning_does() {
+        use crate::scene::tests::{LETTERS, PARTS, WALKS};
+        let mut costs = Vec::new();
+        for long in [40, 400] {
+            let (shared, _tela, _sock, seen) = vista(&format!("long-{long}"), Some(mostra("1", SITE, Some(&campo()), &[]))).await;
+            let sent = Arc::clone(&seen);
+            LETTERS.set(Some(Box::new(move || Some(2 * i32::try_from(daemon::tests::inputs(&sent)).unwrap()))));
+            (WALKS.set(0), PARTS.set(0));
+            daemon::as_task(&shared, crate::direct::write(&shared, &"ab".repeat(long / 2), None, false)).await.unwrap();
+            LETTERS.take();
+            assert!(PARTS.get() <= long / 2 + 3, "{long}: {} of one part", PARTS.get());
+            costs.push(WALKS.get());
+        }
+        assert!(costs[1] <= costs[0] + 1 && costs[0] <= 4, "all of the field was asked {costs:?} times");
     }
 
     /// A field that never tells of what comes in holds up three parts and no more.
