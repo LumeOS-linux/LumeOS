@@ -112,6 +112,13 @@ impl std::fmt::Display for InputRefused {
 
 impl std::error::Error for InputRefused {}
 
+/// `lume-comp` answered `ok`, and that fewer letters went out than were in the text.
+pub const SHORT_TEXT: &str = "the text did not go out whole: lume-comp counts fewer letters than were sent";
+
+fn letters_in(ops: &[DiveInputOp]) -> u64 {
+    ops.iter().map(|op| if let DiveInputOp::TypeText { text } = op { text.chars().count() as u64 } else { 0 }).sum()
+}
+
 /// Whether the lease is still good after `dive_input` failed: a batch `lume-comp` turned down
 /// (a bad op, another window) leaves it held, while a broken socket, a timeout or any word about
 /// the lease itself (revoked, unknown) means it is gone. The reason says it when there is one; a batch without its
@@ -971,13 +978,18 @@ impl DiveLeaseClient {
     /// focus is on another window. There is no way to send one without a window.
     pub async fn send_input_to(&mut self, ops: Vec<DiveInputOp>, target_window_id: &str) -> io::Result<()> {
         let limit = answer_within(&ops);
+        let letters = letters_in(&ops);
         self.settled = None;
         let target_window_id = Some(target_window_id.to_string());
         let req = WmRequest::DiveInput { lease_id: self.lease_id, ops, target_window_id, target_pinned: true };
         let resp = roundtrip_within(limit, &mut self.reader, &mut self.writer, &req).await?;
         if resp.ok {
             self.settled = resp.settled;
-            Ok(())
+            // It counts the letters that the program was sent. A program with a keyboard of its own before this may leave it none.
+            match resp.typed.filter(|typed| *typed < letters) {
+                Some(typed) => Err(io::Error::other(InputRefused { reason: None, error: SHORT_TEXT.into(), ops_done: resp.ops_done.unwrap_or(0), typed, counted: resp.ops_done.is_some() })),
+                None => Ok(()),
+            }
         } else {
             Err(io::Error::other(InputRefused {
                 reason: resp.reason,

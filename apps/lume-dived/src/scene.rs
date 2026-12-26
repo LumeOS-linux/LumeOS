@@ -72,6 +72,7 @@ const STATE_EXPANDABLE: u32 = 9;
 const STATE_EXPANDED: u32 = 10;
 pub(crate) const STATE_FOCUSED: u32 = 12;
 pub const STATE_MULTI_LINE: u32 = 17;
+const STATE_SELECTABLE: u32 = 22;
 const STATE_SELECTED: u32 = 23;
 const STATE_SHOWING: u32 = 25;
 const STATE_VISIBLE: u32 = 30;
@@ -1621,14 +1622,36 @@ impl SceneClient {
 
     /// The same of what `olhar` says has the keyboard, when that is one field.
     pub(crate) async fn letters_at(&self, olhar: &Olhar) -> Option<i32> {
-        self.letters_of(&olhar.campo()?.0).await
+        // Of a password not even that.
+        if olhar.foco.iter().any(|has| has.role == ROLE_PASSWORD) {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(letters) = tests::LETTERS.with_borrow(|letters| letters.as_ref().map(|letters| letters())) {
+            // One that says nothing does not say so.
+            return if letters.is_some() { letters } else { std::future::pending().await };
+        }
+        // An editor has a part for each line, and each part tells of itself. One that does not answer may hold any number.
+        const MOST: usize = 400;
+        let conn = &self.connection().await.ok()?;
+        let (mut level, mut read, mut all) = (vec![olhar.campo()?.0], 0, 0i32);
+        while !level.is_empty() {
+            read += level.len();
+            if read > MOST {
+                return None;
+            }
+            let looks = level.iter().map(|obj| async move { tokio::join!(self.letters_of(obj), call(conn, obj, ACCESSIBLE, "GetChildren", &())) });
+            let answers = join_all(looks).await;
+            level.clear();
+            for (letters, kids) in answers {
+                all = all.saturating_add(letters?);
+                level.extend(to_refs(kids?.body().deserialize::<Vec<(String, OwnedObjectPath)>>().ok()?));
+            }
+        }
+        Some(all)
     }
 
     async fn letters_of(&self, obj: &ObjRef) -> Option<i32> {
-        #[cfg(test)]
-        if let Some(letters) = tests::LETTERS.with_borrow(|letters| letters.as_ref().map(|letters| letters())) {
-            return Some(letters);
-        }
         let conn = self.connection().await.ok()?;
         let reply = call(&conn, obj, "org.freedesktop.DBus.Properties", "Get", &(TEXT, "CharacterCount")).await?;
         let value: OwnedValue = reply.body().deserialize().ok()?;
@@ -2169,6 +2192,27 @@ struct Caixa {
     name: String,
     /// And no menu.
     is_box: bool,
+    /// Of a list, whether one of its entries is marked. `None`: it is not told.
+    marks: Option<bool>,
+}
+
+impl Caixa {
+    fn is(&self, other: &Self) -> bool {
+        (&self.obj, &self.name, self.is_box) == (&other.obj, &other.name, other.is_box)
+    }
+}
+
+/// What goes out, as far as a list of suggestions below the field cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Toma {
+    /// They go to the field whatever is suggested.
+    Letras,
+    /// It sends what stands in the field, when no entry of the list is marked.
+    Enter,
+    /// Any other key: it may choose from the list.
+    Nada,
+    /// It goes to a place, whatever has the keyboard.
+    Clique,
 }
 
 impl Olhar {
@@ -2225,9 +2269,25 @@ impl Olhar {
             && self.foco.iter().zip(&now.foco).all(|(was, now)| (&was.obj, was.role, &was.name) == (&now.obj, now.role, &now.name) && (was.rect == now.rect || was.rect.intersect(&now.rect).is_some()))
     }
 
+    pub(crate) fn has_an_address(&self) -> bool {
+        self.pagina.is_some()
+    }
+
+    /// Whether one field has the keyboard in both, and it is the same one.
+    pub(crate) fn same_field(&self, now: &Self) -> bool {
+        self.pagina == now.pagina && self.campo().zip(now.campo()).is_some_and(|(was, now)| was.0 == now.0)
+    }
+
+    /// The same, but with no menu that `was` had not: nobody saw it yet.
+    pub(crate) fn without_new_menus(mut self, was: &Self) -> Self {
+        self.caixas.retain(|one| one.is_box || was.caixas.iter().any(|was| was.is(one)));
+        self
+    }
+
     /// Whether both are of one moment, as far as an act cares.
     pub(crate) fn same(&self, now: &Self) -> bool {
-        self.pagina == now.pagina && self.caixas == now.caixas && self.same_keyboard(now)
+        let same_boxes = self.caixas.len() == now.caixas.len() && self.caixas.iter().zip(&now.caixas).all(|(was, now)| was.is(now));
+        self.pagina == now.pagina && same_boxes && self.same_keyboard(now)
     }
 
     /// Whether the page is another one, and not only the same with something else in it, as while one searches.
@@ -2236,19 +2296,47 @@ impl Olhar {
         path(self) != path(now)
     }
 
+    /// Whether the one field that has the keyboard says that it is there to search: what is written there stays, and may change the address.
+    pub(crate) fn searches(&self) -> bool {
+        self.campo().is_some_and(|(_, name)| {
+            let field = crate::risk::Target { opens: false, link: crate::risk::Link::Unknown, name: &name, role: "entry", editable: true, one_line: true, in_page: true };
+            crate::risk::is_search(&field)
+        })
+    }
+
     /// Whether a box is there that was not. A menu is none.
     pub(crate) fn has_a_new_box(&self, now: &Self) -> bool {
-        now.caixas.iter().any(|one| one.is_box && !self.caixas.contains(one))
+        now.caixas.iter().any(|one| one.is_box && !self.caixas.iter().any(|was| was.is(one)))
     }
 
     /// Whether the same page is there, without a box that was not. A menu of the app is no matter for a scene, which opens some.
-    pub(crate) fn compara(&self, now: &Self, is_scene: bool) -> Result<(), crate::trava::Mudou> {
+    /// `takes`: what goes out goes to the field with the keyboard, also with a list of suggestions below it.
+    pub(crate) fn compara(&self, now: &Self, is_scene: bool, takes: Toma) -> Result<(), crate::trava::Mudou> {
         use crate::trava::Mudou;
-        if self.is_browser && (now.pagina.is_none() || self.pagina != now.pagina) {
+        // A page may never tell its address. What is for the keyboard, where nothing says that it has it, is asked about: the window and its
+        // title are the same then.
+        let both_are_silent = || !is_scene && takes != Toma::Clique && [self, now].iter().all(|olhar| olhar.pagina.is_none() && olhar.foco.is_empty());
+        if self.is_browser && (self.pagina != now.pagina || now.pagina.is_none() && !both_are_silent()) {
             return Err(Mudou::Pagina);
         }
-        if now.caixas.iter().any(|one| (one.is_box || !is_scene) && !self.caixas.contains(one)) { Err(Mudou::Caixa) } else { Ok(()) }
+        let is_for_the_field = |list: &Caixa| {
+            now.tem_campo()
+                && match takes {
+                    Toma::Letras => true,
+                    Toma::Enter => list.marks == Some(false),
+                    Toma::Nada | Toma::Clique => false,
+                }
+        };
+        if now.caixas.iter().any(|one| (one.is_box || !is_scene && !is_for_the_field(one)) && !self.caixas.iter().any(|was| was.is(one))) { Err(Mudou::Caixa) } else { Ok(()) }
     }
+}
+
+/// Whether an entry of the list `obj` is marked, so that Enter would take that one. `None` unless the app tells it of its entries.
+async fn marks(conn: &zbus::Connection, obj: &ObjRef) -> Option<bool> {
+    const ANY: [i32; 5] = [-1; 5];
+    let showing = 1 << STATE_SHOWING;
+    let (can_be, is) = tokio::join!(matches_all(conn, obj, ANY, showing | 1 << STATE_SELECTABLE), matches_all(conn, obj, ANY, 1 << STATE_SELECTED));
+    (!can_be?.is_empty()).then_some(!is?.is_empty())
 }
 
 /// All that [`Olhar`] is, asked of `frame` at once. `None` when any of it is not told.
@@ -2281,7 +2369,10 @@ async fn olhar_de(conn: &zbus::Connection, frame: &ObjRef, is_browser: bool) -> 
     let foco = foco.into_iter().filter(|has| !DOCUMENT_ROLES.contains(&has.role)).collect();
     let boxes = once(caixas)?.into_iter().map(|obj| async move {
         let (role, name) = tokio::join!(read_role(conn, &obj), property(conn, &obj, "Name"));
-        Caixa { obj, name: name.unwrap_or_default(), is_box: role.is_none_or(|role| [2, 16].contains(&role)) }
+        let is_box = role.is_none_or(|role| [2, 16].contains(&role));
+        // One that tells which of its entries can be chosen tells of the one that is.
+        let marks = if is_box { None } else { marks(conn, &obj).await };
+        Caixa { obj, name: name.unwrap_or_default(), is_box, marks }
     });
     Some(Olhar { frame: frame.clone(), pagina, is_browser, foco, caixas: join_all(boxes).await })
 }
@@ -2325,13 +2416,23 @@ async fn outer_page(conn: &zbus::Connection, frame: &ObjRef) -> Option<ObjRef> {
             None
         }
     };
-    let mut outer = None;
-    for (page, framed) in pages.iter().zip(join_all(pages.iter().map(is_framed)).await) {
-        if !framed? && outer.replace(page.clone()).is_some() {
-            return None;
-        }
+    let framed = join_all(pages.iter().map(is_framed)).await.into_iter().collect::<Option<Vec<_>>>()?;
+    let mut outer: Vec<&ObjRef> = pages.iter().zip(framed).filter(|(_, framed)| !framed).map(|(page, _)| page).collect();
+    if outer.len() > 1 {
+        let of_the_browser = join_all(outer.iter().map(|page| async move {
+            let (name, address) = tokio::join!(property(conn, page, "Name"), address(conn, page));
+            is_of_the_bar(&name.unwrap_or_default(), address.as_deref())
+        }))
+        .await;
+        let mut own = of_the_browser.into_iter();
+        outer.retain(|_| !own.next().unwrap_or(false));
     }
-    outer
+    if let [page] = outer[..] { Some(page.clone()) } else { None }
+}
+
+/// What Chromium shows below its address bar is a page too, and it is no page of a site: one that takes its name has an address.
+fn is_of_the_bar(name: &str, address: Option<&str>) -> bool {
+    name == "Omnibox Popup" && address.is_none_or(|address| address.starts_with("chrome://omnibox-popup"))
 }
 
 /// The field with the keyboard is the one of `page` when that is the first page above it.
@@ -2569,7 +2670,14 @@ async fn line_of(conn: &zbus::Connection, element: &ObjRef) -> Option<String> {
         }
         let (texts, _) = texts_below(conn, children(conn, &up).await, element).await;
         if !texts.is_empty() {
-            return Some(texts.join("\n"));
+            // The sign for what is no text, and what is said twice, as by a box and by the text in it.
+            let mut line: Vec<String> = Vec::new();
+            for text in texts.iter().map(|text| text.replace('\u{fffc}', " ").split_whitespace().collect::<Vec<_>>().join(" ")).filter(|text| !text.is_empty()) {
+                if !line.contains(&text) {
+                    line.push(text);
+                }
+            }
+            return Some(line.join(" "));
         }
         below = up;
     }
@@ -3198,7 +3306,7 @@ pub(crate) mod tests {
 
     thread_local! {
         /// How many letters each field of a test holds. Without it the bus is asked.
-        pub(crate) static LETTERS: std::cell::RefCell<Option<Box<dyn Fn() -> i32>>> = const { std::cell::RefCell::new(None) };
+        pub(crate) static LETTERS: std::cell::RefCell<Option<Box<dyn Fn() -> Option<i32>>>> = const { std::cell::RefCell::new(None) };
     }
 
     thread_local! {
@@ -3227,9 +3335,19 @@ pub(crate) mod tests {
                 obj: e.obj.clone(), role: INTERACTIVE_ROLES.iter().find(|(_, label)| *label == e.role).map_or(79, |(role, _)| *role), name: e.name.clone(), rect: e.rect,
                 is_field: e.is_editable(), has_lines: e.has(STATE_MULTI_LINE), states: e.states, in_page: e.page.is_some(),
             }).collect(),
-            // Each by its place, and what it is called after a space.
-            caixas: caixas.iter().map(|said| said.split_once(' ').unwrap_or((said, ""))).map(|(path, name)| Caixa { obj: ObjRef::for_test("a", path), name: name.into(), is_box: true }).collect(),
+            // Each by its place, and what it is called after a space. A list of suggestions is no box.
+            caixas: caixas.iter().map(|said| said.split_once(' ').unwrap_or((said, ""))).map(|(path, name)| Caixa { obj: ObjRef::for_test("a", path), name: name.into(), is_box: !path.starts_with("/lista"), marks: [("/lista-livre", false), ("/lista-marcada", true)].iter().find(|(list, _)| *list == path).map(|(_, marks)| *marks) }).collect(),
         }
+    }
+
+    pub(crate) fn of_a_password(mut olhar: Olhar) -> Olhar {
+        olhar.foco.iter_mut().for_each(|has| has.role = ROLE_PASSWORD);
+        olhar
+    }
+
+    /// The same in a browser, also when the page tells no address.
+    pub(crate) fn of_a_browser(olhar: Olhar) -> Olhar {
+        Olhar { is_browser: true, ..olhar }
     }
 
     pub(super) fn page(win: &WmWindow) -> Option<PageNow> {
@@ -3273,6 +3391,19 @@ pub(crate) mod tests {
         let (left, _, took) = asks(&[99], true).await;
         assert!(left == 1 && took < WAKES * 2 / 3, "{left} {took:?}");
         assert_eq!(asks(&[2, 4], true).await.0, 0, "one that is late still comes");
+    }
+
+    #[test]
+    fn only_the_list_of_the_address_bar_is_no_page() {
+        for (name, address, wanted) in [
+            ("Omnibox Popup", None, true),
+            ("Omnibox Popup", Some("chrome://omnibox-popup.top-chrome/"), true),
+            ("Omnibox Popup", Some("https://site.com/chrome://omnibox-popup"), false),
+            ("Correio", None, false),
+            ("Correio", Some("chrome://settings/"), false),
+        ] {
+            assert_eq!(is_of_the_bar(name, address), wanted, "{name} {address:?}");
+        }
     }
 
     #[test]

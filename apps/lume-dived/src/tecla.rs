@@ -5,10 +5,16 @@
 //! The picture is taken right before the key, for the one of the reply before it has not the text yet that this Enter is to send. It is
 //! compared once, when the task would end as done, or when Enter is to go out again. It goes to no model, and is written nowhere.
 //!
-//! Where something moves by itself the pictures tell nothing. Beside a sign that changes, what else changed is of the key. Beside a video
-//! nothing is, but the field that it emptied and the page that it left: else the user is asked to look. What rests for longer than the looks take is not known to move. A text that its program draws later than [`DRAWS_IN`] looks like an effect.
+//! Another window, page, box or field with the keyboard is of the key. After an Enter in a field that tells how many letters it holds, fewer
+//! letters are, or as many as before the text was written, and nothing else: a clock and a message that comes in change the screen too. A
+//! field that does not tell is as one that tells nothing changed in it. Where one searches the text stays, and any change beside it is.
+//! Where there is no field, a change is of the key unless a video runs. Else the user is asked to look.
+//!
+//! Not seen: what rests for longer than the looks take is not known to move, and a text that its program draws later than [`DRAWS_IN`]
+//! looks like an effect.
 //! Only the last act is asked about.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,6 +27,7 @@ use tokio::sync::Mutex;
 use crate::capture::CapturedFrame;
 use crate::cena::Photo;
 use crate::daemon::{self, SharedState};
+use crate::scene::{Olhar, SceneClient};
 use crate::trava::Antes;
 use crate::{direto, trace};
 
@@ -44,9 +51,70 @@ pub(crate) struct Tecla {
     foto: CapturedFrame,
     /// What the window said of itself at that moment.
     antes: Antes,
-    /// How many letters the field with the keyboard held. One that is empty may hold one, for its line.
+    /// How many letters the field with the keyboard held, before an Enter.
     letters: Option<i32>,
+    /// And before the Dive wrote in it.
+    empty: Option<i32>,
     at: Instant,
+}
+
+/// How many letters a field held before the Dive wrote in it. The hint of an empty one may count as letters.
+pub(crate) struct Vazio {
+    turn: u64,
+    olhar: Olhar,
+    letters: i32,
+}
+
+/// How long that may hold up a text.
+const EMPTY_IN: Duration = Duration::from_millis(40);
+
+/// To call right before the first letter of a text goes out.
+pub(crate) async fn escreve(shared: &Arc<Mutex<SharedState>>) -> Option<Entram> {
+    let (client, olhar, turn) = {
+        let st = shared.lock().await;
+        (st.scene_client.clone(), st.visto.as_ref().filter(|visto| visto.turn() == st.turns).and_then(|visto| visto.olhar())?, st.turns)
+    };
+    let letters = tokio::time::timeout(EMPTY_IN, client.letters_at(&olhar)).await.ok().flatten();
+    let mut st = shared.lock().await;
+    // What was written first counts as long as it is the same field.
+    if !st.vazio.as_ref().is_some_and(|vazio| vazio.turn == turn && vazio.olhar.same_field(&olhar)) {
+        st.vazio = letters.map(|letters| Vazio { turn, olhar: olhar.clone(), letters });
+    }
+    Some(Entram { client, olhar, letters: letters?, late: 0 })
+}
+
+/// Whether each part of a text is in its field before the next one goes out. A box that opens takes the keyboard before it tells that it is
+/// there, and the parts that go out meanwhile are for it.
+pub(crate) struct Entram {
+    client: SceneClient,
+    olhar: Olhar,
+    letters: i32,
+    late: usize,
+}
+
+impl Entram {
+    /// How long a part may take, from when it went out. After that the window is looked at as ever.
+    const IN: Duration = Duration::from_millis(60);
+    /// So many parts in a row that did not show up, and this field does not tell of them.
+    const LATE: usize = 3;
+
+    /// `false`: there is no use in asking again.
+    pub(crate) async fn chegou(&mut self, sent: Instant) -> bool {
+        loop {
+            match tokio::time::timeout(EMPTY_IN, self.client.letters_at(&self.olhar)).await.ok().flatten() {
+                None => return false,
+                Some(now) if now != self.letters => {
+                    (self.letters, self.late) = (now, 0);
+                    return true;
+                }
+                Some(_) if sent.elapsed() >= Self::IN => {
+                    self.late += 1;
+                    return self.late < Self::LATE;
+                }
+                Some(_) => tokio::time::sleep(Duration::from_millis(3)).await,
+            }
+        }
+    }
 }
 
 fn last(keys: &[String]) -> String {
@@ -95,9 +163,13 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, keys: &[String], wro
     // Without a picture the next one fails too, and that ends the task.
     if let Ok((foto, wm)) = shot {
         let antes = Antes::le(shared).await;
-        let letters = antes.letras(shared).await;
+        // Only an Enter sends what stands in a field.
+        let letters = if is_enter(keys) { antes.letras(shared).await } else { None };
         let mut st = shared.lock().await;
-        st.next_tecla = Some(Tecla { turn: st.turns, name: name(keys), wm, foto, antes, letters, at: Instant::now() });
+        // What is written after an Enter comes to a field that holds something else.
+        let vazio = if is_enter(keys) { st.vazio.take() } else { None };
+        let empty = vazio.filter(|vazio| vazio.turn == st.turns && antes.has_the_field_of(&vazio.olhar)).map(|vazio| vazio.letters);
+        st.next_tecla = Some(Tecla { turn: st.turns, name: name(keys), wm, foto, antes, letters, empty, at: Instant::now() });
     }
 }
 
@@ -112,7 +184,7 @@ pub(crate) fn sai(st: &mut SharedState) {
 pub(crate) enum Sinal {
     /// Nothing on the screen changed since.
     Nada(Arc<Tecla>),
-    /// Only what moves by itself changed, which tells nothing. Or nobody could look.
+    /// Nothing tells that it did what it was for. Or nobody could look.
     Mexe(Arc<Tecla>),
 }
 
@@ -125,27 +197,48 @@ pub(crate) async fn sinal(shared: &Arc<Mutex<SharedState>>, waits: bool) -> Opti
         (st.tecla.clone().filter(|key| key.turn == st.turns)?, last)
     };
     loop {
-        match compara(shared, &was, last.clone().filter(|_| waits)).await? {
-            Sinal::Nada(_) if waits && was.at.elapsed() < COMES_IN => tokio::time::sleep(AGAIN).await,
-            sign => return Some(sign),
+        let (sign, comes_late) = compara(shared, &was, last.clone().filter(|_| waits)).await?;
+        if !waits || !comes_late || was.at.elapsed() >= COMES_IN {
+            return Some(sign);
         }
+        tokio::time::sleep(AGAIN).await;
     }
 }
 
-async fn compara(shared: &Arc<Mutex<SharedState>>, was: &Arc<Tecla>, last: Option<Arc<CapturedFrame>>) -> Option<Sinal> {
+/// `None`: it did something. And whether what it does may still come.
+async fn compara(shared: &Arc<Mutex<SharedState>>, was: &Arc<Tecla>, last: Option<Arc<CapturedFrame>>) -> Option<(Sinal, bool)> {
+    let told = |shows: &str| trace::emit("direct.after_key", json!({ "shows": shows }));
     // Where nobody can look, nobody saw what came of it either.
-    let unseen = || Some(Sinal::Mexe(Arc::clone(was)));
-    let Ok((foto, wm)) = direto::picture(shared).await else { return unseen() };
-    let windows = |wm: &WmState| {
-        let all = wm.windows.iter().map(|w| (w.id.clone(), w.title.clone(), (w.x, w.y, w.width, w.height), w.minimized)).collect::<Vec<_>>();
-        (daemon::in_front(wm).map(|w| w.id.clone()), all)
-    };
+    let unknown = |comes_late| Some((Sinal::Mexe(Arc::clone(was)), comes_late));
+    let Ok((foto, wm)) = direto::picture(shared).await else { return unknown(false) };
     let antes = Antes::le(shared).await;
-    if was.antes.is_elsewhere(&antes) {
+    if was.antes.is_elsewhere(&antes) || was.antes.is_another(&antes) {
+        told("elsewhere");
         return None;
     }
-    // Another title, box or field, or a window that came. In a call these come by themselves too.
-    let is_other = windows(&was.wm) != windows(&wm) || was.antes.is_another(&antes);
+    // The field that it was for tells best. A message that went left it, and a line break is one letter more. No letter is read.
+    let letters = if was.letters.is_some() { antes.letras(shared).await } else { None };
+    let left = was.letters.zip(letters).map(|(was, now)| now.cmp(&was));
+    match left {
+        Some(Ordering::Less) => {
+            told("less");
+            return None;
+        }
+        // As many as before the text was written: that is the hint of the empty field again. A hint of one or two letters more than the text
+        // cannot be told from a new line.
+        Some(Ordering::Greater) if was.empty == letters && !was.letters.zip(letters).is_some_and(|(was, now)| now - was <= 2) => {
+            told("empty");
+            return None;
+        }
+        Some(Ordering::Greater) => {
+            told("more");
+            return unknown(false);
+        }
+        _ => {}
+    }
+    // Another title, or a window that came, too.
+    let windows = |wm: &WmState| wm.windows.iter().map(|w| (w.id.clone(), w.title.clone(), (w.x, w.y, w.width, w.height), w.minimized)).collect::<Vec<_>>();
+    let is_other = windows(&was.wm) != windows(&wm);
     let rect = daemon::in_front(&wm).map_or(
         Rect { x: foto.logical_x.into(), y: foto.logical_y.into(), w: foto.logical_width.into(), h: foto.logical_height.into() },
         |w| Rect { x: w.x.into(), y: w.y.into(), w: w.width.into(), h: w.height.into() },
@@ -153,8 +246,16 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, was: &Arc<Tecla>, last: Optio
     // What is no picture tells nothing. The model would not have got it either.
     let (before, now) = (Photo::of(was.foto.clone()).await?, Photo::of(foto).await?);
     if !is_other && before.is_still(&now, rect) {
-        trace::emit("direct.after_key", json!({ "shows": "nothing" }));
-        return Some(Sinal::Nada(Arc::clone(was)));
+        told("nothing");
+        return Some((Sinal::Nada(Arc::clone(was)), true));
+    }
+    let searches = was.antes.searches();
+    // One that did not answer may hold any number.
+    let is_of_a_field = is_enter(&[was.name.clone()]) && was.antes.has_a_field();
+    if (left.is_some() || is_of_a_field) && !searches {
+        // The text stands where it stood. A clock, a message that came in or the words of a call changed the rest.
+        told("beside");
+        return unknown(true);
     }
     // What it did stays, and a window that moves goes on. The model thought between the last picture and this one: where nothing changed in
     // that time one more look is enough, for what blinks.
@@ -164,21 +265,24 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, was: &Arc<Tecla>, last: Optio
     let mut looked = 0;
     while looked < looks || !cells.is_empty() && looked < LOOKS {
         tokio::time::sleep(AGAIN).await;
-        let Some(now) = direto::photo_now(shared).await else { return unseen() };
+        let Some(now) = direto::photo_now(shared).await else { return unknown(false) };
         let now = Photo::of(now).await?;
-        last.moves(&now, rect, &mut cells);
+        // The caret and the pill alone are nothing that moves.
+        if !last.is_still(&now, rect) {
+            last.moves(&now, rect, &mut cells);
+        }
         (last, looked) = (now, looked + 1);
     }
     let boxes = Photo::boxes_of(cells);
-    let moves = if boxes.iter().any(|[x0, y0, x1, y1]| x1 - x0 >= VIDEO.0 && y1 - y0 >= VIDEO.1) {
-        // A clock, the words of a call or a notice change beside it, and none of them is of the key. The field that it emptied is.
-        !(was.letters.is_some_and(|letters| letters > 1) && antes.letras(shared).await.is_some_and(|letters| letters <= 1))
-    } else {
-        // What changed where nothing moves is of the key: the text left its field and stands in the talk, whatever sign changes beside it.
-        !is_other && !boxes.is_empty() && before.is_still_but(&last, rect, &boxes)
-    };
-    trace::emit("direct.after_key", json!({ "shows": if moves { "moves" } else { "something" } }));
-    moves.then(|| Sinal::Mexe(Arc::clone(was)))
+    let is_video = boxes.iter().any(|[x0, y0, x1, y1]| x1 - x0 >= VIDEO.0 && y1 - y0 >= VIDEO.1);
+    // Beside a video nobody knows, but where one searches: there the text stays, and what comes is beside it. What changed where nothing
+    // moves is of the key.
+    if is_video && !searches || !is_other && !boxes.is_empty() && before.is_still_but(&last, rect, &boxes) {
+        told("moves");
+        return unknown(false);
+    }
+    told("something");
+    None
 }
 
 impl Sinal {
@@ -282,19 +386,30 @@ pub(crate) mod tests {
             shared.lock().await.config.asks = lume_dive_core::config::Asks::Always;
         }
         capture::PICTURE.set(Some(drawn(&[])));
-        OLHAR.set(Some(Box::new(|id| Some(mostra(id, None, Some(&campo()), &[])))));
+        let searches = name.contains("searches");
+        let has_field = searches || name.contains("-of-") || name.contains("-from-");
+        OLHAR.set(Some(Box::new(move |id| {
+            let field = if searches { crate::scene::Element { name: "Pesquisar".into(), ..campo() } } else { campo() };
+            Some(mostra(id, None, Some(&field).filter(|_| has_field), &[]))
+        })));
         if name.contains("title") {
             let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
             let mut now = shared.lock().await.wm_state.clone();
             now.windows[0].title = "0:12".into();
             daemon::tests::after_inputs(&sock, 2, now);
         }
-        if name.contains("moves") {
-            let (sent, empties) = (Arc::clone(&seen), name.contains("emptied"));
-            LETTERS.set(Some(Box::new(move || if empties && daemon::tests::inputs(&sent) > 1 { 0 } else { 2 })));
+        if let Some((_, counts)) = name.split_once("-from-") {
+            // What the field holds before the text, with it and after the Enter.
+            let (sent, counts) = (Arc::clone(&seen), counts.split('-').map(|count| count.parse::<i32>().ok()).collect::<Vec<_>>());
+            LETTERS.set(Some(Box::new(move || (counts[daemon::tests::inputs(&sent).min(2)]))));
+        }
+        if let Some((_, after)) = name.split_once("-of-") {
+            let (sent, after) = (Arc::clone(&seen), after.parse::<i32>().ok());
+            LETTERS.set(Some(Box::new(move || after.map(|after| if daemon::tests::inputs(&sent) > 1 { after } else { 2 }))));
         }
         let sent = Arc::clone(&seen);
         let (is_slow, has_signs) = (name.contains("slow"), name.contains("signs"));
+        let blinks = name.contains("next-line-blinks") || name.contains("one-look");
         let moving = if name.contains("moves") { Some(MOVIE) } else { Some(PILL).filter(|_| name.contains("pill")) };
         let draws = tokio::spawn(async move {
             let (mut last, mut is, mut rounds): (u64, Vec<u32>, u32) = (0, Vec::new(), 0);
@@ -311,6 +426,11 @@ pub(crate) mod tests {
                     }
                 }
                 rounds += 1;
+                if blinks && last == 2 && rounds % 50 == 0 {
+                    // The caret of the new line, and the seconds of the pill.
+                    let now: Vec<u32> = is.iter().copied().filter(|line| rounds % 100 == 0 || *line < 100).chain([PILL].into_iter().filter(|_| rounds % 100 == 0)).collect();
+                    capture::PICTURE.set(Some(drawn(&now)));
+                }
                 if has_signs && last == 2 && rounds % 150 == 0 {
                     let sign = is.pop().unwrap();
                     is.push(if sign == 201 { 202 } else { 201 });
@@ -336,6 +456,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_key_that_showed_nothing_ends_no_task_as_done() {
         const ENTER: &str = "Apertei Enter, mas não vi a tela mudar. Confira na tela antes de pedir de novo.";
+        const LOOK: &str = "Apertei Enter. Confira na tela se foi.";
         const WRITES: &[&str] = &["type \"oi\"\npress enter\n"];
         const SENT: &[&str] = &["done \"Enviei.\"\n"];
         // The text is there after the first input, and what the key does after the second.
@@ -347,13 +468,34 @@ pub(crate) mod tests {
             ("lost-break", &[&["type \"oi\\n\"\n"], SENT], lost, false, ENTER, 2),
             ("pill-lost", &[WRITES, SENT], lost, false, ENTER, 2),
             ("pill-sent", &[WRITES, SENT], taken, true, "Enviei.", 2),
-            ("moves-lost", &[WRITES, SENT], lost, true, "Apertei Enter. Confira na tela se foi.", 2),
-            ("moves-sent", &[WRITES, SENT], taken, true, "Apertei Enter. Confira na tela se foi.", 2),
+            ("moves-lost", &[WRITES, SENT], lost, true, LOOK, 2),
+            ("moves-sent", &[WRITES, SENT], taken, true, LOOK, 2),
             // The clock of a call, beside its video, and then in its title.
-            ("moves-clock", &[WRITES, SENT], &[(1, &[1, 201]), (2, &[1, 202])], true, "Apertei Enter. Confira na tela se foi.", 2),
-            ("moves-title", &[WRITES, SENT], lost, true, "Apertei Enter. Confira na tela se foi.", 2),
+            ("moves-clock", &[WRITES, SENT], &[(1, &[1, 201]), (2, &[1, 202])], true, LOOK, 2),
+            ("moves-title", &[WRITES, SENT], lost, true, LOOK, 2),
             ("title", &[WRITES, SENT], lost, true, "Enviei.", 2),
-            ("moves-emptied", &[WRITES, SENT], taken, true, "Enviei.", 2),
+            // How many letters the field holds after the Enter is at the end of the name.
+            ("sent-of-0", &[WRITES, SENT], taken, true, "Enviei.", 2),
+            ("moves-of-0", &[WRITES, SENT], taken, true, "Enviei.", 2),
+            ("moves-of-2", &[WRITES, SENT], &[(1, &[1, 201]), (2, &[1, 202])], true, LOOK, 2),
+            ("clock-of-2", &[WRITES, SENT], &[(1, &[1, 201]), (2, &[1, 202])], true, LOOK, 2),
+            ("comes-in-of-2", &[WRITES, SENT], &[(1, &[1]), (2, &[1, 3])], true, LOOK, 2),
+            // The hint of the empty field counts as letters, and after a new line it does not come back.
+            ("hint-from-12-2-12", &[WRITES, SENT], taken, true, "Enviei.", 2),
+            ("hint-moves-from-12-2-12", &[WRITES, SENT], taken, true, "Enviei.", 2),
+            ("hint-line-from-12-2-3", &[WRITES, SENT], &[(1, &[1, 101]), (2, &[1, 102])], true, LOOK, 2),
+            ("hint-short-from-3-2-3", &[WRITES, SENT], &[(1, &[1, 101]), (2, &[1, 102])], true, LOOK, 2),
+            ("hint-paragraph-from-4-2-4", &[WRITES, SENT], &[(1, &[1, 101]), (2, &[1, 102])], true, LOOK, 2),
+            ("one-letter-from-1-1-1", &[WRITES, SENT], taken, true, LOOK, 2),
+            ("line-of-3", &[WRITES, SENT], &[(1, &[1, 101]), (2, &[1, 102])], true, LOOK, 2),
+            ("lost-of-2", &[WRITES, SENT], lost, false, ENTER, 2),
+            ("searches-of-2", &[WRITES, SENT], &[(1, &[1]), (2, &[1, 3, 4])], true, "Enviei.", 2),
+            ("silent-of-none", &[WRITES, SENT], taken, true, LOOK, 2),
+            ("hint-silent-from-none-7-12", &[WRITES, SENT], taken, true, LOOK, 2),
+            ("hint-long-from-12-11-12", &[WRITES, SENT], taken, true, LOOK, 2),
+            ("line-from-0-7-8", &[WRITES, SENT], taken, true, LOOK, 2),
+            ("line-from-0-7-9", &[WRITES, SENT], taken, true, LOOK, 2),
+            ("next-line-blinks", &[WRITES, SENT], &[(1, &[1, 101]), (2, &[1, 102])], true, "Enviei.", 2),
             // A talk: the text leaves its field, and beside the message a sign becomes another one, and then another one.
             ("signs", &[WRITES, SENT], &[(1, &[9]), (2, &[1, 201])], true, "Enviei.", 2),
             ("slow", &[WRITES, SENT], taken, true, "Enviei.", 2),
@@ -383,6 +525,55 @@ pub(crate) mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// The caret and the pill change all the time, and are nothing that moves by itself: one more look is enough, and the end does not wait.
+    #[tokio::test]
+    async fn a_caret_and_the_pill_ask_for_no_more_looks() {
+        let mut shots = Vec::new();
+        for name in ["one-look", "still-look"] {
+            let count = std::rc::Rc::new(std::cell::Cell::new(0));
+            fn counts(count: std::rc::Rc<std::cell::Cell<usize>>) {
+                capture::AFTER_SHOT.set(Some(Box::new(move || {
+                    count.set(count.get() + 1);
+                    counts(count);
+                })));
+            }
+            counts(std::rc::Rc::clone(&count));
+            let (ok, summary, ..) = ends(name, &[&["type \"oi\"\npress enter\n"], &["done \"Enviei.\"\n"]], &[(1, &[1, 101]), (2, &[1, 3, 102])]).await;
+            capture::AFTER_SHOT.take();
+            assert_eq!((ok, summary.as_str()), (true, "Enviei."), "{name}");
+            shots.push(count.get());
+        }
+        assert!(shots[0] <= shots[1] + 1, "{shots:?}");
+    }
+
+    /// An app that never says how many letters its field holds is not waited for.
+    #[tokio::test]
+    async fn a_field_that_does_not_answer_holds_nothing_up() {
+        let (shared, ..) = crate::trava::tests::vista("letters-silent", Some(mostra("1", None, Some(&campo()), &[]))).await;
+        LETTERS.set(Some(Box::new(|| None)));
+        let (antes, began) = (Antes::le(&shared).await, Instant::now());
+        let letters = antes.letras(&shared).await;
+        let took = began.elapsed();
+        LETTERS.take();
+        OLHAR.take();
+        assert!(letters.is_none() && took < Duration::from_millis(400), "{letters:?} {took:?}");
+    }
+
+    /// How long a password is stays with the user.
+    #[tokio::test]
+    async fn the_letters_of_a_password_are_not_counted() {
+        for (is_password, wanted) in [(false, Some(8)), (true, None)] {
+            let was = mostra("1", None, Some(&campo()), &[]);
+            let was = if is_password { crate::scene::tests::of_a_password(was) } else { was };
+            let (shared, ..) = crate::trava::tests::vista(&format!("password-{is_password}"), Some(was)).await;
+            LETTERS.set(Some(Box::new(|| Some(8))));
+            let letters = Antes::le(&shared).await.letras(&shared).await;
+            LETTERS.take();
+            OLHAR.take();
+            assert_eq!(letters, wanted);
+        }
     }
 
     /// Before a key there may be a question. Where the answer is no the key never went out, and nobody reads that it was pressed.

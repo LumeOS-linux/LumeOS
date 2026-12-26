@@ -680,8 +680,14 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
     let mut window: Option<String> = None;
     // One for all of it.
     let mut passe: Option<Arc<Passe>> = None;
+    let mut entram: Option<tecla::Entram> = None;
     while at < letters.len() {
         tokio::time::sleep_until((start + gaps(at)).into()).await;
+        if let (Some(all), Some(last)) = (&mut entram, record.last)
+            && !all.chegou(record.began + last).await
+        {
+            entram = None;
+        }
         // Without a pace nothing is made up for: a program that was slow gets no pile of letters.
         if wpm.is_none() {
             start = start.max(Instant::now().checked_sub(gaps(at + together)).unwrap_or(start));
@@ -700,7 +706,8 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
         let went = match to {
             Ok(to) => match &passe {
                 Some(passe) => first_of(shared, ops, to, if is_of_a_scene { De::TextoDaCena(passe) } else { De::Texto(passe) }).await,
-                None => first_part(shared, text, ops, to, is_of_a_scene).await.map(|(id, one)| {
+                None => first_part(shared, text, ops, to, is_of_a_scene).await.map(|(id, one, all)| {
+                    entram = all;
                     let one = Arc::new(one);
                     race.iter_mut().for_each(|race| race.passe = Some(Arc::clone(&one)));
                     passe = Some(one);
@@ -749,14 +756,15 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
 }
 
 /// The first part of `text`, and which window took it, with the pass for the rest.
-async fn first_part(shared: &Arc<Mutex<SharedState>>, text: &str, ops: Vec<DiveInputOp>, windows: Vec<String>, is_of_a_scene: bool) -> Result<(String, Passe), String> {
+async fn first_part(shared: &Arc<Mutex<SharedState>>, text: &str, ops: Vec<DiveInputOp>, windows: Vec<String>, is_of_a_scene: bool) -> Result<(String, Passe, Option<tecla::Entram>), String> {
     let mut went = Err(NOBODY_THERE.to_string());
     for id in windows {
         let presas = shared.lock().await.presas.clone();
         let vai = if is_of_a_scene { Vai::Cena { janela: &id } } else { Vai::Texto { tudo: text, presas: &presas, janela: &id } };
         let passe = porta::passes(shared, &vai).await?;
+        let entram = if is_of_a_scene { None } else { tecla::escreve(shared).await };
         let (sent, elsewhere) = daemon::send_direct(shared, ops.clone(), &id, &passe, if is_of_a_scene { De::TextoDaCena(&passe) } else { De::Texto(&passe) }).await;
-        went = sent.map(|()| (id, passe));
+        went = sent.map(|()| (id, passe, entram));
         if !elsewhere {
             break;
         }
@@ -784,7 +792,9 @@ fn piece(letters: &[char], together: usize) -> (Vec<DiveInputOp>, usize) {
         Some('\n') => key("Return"),
         Some('\t') => key("Tab"),
         _ => {
-            let text: String = letters.iter().take(together).take_while(|letter| !matches!(letter, '\n' | '\t')).collect();
+            // A space presses the button that has the keyboard. So it is the first after a look at the window, and never the second.
+            let ends = |(at, letter): &(usize, &char)| matches!(letter, '\n' | '\t') || *at > 0 && **letter == ' ';
+            let text: String = letters.iter().take(together).enumerate().take_while(|one| !ends(one)).map(|(_, letter)| letter).collect();
             let count = text.chars().count();
             (vec![DiveInputOp::TypeText { text }], count)
         }
@@ -1220,7 +1230,7 @@ pub(crate) mod tests {
                 [DiveInputOp::KeyCombo { keys }] => back.push(if keys[0] == "Return" { '\n' } else { '\t' }),
                 other => panic!("{other:?}"),
             }
-            assert!((1..=TOGETHER).contains(&count));
+            assert!((1..=TOGETHER).contains(&count) && letters[at + 1..at + count].iter().all(|letter| *letter != ' '));
             at += count;
         }
         assert_eq!(back, TEXT);

@@ -38,6 +38,14 @@ use crate::trava;
 /// To read the window may not hold the act longer: what is not known by then is asked about.
 const READS_WITHIN: Duration = Duration::from_millis(300);
 
+/// The text of one line of a list, as a mail or a file.
+const LINE_MAX: usize = 160;
+/// How long an app has to say what stands in the line of a button that is asked about.
+const LINE_IN: std::time::Duration = std::time::Duration::from_millis(400);
+/// Several buttons are called the same, and the app does not tell in which line this one stands.
+pub(crate) const NO_LINE: &str = "refused: other buttons on the screen have the same name, and the program does not tell which line this one belongs to. It was not done; do not try it another way. \
+     Tell the user: \"Não cliquei: há mais de um botão com esse nome, e não sei de qual linha é este.\"";
+
 /// What this module turns down by itself. The model reads these.
 pub(crate) const HELD: &str = "refused: this needs the user's yes, and nobody can answer while the Dive holds a key or a button down. Everything was let go. \
      Do it with one click or one whole shortcut, such as ctrl+x and then ctrl+v to move something";
@@ -603,10 +611,14 @@ impl Seen {
         if scene.is_none() {
             refresh_windows(shared).await;
         }
-        let (client, mut wm, asked) = {
+        let (client, mut wm, asked, tells_its_address) = {
             let st = shared.lock().await;
-            (st.scene_client.clone(), st.wm_state.clone(), st.asked.clone())
+            let tells_its_address = st.visto.as_ref().and_then(crate::trava::Visto::olhar).is_some_and(|olhar| olhar.has_an_address());
+            (st.scene_client.clone(), st.wm_state.clone(), st.asked.clone(), tells_its_address)
         };
+        if tells_its_address {
+            wm.windows.iter_mut().filter(|w| w.id == id && actions::is_browser(&w.app_id)).for_each(|w| w.title = without_counts(&w.title));
+        }
         let window = wm.windows.iter().find(|w| w.id == id && id != SCREEN).cloned();
         if window.is_some() {
             // The one that the act is for, which a click brings to the front.
@@ -694,7 +706,17 @@ impl Seen {
     /// The question about the window itself, or `what` of it, in words of its own.
     async fn own(&self, does: InApp, kind: Kind, (what, about, text): (String, String, Option<String>), ops: &[DiveInputOp], keys: Option<String>) -> Result<Subject, String> {
         let nobody = WmWindow { id: SCREEN.into(), ..WmWindow::default() };
-        let window = self.window.as_ref().unwrap_or(&nobody);
+        let mut window = self.window.as_ref().unwrap_or(&nobody).clone();
+        // The mark of what is new comes and goes while the user reads. When the window would close it may be all that is not saved.
+        let mut what = what;
+        if kind != Kind::Close && actions::is_browser(&window.app_id) {
+            let bare = window.title.trim_matches(|sign: char| MARKS.contains(&sign) || sign.is_whitespace()).to_string();
+            if what == window.title {
+                what.clone_from(&bare);
+            }
+            window.title = bare;
+        }
+        let window = &window;
         let mut subject = Subject::of_app(kind, window, Asks { does: Does::InApp(does), what, keys, text }, ops);
         subject.about = about;
         // The site stands in the question, and another one is another question.
@@ -887,8 +909,24 @@ impl Seen {
             Verdict::Free if !is_words && is_nameless(&target, &inside) => Kind::Other,
             Verdict::Free => return Ok(None),
         };
+        // Of several of one name only the line tells which it is, and nothing but its own line.
+        let (mut near, mut heads) = (text.near.clone(), text.heads.clone());
+        let line = if text.dialog { None } else { self.client.lines_of(&[&element], LINE_IN).await.remove(&element.obj) };
+        // What takes up more than that is no line of a list, but all that the page says beside it.
+        let is_line = line.as_ref().is_some_and(|line| line.chars().count() <= LINE_MAX);
+        let names_its_line = twins > 1 || is_line && kind == Kind::Erase;
+        if names_its_line && !text.dialog {
+            match line {
+                Some(line) => {
+                    near = vec![line];
+                    heads.retain(|head| near[0].contains(head.as_str()));
+                }
+                None if matches!(kind, Kind::Erase | Kind::Buy | Kind::Pay | Kind::Send) => return Err(NO_LINE.into()),
+                None => {}
+            }
+        }
         let at = Setting {
-            element: Some(&element), in_page, near: text.near.clone(), heads: text.heads.clone(), dialog: text.dialog, inside: text.inside.clone(), alike: twins > 1, in_menu: element.menu,
+            element: Some(&element), in_page, near, heads, dialog: text.dialog, inside: text.inside.clone(), alike: names_its_line, in_menu: element.menu,
             ..Setting::new(kind, window, scene)
         };
         confirm::subject(&self.client, at).await.map(Some)
@@ -997,6 +1035,20 @@ impl Seen {
         }
         Ok(None)
     }
+}
+
+const MARKS: [char; 3] = ['*', '●', '•'];
+
+/// The title of a page without how much is new in it: «(2) WhatsApp», «Caixa de entrada (3) - Gmail». It goes on while the user reads. Of two
+/// documents that only a number tells apart the address does.
+fn without_counts(title: &str) -> String {
+    let is_count = |word: &str| {
+        let word = word.trim_start_matches(MARKS);
+        let inside = word.strip_prefix('(').and_then(|word| word.strip_suffix(')')).or_else(|| word.strip_prefix('[')?.strip_suffix(']'));
+        inside.is_some_and(|count| count.trim_end_matches('+').parse::<u32>().is_ok())
+    };
+    let words: Vec<&str> = title.split_whitespace().filter(|word| !is_count(word)).collect();
+    if words.is_empty() { title.into() } else { words.join(" ") }
 }
 
 fn is_nameless(target: &Target, inside: &[&str]) -> bool {
@@ -1351,6 +1403,21 @@ pub(crate) mod tests {
 
     const FIELDS: [Focus; 3] = [Focus::Search, Focus::Line, Focus::Lines];
     const NO_FIELD: [Focus; 3] = [Focus::Control, Focus::Unknown, Focus::Mute];
+
+    #[test]
+    fn how_much_is_new_is_no_part_of_a_title() {
+        for (title, wanted) in [
+            ("(2) WhatsApp", "WhatsApp"),
+            ("WhatsApp (3)", "WhatsApp"),
+            ("(99+) Ana • Instagram", "Ana • Instagram"),
+            ("Caixa de entrada (12) - ana@x.com - Gmail", "Caixa de entrada - ana@x.com - Gmail"),
+            ("Ana (trabalho)", "Ana (trabalho)"),
+            ("Sala 2", "Sala 2"),
+            ("(3)", "(3)"),
+        ] {
+            assert_eq!(without_counts(title), wanted);
+        }
+    }
 
     #[test]
     fn enter_goes_only_where_it_looks_something_up() {

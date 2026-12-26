@@ -21,12 +21,14 @@ use crate::alvo::{Lista, Viu};
 use crate::cena::Photo;
 use crate::daemon::{self, SharedState, refresh_windows};
 use crate::porta::{De, Presas, Vai};
-use crate::scene::{ObjRef, Olhar, Scene, Still};
+use crate::scene::{ObjRef, Olhar, Scene, Still, Toma};
 use crate::trace;
 
 /// How long a field has to take the keyboard after a click on it. The time only ends the wait.
 const FOCUS_IN: Duration = Duration::from_millis(600);
 const NEXT: Duration = Duration::from_millis(15);
+/// And how many letters a field holds, before a key and after it.
+const LETTERS_IN: Duration = Duration::from_millis(150);
 /// How long an app has to say what stands in the line of a button, right before a click on it.
 const LINE_IN: Duration = Duration::from_millis(100);
 /// What the screen showed counts for no longer than this. After it the same is asked again.
@@ -132,6 +134,15 @@ impl Mudou {
     }
 }
 
+/// What became of a text that broke off, or may have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Caiu {
+    /// A box or another page is there, and some letters may be in it.
+    Nela,
+    /// The same page, with something else in it.
+    Endereco,
+}
+
 /// What the window in front says of itself at one moment.
 #[derive(Clone)]
 pub(crate) struct Antes {
@@ -154,14 +165,24 @@ impl Antes {
         Self { janela: front.map(|w| w.id.clone()), olhar }
     }
 
-    /// Whether the app told both times what it shows, and it is something else now: another page, another box or another field.
+    /// Whether the app told both times what it shows, and it is something else now: another page, another box or another field with the keyboard.
     pub(crate) fn is_another(&self, now: &Self) -> bool {
         self.olhar.as_ref().zip(now.olhar.as_ref()).is_some_and(|(was, now)| !was.same(now))
     }
 
-    /// Whether a box came up since, or, where a text `broke` off, another page is there.
-    pub(crate) fn takes_letters(&self, now: &Self, broke: bool) -> bool {
-        self.olhar.as_ref().zip(now.olhar.as_ref()).is_some_and(|(was, now)| was.has_a_new_box(now) || broke && was.is_of_another_path(now))
+    /// What came up under a text that went out: a box, or, where it `broke` off, another page. A page where one searches changes its address
+    /// with each letter, and is the same.
+    pub(crate) fn takes_letters(&self, now: &Self, broke: bool) -> Option<Caiu> {
+        let (was, now) = self.olhar.as_ref().zip(now.olhar.as_ref())?;
+        match () {
+            () if was.has_a_new_box(now) || broke && was.is_of_another_path(now) => Some(Caiu::Nela),
+            () if broke && was.is_of_another_page(now) && !was.searches() => Some(Caiu::Endereco),
+            () => None,
+        }
+    }
+
+    pub(crate) fn searches(&self) -> bool {
+        self.olhar.as_ref().is_some_and(Olhar::searches)
     }
 
     /// The same for the window and its page alone: nothing changes these but whoever goes there.
@@ -169,10 +190,18 @@ impl Antes {
         self.janela != now.janela || self.olhar.as_ref().zip(now.olhar.as_ref()).is_some_and(|(was, now)| was.is_of_another_page(now))
     }
 
+    pub(crate) fn has_a_field(&self) -> bool {
+        self.olhar.as_ref().is_some_and(|olhar| olhar.campo().is_some())
+    }
+
+    pub(crate) fn has_the_field_of(&self, was: &Olhar) -> bool {
+        self.olhar.as_ref().is_some_and(|now| was.same_field(now))
+    }
+
     /// How many letters the field with the keyboard holds. `None` where nobody tells.
     pub(crate) async fn letras(&self, shared: &Arc<Mutex<SharedState>>) -> Option<i32> {
         let client = shared.lock().await.scene_client.clone();
-        tokio::time::timeout(FOCUS_IN, client.letters_at(self.olhar.as_ref()?)).await.ok()?
+        tokio::time::timeout(LETTERS_IN, client.letters_at(self.olhar.as_ref()?)).await.ok()?
     }
 
     /// Whether it is still so, once the picture and the list are there.
@@ -191,6 +220,10 @@ impl Antes {
 impl Visto {
     pub(crate) fn turn(&self) -> u64 {
         self.turn
+    }
+
+    pub(crate) fn olhar(&self) -> Option<Olhar> {
+        self.olhar.clone()
     }
 
     pub(crate) fn foto(&self) -> Option<Arc<CapturedFrame>> {
@@ -406,6 +439,17 @@ pub(crate) async fn deixa(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: D
     Ok(())
 }
 
+/// A text is asked about as a whole first, and each key in it by itself.
+fn toma(vai: &Vai<'_>) -> Toma {
+    match vai {
+        Vai::Texto { .. } => Toma::Letras,
+        Vai::Entrada { ops, .. } if !ops.is_empty() && ops.iter().all(|op| matches!(op, DiveInputOp::TypeText { .. })) => Toma::Letras,
+        Vai::Entrada { ops, presas, .. } if is_a_break(ops) && presas.teclas.is_empty() => Toma::Enter,
+        Vai::Entrada { ops, .. } if aperta(ops).is_none() => Toma::Nada,
+        _ => Toma::Clique,
+    }
+}
+
 async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) -> Result<(), Mudou> {
     let is_scene = matches!(de, De::Cena | De::TextoDaCena(_));
     let at = match vai {
@@ -438,12 +482,12 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) ->
     // Once the field is proved the rest is asked as ever: a click that comes next is on something else.
     let is_proved = preso.is_some();
     let (now, wm, client) = match preso {
-        Some(preso) => prova(shared, &janela, olhar.as_ref(), &preso.campo.ok_or(Mudou::Ato)?).await?,
+        Some(preso) => prova(shared, &janela, olhar.as_ref(), &preso.campo.ok_or(Mudou::Ato)?, toma(vai)).await?,
         None => agora(shared, &janela, olhar.as_ref()).await?,
     };
     keeps(&mut *shared.lock().await, &now);
     if let (Some(was), Some(now), false) = (&olhar, &now, is_proved) {
-        was.compara(now, is_scene)?;
+        was.compara(now, is_scene, toma(vai))?;
         if at.is_none() && !is_scene && !was.same_keyboard(now) {
             return Err(Mudou::Foco);
         }
@@ -517,10 +561,46 @@ pub(crate) async fn volta(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: D
     loop {
         match compara(shared, vai, de).await {
             Err(Mudou::Janela | Mudou::Foco) if Instant::now() < by => tokio::time::sleep(NEXT).await,
-            Ok(()) => return Ok(()),
-            Err(_) => return deixa(shared, vai, de).await,
+            Ok(()) => return stands_as_asked(shared, vai).await.map_err(after_a_yes),
+            Err(_) => return deixa(shared, vai, de).await.map_err(after_a_yes),
         }
     }
+}
+
+/// Where nothing is said about a button that is the only one of its name, the yes is for what is drawn about it. The words around it were
+/// compared with the question already.
+async fn stands_as_asked(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> Result<(), String> {
+    let Some(at) = (match vai {
+        Vai::Entrada { ops, .. } => aperta(ops),
+        _ => None,
+    }) else {
+        // A page that told nothing when the user was asked, and has an address now, may be another one.
+        let (window, wm, client) = {
+            let st = shared.lock().await;
+            let was_silent = matches!(vai, Vai::Entrada { .. } | Vai::Texto { .. }) && st.visto.as_ref().is_some_and(|visto| visto.olhar.is_none());
+            let window = daemon::in_front(&st.wm_state).filter(|w| was_silent && crate::actions::is_browser(&w.app_id)).cloned();
+            (window, st.wm_state.clone(), st.scene_client.clone())
+        };
+        let Some(window) = window else { return Ok(()) };
+        let page = tokio::time::timeout(LETTERS_IN, client.page_in(&window, &wm)).await.ok().flatten();
+        return if page.is_some() { Err(Mudou::Pagina.says()) } else { Ok(()) };
+    };
+    let (cena, foto, client) = {
+        let st = shared.lock().await;
+        let Some(visto) = &st.visto else { return Ok(()) };
+        (visto.cena.clone(), visto.foto.clone(), st.scene_client.clone())
+    };
+    let Some(element) = cena.as_ref().and_then(|cena| cena.elements_at(at.0, at.1).into_iter().next().cloned()) else { return Ok(()) };
+    let says = |around: crate::scene::Surroundings| !around.near.is_empty() || !around.inside.is_empty();
+    if element.is_editable() || client.lines_of(&[&element], LINE_IN).await.contains_key(&element.obj) || client.text_around(&element).await.is_some_and(says) {
+        return Ok(());
+    }
+    parece(shared, foto, Mudou::Lugar, |was, now| was.is_alike_around(now, at)).await.map_err(Mudou::says)
+}
+
+/// `why` nothing went out, for all that the user said yes. [`direto`](crate::direto) counts how often that was so.
+fn after_a_yes(why: String) -> String {
+    if why.contains(crate::confirm::CHANGED) { why } else { format!("{}: {why}", crate::confirm::CHANGED) }
 }
 
 /// What is there now, when the window in front is still `janela`.
@@ -546,17 +626,17 @@ async fn agora(shared: &Arc<Mutex<SharedState>>, janela: &Option<String>, was: O
 
 /// The one way on after an act without a new picture: the click was on `campo`, and that has the keyboard now, in the same page. Then what comes
 /// next is for it.
-async fn prova(shared: &Arc<Mutex<SharedState>>, janela: &Option<String>, was: Option<&Olhar>, campo: &Campo) -> Result<(Option<Olhar>, lume_wm::WmState, crate::scene::SceneClient), Mudou> {
+async fn prova(shared: &Arc<Mutex<SharedState>>, janela: &Option<String>, was: Option<&Olhar>, campo: &Campo, takes: Toma) -> Result<(Option<Olhar>, lume_wm::WmState, crate::scene::SceneClient), Mudou> {
     let was = was.ok_or(Mudou::Ato)?;
     let by = Instant::now() + FOCUS_IN;
     loop {
         let (now, wm, client) = agora(shared, janela, Some(was)).await?;
         let now = now.ok_or(Mudou::Calado)?;
-        was.compara(&now, false)?;
+        was.compara(&now, false, takes)?;
         if now.is_only_in(&campo.0, &campo.1) {
             let mut st = shared.lock().await;
             if let Some(visto) = &mut st.visto {
-                (visto.preso, visto.olhar) = (None, Some(now.clone()));
+                (visto.preso, visto.olhar) = (None, Some(now.clone().without_new_menus(was)));
             }
             return Ok((Some(now), wm, client));
         }
@@ -1054,6 +1134,66 @@ pub(crate) mod tests {
         assert!(!esta_preso(&*shared.lock().await), "only a test may go on without a picture");
     }
 
+    /// A field that was used before suggests what was written there, below it and right after the click. Letters go to the field all the same.
+    /// A key would choose from the list, so it waits for a picture. A box that opened gets nothing.
+    #[tokio::test]
+    async fn a_field_that_suggests_takes_letters_and_a_box_takes_nothing() {
+        for (name, opens, writes, enter) in [("nothing", &[][..], true, true), ("suggests", &["/lista"][..], true, false), ("none-is-marked", &["/lista-livre"][..], true, true), ("one-is-marked", &["/lista-marcada"][..], true, false), ("box", &["/caixa"][..], false, false)] {
+            for has_it in [false, true] {
+                let was = mostra("1", SITE, Some(&campo()).filter(|_| has_it), &[]);
+                let (shared, tela, _sock, seen) = vista(&format!("suggests-{name}-{has_it}"), Some(was)).await;
+                vai(&shared, &click(&campo())).await.unwrap();
+                *tela.lock().unwrap() = Some(mostra("1", SITE, Some(&campo()), opens));
+                let went = daemon::as_task(&shared, crate::direct::write(&shared, "oi", None, false)).await;
+                assert_eq!(went.is_ok(), writes, "{name}: {went:?}");
+                assert_eq!(daemon::tests::inputs(&seen), usize::from(writes), "{name}");
+                assert_eq!(vai(&shared, &tecla(&["Return"])).await.is_ok(), enter, "{name}: enter");
+            }
+        }
+    }
+
+    /// A box has the keyboard for a while before the app tells of it. What goes out meanwhile is for the box, and that is one part alone: it
+    /// does not show up in the field.
+    #[tokio::test]
+    async fn no_more_than_one_part_of_a_text_goes_to_a_box_that_nobody_tells_of() {
+        for (name, tells, most) in [("tells", true, 2), ("does-not-tell", false, usize::MAX)] {
+            let was = mostra("1", SITE, Some(&campo()), &[]);
+            let (shared, tela, _sock, seen) = vista(&format!("two-letters-{name}"), Some(was)).await;
+            let sent = Arc::clone(&seen);
+            // The second part and all after it are for the box.
+            crate::scene::tests::LETTERS.set(Some(Box::new(move || tells.then(|| 2 * i32::try_from(daemon::tests::inputs(&sent).min(1)).unwrap()))));
+            let sent = Arc::clone(&seen);
+            let opens = tokio::spawn(async move {
+                while daemon::tests::inputs(&sent) < 2 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                *tela.lock().unwrap() = Some(mostra("1", SITE, Some(&campo()), &["/caixa"]));
+            });
+            let went = daemon::as_task(&shared, crate::direct::write(&shared, &"ab".repeat(10), None, false)).await;
+            opens.abort();
+            crate::scene::tests::LETTERS.take();
+            assert!(went.is_err() && daemon::tests::inputs(&seen) <= most, "{name}: {went:?}, {} parts", daemon::tests::inputs(&seen));
+            assert!(tells || daemon::tests::inputs(&seen) > 2, "{name}: nothing waits for a field that says nothing");
+        }
+    }
+
+    /// A field that never tells of what comes in holds up three parts and no more.
+    #[tokio::test]
+    async fn a_field_that_tells_of_no_letter_holds_a_text_up_for_a_moment() {
+        for (name, grows, most) in [("grows", true, 60), ("never", false, 260)] {
+            let (shared, _tela, _sock, seen) = vista(&format!("holds-up-{name}"), Some(mostra("1", SITE, Some(&campo()), &[]))).await;
+            let sent = Arc::clone(&seen);
+            crate::scene::tests::LETTERS.set(Some(Box::new(move || Some(if grows { 2 * i32::try_from(daemon::tests::inputs(&sent)).unwrap() } else { 7 }))));
+            let began = Instant::now();
+            daemon::as_task(&shared, crate::direct::write(&shared, &"ab".repeat(20), None, false)).await.unwrap();
+            crate::scene::tests::LETTERS.take();
+            assert_eq!(daemon::tests::inputs(&seen), 20);
+            // At the pace of ever it takes 475 ms.
+            assert!(began.elapsed() < Duration::from_millis(475 + most + 60), "{name}: {:?}", began.elapsed());
+        }
+    }
+
     /// The page goes on in the middle of a text.
     #[tokio::test]
     async fn a_text_stops_where_the_screen_changes() {
@@ -1223,6 +1363,90 @@ pub(crate) mod tests {
             let antes = Antes::le(&shared).await;
             *tela.lock().unwrap() = then;
             assert_eq!(antes.vale(&shared).await, holds, "{name}");
+        }
+    }
+
+    /// A key where nobody tells what has the keyboard, which the user said yes to: it goes only where the question was about, and what
+    /// changed meanwhile counts as one of the two times.
+    #[tokio::test]
+    async fn after_a_yes_a_key_goes_only_where_it_was_asked_about() {
+        use crate::confirm;
+        const OTHER: Option<&str> = Some("https://site.com/b");
+        let of = |address, has: Option<&Element>| Some(crate::scene::tests::of_a_browser(mostra("1", address, has, &[])));
+        for (name, was, then, writes, goes) in [
+            ("same", of(SITE, None), of(SITE, None), true),
+            ("page", of(SITE, None), of(OTHER, None), false),
+            ("lost-address", of(SITE, None), of(None, None), false),
+            // One that never told it, and the same in all the rest.
+            ("no-address", of(None, None), of(None, None), true),
+            ("no-address-title", of(None, None), of(None, None), true),
+            ("no-address-title-again", of(None, None), of(None, None), false),
+            ("address-came", of(None, None), of(SITE, None), false),
+            ("focus-no-address", of(None, None), of(None, Some(&campo())), false),
+            ("focus", of(SITE, None), of(SITE, Some(&campo())), false),
+            // For a key the user is asked once more with another title, and no third time. A text ends there.
+            ("title", of(SITE, None), of(SITE, None), true),
+            ("title-again", of(SITE, None), of(SITE, None), false),
+            // How much is new, and the mark of it.
+            ("count", of(SITE, None), of(SITE, None), true),
+            ("window", of(SITE, None), of(SITE, None), false),
+            ("silent", None, None, true),
+            ("silent-address-came", None, None, false),
+        ]
+        .into_iter()
+        .flat_map(|case| [(case.clone(), false), (case, true)])
+        .map(|((name, was, then, goes), writes)| (name, was, then, writes, goes && !(writes && name.contains("title"))))
+        {
+            let (shared, tela, sock, _) = vista(&format!("yes-{name}-{writes}"), was).await;
+            let talk = |title: &str, front: &str| {
+                let mut now = janelas(front);
+                now.windows[0].title = title.into();
+                now
+            };
+            shared.lock().await.wm_state = talk("Ana - Conversas", "1");
+            daemon::tests::after_inputs(&sock, 0, talk("Ana - Conversas", "1"));
+            crate::capture::PICTURE.set(Some(CapturedFrame { base64: "a".into(), ..CapturedFrame::default() }));
+            let mut empty = Scene::empty(1, Some(&talk("Ana - Conversas", "1").windows[0]), "");
+            empty.has_page = true;
+            crate::actions::tests::describe_screen(Some(empty));
+            shared.lock().await.config.asks = lume_dive_core::config::Asks::Always;
+            let mut cards = confirm::tests::cards(&*shared.lock().await);
+            let keys = [DiveInputOp::KeyCombo { keys: vec!["Return".into()] }];
+            let presas = Presas::default();
+            let vai = if writes { Vai::Texto { tudo: "oi\ntudo bem?", presas: &presas, janela: "1" } } else { Vai::Entrada { ops: &keys, presas: &presas, janela: "1" } };
+            let asked = std::cell::Cell::new(0);
+            let answers = async {
+                while let Some((_, says)) = cards.recv().await {
+                    asked.set(asked.get() + 1);
+                    *tela.lock().unwrap() = then.clone();
+                    let title = match name {
+                        "count" => "• (7) Ana - Conversas",
+                        name if name.ends_with("title-again") => ["", "Bia - Conversas", "Caio - Conversas"][asked.get()],
+                        name if name.ends_with("title") => "Bia - Conversas",
+                        _ => "Ana - Conversas",
+                    };
+                    let now = talk(title, if name == "window" { "2" } else { "1" });
+                    daemon::tests::after_inputs(&sock, 0, now);
+                    if name == "silent-address-came" {
+                        crate::scene::tests::PAGE.set(Some(Box::new(|_| Some(crate::scene::PageNow { address: "https://site.com/b".into(), field: crate::scene::Field::Untold }))));
+                    }
+                    tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
+                    says.send(true).unwrap();
+                }
+                std::future::pending::<()>().await
+            };
+            let first = tokio::select! {
+                first = daemon::as_task(&shared, porta::passes(&shared, &vai)) => first,
+                () = answers => unreachable!(),
+            };
+            let first = first.map(|_| ());
+            crate::scene::tests::PAGE.set(None);
+            crate::scene::tests::OLHAR.take();
+            crate::capture::PICTURE.set(None);
+            crate::actions::tests::describe_screen(None);
+            assert_eq!(asked.get(), 1 + usize::from(name.contains("title") && !writes), "{name}, a text: {writes}: {first:?}");
+            assert_eq!(first.is_ok(), goes, "{name}, a text: {writes}: {first:?}");
+            assert!(goes || first.as_ref().is_err_and(|why| why.contains(confirm::CHANGED)), "{name}: {first:?}");
         }
     }
 }

@@ -1201,8 +1201,15 @@ fn is_one_line(text: &str) -> bool {
 /// Of an element of the list that the page made anew.
 pub(crate) const OTHER_NOW: &str = "it is not there any more";
 const TARGET_CHANGES: &str = "Parei: o que eu ia clicar mudou três vezes seguidas na tela, e não cliquei. Peça de novo quando ela parar.";
+/// The user said yes twice, and nothing came of it.
+const YES_CHANGES: &str = "Parei: a tela mudou duas vezes depois do seu Sim, e isso não saiu. Peça de novo quando ela parar.";
 /// A letter goes out a moment after the window was compared, and a box may come up in between.
 const BOX_CAME: &str = "Parei: abriu uma caixa ou outra página enquanto eu escrevia, e algumas letras podem ter caído nela. Confira na tela.";
+
+/// lume-comp typed fewer letters than it was given, and said that all went well.
+const TEXT_SHORT: &str = "Parei: o texto não entrou inteiro no programa. Confira na tela antes de pedir de novo.";
+/// The talk or the entry that is open may be told by the end of the address alone.
+const PAGE_CHANGED: &str = "Parei: o endereço da página mudou enquanto eu escrevia, e parte do texto já foi. Confira na tela antes de pedir de novo.";
 
 /// How often in a row nothing went out because the screen looked other than in the picture. The model writes the same again for each new
 /// one, and without an end it goes on for as long as the video does.
@@ -1211,6 +1218,7 @@ struct Moving {
     window: usize,
     place: usize,
     target: usize,
+    after_a_yes: usize,
 }
 
 impl Moving {
@@ -1220,7 +1228,9 @@ impl Moving {
         if ran {
             self.place = 0;
             self.target = 0;
+            self.after_a_yes = 0;
         }
+        self.after_a_yes += usize::from(broken.is_some_and(|why| why.contains(crate::confirm::CHANGED)));
         if keyed {
             self.window = 0;
         }
@@ -1235,7 +1245,7 @@ impl Moving {
     /// Why it stops, for the user.
     fn ends(&self) -> Option<&'static str> {
         // Two new looks, and it is another one still.
-        self.says(EMPTY_HANDED).or((self.target > 2).then_some(TARGET_CHANGES))
+        (self.after_a_yes > 1).then_some(YES_CHANGES).or(self.says(EMPTY_HANDED)).or((self.target > 2).then_some(TARGET_CHANGES))
     }
 
     /// The same once it was so `often` in a row.
@@ -1516,9 +1526,12 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         trava::Visto::de(shared, look.antes.clone(), look.scene.clone(), Some(look.frame.clone())).await;
         trava::Visto::com_listas(shared, look.listou.take(), listed_now).await;
         if let Some(was) = wrote_in.replace(look.antes.clone()).filter(|_| wrote_last)
-            && was.takes_letters(&look.antes, broke)
+            && let Some(fell) = was.takes_letters(&look.antes, broke)
         {
-            return ended(false, BOX_CAME);
+            return ended(false, match fell {
+                trava::Caiu::Nela => BOX_CAME,
+                trava::Caiu::Endereco => PAGE_CHANGED,
+            });
         }
         hands.is_of_another = false;
         if let Some(scene) = look.scene.clone() {
@@ -1981,6 +1994,10 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
             this.in_doubt = !surely_nothing(&why);
             this.wrote_last |= matches!(line.act, Act::Type { .. } | Act::TypeItem { .. }) && this.in_doubt;
             // What goes by the input says so itself, in `daemon::send_direct`.
+            if why.contains(lume_wm::SHORT_TEXT) {
+                // Nothing says where the rest went, and an Enter would send what is there.
+                this.cannot = Some(TEXT_SHORT);
+            }
             if this.in_doubt && matches!(line.act, Act::Sys { .. } | Act::Open { .. }) {
                 let mut st = shared.lock().await;
                 st.half |= st.sent() != before;
@@ -3112,6 +3129,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// Letters that lume-comp did not type are no text that is there, and no Enter goes after them.
+    #[tokio::test]
+    async fn a_text_that_did_not_go_out_whole_ends_it_before_the_enter() {
+        for (name, act) in [("short-text", "type \"oi, Ana\"\npress enter"), ("short-line", "type \"oi, Ana\\n\"")] {
+            let (ok, summary, sent) = ends_after(name, "mute-keys", act, Some("done \"Enviei.\""), false).await;
+            assert_eq!((ok, summary.as_str(), sent), (false, TEXT_SHORT, 1), "{name}");
+        }
+    }
+
     /// A box or another page comes up while a text goes out: what is under way may fall into it, nothing goes after it, and the user hears so.
     #[tokio::test]
     async fn a_text_stops_at_a_box_or_another_page_and_the_user_hears_so() {
@@ -3126,23 +3152,27 @@ pub(crate) mod tests {
             ("page-at-enter", "https://chat.com/c/2", &[][..], 5, 5, true),
             // It is there already.
             ("box-before", SITE, &["/caixa"][..], 0, 0, false),
-            // The page that searches as one writes is no other one.
-            ("same-page", "https://chat.com/c/1?q=oi", &[][..], 3, 3, false),
+            // The talk may be told by the end of the address. Where one searches it is what is searched for.
+            ("talk", "https://chat.com/c/1?chat=2", &[][..], 3, 3, false),
+            ("talk-at-enter", "https://chat.com/c/1?chat=2", &[][..], 5, 5, false),
+            ("searching", "https://chat.com/c/1?q=oi", &[][..], 3, 3, false),
             ("none", SITE, &[][..], 3, 6, false),
         ] {
             let name = format!("caixa-{name}");
             let (cli, mind) = direct::tests::writes(&name, &[&["type \"a b c d e\"\npress enter\n"], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"]], false);
             let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
-            let (sent, asked) = (Arc::clone(&seen), format!("{}.asked", cli.bin));
+            let (sent, asked, searches) = (Arc::clone(&seen), format!("{}.asked", cli.bin), name.contains("searching"));
             OLHAR.set(Some(Box::new(move |id| {
                 let is_there = daemon::tests::inputs(&sent) >= from && (from > 0 || std::fs::exists(&asked).unwrap_or_default());
-                Some(mostra(id, Some(if is_there { page } else { SITE }), Some(&campo()), if is_there { boxes } else { &[] }))
+                let field = if searches { crate::scene::Element { name: "Pesquisar".into(), ..campo() } } else { campo() };
+                Some(mostra(id, Some(if is_there { page } else { SITE }), Some(&field), if is_there { boxes } else { &[] }))
             })));
             let (_, ok, summary) = ends(&shared, task).await;
             OLHAR.take();
             let sent = daemon::tests::inputs(&seen);
             assert_eq!(sent, most, "{name}: {summary}");
             assert_eq!((ok, summary.contains("algumas letras podem ter caído nela")), (summary == "Enviei.", stops), "{name}: {summary}");
+            assert_eq!(summary == PAGE_CHANGED, name.contains("talk"), "{name}: {summary}");
         }
     }
 
@@ -3550,11 +3580,14 @@ pub(crate) mod tests {
         assert!(after(&[(Some(place), false, false)]).is_some_and(|why| why.contains("não para de mudar no lugar")));
         // the click goes out each time, and the text for it never
         assert!(after(&[(None, true, false), (Some(looks), false, false)]).is_some());
+        let after_a_yes = [(Some(crate::confirm::CHANGED), false, false)];
+        assert_eq!(after(&after_a_yes), Some(YES_CHANGES));
         for (name, rounds) in [
             ("a text went out", &[(None, true, true), (Some(looks), false, false)][..]),
             ("a click went out", &[(None, true, false), (Some(place), false, false)]),
             ("another reason", &[(Some("não foi feito: another window is in front than in your picture"), false, false)]),
             ("no reason", &[(None, false, false)]),
+            ("one yes", &[(Some(crate::confirm::CHANGED), false, false), (Some("#7"), true, false)]),
         ] {
             assert_eq!(after(rounds), None, "{name}");
         }

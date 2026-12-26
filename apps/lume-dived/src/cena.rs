@@ -1119,7 +1119,8 @@ impl Photo {
     /// The places of `rect` that are other than in `now`, in cells of [`Self::CELL`] pixels, added to `cells`.
     pub(crate) fn moves(&self, now: &Self, rect: Rect, cells: &mut HashSet<(u32, u32)>) {
         let Some((across, down)) = self.pixels_of(rect).filter(|_| self.pixels.dimensions() == now.pixels.dimensions()) else { return };
-        for (x, y) in down.flat_map(|y| across.clone().map(move |x| (x, y))) {
+        let pill = self.pill();
+        for (x, y) in down.flat_map(|y| across.clone().map(move |x| (x, y))).filter(|(x, y)| *y >= pill.1 || !pill.0.contains(x)) {
             if far(self.pixels.get_pixel(x, y).0, now.pixels.get_pixel(x, y).0) > Self::ABOUT {
                 cells.insert((x / Self::CELL, y / Self::CELL));
             }
@@ -1152,6 +1153,12 @@ impl Photo {
     /// What is about a caret, in a picture that was packed.
     const ABOUT: f64 = 12.0;
 
+    /// How far across and down the pill of Dive goes.
+    fn pill(&self) -> (std::ops::Range<u32>, u32) {
+        let middle = self.x + f64::from(self.pixels.width()) / self.scale / 2.0;
+        self.pixels_of(Rect { x: middle - PILL_WIDE / 2.0, y: self.y, w: PILL_WIDE, h: PILL }).map_or((0..0, 0), |(across, down)| (across, down.end))
+    }
+
     fn pixels_of(&self, rect: Rect) -> Option<(std::ops::Range<u32>, std::ops::Range<u32>)> {
         let (wide, high) = self.pixels.dimensions();
         let place = |x: f64, from: f64, most: u32| ((x - from) * self.scale).clamp(0.0, f64::from(most)) as u32;
@@ -1168,11 +1175,8 @@ impl Photo {
         if self.scale != now.scale || self.pixels.dimensions() != now.pixels.dimensions() {
             return false;
         }
-        let place = |x: f64, from: f64, most: u32| ((x - from) * self.scale).clamp(0.0, f64::from(most)) as u32;
-        let (wide, high) = self.pixels.dimensions();
         let Some((across, down)) = self.pixels_of(rect) else { return false };
-        let middle = self.x + f64::from(wide) / self.scale / 2.0;
-        let pill = (place(middle - PILL_WIDE / 2.0, self.x, wide)..place(middle + PILL_WIDE / 2.0, self.x, wide), place(self.y + PILL, self.y, high));
+        let pill = self.pill();
         // Of what differs by more than that: how wide and how high it is.
         let mut found = [(OTHER, CARET, None::<[u32; 4]>), (Self::ABOUT, PACKED, None)];
         for (x, y) in down.flat_map(|y| across.clone().map(move |x| (x, y))) {

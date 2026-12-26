@@ -10,7 +10,7 @@ pub mod protocol;
 use std::path::Path;
 
 pub use dive_feed::{DiveHearer, DiveTeller, Heard, dive_feed};
-pub use lume_comp::{DiveFailure, DiveLeaseClient, DiveStreamEvent, InputRefused, LumeCompBackend, ToneNews, classify_dive_error, lease_survives};
+pub use lume_comp::{DiveFailure, DiveLeaseClient, DiveStreamEvent, InputRefused, LumeCompBackend, SHORT_TEXT, ToneNews, classify_dive_error, lease_survives};
 pub use protocol::{
     DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, DiveMouseButton, DiveReason, PopupTone, PopupTonesReply, TouchGesture,
     WmAction, WmEvent, WmLayerGeometry, WmLayerKeep, WmOutput, WmOutputMode, WmOutputSpec,

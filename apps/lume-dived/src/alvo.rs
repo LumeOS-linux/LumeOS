@@ -261,4 +261,76 @@ mod tests {
         let (ok, summary, clicks, asked) = over("table", &[click, done], move |_| Arc::clone(&table)).await;
         assert_eq!((ok, clicks, asked.lines().count()), (true, 1, 2), "{summary}: {asked}");
     }
+
+    /// What is asked about the «Excluir» of a table, and whether it goes: `line` tells what stands in the line of each, before the question and
+    /// after it.
+    async fn asked(name: &str, now: Lista, line: impl Fn(&Element, bool) -> Option<String> + 'static) -> (Option<String>, Result<(), String>) {
+        use crate::confirm;
+        let (shared, ..) = trava::tests::vista(&format!("alvo-{name}"), Some(crate::scene::tests::mostra("1", Some("https://loja.com/a"), None, &[]))).await;
+        shared.lock().await.config.asks = lume_dive_core::config::Asks::Always;
+        let is_after = Rc::new(Cell::new(false));
+        let after = Rc::clone(&is_after);
+        LINES.set(Some(Box::new(move |e| line(e, after.get()))));
+        let mut listed = (*now.cena).clone();
+        (listed.app_id, listed.has_page) = ("firefox".into(), true);
+        listed.elements.iter_mut().for_each(|e| e.page = Some(1.0));
+        let listed = Arc::new(listed);
+        actions::tests::describe_screen(Some((*listed).clone()));
+        let antes = trava::Antes::le(&shared).await;
+        Visto::de(&shared, antes, Some(Arc::clone(&listed)), Some(drawn(&[0]))).await;
+        let list = Lista::de(&shared, listed).await;
+        Visto::com_listas(&shared, Some(list.clone()), Some(list)).await;
+        capture::PICTURE.set(Some(drawn(&[0])));
+        crate::scene::tests::ADDRESS.set(Some("https://loja.com/a"));
+        let mut cards = confirm::tests::cards(&*shared.lock().await);
+        let click = [DiveInputOp::PointerClick { x: Some(140.0), y: Some(120.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+        let presas = Presas::default();
+        let vai = Vai::Entrada { ops: &click, presas: &presas, janela: "1" };
+        let answers = async {
+            let Ok(Some((question, says))) = tokio::time::timeout(Duration::from_secs(2), cards.recv()).await else { return None };
+            is_after.set(true);
+            if name.contains("drawn") {
+                capture::PICTURE.set(Some(drawn(&[])));
+            }
+            tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
+            says.send(true).unwrap();
+            Some(question.line())
+        };
+        let (went, line) = tokio::join!(daemon::as_task(&shared, crate::porta::passes(&shared, &vai)), answers);
+        LINES.take();
+        crate::scene::tests::ADDRESS.set(None);
+        capture::PICTURE.set(None);
+        actions::tests::describe_screen(None);
+        crate::scene::tests::OLHAR.take();
+        (line, went.map(|_| ()))
+    }
+
+    /// The question names the line of the button and no other, and the yes is for that line alone.
+    #[tokio::test]
+    async fn a_yes_is_for_the_line_that_the_question_named() {
+        let (ana, bia) = ((button("/a", "Excluir", 100.0), ""), (button("/b", "Excluir", 140.0), ""));
+        let table = lista(&[ana.clone(), bia]);
+        let of = |e: &Element| Some(if e.obj == ObjRef::for_test(":1.1", "/a") { "Ana" } else { "Bia" }.to_string());
+        let (line, went) = asked("stays", table.clone(), move |e, _| of(e)).await;
+        let line = line.unwrap_or_else(|| panic!("it asks: {went:?}"));
+        assert!(line.contains("«Excluir», ao lado de «Ana»?") && !line.contains("Bia"), "{line}");
+        assert_eq!(went, Ok(()));
+        // A line came in while the user read, and the same button is of somebody else now.
+        let (line, went) = asked("goes-on", table.clone(), move |e, after| if after { Some("Caio".into()) } else { of(e) }).await;
+        assert!(line.is_some() && went.is_err(), "{line:?} {went:?}");
+        // Nobody tells the line of either.
+        let (line, went) = asked("not-told", table, |_, _| None).await;
+        assert!(line.is_none() && went.as_ref().is_err_and(|why| *why == crate::pergunta::NO_LINE), "{line:?} {went:?}");
+        // The only one is asked about as ever, and it names its line where there is one. That line has to stay all the same.
+        let only = lista(&[ana]);
+        let (line, went) = asked("only-one", only.clone(), |_, _| None).await;
+        assert!(line.is_some_and(|line| line.contains("«Excluir»")) && went.is_ok(), "{went:?}");
+        // Nothing is said about it at all, and it is drawn otherwise once the user read.
+        let (line, went) = asked("only-drawn", only.clone(), |_, _| None).await;
+        assert!(line.is_some() && went.is_err(), "{went:?}");
+        let (line, went) = asked("only-line", only.clone(), |_, _| Some("Ana".into())).await;
+        assert!(line.as_ref().is_some_and(|line| line.contains("«Excluir», ao lado de «Ana»?")) && went.is_ok(), "{line:?} {went:?}");
+        let (line, went) = asked("only-line-goes-on", only, |_, after| Some(if after { "Bia" } else { "Ana" }.into())).await;
+        assert!(line.is_some() && went.is_err(), "{line:?} {went:?}");
+    }
 }

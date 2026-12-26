@@ -265,6 +265,7 @@ pub(crate) struct SharedState {
     /// The last key that went out, and the one that is about to: a question may come first, and a no. See `tecla.rs`.
     pub(crate) tecla: Option<Arc<crate::tecla::Tecla>>,
     pub(crate) next_tecla: Option<crate::tecla::Tecla>,
+    pub(crate) vazio: Option<crate::tecla::Vazio>,
     /// See `direct::takers`.
     pub(crate) pictured: Option<crate::direct::Pictured>,
     /// See `lapis::gives_the_lock_back`.
@@ -501,6 +502,7 @@ impl SharedState {
             half: false,
             tecla: None,
             next_tecla: None,
+            vazio: None,
             stopped_by: None,
             newest_lease: 0,
             windows_news: 0,
@@ -9982,6 +9984,8 @@ pub(crate) mod tests {
                             Some("dive_input") if req["target_window_id"] == "silent" => std::future::pending().await,
                             // it never answers
                             Some("dive_input") if req["ops"].to_string().contains("mute") => std::future::pending().await,
+                            // it says that all went well, and how many letters went out
+                            Some("dive_input") if req["target_window_id"] == "mute-keys" => json!({ "ok": true, "ops_done": req["ops"].as_array().map_or(0, Vec::len), "typed": 0 }),
                             // the user held a key all along
                             Some("dive_input") if req["ops"].to_string().contains("late") => {
                                 tokio::time::sleep(Duration::from_millis(2200)).await;
