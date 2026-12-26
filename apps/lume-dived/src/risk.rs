@@ -2080,9 +2080,15 @@ pub fn always(press: Press, target: Option<&Target>, around: &Around) -> Verdict
         Verdict::Free => needs(press, target, around),
         found => found,
     };
-    let Some(target) = target.filter(|t| found == Verdict::Free && !t.editable && matches!(press, Press::Click | Press::Space)) else { return found };
+    let Some(target) = target.filter(|t| !matches!(found, Verdict::Never(_)) && !t.editable && matches!(press, Press::Click | Press::Space)) else { return found };
     let name = plain(target.name);
     // "Seguir para o carrinho" leads somewhere, and "Curtidas" and "Seguindo: 120" are read.
+    if target.in_page && starts(&name, REACHES_THE_CLIENT) {
+        return by("what a client gets from a ticket", Verdict::Ask(Kind::Send));
+    }
+    if found != Verdict::Free {
+        return found;
+    }
     let few = name.split_whitespace().count() <= 3 && !name.contains(|c: char| c.is_ascii_digit()) && !has(&name, &["para", "to", "comprando", "lendo", "shopping", "reading", "next", "proximo"]);
     if few && starts(&name, SEEN_BY_OTHERS) {
         return by("what others see", Verdict::Ask(Kind::Send));
@@ -2103,6 +2109,19 @@ pub fn always(press: Press, target: Option<&Target>, around: &Around) -> Verdict
 const SEEN_BY_OTHERS: &[&str] = &["seguir", "siga", "seguindo", "deixar de seguir", "follow", "following", "unfollow", "curtir", "curta", "descurtir", "like", "unlike", "gostei", "nao gostei", "dislike", "reagir", "react", "participar", "entrar no grupo", "join", "adicionar amigo", "add friend", "conectar", "connect"];
 /// All of the name of one that keeps what is written, or adds it where others get it by mail, as in a ticket. Which of them it is it does not say.
 const KEEPS_OR_SENDS: &[&str] = &["salvar", "save", "adicionar", "add"];
+/// What the name of a button begins with that puts a text in a ticket, where a client gets it by mail, with or without a text beside it.
+const REACHES_THE_CLIENT: &[&str] = &[
+    "adicionar acao", "adicionar uma acao", "adicionar resposta", "adicionar uma resposta", "registrar acao", "registrar uma acao", "registrar resposta", "enviar resposta", "publicar acao", "publicar resposta",
+    "confirmar e enviar", "confirm and send",
+];
+/// And that of one that sends what the page shows and no field holds.
+const SENDS_WHAT_IS_SHOWN: &[&str] = &["confirmar e enviar", "confirm and send"];
+
+/// Whether a button of that name sends a text that stands on the page, where the Dive does not look for it.
+pub fn sends_what_is_shown(name: &str) -> bool {
+    starts(&plain(name), SENDS_WHAT_IS_SHOWN)
+}
+
 /// All of the name of one that calls somebody or lets others see and hear the user. "Ligar" alone may turn on something else, and "Ligar o som" does.
 const CALLS: &[&str] = &[
     "ligar", "ligar agora", "chamar", "chamada", "ligacao", "videochamada", "chamada de voz", "chamada de video", "chamada de audio", "ligacao de voz", "iniciar chamada",
@@ -3312,6 +3331,22 @@ mod tests {
                 }
             }
         }
+        // In a ticket the client gets it, whatever the request says and wherever the text stands.
+        for name in ["Confirmar e enviar ao Movidesk", "Enviar resposta", "Adicionar ação externa", "ADICIONAR AÇÃO EXTERNA", "adicionar ação externa…", "Adicionar resposta ao cliente", "Registrar ação", "Publicar resposta"] {
+            for (asked, draft) in [("escreve no chamado", false), ("escreve no chamado", true), ("envia a resposta do chamado", false)] {
+                for role in ["button", "link"] {
+                    if of(name, role, asked, (draft, false)) != Verdict::Ask(Kind::Send) {
+                        wrong.push(format!("{name:?} goes in a ticket as {role}: {asked}, {draft}"));
+                    }
+                }
+            }
+        }
+        for name in ["Escrever no Movidesk", "Ver a prévia", "Revisar e confirmar", "Editar"] {
+            if of(name, "button", "escreve no chamado", (true, false)) != Verdict::Free {
+                wrong.push(format!("{name:?} is asked about in a ticket"));
+            }
+        }
+        assert!(sends_what_is_shown("Confirmar e enviar ao Movidesk") && !sends_what_is_shown("Enviar resposta") && !sends_what_is_shown("Revisar e confirmar"));
         // Where the text was not found the name alone says so, and in a menu too.
         for name in ["Enviar", "Send now", "Reenviar", "Resend", "Agendar envio", "Programar envio", "Schedule send", "Send later", "Salvar e enviar", "Submit", "Responder a todos", "Encaminhar"] {
             for role in ["button", "menuitem"] {

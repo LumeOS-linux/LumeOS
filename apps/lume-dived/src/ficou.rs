@@ -160,6 +160,11 @@ impl Ficou {
         is_so && escrito::prova(shared).await.is_some()
     }
 
+    /// What the user reads of a text that is there only in part, or may be, where the model says nothing more.
+    pub(crate) fn is_in_part(&self) -> Option<String> {
+        matches!(self.tem, Tem::Parte | Tem::Talvez).then(|| self.ends("", true, true)).flatten().map(|(_, so)| so)
+    }
+
     /// Whether the request is done and what the user reads, where that is not what the model says at the end. `bare`: it says no more than that all is
     /// done.
     pub(crate) fn ends(&self, said: &str, is_done: bool, bare: bool) -> Option<(bool, String)> {

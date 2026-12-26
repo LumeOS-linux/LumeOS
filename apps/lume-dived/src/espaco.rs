@@ -51,7 +51,7 @@ const SAYS_NO_PAGE: &str = "Não escrevi: esta janela do navegador não me mostr
 const NO_CARET: &str = "não foi feito: the field with the keyboard does not let the Dive read what stands before its caret, so a text with a space does not go there, in whole or in parts. Nothing was typed. \
      If it was no field that has the keyboard, click in one first. Otherwise tell the user so with say, and stop";
 const SAYS_NO_CARET: &str = "Não escrevi: não consigo ler este campo, e um espaço podia apertar um botão sem eu ver. Escreva você neste campo.";
-pub(crate) const NO_LAUNCHER: &str = "não foi feito: no letter goes to the bar, the switcher or a launcher that the Dive did not open for this task. Nothing was typed there. To open an app write open \"Name\", or press super+space first";
+pub(crate) const NO_LAUNCHER: &str = "não foi feito: no letter goes to the bar, the switcher or a launcher that the Dive did not open for this task. Nothing was typed there. To open an app write open \"Name\"";
 /// The shortcut closes one that is open, and a letter that was for it would go into the window behind it.
 const NOT_THERE: &str = "não foi feito: the launcher that was to take this did not come up, or it is closed, and nothing was chosen in it. Nothing was typed. Look at the new picture. To open an app write open \"Name\". To write in the window that is there, click in its field first";
 /// What the user reads when the model insists on that.

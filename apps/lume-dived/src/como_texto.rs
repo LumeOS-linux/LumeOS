@@ -81,8 +81,34 @@ fn is_of_the_keyboard(op: &DiveInputOp) -> bool {
     matches!(op, DiveInputOp::TypeText { .. } | DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { pressed: true, .. })
 }
 
-/// Of Firefox: neither a letter nor a key goes to `id`. A scene presses keys too.
+const NO_SUPER: &str = "não foi feito: the Dive presses no shortcut with super, and does not open the launcher: such a key goes to the window in front and nowhere else. Nothing was pressed. \
+     To open an app write open \"Name\"";
+const SAYS_NO_SUPER: &str = "Ainda não uso atalhos com a tecla Super, nem abro o lançador.";
+
+fn is_super(key: &str) -> bool {
+    let name = key.trim().to_lowercase();
+    lume_dive_core::keys::canonical(key).is_some_and(lume_dive_core::keys::is_super) || ["super", "meta", "hyper", "mod4", "logo"].iter().any(|of| name.starts_with(of))
+}
+
+/// Whether none of `keys` is Super, by whatever name.
+pub(crate) fn without_super(keys: &[String]) -> Result<(), String> {
+    if super_is_out() && keys.iter().any(|key| is_super(key)) { Err(NO_SUPER.into()) } else { Ok(()) }
+}
+
+/// The keys that `ops` press.
+fn pressed(ops: &[DiveInputOp]) -> Vec<String> {
+    ops.iter()
+        .flat_map(|op| match op {
+            DiveInputOp::KeyCombo { keys } => keys.clone(),
+            DiveInputOp::KeySym { keysym, pressed: true } => vec![keysym.clone()],
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// Of Super none goes anywhere, and of Firefox neither a letter nor a key goes to `id`. A scene presses keys too.
 pub(crate) fn may_type(wm: &WmState, id: &str, ops: &[DiveInputOp]) -> Result<(), String> {
+    without_super(&pressed(ops))?;
     if firefox_is_out() && ops.iter().any(is_of_the_keyboard) { may_have_keys(wm, id) } else { Ok(()) }
 }
 
@@ -95,6 +121,8 @@ fn may_have_keys(wm: &WmState, id: &str) -> Result<(), String> {
 pub(crate) fn may_go(wm: &WmState, vai: &crate::porta::Vai<'_>) -> Result<(), String> {
     use crate::porta::Vai;
     match vai {
+        // One that was held before counts for whatever is pressed with it.
+        Vai::Entrada { ops, presas, .. } if crate::direct::presses(ops) && without_super(&presas.teclas).is_err() => Err(NO_SUPER.into()),
         Vai::Entrada { ops, janela, .. } => may_type(wm, janela, ops),
         Vai::Texto { janela, .. } | Vai::Cena { janela } => may_have_keys(wm, janela),
         // One that holds a key while it lasts.
@@ -105,12 +133,52 @@ pub(crate) fn may_go(wm: &WmState, vai: &crate::porta::Vai<'_>) -> Result<(), St
 
 /// What the user reads when `why` ends the request, as no other act there would do.
 pub(crate) fn nobody_can(why: &str) -> Option<&'static str> {
-    why.contains(NO_FIREFOX).then_some(SAYS_NO_FIREFOX)
+    [(NO_FIREFOX, SAYS_NO_FIREFOX), (NO_SUPER, SAYS_NO_SUPER), (NO_MOVIDESK, SAYS_NO_MOVIDESK)].into_iter().find(|(known, _)| why.contains(known)).map(|(_, says)| says)
+}
+
+const NO_MOVIDESK: &str = "não foi feito: the Dive does nothing in Movidesk yet: it only looks and scrolls there. Nothing was clicked, typed or pressed. Do not try it in another way. \
+     Tell the user so with say, and stop";
+const SAYS_NO_MOVIDESK: &str = "Nesta versão ainda não mexo no Movidesk. Leia comigo, mas clique e envie você.";
+
+/// Whether a page is of Movidesk, by all of the name of its site. The title counts only where the address is not told.
+fn is_of_movidesk(address: Option<&str>, title: &str) -> bool {
+    let url = address.and_then(|address| reqwest::Url::parse(address.trim()).ok()).filter(|url| ["http", "https"].contains(&url.scheme()));
+    match url.as_ref().and_then(|url| url.host_str()) {
+        Some(host) => {
+            let host = host.trim_end_matches('.');
+            host == "movidesk.com" || host.ends_with(".movidesk.com")
+        }
+        None => title.to_lowercase().contains("movidesk"),
+    }
+}
+
+/// To call for `vai` right after [`crate::trava::deixa`], which has just read the address of the page: whether it is of a site where the Dive does nothing.
+pub(crate) fn may_touch(st: &SharedState, vai: &crate::porta::Vai<'_>) -> Result<(), String> {
+    use crate::porta::Vai;
+    let id = match vai {
+        Vai::Entrada { ops, janela, .. } if ops.iter().any(is_of_the_keyboard) || crate::direct::presses(ops) => *janela,
+        Vai::Arrasto { janela, .. } | Vai::Texto { janela, .. } | Vai::Cena { janela } => *janela,
+        _ => return Ok(()),
+    };
+    let Some(window) = st.wm_state.windows.iter().find(|w| w.id == id && crate::actions::is_browser(&w.app_id)) else { return Ok(()) };
+    let address = crate::trava::page_of(st, id).or_else(|| crate::trava::page_in_the_picture(st, id));
+    if is_of_movidesk(address.as_deref(), &window.title) { Err(NO_MOVIDESK.into()) } else { Ok(()) }
 }
 
 #[cfg(not(test))]
 const fn firefox_is_out() -> bool {
     true
+}
+
+#[cfg(not(test))]
+const fn super_is_out() -> bool {
+    true
+}
+
+/// The tests of what happens around a key that stays down have Super too.
+#[cfg(test)]
+fn super_is_out() -> bool {
+    tests::SUPER_IS_OUT.get()
 }
 
 /// Most tests have a window of Firefox for any browser, so it is out only in those that say so.
@@ -406,6 +474,7 @@ pub(crate) mod tests {
         pub(crate) static IS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(crate) static PAGES_TAKE_BREAKS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
         pub(crate) static FIREFOX_IS_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static SUPER_IS_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     const SITE: Option<&str> = Some("https://chat.com/c/1");
@@ -740,6 +809,137 @@ pub(crate) mod tests {
             wrong.push(format!("text: {went:?} {ways:?}"));
         }
         FIREFOX_IS_OUT.set(false);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// By whatever name, alone or with others, in one act or held for the next one: nothing goes out, and nobody is asked.
+    #[tokio::test]
+    async fn super_never_goes_out() {
+        use crate::porta::{Presas, Vai, passes};
+        SUPER_IS_OUT.set(true);
+        let combo = |keys: &[&str]| vec![DiveInputOp::KeyCombo { keys: keys.iter().map(|key| key.to_string()).collect() }];
+        let click = vec![DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+        let sym = |name: &str, pressed| vec![DiveInputOp::KeySym { keysym: name.into(), pressed }];
+        let mut wrong = Vec::new();
+        let (shared, _tela, _sock, seen) = vista_de("google-chrome", "no-super", Some(mostra("1", SITE, Some(&area()), &[]))).await;
+        let mut cards = {
+            let mut st = shared.lock().await;
+            st.config.asks = lume_dive_core::config::Asks::Always;
+            crate::confirm::tests::cards(&st)
+        };
+        let (free, held) = (Presas::default(), Presas { teclas: vec!["Super_L".into()], ..Presas::default() });
+        for name in ["super", "Super_L", "super_r", "meta", "logo", "win", "cmd", "command", "mod4"] {
+            for ops in [combo(&[name]), combo(&[name, "space"]), combo(&["ctrl", name, "q"]), sym(name, true), [combo(&["a"]), combo(&[name, "l"])].concat()] {
+                for janela in ["1", SCREEN] {
+                    let went = passes(&shared, &Vai::Entrada { ops: &ops, presas: &free, janela }).await.map(drop);
+                    if !went.as_ref().is_err_and(|why| crate::pergunta::nobody_can(why) == Some(SAYS_NO_SUPER)) || !cards.none_came() {
+                        wrong.push(format!("{ops:?}: {went:?}"));
+                    }
+                }
+            }
+            assert!(without_super(&[name.to_string()]).is_err(), "{name}, held");
+        }
+        for ops in [combo(&["space"]), combo(&["ctrl", "c"]), click.clone()] {
+            if passes(&shared, &Vai::Entrada { ops: &ops, presas: &held, janela: "1" }).await.is_ok() {
+                wrong.push(format!("with super held: {ops:?}"));
+            }
+        }
+        let wm = shared.lock().await.wm_state.clone();
+        for ops in [combo(&["ctrl", "c"]), combo(&["alt", "Left"]), combo(&["shift", "Tab"]), combo(&["s"]), sym("Super_L", false), click] {
+            if may_go(&wm, &Vai::Entrada { ops: &ops, presas: &free, janela: "1" }).is_err() {
+                wrong.push(format!("turned down: {ops:?}"));
+            }
+        }
+        let passe = passes(&shared, &Vai::Brilho).await.unwrap();
+        let (went, _) = daemon::as_task(&shared, daemon::send_direct(&shared, combo(&["super", "space"]), "1", &passe, De::Cena)).await;
+        if went != Err(NO_SUPER.into()) || !sent(&seen).is_empty() {
+            wrong.push(format!("last: {went:?} {:?}", sent(&seen)));
+        }
+        SUPER_IS_OUT.set(false);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // Nothing tells the model to press it.
+        assert!([crate::espaco::NO_LAUNCHER, crate::pergunta::LINE_UNSEEN, NO_SUPER].iter().all(|why| !why.contains("super+") && why.contains("open \"Name\"")));
+    }
+
+    /// The site by all of its name, and the title only where no address is told.
+    #[test]
+    fn movidesk_is_known_by_its_address() {
+        for (address, title, is) in [
+            (Some("https://movidesk.com/"), "", true), (Some("https://vfr.movidesk.com/Ticket/Edit/123"), "Chamado", true), (Some("HTTPS://VFR.MOVIDESK.COM/"), "", true), (Some("https://vfr.movidesk.com./"), "", true),
+            (Some("https://movidesk.com.exemplo.com/"), "Movidesk", false), (Some("https://naomovidesk.com/"), "Movidesk", false), (Some("https://exemplo.com/movidesk.com"), "Movidesk", false),
+            (Some("https://helpdesklite.exemplo.com/enviar"), "Confirmar e enviar ao Movidesk", false), (Some("https://movidesk.com@exemplo.com/"), "", false),
+            (None, "Chamado 12 - Movidesk - Google Chrome", true), (None, "MOVIDESK", true), (None, "Chamado 12", false), (Some("about:blank"), "Movidesk", true), (Some(""), "Movidesk", true),
+        ] {
+            assert_eq!(is_of_movidesk(address, title), is, "{address:?} {title:?}");
+        }
+    }
+
+    /// Neither a click nor a letter goes there, and nobody is asked. To look, to scroll and to let go goes on, and so does another site.
+    #[tokio::test]
+    async fn nothing_but_a_look_goes_to_movidesk() {
+        use crate::porta::{Presas, Vai, passes};
+        let combo = |keys: &[&str]| vec![DiveInputOp::KeyCombo { keys: keys.iter().map(|key| key.to_string()).collect() }];
+        let enter = combo(&["Return"]);
+        let (keys, shift) = (combo(&["ctrl", "v"]), vec![DiveInputOp::KeySym { keysym: "Shift_L".into(), pressed: true }]);
+        let down = vec![DiveInputOp::PointerButton { button: lume_wm::DiveMouseButton::Left, pressed: true }];
+        let scrolls = vec![DiveInputOp::PointerMoveAbs { x: 5.0, y: 5.0 }, DiveInputOp::PointerScroll { dx: 0.0, dy: 3.0 }];
+        let up = vec![DiveInputOp::KeySym { keysym: "Shift_L".into(), pressed: false }];
+        let free = Presas::default();
+        let mut wrong = Vec::new();
+        for (name, was, site, title, is_out) in [
+            ("there", "https://vfr.movidesk.com/1", "https://vfr.movidesk.com/1", "Chamado", true), ("another-site", "https://chat.com/c/1", "https://chat.com/c/1", "Movidesk", false),
+            // The address of before is none for the page that is there now.
+            ("came-there", "https://chat.com/c/1", "https://vfr.movidesk.com/1", "Chamado", true),
+        ] {
+            let (shared, _tela, _sock, seen) = vista_de("google-chrome", &format!("movidesk-{name}"), Some(mostra("1", Some(was), Some(&area()), &[]))).await;
+            let mut cards = {
+                let mut st = shared.lock().await;
+                st.config.asks = lume_dive_core::config::Asks::Always;
+                st.wm_state.windows.iter_mut().for_each(|w| w.title = title.into());
+                crate::confirm::tests::cards(&st)
+            };
+            OLHAR.set(Some(Box::new(move |id| Some(mostra(id, Some(site), Some(&area()), &[])))));
+            CURSOR.set(Some(Box::new(|_| Some((0, String::new())))));
+            for (at, vai) in [&enter, &keys, &shift, &down].map(|ops| Vai::Entrada { ops, presas: &free, janela: "1" }).into_iter().chain([Vai::Texto { tudo: "bom dia", presas: &free, janela: "1" }]).enumerate() {
+                if !is_out {
+                    let _ = crate::trava::deixa(&shared, &vai, De::Ia).await;
+                    let st = shared.lock().await;
+                    if may_touch(&st, &vai).is_err() {
+                        wrong.push(format!("{name} {at}: turned down"));
+                    }
+                    continue;
+                }
+                let went = tokio::time::timeout(Duration::from_secs(5), passes(&shared, &vai)).await.map(|went| went.map(drop));
+                // A key that only goes with others is let out by the picture, and what comes with it is not.
+                if name == "came-there" && at == 2 {
+                    continue;
+                }
+                let is_so = |why: &String| name == "came-there" || crate::pergunta::nobody_can(why) == Some(SAYS_NO_MOVIDESK);
+                if !matches!(&went, Ok(Err(why)) if is_so(why)) || !cards.none_came() {
+                    wrong.push(format!("{name} {at}: {went:?}"));
+                }
+            }
+            for ops in [&scrolls, &up] {
+                if may_touch(&*shared.lock().await, &Vai::Entrada { ops, presas: &free, janela: "1" }).is_err() {
+                    wrong.push(format!("{name}: {ops:?} is turned down"));
+                }
+            }
+            if !sent(&seen).is_empty() {
+                wrong.push(format!("{name}: {:?}", sent(&seen)));
+            }
+            (OLHAR.take(), CURSOR.take());
+        }
+        // No address is told: the title says it.
+        for (title, is_out) in [("Chamado - Movidesk", true), ("Chamado", false)] {
+            let (shared, _tela, ..) = vista_de("google-chrome", &format!("movidesk-untold-{is_out}"), None).await;
+            let mut st = shared.lock().await;
+            st.wm_state.windows.iter_mut().for_each(|w| w.title = title.into());
+            for vai in [Vai::Entrada { ops: &enter, presas: &free, janela: "1" }, Vai::Arrasto { pontos: &[(5.0, 5.0), (9.0, 9.0)], presas: &free, janela: "1" }] {
+                if may_touch(&st, &vai).is_err() != is_out {
+                    wrong.push(format!("untold {title}"));
+                }
+            }
+        }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 

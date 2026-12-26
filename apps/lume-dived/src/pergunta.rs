@@ -56,7 +56,7 @@ pub(crate) const NO_HOLD: &str = "não foi feito: in this app the Dive cannot le
 /// What the user reads when the model insists on that.
 pub(crate) const SAYS_NO_HOLD: &str = "Parei: neste programa não arrasto por partes, e nada foi movido. Peça de novo, dizendo o que mover e para onde.";
 pub(crate) const TOGETHER: &str = "refused: two things in one step need the user's yes. Nothing was sent; do them one at a time";
-pub(crate) const LINE_UNSEEN: &str = "refused: Enter may run what is written there, and the Dive cannot show the user all of it. In the launcher write it anew after super+space; \
+pub(crate) const LINE_UNSEEN: &str = "refused: Enter may run what is written there, and the Dive cannot show the user all of it. To open an app write open \"Name\"; \
      elsewhere click what is to open, or stop and say so to the user. Erase nothing that is there";
 pub(crate) const RUNS_LATER: &str = "refused: that is a file that the system runs by itself or as a program. The direct Dive neither writes nor names one; the user does that";
 pub(crate) const PASTE_UNSEEN: &str = "refused: what is pasted in Settings may be a command, and the Dive cannot show it to the user. Nothing was pasted; write the text";
@@ -106,12 +106,35 @@ fn without_a_yes(vai: &Vai<'_>, kind: Kind, why: String) -> String {
     if GONE_WITH_IT.contains(&&*why) {
         return with_what_is_left(left_by(vai, kind), CHANGED, why);
     }
-    let left = match vai {
+    if !is_a_no(&why) {
+        return why;
+    }
+    why + match vai {
         _ if kind == Kind::Send => NOT_SENT,
         Vai::Entrada { ops, .. } if crate::escrito::envia(ops) => NO_ENTER,
-        _ => return why,
-    };
-    if [confirm::SAID_NO, confirm::NO_ANSWER].contains(&&*why) { why + left } else { why }
+        _ => STOPS_HERE,
+    }
+}
+
+/// Whether the user did not say yes, so that nothing went out. Whatever it was about, the request ends with it: a model that goes on may do it in
+/// another way, or say that it did it.
+pub(crate) fn is_a_no(why: &str) -> bool {
+    why.contains(confirm::SAID_NO) || why.contains(confirm::NO_ANSWER)
+}
+
+/// What is said of anything but a text or an Enter. A press on a button without a name is one too: that it may send the user did not read.
+const STOPS_HERE: &str = ". The request ends here";
+const SAYS_A_NO: [&str; 2] = ["Você disse «não», e parei aqui.", "Você disse «não», e parei aqui. O que eu já tinha feito continua feito: confira na tela."];
+const SAYS_NO_REPLY: [&str; 2] = ["Não tive a sua resposta, e parei aqui.", "Não tive a sua resposta, e parei aqui. O que eu já tinha feito continua feito: confira na tela."];
+
+/// `says` of a request that ends with a no, once it is known whether something was `done` before.
+pub(crate) fn with_what_was_done(says: &'static str, done: bool) -> &'static str {
+    [SAYS_A_NO, SAYS_NO_REPLY].into_iter().find(|[bare, _]| *bare == says).map_or(says, |[bare, more]| if done { more } else { bare })
+}
+
+/// Whether `says` is only of a no, and nothing in it tells what became of a text.
+pub(crate) fn is_only_a_no(says: &str) -> bool {
+    [SAYS_A_NO[0], SAYS_NO_REPLY[0]].contains(&says)
 }
 
 /// Why a question falls because the screen is another one, after a yes or before it.
@@ -173,6 +196,8 @@ pub(crate) fn ends_without_a_yes(why: &str) -> Option<&'static str> {
         () if why.contains(NOT_SENT) && said_no => Some("Parei: você disse «não», e eu não fiz este envio. Confira na tela se a mensagem foi enviada."),
         () if why.contains(NOT_SENT) => Some("Parei: não tive a sua resposta a tempo, e eu não fiz este envio. Confira na tela se a mensagem foi enviada."),
         () if why.contains(NO_ENTER) && said_no => Some("Parei: você disse «não», e eu não apertei Enter. Confira na tela como ficou."),
+        () if why.contains(STOPS_HERE) && said_no => Some(SAYS_A_NO[0]),
+        () if why.contains(STOPS_HERE) => Some(SAYS_NO_REPLY[0]),
         () if why.contains(NO_ENTER) => Some("Parei: não tive a sua resposta a tempo, e eu não apertei Enter. Confira na tela como ficou."),
         () => None,
     }
@@ -282,7 +307,7 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
                             return Err(crate::escrito::NOT_WHOLE.to_string());
                         }
                         Box::pin(crate::mao::pergunta(shared, janela)).await?;
-                        now.unread = Box::pin(crate::escrito::mostra(shared, janela)).await;
+                        now.unread = Box::pin(crate::escrito::mostra(shared, janela)).await || now.kind == Kind::Send && risk::sends_what_is_shown(&now.name);
                         let st = shared.lock().await;
                         now.shows(|field| st.mostrado.as_ref().and_then(|shown| shown.says_of(field)));
                         drop(st);
@@ -2532,14 +2557,14 @@ pub(crate) mod tests {
         }
     }
 
-    /// Only what sends and an Enter end the request where the user did not say yes, and what the user reads tells of the Dive alone.
+    /// Without a yes the request ends, whatever it was about, and what the user reads tells of the Dive alone.
     #[test]
-    fn without_a_yes_what_sends_and_an_enter_end_the_request() {
+    fn without_a_yes_the_request_ends() {
         let free = Presas::default();
         let (enter, click) = (combo(&["Return"]), [DiveInputOp::PointerClick { x: Some(1.0), y: Some(1.0), button: DiveMouseButton::Left, count: 1 }]);
         let of = |ops| Vai::Entrada { ops, presas: &free, janela: "1" };
         let lines = Vai::Texto { tudo: "oi\ntudo bem?", presas: &free, janela: "1" };
-        for (vai, kind, tells) in [(of(&enter), Kind::Send, Some("este envio")), (of(&click), Kind::Send, Some("este envio")), (lines, Kind::Send, Some("este envio")), (of(&enter), Kind::Other, Some("apertei Enter")), (of(&click), Kind::Erase, None), (of(&click), Kind::Other, None)] {
+        for (vai, kind, tells) in [(of(&enter), Kind::Send, Some("este envio")), (of(&click), Kind::Send, Some("este envio")), (lines, Kind::Send, Some("este envio")), (of(&enter), Kind::Other, Some("apertei Enter"))] {
             for (why, begins) in [(confirm::SAID_NO, "Parei: você disse «não», e eu não "), (confirm::NO_ANSWER, "Parei: não tive a sua resposta a tempo, e eu não ")] {
                 let said = ends_without_a_yes(&format!("\"a line\" failed: {}", without_a_yes(&vai, kind, why.into())));
                 assert_eq!(said.is_some(), tells.is_some(), "{kind:?} {why}: {said:?}");
@@ -2548,10 +2573,30 @@ pub(crate) mod tests {
             // There was a yes, and what may send ends here all the same: also a click on what has no name.
             for gone in GONE_WITH_IT {
                 let said = ends_without_a_yes(&format!("\"a line\" failed: {}", without_a_yes(&vai, kind, gone.into())));
-                assert_eq!(said.is_some(), kind != Kind::Erase, "{kind:?} {gone}: {said:?}");
-                assert!(said.is_none_or(|said| said.starts_with("Parei: a tela mudou") && said.contains(tells.unwrap_or("este envio")) && said.contains("Confira na tela")), "{kind:?} {gone}: {said:?}");
+                assert!(said.is_some_and(|said| said.starts_with("Parei: a tela mudou") && said.contains(tells.unwrap()) && said.contains("Confira na tela")), "{kind:?} {gone}: {said:?}");
             }
         }
+        for (kind, ends) in [(Kind::Other, true), (Kind::Erase, false)] {
+            for gone in GONE_WITH_IT {
+                assert_eq!(ends_without_a_yes(&without_a_yes(&of(&click), kind, gone.into())).is_some(), ends, "{kind:?} {gone}");
+            }
+        }
+        let windows = [terminal()];
+        let close = WmAction::CloseWindow { id: "1".into() };
+        let all = [
+            (of(&click), Kind::Erase), (of(&click), Kind::Pay), (of(&click), Kind::Other), (Vai::Texto { tudo: "oi", presas: &free, janela: "1" }, Kind::Other),
+            (Vai::Arrasto { pontos: &[(1.0, 1.0), (9.0, 9.0)], presas: &free, janela: "1" }, Kind::Other), (Vai::Janela(&close), Kind::Close), (Vai::Programa { bin: "foot", args: &[] }, Kind::Other), (Vai::Mata { janelas: &windows }, Kind::Close),
+        ];
+        for (at, (vai, kind)) in all.iter().enumerate() {
+            for (why, says) in [(confirm::SAID_NO, SAYS_A_NO), (confirm::NO_ANSWER, SAYS_NO_REPLY)] {
+                let said = ends_without_a_yes(&format!("\"a line\" failed: {}", without_a_yes(vai, *kind, why.into()))).unwrap_or_default();
+                assert_eq!(said, says[0], "{at} {kind:?}");
+                assert!(is_only_a_no(said) && with_what_was_done(said, false) == says[0] && with_what_was_done(said, true) == says[1], "{at}");
+            }
+            assert_eq!(without_a_yes(vai, *kind, HELD.into()), HELD, "{at}: only what the user answered");
+        }
+        assert!(!SAYS_NO_REPLY.iter().any(|says| says.contains("disse")));
+        assert_eq!(with_what_was_done(SAYS_MAY_BE_SENT, true), SAYS_MAY_BE_SENT);
     }
 
     /// Any reason will do, also none at all. Only what has an end of its own keeps it, and where nothing was to be sent the model hears it.
@@ -2599,7 +2644,7 @@ pub(crate) mod tests {
                 answer.send(go).unwrap();
             };
             let (said, ()) = tokio::join!(antes(&shared, &kills, None), answers);
-            assert_eq!(said, if go { Ok(Resposta::Sim) } else { Err(confirm::SAID_NO.into()) });
+            assert_eq!(said, if go { Ok(Resposta::Sim) } else { Err(format!("{}{STOPS_HERE}", confirm::SAID_NO)) });
         }
         let shared = room("kill-free", When::Never).await;
         assert_eq!(antes(&shared, &Vai::Mata { janelas: &[terminal()] }, None).await, Ok(Resposta::Livre), "the user turned the questions off");

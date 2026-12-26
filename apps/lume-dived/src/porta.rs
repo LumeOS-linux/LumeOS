@@ -150,6 +150,7 @@ pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> R
     espaco::confere(shared, vai).await?;
     muda::confere(shared, vai).await?;
     trava::deixa(shared, vai, de).await?;
+    crate::como_texto::may_touch(&*shared.lock().await, vai)?;
     let janela = match vai {
         Vai::Entrada { janela, .. } | Vai::Arrasto { janela, .. } | Vai::Texto { janela, .. } | Vai::Cena { janela } => Some(janela.to_string()),
         _ => None,

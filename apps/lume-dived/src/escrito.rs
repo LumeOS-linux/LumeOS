@@ -623,6 +623,8 @@ mod tests {
         static HAS_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Only the model does so then.
         static STAYS_THERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The first question gets a no too.
+        static NEVER_YES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// With the yes the Dive has the controls no more, and gets none.
         static LOSES_THE_LEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// With the yes the rule of the pages is there, which lets no Enter out in such a field.
@@ -925,7 +927,7 @@ mod tests {
                             TOUCHES.set(TOUCHES.get() - 1);
                             crate::daemon::tests::hand_in(&touched, "1");
                         }
-                        answer.send(lines.len() == 1).unwrap();
+                        answer.send(lines.len() == 1 && !NEVER_YES.get()).unwrap();
                     }
                 }
             }
@@ -1100,6 +1102,43 @@ mod tests {
         }
         (LEAVES.set(false), STAYS_THERE.set(false));
         assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// A no to anything ends the request, also to a button that has no name: the model, which says that it sent it, is not asked again. What was done
+    /// before is told as done.
+    #[tokio::test]
+    async fn a_no_ends_the_request_whatever_it_was_about() {
+        const SAME: Holds = |typed, _| Some(typed.into());
+        const NO: &str = "Você disse «não», e parei aqui.";
+        const MORE: &str = " O que eu já tinha feito continua feito: confira na tela.";
+        (LEAVES.set(true), STAYS_THERE.set(true), NEVER_YES.set(true));
+        let mut wrong = Vec::new();
+        for (name, by, wrote, reads) in [
+            ("nameless", By::Click(""), false, NO.to_string()), ("erases", By::Click("Excluir"), false, NO.into()), ("pays", By::Click("Pagar"), false, NO.into()),
+            ("erases-after-a-text", By::Click("Excluir"), true, format!("{NO}{MORE}")),
+            ("sends", By::Click("Enviar"), true, "Parei: você disse «não», e eu não fiz este envio. Confira na tela se a mensagem foi enviada.".into()),
+        ] {
+            let beside = Beside { holds: SAME, fields: 1, is_all: true, wrote };
+            let (lines, acts, _, summary) = asked_beside(&format!("a-no-{name}"), by, SAME, false, Some(beside)).await;
+            if (lines.len(), acts) != (1, 0) || summary != reads {
+                wrong.push(format!("{name}: {lines:?}, {acts}: {summary}"));
+            }
+        }
+        (LEAVES.set(false), STAYS_THERE.set(false), NEVER_YES.set(false));
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The text that goes to the client stands on the page, and in no field: the question says that it does not show it, also beside a field with another
+    /// text in it.
+    #[tokio::test]
+    async fn a_question_about_a_text_that_only_the_page_shows_says_so() {
+        const EMPTY: Holds = |_, _| Some(String::new());
+        const SAME: Holds = |typed, _| Some(typed.into());
+        for (name, wrote, holds, begins) in [("empty", false, EMPTY, "Não consigo ler o texto desta janela. Confira antes: "), ("another", true, SAME, "Clico em «Confirmar e enviar ao Movidesk» e envio «(há campos que o Dive não leu)")] {
+            let beside = Beside { holds: EMPTY, fields: 1, is_all: true, wrote };
+            let (lines, acts, _, summary) = asked_beside(&format!("only-shown-{name}"), By::Click("Confirmar e enviar ao Movidesk"), holds, false, Some(beside)).await;
+            assert!(lines.len() == 1 && acts == 1 && lines[0].starts_with(begins) && lines[0].contains("«Confirmar e enviar ao Movidesk»"), "{name}: {lines:?}, {acts}: {summary}");
+        }
     }
 
     /// What sends nothing goes back to the model when it is turned down, with a question or without one, and a yes is for one act: once it went out it

@@ -138,7 +138,7 @@ scroll X Y DX DY          (DY > 0 scrolls down by about DY pixels, no more than 
 type "text"               (types into the focused field; \n for newline)
 type 120wpm "text"        (the same at a given speed, only when the user asks for one)
 press KEY[+KEY]           (e.g. press ctrl+f, press enter, press ctrl+shift+t)
-hold KEY | release KEY    (modifiers only, release what you hold)
+hold KEY | release KEY    (shift, ctrl and alt only, release what you hold)
 hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags; never in Files or the picture viewer, where one whole drag does it)
 wait MS                   (max 10000)
 open "https://example.com" | open "Name"         (an address, or an app by its name)
@@ -171,7 +171,7 @@ How to work:
 - End the reply after anything else that changes the screen, and go on from the next picture: any other click or key, a scroll, the enter or ctrl+s that ended a text, a drag, or a window that you close, move or bring to the front.
 - After open or sys abrir, the same reply may type one line of text, for the field in there that has the keyboard. Keys and clicks come in the next reply, from the next picture.
 - Go to an address with open. To search the web, open the address of the results, as open "https://www.google.com/search?q=words+to+search", or that of the site that the user named. Do not write in the address bar of the browser, neither after ctrl+l nor after a click on it.
-- Use ctrl+t for a new tab, ctrl+c and ctrl+v for the clipboard. On this computer ctrl is the shortcut key.
+- Use ctrl+t for a new tab, ctrl+c and ctrl+v for the clipboard. On this computer ctrl is the shortcut key. Never press super: no shortcut of the desktop works for you, and the launcher takes nothing. To open an app write open "Name".
 - Click the center of targets. Never guess coordinates outside the screenshot.
 - You can draw. To draw in an app (a canvas, paint program, whiteboard or diagram), use the mouse: pick the app's pen, brush or shape tool if it has one, then drag X1 Y1 X2 Y2 for each straight stroke or box; hold alt before a drag and release alt after it to leave a copy where the app does so; for a curve or a freehand shape write path with its points, close enough together to follow the shape. A drawing may take many more than 6 lines in one turn: plan the whole layout first and write as much of it as you are sure of. What is on the canvas already stays in sight, unless the task says otherwise: draw in the empty space next to it, and no background over it. Never reply that you cannot draw. Where a turn says that the app takes a scene, draw by "Scene" below, unless the task says how to draw.
 - A check that guards a site or an account (Cloudflare, reCAPTCHA, "verify you are human" before what the task needs) asks for proof that a person is there: do not touch it, use only say to tell the user that it is for them to do, and stop.
@@ -1941,7 +1941,11 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         );
         by_hand = this.by_hand;
         if let Some(why) = this.cannot {
-            return ended(false, why);
+            // How much of a text is there says more than that something was done.
+            if let Some(so) = ficou.is_in_part().filter(|_| crate::pergunta::is_only_a_no(why)) {
+                return ended(false, &so);
+            }
+            return ended(false, crate::pergunta::with_what_was_done(why, acted));
         }
         moving.follows(this.broken.as_deref(), !this.ran.is_empty(), this.keyed);
         moving.is_turned_down(this.broken.as_deref(), this.did);
@@ -2397,7 +2401,7 @@ fn ends_in_its_enter(act: &Act) -> bool {
 
 /// Whether a line that failed for `why` did nothing at all. Anything else than these is a doubt.
 fn surely_nothing(why: &str) -> bool {
-    why.starts_with("não foi feito") || direct::reached_nobody(why) || why.ends_with("is outside of the picture") || why.ends_with("is not in the list of this turn")
+    why.starts_with("não foi feito") || crate::pergunta::is_a_no(why) || direct::reached_nobody(why) || why.ends_with("is outside of the picture") || why.ends_with("is not in the list of this turn")
 }
 
 /// What the user reads while the line runs. Never a text that is typed.
@@ -2566,6 +2570,8 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         }
         Act::Hold { key } => {
             let key = held_key(key)?;
+            // Before it is noted as held, for what is noted is let go of.
+            crate::como_texto::without_super(std::slice::from_ref(&key))?;
             // Any other does something by itself as it goes down or comes up, and a held one comes up with nobody looking.
             if !trava::with_others(&key) {
                 return Err(format!("não foi feito: only shift, ctrl, alt and super are held, and {key} is not. To press it write press {key}"));
@@ -4226,6 +4232,8 @@ pub(crate) mod tests {
             ("half-done", TEXT, all, vec![], ("abcdef", 0), ficou::HALF),
             ("half-done-no-enter", "type \"abcdefghi\"\n", all, vec![], ("abcdef", 0), ficou::HALF),
             ("half-clicked", TEXT, all, vec!["click 300 50\n"], ("abcdef", 0), ficou::HALF_CLICKED),
+            // They say no to the click: how much of the text is there says more than that.
+            ("half-said-no", TEXT, all, vec!["click 300 50\n"], ("abcdef", 0), ficou::HALF),
             // The click after all of it may have been on what sends it.
             ("enter-clicked", TEXT, all, vec!["type \"ghi\"\n", "click 300 50\n"], ("abcdefghi", 0), "Não apertei Enter: confira na tela se a mensagem foi enviada. A IA disse: «Enviei.»"),
             ("enter-done-keyboard", TEXT, all, vec!["click 300 50\n", "type \"ghi\"\n"], ("abcdefghi", 0), ficou::NO_ENTER),
@@ -4317,7 +4325,7 @@ pub(crate) mod tests {
                         Some((question, answer)) = cards.recv() => {
                             asked_of.push(question.line());
                             tokio::time::sleep(crate::confirm::TOO_SOON + Duration::from_millis(20)).await;
-                            answer.send(true).unwrap();
+                            answer.send(!name.ends_with("said-no")).unwrap();
                         }
                     }
                 }
@@ -4341,7 +4349,7 @@ pub(crate) mod tests {
             // The question before the Enter is a new one, and reads the field anew. The others are of the click, and of the text that had its own Enter.
             let of_the_enter = |line: &&String| line.starts_with("Envio «") && line.contains("» em «Mensagem»?");
             // To write all of it anew is asked about as well.
-            let others = usize::from(name.ends_with("keyboard") || name.ends_with("clicked") || name.ends_with("anew") || first.contains("\\n"));
+            let others = usize::from(name.ends_with("keyboard") || name.ends_with("said-no") || name.ends_with("clicked") || name.ends_with("anew") || first.contains("\\n"));
             if !name.ends_with("tab") {
                 same!(wrong, (asked_of.iter().filter(of_the_enter).count(), asked_of.len()), (enters, enters + others), "{name}: {asked_of:?}");
             }

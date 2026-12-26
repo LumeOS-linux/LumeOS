@@ -530,6 +530,12 @@ pub(crate) fn page_of(st: &SharedState, id: &str) -> Option<String> {
     visto.lido.as_ref()?.address().map(String::from)
 }
 
+/// The address of the page in `id` when the model saw it, for what goes out without a look at the page, as a key that only goes with others.
+pub(crate) fn page_in_the_picture(st: &SharedState, id: &str) -> Option<String> {
+    let visto = st.visto.as_ref().filter(|visto| visto.turn == st.turns && visto.janela.as_deref() == Some(id))?;
+    visto.olhar.as_ref()?.address().map(String::from)
+}
+
 /// The same, with the controls in hand since then: to get them may have taken a while. Then it goes.
 pub(crate) async fn ainda(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>, since: Instant) -> Result<(), String> {
     if since.elapsed() > AT_ONCE {
