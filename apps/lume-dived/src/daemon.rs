@@ -4439,7 +4439,7 @@ pub(crate) async fn start_prompt_turn(
             st.status.phase = DivePhase::Acting;
             st.broadcast_status();
             let status = st.status.clone();
-            let mind = crate::direct::Mind::of_here(st.worker_pool.clone(), st.config.clone());
+            let mind = crate::direct::Mind::of_here(st.config.clone());
             drop(st);
             mind.begins();
             spawn_turn(shared, turn, epoch, direct_turn(Arc::clone(shared), mind, prompt, turn, epoch, allowed));
@@ -4969,7 +4969,7 @@ pub(crate) async fn leash(shared: &Arc<Mutex<SharedState>>, within: Duration) ->
 /// may run.
 fn gets_ready(st: &SharedState) {
     if st.config.enabled && crate::direct::Allowed::here().is_some() {
-        crate::direct::Mind::of_here(st.worker_pool.clone(), st.config.clone()).warm();
+        crate::direct::Mind::of_here(st.config.clone()).warm();
     }
 }
 

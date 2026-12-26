@@ -214,6 +214,9 @@ pub(crate) struct NoAnswer {
 /// Who decides. Another model is one more variant here, with its own words for [`places`] and its own numbers turned into pixels
 /// of the picture before they leave `ask`. To stop it, drop the future: whatever it started has to end with it.
 pub(crate) enum Mind {
+    /// A whole list of acts at a time, by the loop of this file. Nothing makes one: what was written for the lines, as what a page or a
+    /// terminal that came up may get, was never written for it.
+    #[allow(dead_code)]
     Claude { pool: WarmWorkerPool, config: DiveConfig },
     /// Claude too, one act per line and each at once: it has a loop of its own, `direto.rs`.
     Lines { config: DiveConfig },
@@ -222,10 +225,9 @@ pub(crate) enum Mind {
 }
 
 impl Mind {
-    /// The one that the mark of this machine names: "json" for a whole list of acts at a time. Any other word, or none, is by lines.
-    pub(crate) fn of_here(pool: WarmWorkerPool, config: DiveConfig) -> Self {
-        let named = std::fs::read_to_string(daemon::home().join(MARK)).unwrap_or_default();
-        if named.trim() == "json" { Self::Claude { pool, config } } else { Self::Lines { config } }
+    /// The one that works: by lines, whatever word the mark of this machine has.
+    pub(crate) fn of_here(config: DiveConfig) -> Self {
+        Self::Lines { config }
     }
 
     /// Gets it ready for the next question. It does not wait.
@@ -1162,6 +1164,15 @@ pub(crate) mod tests {
         assert!(read("I cannot do that").is_err() && read("{\"acts\":[{\"type\":\"fly\"}]}").is_err());
         let sistema = read("{\"acts\":[{\"type\":\"sistema\",\"nome\":\"brilho\",\"valor\":\"40%\"}],\"done\":true}").unwrap();
         assert!(matches!(&sistema.acts[0], Act::Sistema(act) if act.nome == "brilho" && act.valor == "40%"));
+    }
+
+    /// No file and no setting brings the other loop back.
+    #[test]
+    fn only_the_lines_are_ever_made() {
+        assert!(matches!(Mind::of_here(DiveConfig::default()), Mind::Lines { .. }));
+        let sources = crate::sources::code_in("src");
+        let makes = |says: &str| sources.iter().map(|(_, code)| code.matches(says).count()).sum::<usize>();
+        assert_eq!((makes("Claude { pool, config }"), makes("Claude { pool, .. }")), (3, 2), "only where one is matched");
     }
 
     /// lume-comp would leave it out and say that all went well.
