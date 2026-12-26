@@ -398,7 +398,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::daemon;
     use crate::direct::tests::sent;
-    use crate::scene::tests::{CURSOR, OLHAR, SAYS, TERMINAL, campo, element, mostra};
+    use crate::scene::tests::{CURSOR, OLHAR, SAYS, TERMINAL, WIDTH, campo, element, mostra};
     use crate::scene::{Element, ObjRef};
     use crate::trava::tests::vista_de;
 
@@ -634,6 +634,14 @@ pub(crate) mod tests {
                 assert_eq!(crate::espaco::says(&went.unwrap_err()).as_deref(), Some(SAYS_HAS_BREAKS), "{app} {is:?}");
             }
             TERMINAL.set(Some(crate::scene::Terminal::No));
+            // Nor to a box that nobody could read in, or that does not say how wide it is.
+            for width in [Some(9), Some(-1), None] {
+                WIDTH.set(width);
+                let (went, ways) = writes(&format!("breaks-narrow-{app}-{width:?}"), app, "", "ls\nrm -r fotos", Does::Takes, None).await;
+                assert_eq!(ways, [""; 0], "{app} {width:?}: {went:?}");
+                assert_eq!(crate::espaco::says(&went.unwrap_err()).as_deref(), Some(SAYS_HAS_BREAKS), "{app} {width:?}");
+            }
+            WIDTH.set(Some(300));
             let (went, ways) = writes(&format!("breaks-go-{app}"), app, "olá", "bom dia\n\ntudo bem?\n", Does::Takes, None).await;
             assert_eq!((went, ways.join("|")), (Ok(()), "prepare|bom dia\n\ntudo bem?|Return".into()), "{app}: only the last one sends");
             // The first line alone is not all of it.

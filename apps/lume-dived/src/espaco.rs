@@ -20,7 +20,7 @@ use crate::daemon::{SharedState, app_of_lumeos};
 use crate::direct::SCREEN;
 use crate::pergunta::{Act, acts_of, as_shortcuts, runs_commands};
 use crate::porta::Vai;
-use crate::scene::{SceneClient, Terminal};
+use crate::scene::SceneClient;
 
 /// The apps of LumeOS where no button takes a space. One that is measured comes in with its name, and one that fails goes out.
 const APPS: &[&str] = &["lume-edit"];
@@ -118,7 +118,7 @@ pub(crate) async fn confere(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> 
             if como_texto::go_along(&wm, id, tudo) {
                 let field = olhar.as_ref().and_then(|olhar| olhar.em_cena(window)).and_then(|cena| cena.elements.into_iter().next());
                 let is_none = match &field {
-                    Some(field) => client.terminal(field).await == Terminal::No,
+                    Some(field) => client.takes_lines(field).await,
                     None => false,
                 };
                 if !is_none {

@@ -1943,6 +1943,20 @@ impl SceneClient {
         tokio::time::timeout(AROUND_TIMEOUT, terminal_at(&conn, &element.obj)).await.unwrap_or(Terminal::Untold)
     }
 
+    /// Whether a text with line breaks may go to this field: it is of no terminal for sure, and is known to be wide enough to read in.
+    pub(crate) async fn takes_lines(&self, element: &Element) -> bool {
+        self.terminal(element).await == Terminal::No && is_small(self.width_of(element).await) == Some(false)
+    }
+
+    async fn width_of(&self, element: &Element) -> Option<i32> {
+        #[cfg(test)]
+        if tests::TERMINAL.get().is_some() {
+            return tests::WIDTH.get();
+        }
+        let conn = self.connection().await.ok()?;
+        tokio::time::timeout(AROUND_TIMEOUT, extents(&conn, &element.obj)).await.ok().flatten().map(|(_, _, width, _)| width)
+    }
+
     /// Whether this is a cell of a notebook, where Shift+Enter runs the code. Editors that are no notebook
     /// count too: nobody can tell from the outside.
     pub async fn runs_code(&self, element: &Element) -> bool {
@@ -3137,13 +3151,10 @@ fn is_small(width: Option<i32>) -> Option<bool> {
     width.filter(|width| *width > 0).map(|width| width < UNSEEN)
 }
 
-/// Whether a box is one for many lines where nobody can see one, which only catches keys. A browser may keep the `tag` to itself, and then a box that
-/// small counts as one. `None` where neither is told.
+/// Whether a box is one for many lines where nobody can see one, which only catches keys. `None`: it does not tell how big it is. A browser may keep the
+/// `tag` to itself, and small boxes catch the keys of many other things too, as of a remote screen: see [`SceneClient::takes_lines`].
 fn only_catches_keys(tag: Option<&str>, is_small: Option<bool>) -> Option<bool> {
-    match (tag, is_small) {
-        (Some(tag), is_small) => Some(tag.eq_ignore_ascii_case("textarea") && is_small.unwrap_or(true)),
-        (None, is_small) => is_small,
-    }
+    if tag.is_some_and(|tag| tag.eq_ignore_ascii_case("textarea")) { is_small } else { Some(false) }
 }
 
 async fn attributes(conn: &zbus::Connection, obj: &ObjRef) -> Option<HashMap<String, String>> {
@@ -3934,6 +3945,8 @@ pub(crate) mod tests {
         pub(crate) static CURSOR: std::cell::RefCell<Option<Box<dyn Fn(&str) -> Option<(i32, String)>>>> = const { std::cell::RefCell::new(None) };
         /// Whether the field of a test is of a terminal. Without it the bus is asked.
         pub(crate) static TERMINAL: std::cell::Cell<Option<Terminal>> = const { std::cell::Cell::new(None) };
+        /// How wide a field is.
+        pub(crate) static WIDTH: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(Some(300)) };
         /// What the last look before a key says in a test. Without it nothing changed.
         pub(crate) static LAST_LOOK: std::cell::RefCell<Option<Box<dyn Fn() -> Option<bool>>>> = const { std::cell::RefCell::new(None) };
         /// The fields of the window in a test, `None` for one that does not tell. Without it there is none but the one with the keyboard.
@@ -4029,18 +4042,18 @@ pub(crate) mod tests {
         assert_eq!(asks(&[2, 4], true).await.0, 0, "one that is late still comes");
     }
 
-    /// The hidden box of a terminal in a page, also in a browser that does not tell what kind of box it is.
+    /// The hidden box of a terminal in a page. One that does not tell what kind of box it is may be that of a remote screen, and gets no line break.
     #[test]
     fn a_box_that_nobody_can_see_only_catches_keys() {
         for (tag, is_small, is) in [
-            (Some("textarea"), Some(true), Some(true)), (Some("TEXTAREA"), None, Some(true)), (Some("textarea"), Some(false), Some(false)), (Some("div"), Some(true), Some(false)),
-            (None, Some(true), Some(true)), (None, Some(false), Some(false)), (None, None, None),
+            (Some("textarea"), Some(true), Some(true)), (Some("TEXTAREA"), None, None), (Some("textarea"), Some(false), Some(false)), (Some("div"), Some(true), Some(false)),
+            (None, Some(true), Some(false)), (None, Some(false), Some(false)), (None, None, Some(false)),
         ] {
             assert_eq!(only_catches_keys(tag, is_small), is, "{tag:?} {is_small:?}");
         }
         // As browsers tell it: -1 is no width.
         for (width, is) in [(Some(-1), None), (Some(0), None), (None, None), (Some(1), Some(true)), (Some(9), Some(true)), (Some(29), Some(true)), (Some(30), Some(false)), (Some(720), Some(false))] {
-            assert_eq!(only_catches_keys(None, is_small(width)), is, "{width:?}");
+            assert_eq!(is_small(width), is, "{width:?}");
         }
     }
 

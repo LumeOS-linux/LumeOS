@@ -4339,7 +4339,7 @@ pub(crate) mod tests {
             let is_done = reads == "Enviei." || reads.starts_with("Escrevi o que faltava do texto, e") || reads.starts_with("Não apertei Enter: confira");
             same!(wrong, (ok, summary.as_str()), (is_done, reads), "{name}: {asked}");
             // The question before the Enter is a new one, and reads the field anew. The others are of the click, and of the text that had its own Enter.
-            let of_the_enter = |line: &&String| line.starts_with("Envio o que está em «Mensagem»");
+            let of_the_enter = |line: &&String| line.starts_with("Envio «") && line.contains("» em «Mensagem»?");
             // To write all of it anew is asked about as well.
             let others = usize::from(name.ends_with("keyboard") || name.ends_with("clicked") || name.ends_with("anew") || first.contains("\\n"));
             if !name.ends_with("tab") {

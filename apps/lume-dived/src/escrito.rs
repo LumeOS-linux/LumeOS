@@ -973,7 +973,7 @@ mod tests {
                     wrong.push(format!("{by:?} {name}: {lines:?}, {acts}: {summary}"));
                 }
                 // They see what they send, also of a field that tells it by its parts alone.
-                if name == "same" && by == By::Click("Enviar") && !lines.first().is_some_and(|line| line.contains("«abcdefghi»")) {
+                if name == "same" && by == By::Click("Enviar") && !lines.first().is_some_and(|line| line.contains("envio «Mensagem: abcdefghi»?")) {
                     wrong.push(format!("{by:?} {name} does not show it: {lines:?}"));
                 }
             }
@@ -1098,13 +1098,13 @@ mod tests {
                 }
             }
         }
-        // What could not be read before the question is told there, and it goes.
+        // What could not be read before the question is told there, beside the text that was, and it goes.
         for (name, holds, fields, is_all) in [("untold", NEVER, 1, true), ("not-all", SAME, 1, false), ("too-many", SAME, 70, true)] {
             for by in BY {
                 let beside = Beside { holds, fields, is_all, wrote: true };
                 let (lines, acts, _, summary) = asked_beside(&format!("{by:?}-{name}").replace(['(', ')', '"'], "-"), by, SAME, false, Some(beside)).await;
-                let says_so = lines.first().is_some_and(|line| line.starts_with("Não consigo ler o texto desta janela. Confira antes: "));
-                if (lines.len(), acts, says_so) != (1, 1, true) || summary.contains("Enviei") {
+                let says_so = lines.first().is_some_and(|line| line.contains("nvio «(há campos que o Dive não leu) ") && line.contains("abcdefghi»"));
+                if (lines.len(), acts, says_so) != (1, 1, true) {
                     wrong.push(format!("{by:?} {name}: {lines:?}, {acts}: {summary}"));
                 }
             }

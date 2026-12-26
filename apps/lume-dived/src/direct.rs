@@ -1382,8 +1382,10 @@ async fn first_of(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windo
         if passe.sim && let Err(why) = &sent && (elsewhere || why.starts_with("não foi feito") || reached_nobody(why)) {
             sent = Err(crate::pergunta::nao_saiu(shared, why.clone()).await);
         }
+        // The yes was for this window, and what the next one says would take the place of why the request ends.
+        let is_over = passe.sim && sent.as_ref().err().is_some_and(|why| crate::pergunta::ends_without_a_yes(why).is_some());
         went = sent.map(|()| id.clone());
-        if !elsewhere {
+        if !elsewhere || is_over {
             break;
         }
     }
