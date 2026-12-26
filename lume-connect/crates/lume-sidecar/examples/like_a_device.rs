@@ -149,7 +149,7 @@ fn read(line: &str) -> Option<Do> {
     })
 }
 
-async fn run(args: Args) -> Result<i32, String> {
+async fn run(args: Args, input: impl AsyncRead + Unpin) -> Result<i32, String> {
     let io = |e: std::io::Error| e.to_string();
     let mut video = match &args.video {
         Some(p) => Some(std::fs::File::create(p).map_err(io)?),
@@ -198,7 +198,7 @@ async fn run(args: Args) -> Result<i32, String> {
         is.output_name, is.width, is.height, is.scale, is.fps, is.codec
     ));
 
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut lines = BufReader::new(input).lines();
     let mut more = true;
     let ends = Instant::now() + Duration::try_from_secs_f32(args.seconds).map_err(|e| e.to_string())?;
     let mut next = Instant::now();
@@ -266,9 +266,125 @@ async fn run(args: Args) -> Result<i32, String> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let code = run(Args::parse()).await.unwrap_or_else(|e| {
+    let code = run(Args::parse(), tokio::io::stdin()).await.unwrap_or_else(|e| {
         say(format_args!("failed {e}"));
         4
     });
     std::process::exit(code);
+}
+
+#[cfg(all(test, feature = "replay"))]
+mod tests {
+    use std::io::{BufRead, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use lume_sidecar::server::{ServerAuth, run_server};
+
+    type Heard = Arc<Mutex<Vec<serde_json::Value>>>;
+
+    /// The compositor's side of `sidecar.sock`: gives an output as asked, and keeps every line.
+    fn compositor(at: &std::path::Path, heard: Heard) {
+        let socket = UnixListener::bind(at).unwrap();
+        std::thread::spawn(move || {
+            for c in socket.incoming().map_while(Result::ok) {
+                let heard = heard.clone();
+                std::thread::spawn(move || {
+                    let mut answers = c.try_clone().unwrap();
+                    for line in std::io::BufReader::new(c).lines().map_while(Result::ok) {
+                        let m: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let op = m["op"].as_str().unwrap_or_default().to_string();
+                        if op == "start" || op == "mode" {
+                            let (w, h) = (&m["width"], &m["height"]);
+                            let session = serde_json::json!({
+                                "id": 3, "token": "t", "mode": "extend", "output": "LUME-SIDECAR-1",
+                                "virtual_output": true, "width": w, "height": h,
+                                "fit": {"x": 0, "y": 0, "w": w, "h": h}, "output_width": w, "output_height": h,
+                                "input": ["touch", "pen", "key", "pointer", "text"],
+                            });
+                            let _ = writeln!(answers, "{}", serde_json::json!({"ok": true, "session": session}));
+                        } else if op == "stop" {
+                            let _ = writeln!(answers, r#"{{"ok":true}}"#);
+                        }
+                        heard.lock().unwrap().push(m);
+                    }
+                });
+            }
+        });
+    }
+
+    fn args(host: &str, more: &[&str]) -> Args {
+        let all = ["like_a_device", "--host", host, "--width", "1920", "--height", "1200", "--scale", "1.5"];
+        Args::parse_from(all.iter().chain(more))
+    }
+
+    /// Against the real server: what is asked reaches the compositor as asked, and each way of
+    /// ending is told from the others.
+    #[test]
+    fn it_opens_sends_saves_and_closes() {
+        let dir = std::env::temp_dir().join(format!("like-a-device-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("lume-sidecar")).unwrap();
+        std::fs::create_dir_all(dir.join("cfg/lume-connect")).unwrap();
+        std::fs::write(dir.join("cfg/lume-connect/sidecar.json"), "{}").unwrap();
+        // One keyframe with what it needs before it, and one that is not.
+        let key = [0, 0, 0, 1, 0x67, 9, 0, 0, 0, 1, 0x68, 9, 0, 0, 0, 1, 0x65, 1, 2];
+        let file = dir.join("pictures.h264");
+        std::fs::write(&file, [&key[..], &[0, 0, 0, 1, 0x41, 3]].concat()).unwrap();
+        let heard = Heard::default();
+        compositor(&dir.join("lume-sidecar/sidecar.sock"), heard.clone());
+        let _comp = UnixListener::bind(dir.join("lume-comp.sock")).unwrap();
+        // SAFETY: the only test of this program, before any thread that reads the environment.
+        unsafe {
+            for (k, v) in [
+                ("XDG_RUNTIME_DIR", dir.clone()),
+                ("XDG_CONFIG_HOME", dir.join("cfg")),
+                ("XDG_STATE_HOME", dir.join("state")),
+                ("HOME", dir.clone()),
+                ("LUME_COMP_SOCK", dir.join("lume-comp.sock")),
+                ("LUME_SIDECAR_REPLAY", file),
+                ("LUME_SIDECAR_REPLAY_SIZE", "64".into()),
+                ("LUME_SIDECAR_VIDEO", "off".into()),
+            ] {
+                std::env::set_var(k, v);
+            }
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = listener.local_addr().unwrap().to_string();
+            let (_none, relayed) = tokio::sync::mpsc::channel(1);
+            tokio::spawn(run_server(listener, ServerAuth::new(Some("a token".into())), relayed));
+
+            let (first, video) = (dir.join("first.h264"), dir.join("video.h264"));
+            let saved = ["--token", "a token", "--first", first.to_str().unwrap(), "--video", video.to_str().unwrap()];
+            let done = "wait 0.5\ntouch 0.5 0.25\nkey 30\nwait 0.3\nsay so far\nclose\n";
+            assert_eq!(run(args(&host, &saved), done.as_bytes()).await, Ok(0));
+            let all = std::mem::take(&mut *heard.lock().unwrap());
+            let of = |op: &str| all.iter().filter(|m| m["op"] == op).collect::<Vec<_>>();
+            let start = of("start")[0];
+            assert_eq!((start["width"].as_u64(), start["height"].as_u64()), (Some(1920), Some(1200)), "{start}");
+            assert_eq!(start["scale"].as_f64(), Some(1.5), "{start}");
+            let at = |op: &str| all.iter().position(|m| m["op"] == op);
+            assert!(at("touch").is_some() && at("touch") < at("key"), "{all:?}");
+            let keys = of("key");
+            assert!(keys.len() == 2 && keys.iter().all(|k| k["key"] == 30), "{keys:?}");
+            assert!(std::fs::read(&first).unwrap().starts_with(&key), "the first picture is a whole one");
+            assert!(std::fs::metadata(&video).unwrap().len() > std::fs::metadata(&first).unwrap().len());
+
+            assert_eq!(run(args(&host, &["--token", "another"]), &b""[..]).await, Ok(1), "not let in");
+            assert!(run(args(&host, &["--token", "a token"]), &b"jump 3\n"[..]).await.is_err());
+
+            // Another device takes the place: ended by the desktop.
+            let one = run(args(&host, &["--token", "a token", "--device", "one"]), &b""[..]);
+            let two = async {
+                sleep(Duration::from_secs(1)).await;
+                run(args(&host, &["--token", "a token", "--device", "two"]), &b"wait 1\nclose\n"[..]).await
+            };
+            assert_eq!(tokio::join!(one, two), (Ok(3), Ok(0)));
+        });
+        rt.shutdown_background();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
