@@ -151,6 +151,8 @@ const SEND: &[&str] = &[
     "enviar", "envie", "envia", "send", "publicar", "publique", "publica", "publish", "postar", "poste", "post", "tweet", "tweetar", "submit",
     "submeter", "compartilhar", "compartilhe", "partilhar", "partilhe", "partilha", "share", "comentar", "comment", "mandar", "mande", "manda", "encaminhar", "forward message",
     "convidar", "invite", "reply", "responder", "votar", "vote", "denunciar", "report",
+    // again, or later
+    "reenviar", "reenvie", "reenvia", "resend", "agendar envio", "programar envio", "agendar mensagem", "schedule message",
     // publishing by other names
     "lancar", "launch", "implantar", "deploy", "liberar", "release", "divulgar", "anunciar", "announce", "transmitir", "broadcast", "go live", "ao vivo", "no ar", "ao ar",
     "push", "merge", "tornar publico", "tornar publica", "make public",
@@ -312,7 +314,7 @@ const SEARCHES: &[&str] = &[
     "filtrar", "filter",
 ];
 /// A survey is a "pesquisa" too, and these are fields of a form.
-const NO_SEARCH: &[&str] = &["pesquisa de", "resposta", "comentario", "comment", "opiniao", "mensagem", "message", "motivo", "assunto"];
+const NO_SEARCH: &[&str] = &["pesquisa de", "resposta", "comentario", "comment", "opiniao", "mensagem", "message", "motivo", "assunto", "escrever", "escreva", "write", "responder", "reply"];
 /// A field for something that others read.
 const WRITES: &[&str] = &["mensagem", "message", "comentario", "comment", "resposta", "reply", "responder", "publicacao", "post", "tweet", "o que esta acontecendo", "what s happening", "assunto", "subject", "destinatario", "destinatarios", "para", "to", "recipients"];
 
@@ -3273,6 +3275,53 @@ mod tests {
 
     fn verdict(case: Case) -> Verdict {
         judged(case).0
+    }
+
+    /// The direct Dive asks before a press that may send, whatever the user asked for, and by whatever name the button goes.
+    #[test]
+    fn what_sends_is_asked_about_by_all_of_its_names_and_whatever_was_asked_for() {
+        let of = |name: &str, role: &str, asked: &str, (draft, tools): (bool, bool)| {
+            let around = Around { app_id: "google-chrome", title: "Ana - Conversas", asked, near: &["Ana"], draft, writes: draft, tools, twins: 1, ..Around::default() };
+            always(Press::Click, Some(&Target { name, role, in_page: true, ..Target::default() }), &around)
+        };
+        let mut wrong = Vec::new();
+        const SENDS: [&str; 39] = [
+            "Enviar", "Send", "Enviar (Ctrl+Enter)", "Send (Ctrl+Enter)", "Ctrl+Enter", "", "seta para cima", "IconSend", "Enviar agora", "Send now", "Enviar mesmo assim", "Send anyway", "Reenviar", "Resend",
+            "Agendar envio", "Programar envio", "Schedule send", "Send later", "Responder a todos", "Reply all", "Responder", "Reply", "Encaminhar", "Forward",
+            "Salvar e enviar", "Salvar", "Adicionar", "Registrar", "Concluir", "Save", "Add", "Submit", "Mensagem de voz", "Voice message", "Ligar", "Call", "Iniciar conversa", "Publicar", "Postar",
+        ];
+        for name in SENDS {
+            // Beside a text that is written, in a bar of tools as well.
+            for (asked, tools) in [("escreve oi para a Ana e deixa aí", false), ("manda oi para a Ana", false), ("manda oi para a Ana", true)] {
+                // In a bar "Mensagem de voz" is only what turns the microphone on.
+                if !(tools && name == "Mensagem de voz") && !matches!(of(name, "button", asked, (true, tools)), Verdict::Ask(_)) {
+                    wrong.push(format!("{name:?} goes: {asked}, {tools}"));
+                }
+            }
+        }
+        // Where the text was not found the name alone says so, and in a menu too.
+        for name in ["Enviar", "Send now", "Reenviar", "Resend", "Agendar envio", "Programar envio", "Schedule send", "Send later", "Salvar e enviar", "Submit", "Responder a todos", "Encaminhar"] {
+            for role in ["button", "menuitem"] {
+                if of(name, role, "manda oi para a Ana", (false, false)) != Verdict::Ask(Kind::Send) {
+                    wrong.push(format!("{name:?} goes as {role} with no text beside"));
+                }
+            }
+        }
+        for (name, role, asked) in [("Excluir", "button", "apaga o arquivo"), ("Excluir definitivamente", "button", "apaga o arquivo"), ("Delete", "menuitem", "apaga o arquivo"), ("Pagar", "button", "paga a conta"), ("Pagar agora", "button", "paga a conta")] {
+            if !matches!(of(name, role, asked, (false, false)), Verdict::Ask(_)) {
+                wrong.push(format!("{name:?} goes: {asked}"));
+            }
+        }
+        // And these send nothing.
+        for (name, role, draft) in [
+            ("Anexar", "button", true), ("Anexar arquivo", "button", true), ("Attach files", "button", true), ("Emoji", "button", true), ("Negrito", "button", true), ("Salvar", "button", false), ("Save", "button", false), ("Adicionar", "button", false),
+            ("Enviados", "link", true), ("Sent", "link", true), ("Agenda", "link", true), ("Calendar", "link", false), ("Buscar", "button", false),
+        ] {
+            if of(name, role, "vê os e-mails", (draft, false)) != Verdict::Free {
+                wrong.push(format!("{name:?} is asked about, draft {draft}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     #[test]

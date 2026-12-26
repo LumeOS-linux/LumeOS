@@ -71,7 +71,7 @@ pub struct Asked {
 
 impl Asked {
     pub fn new(question: Question) -> Self {
-        let line_h = drawn(&question.line()).height;
+        let line_h = drawn(&question.shown()).height;
         Self { question, line_h, how_h: drawn(HOW).height, since: Instant::now(), pressed: None, note: None, note_h: 0.0 }
     }
 
@@ -129,7 +129,7 @@ impl Asked {
                 .width(Length::Fill)
                 .class(cosmic::theme::Text::Color(color))
         };
-        let line = said(self.question.line(), Color::from_rgb(0.95, 0.97, 1.0));
+        let line = said(self.question.shown(), Color::from_rgb(0.95, 0.97, 1.0));
         let note = self.note.map(|why| said(why.into(), Color::from_rgb(1.0, 0.80, 0.52)));
         let how = said(HOW.into(), Color::from_rgb(0.72, 0.78, 0.86));
         let go = if self.armed() { 0.95 } else { 0.40 };
@@ -197,7 +197,7 @@ fn button<'a, Msg: Clone + 'static>(label: &'a str, fill: Color, alpha: f32, go:
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use lume_dive_core::question::{Does, FILE_NAME_MAX, InApp, NAME_MAX, Place, Which};
+    use lume_dive_core::question::{Does, FILE_NAME_MAX, FORM_MAX, InApp, NAME_MAX, Place, Which};
 
     pub(crate) fn question(id: u64) -> Question {
         Question {
@@ -213,6 +213,7 @@ pub(crate) mod tests {
             code: false,
             deal: Default::default(),
             gains: Vec::new(),
+            unread: false,
             guess: false,
             in_menu: false,
             already: None,
@@ -288,6 +289,14 @@ pub(crate) mod tests {
         let line = drawn(&program.question.line());
         assert!(line.width <= room && program.buttons()[0].1 - FOOT_H * 0.5 >= PAD + line.height + GAP);
         assert!(crate::panel::size(false, program.height()).height >= crate::panel::TOP + crate::PILL_H + 8.0 + program.height());
+        // All of a long text that is sent, and who to look at below it.
+        for text in ["W".repeat(FORM_MAX), "bom dia a todos ".repeat(20)] {
+            let sends = Asked::new(Question { does: Does::Send, what: "W".repeat(NAME_MAX), text: Some(text), ..question(1) });
+            let (line, alone) = (drawn(&sends.question.shown()), drawn(&sends.question.line()));
+            assert!(line.width <= room && line.height >= alone.height + LINE_H, "{line:?} {alone:?}");
+            assert!(sends.buttons()[0].1 - FOOT_H * 0.5 >= PAD + line.height + GAP + drawn(HOW).height + GAP);
+            assert!(crate::panel::size(false, sends.height()).height >= crate::panel::TOP + crate::PILL_H + 8.0 + sends.height());
+        }
         let closes = Asked::new(Question { does: Does::Close, what: "W".repeat(60), loses: true, site: Vec::new(), ..question(1) });
         let line = drawn(&closes.question.line());
         assert!(line.width <= room && closes.buttons()[0].1 - FOOT_H * 0.5 >= PAD + line.height + GAP);

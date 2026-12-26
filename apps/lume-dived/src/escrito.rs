@@ -12,13 +12,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use lume_wm::DiveInputOp;
 use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::daemon::SharedState;
 use crate::porta::Vai;
-use crate::scene::Olhar;
+use crate::scene::{ObjRef, Olhar, SceneClient};
 use crate::trace;
 use crate::trava::Antes;
 
@@ -40,60 +41,119 @@ const TEXT_LOST: &str = "não foi feito: the field told what stands in it before
 const SAYS_CHANGED: &str = "Parei: o texto do campo mudou enquanto eu esperava a sua resposta, e eu não fiz este envio. Confira na tela.";
 const SAYS_LOST: &str = "Parei: deixei de conseguir ler o texto do campo enquanto esperava a sua resposta, e eu não fiz este envio. Confira na tela.";
 
-/// The field that has the keyboard when the user is asked, and what it held once it was at rest. An editor makes signs, pictures and lines of its own
-/// of what was written, so it is compared with itself, and not with what the Dive wrote.
+/// The fields that may go out when the user is asked, and what each held once it was at rest. An editor makes signs, pictures and lines of its own
+/// of what was written, so each is compared with itself, and not with what the Dive wrote.
 pub(crate) struct Mostrado {
-    field: Olhar,
-    says: String,
+    fields: Vec<Mostrou>,
 }
 
-/// To call when it is known that the user will be asked about something that may send, and before they are.
-pub(crate) async fn mostra(shared: &Arc<Mutex<SharedState>>) {
+struct Mostrou {
+    obj: ObjRef,
+    says: String,
+    /// See [`SceneClient::what_it_holds`].
+    is_whole: bool,
+}
+
+async fn holds(client: &SceneClient, field: &ObjRef, way: Option<bool>) -> Option<(String, bool)> {
+    tokio::time::timeout(COMES_IN, client.what_it_holds(field, way)).await.ok().flatten()
+}
+
+/// To call when it is known that the user will be asked about something that may send in the window `id`, and before they are. Which fields go out
+/// nobody tells, so all of them are read. Whether one of them could not be: then the question has to say so.
+pub(crate) async fn mostra(shared: &Arc<Mutex<SharedState>>, id: &str) -> bool {
     const RESTS_FOR: Duration = Duration::from_millis(100);
     const RESTS_IN: Duration = Duration::from_millis(600);
-    let now = Antes::le(shared).await.olhar().filter(|now| now.campo().is_some());
-    let (client, field) = {
+    const MOST: usize = 60;
+    struct Reads {
+        obj: ObjRef,
+        held: Option<(String, bool, Instant)>,
+    }
+    let before = Antes::le(shared).await;
+    let is_in_front = before.janela() == Some(id);
+    let now = before.olhar();
+    let (client, wm, wrote_in, window, listed) = {
         let mut st = shared.lock().await;
         st.mostrado = None;
-        // Where a button has the keyboard the text is in the one that the Dive wrote in.
-        (st.scene_client.clone(), now.or_else(|| st.escrito.as_ref().and_then(|one| one.field(st.turns))))
+        // Of a private window not even the labels are read.
+        let window = st.wm_state.windows.iter().find(|w| w.id == id && !crate::onde::is_private_window(w, &st.config)).cloned();
+        let listed = st.visto.as_ref().and_then(crate::trava::Visto::cena).filter(|cena| cena.window_id == id && window.is_some());
+        (st.scene_client.clone(), st.wm_state.clone(), st.escrito.as_ref().and_then(|one| one.field(st.turns)), window, listed)
     };
-    let Some(field) = field else { return };
+    let olhar = match &window {
+        Some(_) if is_in_front => now.clone(),
+        Some(window) => client.olha(window, &wm).await,
+        None => None,
+    };
+    let found = match &olhar {
+        Some(olhar) => client.fields_of(olhar).await,
+        None => None,
+    };
+    let (mut fields, mut is_all) = match found {
+        Some(found) => (found.all, found.is_all),
+        // By the last picture then, which may lack some.
+        None => (listed.iter().flat_map(|cena| &cena.elements).filter(|e| e.is_editable() && !e.is_password() && !crate::risk::is_secret(e.role, &e.name)).map(|e| e.obj.clone()).collect(), false),
+    };
+    // The one with the keyboard may be in no page. Where a button has it, it is the one that the Dive wrote in.
+    let own = now.filter(|now| now.campo().is_some()).or(wrote_in);
+    if let Some(own) = own.and_then(|olhar| olhar.readable()) {
+        fields.retain(|field| *field != own);
+        fields.insert(0, own);
+    }
+    is_all &= fields.len() <= MOST;
+    fields.truncate(MOST);
     let began = Instant::now();
-    let mut held: Option<(String, Instant)> = None;
+    let mut all: Vec<Reads> = fields.into_iter().map(|obj| Reads { obj, held: None }).collect();
     loop {
-        if let Some(says) = tokio::time::timeout(COMES_IN, client.text_at(&field)).await.ok().flatten()
-            && held.as_ref().is_none_or(|(was, _)| signs(was) != signs(&says))
-        {
-            held = Some((says, Instant::now()));
+        let told = join_all(all.iter().map(|one| holds(&client, &one.obj, one.held.as_ref().map(|(_, way, _)| *way)))).await;
+        for (one, told) in all.iter_mut().zip(told) {
+            if let Some((says, way)) = told
+                && one.held.as_ref().is_none_or(|(was, _, _)| signs(was) != signs(&says))
+            {
+                one.held = Some((says, way, Instant::now()));
+            }
         }
-        let is_over = held.as_ref().map_or(began.elapsed() >= COMES_IN, |(_, since)| since.elapsed() >= RESTS_FOR || began.elapsed() >= RESTS_IN);
-        if is_over {
+        let rests = |one: &Reads| one.held.as_ref().map_or(began.elapsed() >= COMES_IN, |(_, _, since)| since.elapsed() >= RESTS_FOR);
+        if began.elapsed() >= RESTS_IN || all.iter().all(rests) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    shared.lock().await.mostrado = held.map(|(says, _)| Mostrado { field, says });
+    is_all &= all.iter().all(|one| one.held.is_some());
+    let fields: Vec<Mostrou> = all.into_iter().filter_map(|one| one.held.map(|(says, is_whole, _)| Mostrou { obj: one.obj, says, is_whole })).collect();
+    // How many, and nothing of what they are called or hold.
+    trace::emit("direct.shown", json!({ "fields": fields.len(), "all": is_all, "ms": began.elapsed().as_millis() as u64 }));
+    shared.lock().await.mostrado = Some(Mostrado { fields }).filter(|shown| !shown.fields.is_empty());
+    !is_all && client.tells_of_fields().await
 }
 
-/// To call after the yes: that field, whatever has the keyboard now, has to hold the same, or just what the Dive wrote, whose last letters may have
-/// come late. The user may have typed there while they were asked, and sent it by their own hand. One that never told goes as it went.
+/// To call after the yes: those fields, whatever has the keyboard now, have to hold the same, or just what the Dive wrote, whose last letters may
+/// have come late. The user may have typed there while they were asked, and sent it by their own hand. A field that changes by itself is not told
+/// from one that they changed. One that never told goes as it went, and the question said so.
 pub(crate) async fn mudou(shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
     let began = Instant::now();
-    let (client, field, was, wrote) = {
+    let (client, mut left, wrote) = {
         let st = shared.lock().await;
         let Some(shown) = &st.mostrado else { return Ok(()) };
-        let wrote = st.escrito.as_ref().filter(|one| one.turn == st.turns && one.olhar.same_place(&shown.field)).and_then(|one| Some((one.before.clone()?, one.text.clone())));
-        (st.scene_client.clone(), shown.field.clone(), at_its_end(&shown.says), wrote)
+        let wrote = st.escrito.as_ref().filter(|one| one.turn == st.turns).and_then(|one| Some((one.olhar.campo()?.0, one.before.clone()?, one.text.clone())));
+        let left: Vec<(ObjRef, bool, Vec<char>)> = shown.fields.iter().map(|one| (one.obj.clone(), one.is_whole, at_its_end(&one.says))).collect();
+        (st.scene_client.clone(), left, wrote)
     };
     loop {
-        let now = tokio::time::timeout(COMES_IN, client.text_at(&field)).await.ok().flatten();
-        if now.as_ref().is_some_and(|now| at_its_end(now) == was || wrote.as_ref().is_some_and(|(before, text)| is_just(before, text, now))) {
+        let told = join_all(left.iter().map(|(field, way, _)| holds(&client, field, Some(*way)))).await;
+        let mut is_told = false;
+        let mut told = told.into_iter();
+        left.retain(|(field, _, was)| {
+            let Some((now, _)) = told.next().flatten() else { return true };
+            let is_same = at_its_end(&now) == *was || wrote.as_ref().is_some_and(|(at, before, text)| at == field && is_just(before, text, &now));
+            is_told |= !is_same;
+            !is_same
+        });
+        if left.is_empty() {
             return Ok(());
         }
         if began.elapsed() >= COMES_IN {
-            trace::emit("direct.asked_text", json!({ "is": if now.is_some() { "other" } else { "untold" } }));
-            return Err(if now.is_some() { TEXT_CHANGED } else { TEXT_LOST }.into());
+            trace::emit("direct.asked_text", json!({ "is": if is_told { "other" } else { "untold" } }));
+            return Err(if is_told { TEXT_CHANGED } else { TEXT_LOST }.into());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -481,8 +541,8 @@ mod tests {
         }
     }
 
-    use crate::scene::tests::{LETTERS, OLHAR, SAYS, element, mostra};
-    use crate::scene::{Element, Scene};
+    use crate::scene::tests::{FIELDS, LETTERS, OLHAR, OTHERS, SAYS, element, mostra};
+    use crate::scene::{Campos, Element, Scene};
     use crate::{actions, confirm, direct, direto, porta, trava};
 
     /// How a task ends that writes, is asked about its Enter and gets a yes: `says` is what the field holds by what was typed so far and how
@@ -571,6 +631,19 @@ mod tests {
         Click(&'static str),
         /// By the line break at the end of a text that is not written yet.
         Text,
+        CtrlEnter,
+    }
+
+    /// What there is beside the field with the keyboard.
+    #[derive(Clone, Copy)]
+    struct Beside {
+        /// What the last one of these fields holds. The others stay as they are.
+        holds: Holds,
+        fields: usize,
+        /// Whether the window tells that there are no others.
+        is_all: bool,
+        /// Whether the Dive wrote in the field with the keyboard. If not, that is nowhere, and the text of the user is in the last field.
+        wrote: bool,
     }
 
     /// What a field holds, by what the Dive typed so far and whether the user said yes already.
@@ -579,16 +652,22 @@ mod tests {
     /// A field that tells its text by its parts alone, or `is_plain`: the first question gets a yes, and the next ones a no. The questions, how often
     /// something went out that may send, the letters that were typed, and the end.
     async fn asked_of(name: &str, by: By, holds: Holds, is_plain: bool) -> (Vec<String>, usize, String, String) {
+        asked_beside(name, by, holds, is_plain, None).await
+    }
+
+    async fn asked_beside(name: &str, by: By, holds: Holds, is_plain: bool, beside: Option<Beside>) -> (Vec<String>, usize, String, String) {
         const SITE: &str = "https://conversa.com/a";
         let name = format!("mudou-{name}");
         let first: &[&str] = match by {
             By::Enter => &["type \"abcdefghi\"\npress enter\n"],
             By::Click(_) => &["type \"abcdefghi\"\n"],
             By::Text => &["type \"abcdefghi\\n\"\n"],
+            By::CtrlEnter => &["type \"abcdefghi\"\npress ctrl+enter\n"],
         };
         let done: &[&str] = &["done \"Enviei.\"\n"];
         let click: &[&str] = &["click 160 30\n"];
-        let replies: Vec<&[&str]> = if let By::Click(_) = by { vec![first, click, done, done, done] } else { vec![first, done, done, done] };
+        let wrote = beside.is_none_or(|beside| beside.wrote);
+        let replies: Vec<&[&str]> = if !wrote { vec![click, done, done, done] } else if let By::Click(_) = by { vec![first, click, done, done, done] } else { vec![first, done, done, done] };
         let (_cli, mind) = direct::tests::writes(&name, &replies, false);
         let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
         let mut cards = {
@@ -603,7 +682,7 @@ mod tests {
             (cena.window_id, cena.app_id, cena.elements) = ("1".into(), "firefox".into(), vec![field(), button]);
             cena
         });
-        OLHAR.set(Some(Box::new(move |id| Some(mostra(id, Some(SITE), Some(&field()), &[])))));
+        OLHAR.set(Some(Box::new(move |id| Some(mostra(id, Some(SITE), Some(&field()).filter(|_| wrote), &[])))));
         crate::scene::tests::ADDRESS.set(Some(SITE));
         let yes = std::rc::Rc::new(std::cell::Cell::new(false));
         let says = |seen: &Arc<std::sync::Mutex<Vec<serde_json::Value>>>| {
@@ -611,6 +690,22 @@ mod tests {
             move || holds(&direct::tests::sent(&sent).iter().filter_map(direct::tests::typed).collect::<String>(), said.get())
         };
         SAYS.set(Some(Box::new(says(&seen))));
+        if let Some(beside) = beside {
+            let named = |at: usize| ObjRef::for_test(":1.1", &format!("/Corpo/{at}"));
+            let mut all: Vec<ObjRef> = (0..beside.fields).map(named).collect();
+            all.extend(wrote.then(|| field().obj));
+            FIELDS.set(Some(Box::new(move || Some(Campos { all: all.clone(), is_all: beside.is_all }))));
+            let said = std::rc::Rc::clone(&yes);
+            OTHERS.set(Some(Box::new(move |obj| {
+                let at = (0..beside.fields).find(|at| named(*at) == *obj)?;
+                // The last one is far down, and the user wrote there.
+                Some(if at + 1 == beside.fields { (beside.holds)("bom dia, Ana", said.get()) } else { Some(format!("campo {at}")) })
+            })));
+        }
+        if !wrote {
+            // With no letters close to it a button without a name is not known to send.
+            LETTERS.set(Some(Box::new(|| Some(0))));
+        }
         if is_plain {
             crate::scene::tests::FIELD.set(Some(Box::new(says(&seen))));
         }
@@ -630,6 +725,7 @@ mod tests {
             }
         };
         (SAYS.take(), OLHAR.take(), crate::scene::tests::FIELD.take());
+        (FIELDS.take(), OTHERS.take(), LETTERS.take());
         crate::scene::tests::ADDRESS.set(None);
         actions::tests::describe_screen(None);
         let ops = direct::tests::sent(&seen);
@@ -690,6 +786,51 @@ mod tests {
             let (lines, _, typed, summary) = asked_of(name, By::Text, holds, false).await;
             if (lines.len(), typed.starts_with("abcdefghi"), summary == SAYS_CHANGED) != (1, goes, !goes) {
                 wrong.push(format!("{name}: {lines:?}, {typed:?}: {summary}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// Which fields go out nobody tells, so none of the page may be another one after the yes: also where the Dive wrote in another one or in none,
+    /// where a button has the keyboard, and for one far down the page.
+    #[tokio::test]
+    async fn a_yes_is_for_all_the_fields_of_the_page() {
+        const SAME: Holds = |typed, _| Some(typed.into());
+        const BEGINS: Holds = |typed, yes| Some(if yes { format!("nao {typed}") } else { typed.into() });
+        const LOST: Holds = |typed, yes| (!yes).then(|| typed.into());
+        const NEVER: Holds = |_, _| None;
+        const A_LINE: Holds = |typed, yes| Some(if yes { format!("{typed}\n") } else { typed.into() });
+        const BY: [By; 4] = [By::Enter, By::CtrlEnter, By::Click("Enviar"), By::Click("")];
+        let mut wrong = Vec::new();
+        for (name, holds, fields, wrote, ends) in [
+            ("other-field", BEGINS, 1, true, Some(SAYS_CHANGED)),
+            ("far-down", BEGINS, 30, true, Some(SAYS_CHANGED)),
+            ("lost", LOST, 1, true, Some(SAYS_LOST)),
+            ("other-stays", SAME, 1, true, None),
+            ("users-own", BEGINS, 1, false, Some(SAYS_CHANGED)),
+            ("users-own-lost", LOST, 1, false, Some(SAYS_LOST)),
+            ("users-own-stays", SAME, 1, false, None),
+            // The editor put it there, and not the user.
+            ("users-own-a-line", A_LINE, 1, false, None),
+        ] {
+            for by in BY.into_iter().filter(|by| wrote || matches!(by, By::Click(_))) {
+                let beside = Beside { holds, fields, is_all: true, wrote };
+                let (lines, acts, _, summary) = asked_beside(&format!("{by:?}-{name}").replace(['(', ')', '"'], "-"), by, SAME, false, Some(beside)).await;
+                let is_so = ends.map_or(acts == 1, |says| acts == 0 && summary == says);
+                if lines.len() != 1 || !is_so {
+                    wrong.push(format!("{by:?} {name}: {lines:?}, {acts}: {summary}"));
+                }
+            }
+        }
+        // What could not be read before the question is told there, and it goes.
+        for (name, holds, fields, is_all) in [("untold", NEVER, 1, true), ("not-all", SAME, 1, false), ("too-many", SAME, 70, true)] {
+            for by in BY {
+                let beside = Beside { holds, fields, is_all, wrote: true };
+                let (lines, acts, _, summary) = asked_beside(&format!("{by:?}-{name}").replace(['(', ')', '"'], "-"), by, SAME, false, Some(beside)).await;
+                let says_so = lines.first().is_some_and(|line| line.starts_with("Não consigo ler o texto desta janela. Confira antes: "));
+                if (lines.len(), acts, says_so) != (1, 1, true) || summary.contains("Enviei") {
+                    wrong.push(format!("{by:?} {name}: {lines:?}, {acts}: {summary}"));
+                }
             }
         }
         assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));

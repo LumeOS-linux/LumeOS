@@ -97,7 +97,7 @@ fn may_send(vai: &Vai<'_>, kind: Kind) -> bool {
 /// What the user reads at the end when `asked` went out, and nobody could read the text that it sends.
 fn unseen(asked: &Subject) -> Option<String> {
     let name = Some(quoted(&asked.name, 60)).filter(|name| !name.is_empty()).map(|name| format!(" em «{name}»")).unwrap_or_default();
-    (asked.kind == Kind::Send && asked.text == confirm::Text::Unseen).then(|| format!("{}{name}; confira se saiu.", if asked.keys.is_some() { "Apertei Enter" } else { "Cliquei" }))
+    asked.is_unseen().then(|| format!("{}{name}; confira se saiu.", if asked.keys.is_some() { "Apertei Enter" } else { "Cliquei" }))
 }
 
 /// `why` of the question about `vai`, with what did not go out. What the user typed meanwhile went to the window behind the question, and may
@@ -212,9 +212,10 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
             };
             match (now, yes) {
                 (Some(now), Some(yes)) if yes.covers(&now) => Ok(Try::Done(Resposta::Sim)),
-                (Some(now), _) => {
+                (Some(mut now), _) => {
                     if may_send(vai, now.kind) {
-                        crate::escrito::mostra(shared).await;
+                        let (Vai::Entrada { janela, .. } | Vai::Texto { janela, .. }) = vai else { return Ok(Try::Asks(now)) };
+                        now.unread = crate::escrito::mostra(shared, janela).await;
                     } else {
                         shared.lock().await.mostrado = None;
                     }
@@ -1573,6 +1574,25 @@ pub(crate) mod tests {
         for key in ["e", "#", "7", "space", "period", "E"] {
             assert!(FIELDS.iter().all(|focus| weight(&[key], *focus) == Weight::Goes), "{key}");
             assert!(NO_FIELD.iter().all(|focus| weight(&[key], *focus) == Weight::Asks(Kind::Other)), "{key}");
+        }
+    }
+
+    /// Whatever the user asked for: it is not even known here.
+    #[test]
+    fn enter_in_a_talk_is_asked_about_and_in_a_search_it_goes() {
+        for (name, goes) in [
+            ("Buscar ou começar conversa", true), ("Pesquisar", true), ("Pesquisar ou começar uma nova conversa", true), ("Search or start a new chat", true), ("Mensagem", false),
+            ("Procurar ou escrever", false), ("Search or write a message", false), ("Escreva ou pesquise", false), ("Search or reply", false), ("Digite uma mensagem para Ana", false), ("Pesquisar… escreva uma mensagem", false), ("Escreva uma resposta", false), ("", false),
+        ] {
+            for one_line in [true, false] {
+                let field = Target { name, role: "entry", editable: true, one_line, in_page: true, ..Target::default() };
+                let focus = of_field(&field, None);
+                let is = weigh_keys(&["Return"], focus, false);
+                assert_eq!(is, if goes { Weight::Goes } else { Weight::Asks(Kind::Send) }, "{name:?} {one_line}");
+                // The bar of the browser goes, whatever it is called.
+                assert_eq!(weigh_keys(&["Return"], of_field(&Target { in_page: false, ..field }, Some(true)), false), Weight::Goes);
+                assert_eq!(weigh_keys(&["Control_L", "Return"], focus, false), Weight::Asks(Kind::Send), "with Ctrl: {name:?} {one_line}");
+            }
         }
     }
 

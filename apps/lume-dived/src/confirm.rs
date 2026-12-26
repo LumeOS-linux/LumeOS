@@ -119,6 +119,8 @@ pub struct Subject {
     pub role: String,
     pub name: String,
     pub text: Text,
+    /// A field that may go out as well did not say what it holds, so nobody will see that it changed. Known only right before it is asked.
+    pub unread: bool,
     /// `name` is what the model calls it: nothing on the screen says what it is.
     pub guess: bool,
     /// It is an entry of an open menu.
@@ -186,6 +188,7 @@ impl Subject {
             alike: false,
             again: false,
             text: Text::None,
+            unread: false,
             guess: false,
             in_menu: false,
             already: false,
@@ -243,6 +246,16 @@ impl Subject {
             return within(&self.name, NAME_MAX);
         }
         within(&self.name, FILE_NAME_MAX) && within(&self.about, FILE_NAME_MAX)
+    }
+
+    /// Whether this sends what nobody could read, and the user has to look at it.
+    pub fn is_unseen(&self) -> bool {
+        self.kind == Kind::Send && (self.text == Text::Unseen || self.tells_of_nothing())
+    }
+
+    /// Whether some of it was not read and the text that the question shows does not say so.
+    fn tells_of_nothing(&self) -> bool {
+        self.unread && !matches!(self.text, Text::Read { .. })
     }
 
     /// Whether this is the thing `asked` was about, whatever else about it changed.
@@ -399,6 +412,7 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
         again: false,
         alike: at.alike,
         text,
+        unread: false,
         guess: at.element.is_none() && at.guess.is_some(),
         in_menu: at.in_menu,
         already: at.already,
@@ -907,7 +921,7 @@ pub struct Yes(Subject);
 impl Yes {
     pub fn covers(&self, now: &Subject) -> bool {
         // Whether another one has the same name, or it was asked before, only decides what is shown.
-        let mut asked = Subject { alike: now.alike, again: now.again, title: now.title.clone(), ..self.0.clone() };
+        let mut asked = Subject { alike: now.alike, again: now.again, unread: now.unread, title: now.title.clone(), ..self.0.clone() };
         // A slow window tells of the parts one time and not the other. What stands in them is compared in `escrito.rs`.
         if [&asked.text, &now.text].into_iter().all(|text| matches!(text, Text::Unread | Text::Unseen)) {
             asked.text = now.text.clone();
@@ -1294,6 +1308,7 @@ fn bare(id: u64, subject: &Subject) -> Question {
         code: subject.text.has_code(),
         deal: Deal::default(),
         gains: Vec::new(),
+        unread: false,
         in_page: subject.page != Page::None,
         site: match &subject.page {
             Page::At { hosts, .. } => hosts.clone(),
@@ -1323,10 +1338,15 @@ fn question(id: u64, subject: &Subject) -> Question {
             // What it does is no more than the model says of it.
             _ if subject.guess => Does::Press,
             _ if closes => Does::Close,
-            Kind::Send if subject.text == Text::Unseen => Does::SendUnseen,
+            Kind::Send if subject.is_unseen() => Does::SendUnseen,
             Kind::Send => Does::Send,
             _ => Does::Press,
         },
+        text: match &subject.text {
+            Text::Read { fields, .. } if subject.unread => Text::Read { fields: fields.clone(), unread: true }.shown(),
+            text => text.shown(),
+        },
+        unread: subject.tells_of_nothing(),
         guess: subject.guess,
         in_menu: subject.in_menu,
         already: subject.already.then_some(if subject.kind == Kind::Erase { Already::Erased } else { Already::Sent }),
@@ -1427,6 +1447,7 @@ pub(crate) mod tests {
             name: "Excluir álbum".into(),
             page: Page::from_addresses(&["https://loja.exemplo.com/fotos".into()]),
             text: Text::None,
+            unread: false,
             keys: None,
             near: Vec::new(),
             heads: Vec::new(),

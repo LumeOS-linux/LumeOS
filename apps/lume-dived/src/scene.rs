@@ -1390,12 +1390,16 @@ impl SceneClient {
     /// What a text field holds right now. `None` when the app does not say, or when the content
     /// is rich (embedded objects) and cannot be compared as plain text.
     pub async fn read_text(&self, element: &Element) -> Option<String> {
+        self.whole_text(&element.obj).await
+    }
+
+    async fn whole_text(&self, field: &ObjRef) -> Option<String> {
         #[cfg(test)]
         if let Some(shown) = tests::field_reading() {
             return shown;
         }
         let conn = self.connection().await.ok()?;
-        let reply = call_for(TEXT_CALL_TIMEOUT, &conn, &element.obj, TEXT, "GetText", &(0i32, -1i32)).await?;
+        let reply = call_for(TEXT_CALL_TIMEOUT, &conn, field, TEXT, "GetText", &(0i32, -1i32)).await?;
         let text: String = reply.body().deserialize().ok()?;
         (!text.contains('\u{fffc}')).then_some(text)
     }
@@ -1751,6 +1755,45 @@ impl SceneClient {
         }
         let conn = self.connection().await.ok()?;
         text_of(&conn, field.clone(), &std::sync::atomic::AtomicUsize::new(MOST), DEEP).await
+    }
+
+    /// What `field`, which is no password, holds, and whether it says so only as a whole and not by its parts. `way`: how it said it before, for
+    /// the two are not the same letter by letter.
+    pub(crate) async fn what_it_holds(&self, field: &ObjRef, way: Option<bool>) -> Option<(String, bool)> {
+        #[cfg(test)]
+        if let Some(said) = tests::OTHERS.with_borrow(|others| others.as_ref().and_then(|others| others(field))) {
+            return said.map(|says| (says, false));
+        }
+        if way != Some(true)
+            && let Some(says) = self.text_in(field).await
+        {
+            return Some((says, false));
+        }
+        if way == Some(false) { None } else { self.whole_text(field).await.map(|says| (says, true)) }
+    }
+
+    /// The fields of the window of `olhar`. `None` when it does not tell.
+    pub(crate) async fn fields_of(&self, olhar: &Olhar) -> Option<Campos> {
+        const LISTS_IN: Duration = Duration::from_millis(400);
+        #[cfg(test)]
+        if let Some(said) = tests::FIELDS.with_borrow(|fields| fields.as_ref().map(|fields| fields())) {
+            return said;
+        }
+        #[cfg(test)]
+        if !self.has_app().await {
+            return Some(Campos { all: Vec::new(), is_all: true });
+        }
+        let conn = self.connection().await.ok()?;
+        tokio::time::timeout(LISTS_IN, fields_in(&conn, &olhar.frame, olhar.is_browser)).await.ok()?
+    }
+
+    /// Whether anybody may be asked what a field holds: most tests have no app.
+    pub(crate) async fn tells_of_fields(&self) -> bool {
+        #[cfg(test)]
+        if !self.has_app().await {
+            return tests::SAYS.with_borrow(Option::is_some) || tests::FIELDS.with_borrow(Option::is_some);
+        }
+        true
     }
 
     /// Whether the next letter goes behind all that this field holds, and takes the place of nothing. Where it would not, the caret is put there.
@@ -2520,6 +2563,11 @@ impl Olhar {
         }
     }
 
+    /// The same field, unless it is one of a password.
+    pub(crate) fn readable(&self) -> Option<ObjRef> {
+        self.campo().filter(|_| self.foco.iter().all(|has| has.role != ROLE_PASSWORD)).map(|(field, _)| field)
+    }
+
     /// Whether the keyboard is in a field of the browser itself, as the one for the address.
     pub(crate) fn writes_beside_the_page(&self) -> bool {
         matches!(&self.foco[..], [Foco { is_field: true, in_page: false, .. }])
@@ -2688,6 +2736,70 @@ async fn olhar_de(conn: &zbus::Connection, frame: &ObjRef, is_browser: bool) -> 
         Caixa { obj, name: name.unwrap_or_default(), is_box, marks }
     });
     Some(Olhar { frame: frame.clone(), pagina, is_browser, foco, caixas: join_all(boxes).await })
+}
+
+/// The fields of a window that may be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Campos {
+    pub(crate) all: Vec<ObjRef>,
+    /// Whether there are no others.
+    pub(crate) is_all: bool,
+}
+
+/// The fields of the pages of `frame`, those out of sight as well, and without a page those of the window. None of a password, a code or a card.
+async fn fields_in(conn: &zbus::Connection, frame: &ObjRef, is_browser: bool) -> Option<Campos> {
+    const ANY: [i32; 5] = [-1; 5];
+    const LEVELS: usize = 4;
+    const MOST_PAGES: usize = 32;
+    let pages_in = |place: ObjRef| async move { matches(conn, &place, DOCUMENT_ROLES.iter().copied(), STATE_SHOWING).await };
+    // A search stops at the border of a page, so what is framed in one is looked for there.
+    let (mut pages, mut level, mut is_all) = (Vec::<ObjRef>::new(), pages_in(frame.clone()).await?, true);
+    for depth in 0.. {
+        level.retain(|page| !pages.contains(page));
+        if level.is_empty() {
+            break;
+        }
+        if depth == LEVELS || pages.len() + level.len() > MOST_PAGES {
+            is_all = false;
+            break;
+        }
+        let below = join_all(level.iter().cloned().map(pages_in)).await;
+        pages.append(&mut level);
+        is_all &= below.iter().all(Option::is_some);
+        level.extend(below.into_iter().flatten().flatten());
+    }
+    if pages.is_empty() {
+        if is_browser {
+            return None;
+        }
+        pages.push(frame.clone());
+    }
+    let looks = pages.iter().map(|page| async move {
+        // One that is written in as a whole is one field.
+        if read_states(conn, page).await? >> STATE_EDITABLE & 1 == 1 { Some(vec![page.clone()]) } else { matches_all(conn, page, ANY, 1 << STATE_EDITABLE).await }
+    });
+    let mut known = HashSet::new();
+    let mut listed = Vec::new();
+    for found in join_all(looks).await {
+        is_all &= found.as_ref().is_some_and(|found| found.len() < MAX_MATCHES as usize);
+        listed.extend(found.into_iter().flatten().filter(|obj| known.insert(obj.clone())));
+    }
+    let looks = listed.into_iter().map(|obj| async move {
+        let (role, name, above) = tokio::join!(read_role(conn, &obj), property(conn, &obj, "Name"), parent(conn, &obj));
+        (obj, role, name.unwrap_or_default(), above)
+    });
+    let mut all = Vec::new();
+    for (obj, role, name, above) in join_all(looks).await {
+        match role {
+            // The paragraphs of an editor are read with it.
+            _ if above.is_some_and(|above| known.contains(&above)) => {}
+            None => is_all = false,
+            Some(ROLE_PASSWORD) => {}
+            Some(_) if crate::risk::is_secret("entry", &name) => {}
+            Some(_) => all.push(obj),
+        }
+    }
+    Some(Campos { all, is_all })
 }
 
 /// The page that `frame` shows, and not what is framed in it. `None` when that is not told in [`PAGES_IN`], and also for two side by side.
@@ -3748,6 +3860,10 @@ pub(crate) mod tests {
         pub(crate) static CARET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         /// Where the caret of the field is in a test and what is before it. Without it nobody asks, and a space comes up as in the Editor.
         pub(crate) static CURSOR: std::cell::RefCell<Option<Box<dyn Fn() -> Option<(i32, String)>>>> = const { std::cell::RefCell::new(None) };
+        /// The fields of the window in a test, `None` for one that does not tell. Without it there is none but the one with the keyboard.
+        pub(crate) static FIELDS: std::cell::RefCell<Option<Box<dyn Fn() -> Option<Campos>>>> = const { std::cell::RefCell::new(None) };
+        /// What those hold that are not the one with the keyboard, and nothing for that one.
+        pub(crate) static OTHERS: std::cell::RefCell<Option<Box<dyn Fn(&ObjRef) -> Option<Option<String>>>>> = const { std::cell::RefCell::new(None) };
         /// What the field with the keyboard holds in a test. Without it the bus is asked.
         pub(crate) static SAYS: std::cell::RefCell<Option<Box<dyn Fn() -> Option<String>>>> = const { std::cell::RefCell::new(None) };
     }
@@ -4150,6 +4266,89 @@ pub(crate) mod tests {
     impl Page {
         fn get_attribute_value(&self, name: &str) -> String {
             if name == self.0 { "http://app.test/a".into() } else { String::new() }
+        }
+    }
+
+    /// One thing of an app: what it is, what it says, and what a search in it finds, pages and fields.
+    #[derive(Clone, Default)]
+    struct Thing {
+        role: u32,
+        name: &'static str,
+        is_editable: bool,
+        above: &'static str,
+        pages: &'static [&'static str],
+        fields: &'static [&'static str],
+    }
+
+    fn refs(paths: &[&str]) -> Vec<(String, OwnedObjectPath)> {
+        paths.iter().map(|path| (":1.1".to_string(), OwnedObjectPath::try_from(path.to_string()).unwrap())).collect()
+    }
+
+    struct Named(Thing);
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl Named {
+        fn get_role(&self) -> u32 {
+            self.0.role
+        }
+
+        fn get_state(&self) -> Vec<u32> {
+            vec![if self.0.is_editable { 1 << STATE_EDITABLE } else { 0 }, 0]
+        }
+
+        #[zbus(property)]
+        fn name(&self) -> String {
+            self.0.name.into()
+        }
+
+        #[zbus(property)]
+        fn parent(&self) -> (String, OwnedObjectPath) {
+            refs(&[self.0.above]).remove(0)
+        }
+    }
+
+    struct Searched(Thing);
+
+    type Rule = (Vec<i32>, i32, std::collections::HashMap<String, String>, i32, Vec<i32>, i32, Vec<String>, i32, bool);
+
+    #[zbus::interface(name = "org.a11y.atspi.Collection")]
+    impl Searched {
+        fn get_matches(&self, rule: Rule, _sort: u32, _count: i32, _all: bool) -> Vec<(String, OwnedObjectPath)> {
+            // Of any role are the fields. None of these is told to be in sight.
+            let wants_fields = rule.4 == [-1; 5] && rule.0[0] as u32 == 1 << STATE_EDITABLE;
+            refs(if wants_fields { self.0.fields } else { self.0.pages })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fields_of_a_page_are_found_in_its_frames_and_none_of_a_password() {
+        const ENTRY: u32 = 79;
+        let field = |name, above| Thing { role: ENTRY, name, is_editable: true, above, ..Thing::default() };
+        let page = |above, pages, fields| Thing { role: DOCUMENT_ROLES[2], above, pages, fields, ..Thing::default() };
+        let things = [
+            ("/browser", Thing { above: "/root", pages: &["/page"], fields: &["/bar"], ..Thing::default() }),
+            ("/app", Thing { above: "/root", fields: &["/bar"], ..Thing::default() }),
+            ("/bar", field("Endereço", "/app")),
+            ("/page", page("/browser", &["/framed"], &["/subject", "/editor", "/paragraph", "/password", "/card"])),
+            ("/subject", field("Assunto", "/page")),
+            ("/editor", field("Corpo", "/page")),
+            ("/paragraph", Thing { role: 73, ..field("", "/editor") }),
+            ("/password", Thing { role: ROLE_PASSWORD, ..field("Senha", "/page") }),
+            ("/card", field("Número do cartão", "/page")),
+            ("/framed", Thing { is_editable: true, ..page("/page", &[], &["/line"]) }),
+        ];
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut app = zbus::connection::Builder::async_io_unix_stream(theirs).server(zbus::Guid::generate()).unwrap().p2p();
+        for (path, thing) in things {
+            app = app.serve_at(path, Named(thing.clone())).unwrap().serve_at(path, Searched(thing)).unwrap();
+        }
+        let dive = zbus::connection::Builder::async_io_unix_stream(ours).p2p().build();
+        let (app, dive) = tokio::join!(app.build(), dive);
+        let (_app, dive) = (app.unwrap(), dive.unwrap());
+        let at = |path: &str| ObjRef::for_test(":1.1", path);
+        for (window, is_browser, fields) in [("/browser", true, Some(&["/subject", "/editor", "/framed"][..])), ("/app", false, Some(&["/bar"][..])), ("/app", true, None)] {
+            let found = fields_in(&dive, &at(window), is_browser).await;
+            assert_eq!(found, fields.map(|fields| Campos { all: fields.iter().copied().map(at).collect(), is_all: true }), "{window} {is_browser}");
         }
     }
 

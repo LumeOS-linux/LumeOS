@@ -150,6 +150,9 @@ pub struct Question {
     /// The window shows that something in it is not saved, and this closes it.
     #[serde(default)]
     pub loses: bool,
+    /// A field that this may send did not tell what it holds, and nothing else of the question says so.
+    #[serde(default)]
+    pub unread: bool,
     /// `what` is only what the model calls it.
     #[serde(default)]
     pub guess: bool,
@@ -184,6 +187,12 @@ impl Question {
     pub fn line(&self) -> String {
         pt::line(self)
     }
+
+    /// All that stands on the card: the same, and below it what the user has to look at themselves before something is sent.
+    pub fn shown(&self) -> String {
+        let line = self.line();
+        if matches!(self.does, Does::Send | Does::SendUnseen) { format!("{line}\n{}", pt::LOOK_WHO) } else { line }
+    }
 }
 
 /// How the daemon begins to say that a click was no yes, before the word for why. The question stays open then.
@@ -213,6 +222,8 @@ pub mod pt {
     pub const WINDOW_GONE: &str = "Não fiz: a janela já fechou.";
     pub const TWINS: &str = "Não fechei: há duas janelas iguais. Traga a certa para a frente.";
     pub const MENU_CLOSED: &str = "Não cliquei: o menu fechou enquanto eu perguntava. Peça de novo.";
+    /// The Dive does not read who gets it.
+    pub const LOOK_WHO: &str = "Confira para quem vai.";
     pub const LOSES: &str = "O que não foi salvo se perde.";
     pub const ASKING: &str = "Estou esperando a sua resposta.";
 
@@ -229,6 +240,11 @@ pub mod pt {
             "another_window" => "Esta não é a janela do Dive que o sistema abriu, e por ela o «sim» não vale. Saia da sessão e entre de novo.",
             _ => "Isto não contou como resposta: não deu para saber de que aparelho veio. Use o mouse, o touchpad ou a tela deste computador.",
         }
+    }
+
+    fn begins_small(text: &str) -> String {
+        let mut letters = text.chars();
+        letters.next().map(|first| first.to_lowercase().chain(letters).collect()).unwrap_or_default()
     }
 
     pub fn line(question: &Question) -> String {
@@ -282,6 +298,7 @@ pub mod pt {
                 format!("Clico em {}{inside}{sends}{code}", named("algo que não sei o que é"))
             }
         };
+        let act = if question.unread && question.does != Does::SendUnseen { format!("{UNSEEN} {}", begins_small(&act)) } else { act };
         // What was read of a payment stands in the line already. When nothing was, this is all there is.
         let told = question.does == Does::LetIn || question.does == Does::Pay && question.deal != Deal::default();
         let near = Some(quoted(&question.near, TEXT_MAX)).filter(|near| !near.is_empty() && !told);
@@ -518,6 +535,7 @@ mod tests {
             code: false,
             deal: Deal::default(),
             gains: Vec::new(),
+            unread: false,
             guess: false,
             in_menu: false,
             already: None,
@@ -633,11 +651,21 @@ mod tests {
         assert_eq!(other.line(), "Clico em «OK», com o texto «Assinar o plano»? · loja.exemplo.com");
         let send = Question { does: Does::Send, text: Some("Mensagem: Chego às 8".into()), ..press("Enviar") };
         assert_eq!(send.line(), "Clico em «Enviar» e envio «Mensagem: Chego às 8»? · loja.exemplo.com");
+        assert_eq!(send.shown(), "Clico em «Enviar» e envio «Mensagem: Chego às 8»? · loja.exemplo.com\nConfira para quem vai.");
+        let by_enter = Question { keys: Some("Ctrl+Enter".into()), ..send.clone() };
+        assert!(by_enter.shown().ends_with(pt::LOOK_WHO) && Question { does: Does::SendUnseen, ..by_enter }.shown().ends_with(pt::LOOK_WHO));
+        for does in [Does::Press, Does::Pay, Does::LetIn, Does::Close] {
+            let other = Question { does, ..send.clone() };
+            assert_eq!(other.shown(), other.line());
+        }
         let unread = Question { text: Some(String::new()), ..send.clone() };
         assert_eq!(unread.line(), "Clico em «Enviar» e envio um texto que não consegui ler? · loja.exemplo.com");
         let unseen = Question { does: Does::SendUnseen, ..unread.clone() };
         assert_eq!(unseen.line(), "Não consigo ler o texto desta janela. Confira antes: clico em «Enviar»? · loja.exemplo.com");
         assert_eq!(Question { what: "Mensagem".into(), keys: Some("Return".into()), ..unseen }.line(), "Não consigo ler o texto desta janela. Confira antes: envio o que está em «Mensagem»? · loja.exemplo.com");
+        let nameless = Question { does: Does::Press, what: String::new(), unread: true, ..unread.clone() };
+        assert_eq!(nameless.line(), "Não consigo ler o texto desta janela. Confira antes: clico em algo que não sei o que é? · loja.exemplo.com");
+        assert_eq!(Question { what: "seta".into(), guess: true, ..nameless }.line(), "Não consigo ler o texto desta janela. Confira antes: clico no que o modelo chama de «seta»? Não sei o nome do botão. · loja.exemplo.com");
         let blind = Question { does: Does::InApp(InApp::PressBlind), what: "Papo".into(), keys: Some("Enter".into()), site: Vec::new(), ..unread.clone() };
         assert_eq!(blind.line(), "Não consigo ler o texto desta janela. Confira antes: aperto Enter em «Papo»?");
         let code = Question { code: true, ..send.clone() };
