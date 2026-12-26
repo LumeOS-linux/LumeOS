@@ -996,3 +996,14 @@ async fn with_an_older_lume_comp_a_dive_that_may_act_only_looks_until_there_is_a
     assert!(may_act());
     LET.set(false);
 }
+
+/// Where the user let it act such a window is sent as it acts, so no answer says that it never is.
+#[tokio::test]
+async fn where_it_may_act_no_answer_promises_what_is_so_only_where_it_looks() {
+    use crate::onde::{LET, PRIVATE_IN_SIGHT, held_back};
+    let says = || [not_done(PRIVATE_IN_SIGHT, None), held_back(PRIVATE_IN_SIGHT).unwrap().to_string()];
+    assert!(says().iter().all(|said| said.contains("nunca envio")));
+    LET.set(true);
+    assert!(says().iter().all(|said| !said.contains("nunca") && said.contains("não envio quando só olho") && said.contains("Minimize-a")));
+    LET.set(false);
+}

@@ -4,6 +4,7 @@
 
 mod canvas;
 mod ipc;
+mod letting;
 mod orb;
 mod panel;
 mod question;
@@ -36,6 +37,7 @@ use cosmic::iced::{
 use cosmic::widget::{Canvas, Id, mouse_area, svg, text_input};
 use cosmic::{Application, Element, executor};
 use lume_dive_core::config::{DiveConfig, DiveEngine, TOLD};
+use lume_dive_core::let_act::TOLD_OF_ACTS;
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::protocol::{Accessibility, Beside, ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus};
 use lume_dive_core::question::{NOT_COUNTED, pt};
@@ -324,6 +326,13 @@ enum Msg {
     Keyboard(window::Id, bool),
     SelectEngine(DiveEngine),
     SelectMode(DiveMode),
+    /// The user asks to read what it does when it acts.
+    ReadOfActs,
+    LetAct(letting::Touch),
+    /// What came of the click that lets it.
+    LetTold(Result<(), String>),
+    /// It only looks again.
+    TakeBack,
     SelectFastModel(String),
     SelectDeepModel(String),
     SelectOutput(String),
@@ -425,6 +434,8 @@ struct DiveApp {
     question: Option<question::Asked>,
     /// The one that the user said yes to, until the daemon knows whether that counts. It is not shown: it may be over what is clicked.
     unsure: Option<question::Asked>,
+    /// What the user reads before they let the Dive act. It takes the place of the answer.
+    letting: Option<letting::Notice>,
     sent: Option<Sent>,
     prompts: u64,
     /// The last turn that the daemon said runs or ended.
@@ -583,6 +594,10 @@ impl DiveApp {
         }
         if let Some(asked) = &self.question {
             rects.push(centred(panel::TOP + PILL_H + 8.0, question::WIDTH, asked.height()));
+            return rects;
+        }
+        if let Some(notice) = self.letting.as_ref().filter(|_| !self.settings_open) {
+            rects.push(centred(panel::TOP + PILL_H + 8.0, question::WIDTH, notice.height()));
             return rects;
         }
         // While the Dive works all of it but the pill lets the clicks through, its own as well.
@@ -1040,6 +1055,11 @@ impl DiveApp {
         !self.waits_for_the_click() && self.bubble_updated_at.is_some_and(|at| at.elapsed() > bubble_ttl(&self.bubble_text))
     }
 
+    /// Whether the user may let the Dive act now: it is on, nothing runs, and the daemon says that this computer can do it.
+    fn may_let(&self) -> bool {
+        self.daemon_connected && self.config.enabled && !self.comes_on() && self.status.may_be_let && !self.status.let_to_act && !self.is_busy()
+    }
+
     /// Whether the user has to read what goes to the AI before the button turns the Dive on.
     fn has_to_read(&self) -> bool {
         self.status.has_to_tell && self.turns_on() && !self.asks_for_the_ai()
@@ -1073,6 +1093,7 @@ impl DiveApp {
         self.bubble_updated_at.is_none()
             && self.voice_partial.trim().is_empty()
             && self.question.is_none()
+            && self.letting.is_none()
             && !self.settings_open
             && !self.has_work()
             && !self.offers_control()
@@ -1092,6 +1113,9 @@ impl DiveApp {
     fn bubble_height(&self) -> f32 {
         if let Some(asked) = self.question.as_ref().filter(|_| !self.settings_open) {
             return asked.height();
+        }
+        if let Some(notice) = self.letting.as_ref().filter(|_| !self.settings_open) {
+            return notice.height();
         }
         let Some(mut said) = self.current_bubble().filter(|_| !self.settings_open) else { return 0.0 };
         if self.is_folded() {
@@ -1135,7 +1159,7 @@ impl DiveApp {
         }
         off.then(|| {
             // What it says ends with what to click, and any other notice would stand between the two.
-            let tells = TELLS.replace("IA_NAME", self.config.engine.answering().0.label());
+            let tells = tells(self.config.engine.answering().0.label(), self.status.let_to_act);
             let (off, why) = if self.status.has_to_tell { (tells.as_str(), None) } else { (DIVE_OFF, self.status.off_notice.as_deref()) };
             [Some(off), why, self.status.accessibility.and_then(a11y_text)].into_iter().flatten().collect::<Vec<_>>().join("\n")
         })
@@ -1323,6 +1347,21 @@ const TELLS: &str = "O Dive está desligado. Antes de ligar, leia.\n\
      A tela do celular ou do tablet espelhada (Mirror, scrcpy) também: com ela à vista, ele não envia nada.\n\
      Para parar uma resposta, use o botão de parar, na janela do Dive. Quando o balão disser, Esc duas vezes também para.\n\
      Ligar o Dive também liga a acessibilidade do sistema: os outros programas da sua conta passam a poder ler o texto das janelas. Ao desligar o Dive, ela volta ao que era.";
+/// Of that text, what is so only where it only looks, and what the user reads instead where they let it act.
+const WHERE_IT_ACTS: [(&str, &str); 3] = [
+    ("Neste computador ele só olha e conversa: não clica, não escreve e não abre programas.", "Você já o liberou para agir neste computador: ele clica, escreve e abre programas. Para voltar atrás, abra os ajustes do Dive."),
+    (
+        "Gerenciadores de senhas que ele conhece (Bitwarden, KeePassXC, 1Password, Enpass, Senhas e Chaves): a janela deles nunca é enviada, e com um deles à vista ele não envia nada e avisa. Outros ele não reconhece, e talvez nem a extensão deles no navegador.",
+        "Ao agir, ele envia à IA a foto da tela como ela está, também com um gerenciador de senhas ou a tela do celular à vista.",
+    ),
+    ("A tela do celular ou do tablet espelhada (Mirror, scrcpy) também: com ela à vista, ele não envia nada.", "Com uma janela da sua lista de privadas à vista, nada é enviado e o Dive avisa."),
+];
+
+fn tells(ai: &str, is_let: bool) -> String {
+    let whole = TELLS.replace("IA_NAME", ai);
+    if is_let { WHERE_IT_ACTS.iter().fold(whole, |text, (looks, acts)| text.replace(looks, acts)) } else { whole }
+}
+
 const UNDERSTOOD: &str = "Entendi, ligar";
 /// On the same button until the end of the text was in view: it is there, and takes no click.
 const READ_ON: &str = "Role o texto até o fim para poder ligar";
@@ -1333,6 +1372,11 @@ const OTHER_AI: &str = "O Dive está configurado para o Gemini, que esta versão
 const CHANGE_AI: &str = "Trocar para o Claude";
 /// In the place of the button that lets it act, where nobody let it.
 const ONLY_LOOKS_HERE: &str = "Neste computador ele só olha e conversa";
+/// The user let it, and the lume-comp that runs is older.
+const NOT_ABLE_YET: &str = "Liberado, mas só olha até você atualizar o LumeOS e entrar de novo na sessão";
+const LET_IT_ACT: &str = "Deixar agir…";
+const TAKE_BACK: &str = "Voltar a só olhar";
+const MAY_ACT_NOW: &str = "Pronto: o Dive já pode agir neste computador. Para voltar atrás, abra os ajustes dele.";
 
 const DIVE_OFF: &str = "Dive is off. Nothing on your screen is read or sent.\nTurning it on also turns on accessibility: apps then \
      describe what their windows show, and every program of your account can read that.";
@@ -1572,6 +1616,7 @@ impl Application for DiveApp {
             going: Going::default(),
             question: None,
             unsure: None,
+            letting: None,
             sent: None,
             prompts: 0,
             told_turn: 0,
@@ -1612,7 +1657,13 @@ impl Application for DiveApp {
 
     /// One Esc on the HUD is a no. Two stop everything, and lume-comp sees to that.
     fn on_escape(&mut self) -> Task<Msg> {
-        if self.question.is_some() { self.answer(false) } else { self.escaped() }
+        if self.question.is_some() {
+            self.answer(false)
+        } else if self.letting.take().is_some() {
+            self.sync_panel()
+        } else {
+            self.escaped()
+        }
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
@@ -1627,7 +1678,7 @@ impl Application for DiveApp {
                 if [COMING_ON, COMING_ON_TO_LOOK].contains(&self.bubble_text.as_str()) {
                     self.bubble_text.clear();
                 }
-                (self.question, self.unsure) = (None, None);
+                (self.question, self.unsure, self.letting) = (None, None, None);
                 // Another daemon counts anew. What was answered already is not waited for, for nobody may tell of it now; the
                 // answer to the rest comes by itself.
                 self.told_turn = 0;
@@ -1641,6 +1692,10 @@ impl Application for DiveApp {
                 DaemonEvent::Status { status } => {
                     let was_busy = self.is_busy();
                     let was = std::mem::replace(&mut self.status, status);
+                    if !self.may_let() {
+                        // Something runs, it was let, or nobody may any more.
+                        self.letting = None;
+                    }
                     // An offer waits in the bubble that is there, and opens none at every login.
                     let a11y = self.status.accessibility != was.accessibility
                         && (self.status.accessibility == Some(Accessibility::NoWayBack) || self.off_text().is_some() && self.current_bubble().is_some());
@@ -1725,7 +1780,7 @@ impl Application for DiveApp {
                 }
                 DaemonEvent::Asked { question } => {
                     self.question = Some(question::Asked::new(question));
-                    self.unsure = None;
+                    (self.unsure, self.letting) = (None, None);
                     self.settings_open = false;
                     self.drag = None;
                     if let Some(asked) = &self.question {
@@ -2009,7 +2064,7 @@ impl Application for DiveApp {
                 self.notice_waits = false;
                 self.stays_out = false;
                 self.hud_visible = false;
-                (self.question, self.unsure) = (None, None);
+                (self.question, self.unsure, self.letting) = (None, None, None);
                 self.settings_open = false;
                 self.drag = None;
                 let voice = self.status.voice_listening.then_some(ClientRequest::VoiceStop);
@@ -2165,6 +2220,45 @@ impl Application for DiveApp {
                     }
                     Err(why) => return self.update(Msg::RequestResult(Err(why))),
                 }
+            }
+            Msg::ReadOfActs => {
+                if self.may_let() {
+                    let stop = if self.status.one_escape { "aperte Esc" } else { "aperte Esc duas vezes" };
+                    self.letting = Some(letting::Notice::new(stop));
+                    self.settings_open = false;
+                }
+                return Task::batch([self.sync_panel(), self.sync_guides()]);
+            }
+            Msg::LetAct(touch) => {
+                let Some(notice) = &mut self.letting else { return Task::none() };
+                match notice.touch(touch) {
+                    Some(letting::Said::Lets(since_ms)) => {
+                        let at = Some(notice.lets_at(panel::WIDTH, panel::TOP + PILL_H + 8.0));
+                        let ask = ClientRequest::LetAct { told: Some(TOLD_OF_ACTS), at, since_ms };
+                        return cosmic::task::future(async move { Msg::LetTold(ipc::says_yes(ask).await) });
+                    }
+                    Some(letting::Said::NotNow) => self.letting = None,
+                    None => {}
+                }
+                return self.sync_panel();
+            }
+            Msg::LetTold(said) => {
+                match (said, &mut self.letting) {
+                    (Ok(()), _) => {
+                        self.letting = None;
+                        self.say(MAY_ACT_NOW.into());
+                    }
+                    (Err(why), Some(notice)) => notice.stays(match why.strip_prefix(NOT_COUNTED) {
+                        Some(why) => pt::not_counted(why).replace("em «Sim»", "no botão"),
+                        None => why,
+                    }),
+                    (Err(why), None) => return self.update(Msg::RequestResult(Err(why))),
+                }
+                return self.sync_panel();
+            }
+            Msg::TakeBack => {
+                let ask = ClientRequest::LetAct { told: None, at: None, since_ms: 0 };
+                return cosmic::task::future(async move { Msg::RequestResult(ipc::says_yes(ask).await) });
             }
             Msg::PromptTaken(number, said) => {
                 if self.stopped.take_if(|stopped| *stopped == number).is_some() {
@@ -2326,7 +2420,7 @@ impl DiveApp {
 
     /// Ends what runs or is on its way, and the microphone.
     fn stop(&mut self) -> Task<Msg> {
-        (self.question, self.unsure) = (None, None);
+        (self.question, self.unsure, self.letting) = (None, None, None);
         let stops = self.what_stops();
         let written = self.lets_go();
         Task::batch([self.sync_panel(), self.ends(written, stops, None)])
@@ -2515,6 +2609,8 @@ impl DiveApp {
             col = col.push(self.view_settings_card());
         } else if let Some(asked) = &self.question {
             col = col.push(asked.view(Msg::Question));
+        } else if let Some(notice) = &self.letting {
+            col = col.push(notice.view(Msg::LetAct));
         } else if let Some(bubble) = self.current_bubble() {
             let is_folded = self.is_folded();
             let bubble = if is_folded { folded(&bubble) } else { bubble };
@@ -2594,7 +2690,10 @@ impl DiveApp {
 
         // Mode row
         let mode_row = if self.status.only_looks_here {
-            row![section_label("Mode"), text(ONLY_LOOKS_HERE).size(12.0).class(cosmic::theme::Text::Color(muted))]
+            let says = if self.status.let_to_act { NOT_ABLE_YET } else { ONLY_LOOKS_HERE };
+            row![section_label("Mode"), text(says).size(12.0).class(cosmic::theme::Text::Color(muted))]
+                .push_maybe(self.may_let().then(|| chip(LET_IT_ACT, false, Msg::ReadOfActs)))
+                .push_maybe(self.status.let_to_act.then(|| chip(TAKE_BACK, false, Msg::TakeBack)))
         } else {
             row![
                 section_label("Mode"),
@@ -2609,6 +2708,7 @@ impl DiveApp {
                     Msg::SelectMode(DiveMode::Guide),
                 ),
             ]
+            .push_maybe(self.status.let_to_act.then(|| chip(TAKE_BACK, false, Msg::TakeBack)))
         }
         .spacing(6)
         .align_y(Alignment::Center);
@@ -2961,6 +3061,77 @@ mod tests {
         assert!(yes.has((x, y)) && !yes.has((no, y)));
         assert!(yes.y >= f64::from(top) && yes.y + yes.height <= f64::from(top + asked.height()));
         assert!(!yes.has((x, yes.y - 1.0)) && !yes.has((yes.x + yes.width, y)));
+    }
+
+    /// The computer of a user, with the Dive on and nothing running.
+    fn at_home() -> (DiveApp, DiveStatus) {
+        let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+        let status = DiveStatus { only_looks_here: true, may_be_let: true, mode: DiveMode::Guide, ..DiveStatus::default() };
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Event(DaemonEvent::Status { status: status.clone() })));
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Event(DaemonEvent::ConfigUpdated { config: DiveConfig { enabled: true, default_mode: DiveMode::Guide, ..DiveConfig::default() } })));
+        (hud, status)
+    }
+
+    #[test]
+    fn the_user_reads_what_it_does_before_they_let_it_act() {
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let (mut hud, status) = at_home();
+        hud.settings_open = true;
+        let _ = hud.update(Msg::ReadOfActs);
+        assert!(hud.letting.is_some() && !hud.settings_open && !hud.takes_keyboard());
+        let card = hud.interactive_rects()[1];
+        assert!(card.y + card.height <= panel::size(false, hud.bubble_height()).height);
+        let at = hud.letting.as_ref().unwrap().lets_at(panel::WIDTH, panel::TOP + PILL_H + 8.0);
+        assert!(at.x >= card.x.into() && at.y + at.height <= f64::from(card.y + card.height));
+        // What the daemon says of the click stands there, also a reason that this version does not know.
+        for (why, says) in [(format!("{NOT_COUNTED}program"), "veio de um programa"), (format!("{NOT_COUNTED}mixed"), "Clique de novo no botão"), (format!("{NOT_COUNTED}x"), "de que aparelho veio"), ("Nada mudou: x".into(), "Nada mudou: x")] {
+            let _ = hud.update(Msg::LetTold(Err(why)));
+            assert!(hud.letting.as_ref().unwrap().note().unwrap().contains(says), "{says}");
+        }
+        let _ = hud.update(Msg::LetTold(Ok(())));
+        assert!(hud.letting.is_none() && hud.current_bubble().as_deref() == Some(MAY_ACT_NOW));
+        // A question, a request, Esc and closing it take its place, and it does not come back by itself.
+        let busy = DiveStatus { phase: DivePhase::Thinking, ..status.clone() };
+        for ends in [event(DaemonEvent::Asked { question: question::tests::question(1) }), event(DaemonEvent::Status { status: busy }), Msg::HideHud, Msg::Daemon(DaemonSignal::Disconnected), Msg::LetAct(letting::Touch::Release(false))] {
+            let (mut hud, _) = at_home();
+            let _ = hud.update(Msg::ReadOfActs);
+            let _ = hud.update(Msg::LetAct(letting::Touch::Press(false)));
+            let _ = hud.update(ends.clone());
+            assert!(hud.letting.is_none(), "{ends:?}");
+        }
+        let (mut hud, _) = at_home();
+        let _ = hud.update(Msg::ReadOfActs);
+        let _ = hud.on_escape();
+        assert!(hud.letting.is_none());
+        // Where nobody may let it there is nothing to read.
+        for (off, status) in [(true, status.clone()), (false, DiveStatus { may_be_let: false, ..status.clone() }), (false, DiveStatus { let_to_act: true, ..status.clone() })] {
+            let (mut hud, _) = at_home();
+            hud.config.enabled = !off;
+            let _ = hud.update(event(DaemonEvent::Status { status }));
+            let _ = hud.update(Msg::ReadOfActs);
+            assert!(hud.letting.is_none());
+        }
+    }
+
+    /// What is never sent where it only looks may be sent once the user let it act: no text says otherwise there.
+    #[test]
+    fn where_it_may_act_nothing_promises_what_is_so_only_where_it_looks() {
+        for (looks, _) in WHERE_IT_ACTS {
+            assert_eq!(TELLS.matches(looks).count(), 1, "{looks}");
+        }
+        assert!(tells("Claude", false).contains("nunca é enviada") && !tells("Claude", false).contains("IA_NAME"));
+        let (mut hud, status) = at_home();
+        for (enabled, only_looks_here, has_to_tell) in [(true, false, false), (true, true, false), (false, false, true), (false, true, true), (false, false, false)] {
+            hud.config.enabled = enabled;
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Event(DaemonEvent::Status { status: DiveStatus { let_to_act: true, only_looks_here, has_to_tell, ..status.clone() } })));
+            hud.tell_off();
+            for said in [hud.off_text(), hud.current_bubble(), hud.on_text().map(Into::into), Some(NOT_ABLE_YET.into()), Some(MAY_ACT_NOW.into())].into_iter().flatten() {
+                for promise in ["nunca é enviad", "nunca envi", "não envia nada e avisa", "ele só olha e conversa"] {
+                    assert!(!said.contains(promise), "{promise}: {said}");
+                }
+            }
+        }
     }
 
     #[test]

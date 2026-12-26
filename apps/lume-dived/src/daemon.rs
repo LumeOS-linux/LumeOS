@@ -5608,7 +5608,7 @@ pub(crate) fn not_done(error: &str, what: Option<&str>) -> String {
     }
     let why = in_plain_words(error);
     if why == onde::SENT_NOTHING {
-        return why.into();
+        return onde::sent_nothing().into();
     }
     if why == INTERRUPTED {
         return "O pedido foi interrompido.".into();

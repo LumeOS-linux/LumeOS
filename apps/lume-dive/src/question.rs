@@ -30,13 +30,13 @@ mod no_a11y {
 
 pub const ARMS_AFTER: Duration = Duration::from_millis(700);
 pub const WIDTH: f32 = 420.0;
-const PAD: f32 = 12.0;
+pub(crate) const PAD: f32 = 12.0;
 const FOOT_H: f32 = 32.0;
 /// Fixed, so that the bench knows where to click.
 const BUTTON_W: f32 = 64.0;
 const GAP: f32 = 8.0;
-const LINE_H: f32 = 19.0;
-const LINE_SIZE: f32 = 14.0;
+pub(crate) const LINE_H: f32 = 19.0;
+pub(crate) const LINE_SIZE: f32 = 14.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Touch {
@@ -186,7 +186,7 @@ impl Asked {
 }
 
 /// The room that `said` takes in the card, measured with the font it is drawn with: nothing of it may be cut.
-fn drawn(said: &str) -> Size {
+pub(crate) fn drawn(said: &str) -> Size {
     <cosmic::Renderer as Renderer>::Paragraph::with_text(Text {
         content: said,
         bounds: Size::new(WIDTH - 2.0 * PAD, f32::INFINITY),

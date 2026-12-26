@@ -26,6 +26,11 @@ pub(crate) const ONLY_LOOKED: &str = "Neste computador o Dive só olha e convers
 pub(crate) const UNSURE: &str = "Não consegui conferir se este computador está liberado para o Dive agir, então não fiz nada na tela. Abra as configurações dele, na janela, e libere de novo.";
 /// The same, when a private window was in sight.
 pub(crate) const SENT_NOTHING: &str = "Há à vista uma janela que eu nunca envio (gerenciador de senhas, pedido de senha, ou a tela do celular ou do tablet), então não enviei nada: nem imagem, nem textos, nem títulos de janelas. Minimize-a e pergunte de novo.";
+/// The same where the user let the Dive act, which sends such a window then: here it only looks, by the mode that they chose.
+const SENT_NOTHING_WHERE_IT_ACTS: &str = "Há à vista uma janela que eu não envio quando só olho (gerenciador de senhas, pedido de senha, ou a tela do celular ou do tablet), então não enviei nada: nem imagem, nem textos, nem títulos de janelas. Minimize-a e pergunte de novo.";
+/// The same in the middle of an answer.
+const KEPT_BACK: &str = "Parei: apareceu uma janela que eu nunca envio (gerenciador de senhas, pedido de senha, ou a tela do celular ou do tablet), e daí em diante não enviei mais nada. Minimize-a e pergunte de novo.";
+const KEPT_BACK_WHERE_IT_ACTS: &str = "Parei: apareceu uma janela que eu não envio quando só olho (gerenciador de senhas, pedido de senha, ou a tela do celular ou do tablet), e daí em diante não enviei mais nada. Minimize-a e pergunte de novo.";
 /// The same for who asks to change it.
 pub(crate) const NOT_HERE: &str = "Neste computador o Dive só olha e conversa: ele não pode clicar nem escrever.";
 /// Why the Dive does not come on.
@@ -290,9 +295,14 @@ pub(crate) fn may_ask_to_act() -> Result<(), String> {
 
 /// What the user reads when a request ends in the middle for `why`. `None`: it is another reason.
 pub(crate) fn held_back(why: &str) -> Option<&'static str> {
-    [(PRIVATE_IN_SIGHT, "Parei: apareceu uma janela que eu nunca envio (gerenciador de senhas, pedido de senha, ou a tela do celular ou do tablet), e daí em diante não enviei mais nada. Minimize-a e pergunte de novo."), (MAY_BE_LOCKED, "Parei: a tela foi bloqueada ou deixou de estar à vista, e daí em diante não enviei mais nada."), (NOBODY_TOLD, "Parei: o sistema deixou de dizer quais janelas estão abertas, e daí em diante não enviei mais nada.")]
+    [(PRIVATE_IN_SIGHT, if is_let() { KEPT_BACK_WHERE_IT_ACTS } else { KEPT_BACK }), (MAY_BE_LOCKED, "Parei: a tela foi bloqueada ou deixou de estar à vista, e daí em diante não enviei mais nada."), (NOBODY_TOLD, "Parei: o sistema deixou de dizer quais janelas estão abertas, e daí em diante não enviei mais nada.")]
         .into_iter()
         .find_map(|(what, says)| why.starts_with(what).then_some(says))
+}
+
+/// [`SENT_NOTHING`] as it is on this machine.
+pub(crate) fn sent_nothing() -> &'static str {
+    if is_let() { SENT_NOTHING_WHERE_IT_ACTS } else { SENT_NOTHING }
 }
 
 /// Whether anything of the screen may go to a model right now: lume-comp says which windows there are, none in sight is private, and the
