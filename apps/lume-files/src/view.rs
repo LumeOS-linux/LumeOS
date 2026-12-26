@@ -2450,6 +2450,7 @@ pub fn selection_bar<'a>(tab: &'a Tab, content_w: f32) -> Option<Element<'a, Mes
     } else {
         bar.into()
     };
+    let bar = crate::float::holds(bar);
     Some(
         widget::container(bar)
             .width(Length::Fill)
