@@ -1493,6 +1493,26 @@ impl SceneClient {
         tokio::time::timeout(PAGES_IN, olhar_de(&conn, &was.frame, was.is_browser)).await.ok()?
     }
 
+    /// Whether the browser in `win` tells what is on a page of it, and not only that there is one.
+    pub(crate) async fn tells_of_its_page(&self, win: &WmWindow, wm: &WmState) -> bool {
+        #[cfg(test)]
+        if !self.has_app().await {
+            return tests::TELLS.with_borrow(|tells| tells.as_ref().is_none_or(|tells| tells()));
+        }
+        let look = async {
+            let conn = self.connection().await.ok()?;
+            let frame = find_frame(&conn, win, wm).await.ok()??;
+            let pages = matches(&conn, &frame, DOCUMENT_ROLES.iter().copied(), STATE_SHOWING).await?;
+            let fills = join_all(pages.iter().map(|page| async {
+                let (name, address, kids) = tokio::join!(property(&conn, page, "Name"), address(&conn, page), children(&conn, page));
+                // A panel of the browser is a document too.
+                !kids.is_empty() && !is_of_the_bar(&name.unwrap_or_default(), address.as_deref())
+            }));
+            Some(fills.await.into_iter().any(|fills| fills))
+        };
+        tokio::time::timeout(PAGES_IN * 2, look).await.ok().flatten().unwrap_or(false)
+    }
+
     /// The page of `win`, the window in front. `None` when it does not tell.
     pub(crate) async fn page_in(&self, win: &WmWindow, wm: &WmState) -> Option<PageNow> {
         #[cfg(test)]
@@ -1598,6 +1618,10 @@ impl SceneClient {
     pub async fn in_page(&self, element: &Element) -> bool {
         if element.page.is_some() {
             return true;
+        }
+        #[cfg(test)]
+        if tests::BESIDE.get() {
+            return false;
         }
         let Ok(conn) = self.connection().await else { return true };
         let asked = Instant::now();
@@ -2428,6 +2452,11 @@ impl Olhar {
             [field @ Foco { is_field: true, .. }] => Some((field.obj.clone(), field.name.clone())),
             _ => None,
         }
+    }
+
+    /// Whether the keyboard is in a field of the browser itself, as the one for the address.
+    pub(crate) fn writes_beside_the_page(&self) -> bool {
+        matches!(&self.foco[..], [Foco { is_field: true, in_page: false, .. }])
     }
 
     /// The same for one that says that it takes more than one line: a line break is a part of the text there.
@@ -3624,6 +3653,10 @@ pub(crate) mod tests {
     }
 
     thread_local! {
+        /// Whether the page is told of in a test. Without it it is.
+        pub(crate) static TELLS: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> = const { std::cell::RefCell::new(None) };
+        /// Whether what is listed is of the browser itself.
+        pub(crate) static BESIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Whether the caret goes to the end of the field in a test. Without it the bus is asked.
         pub(crate) static CARET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         /// What the field with the keyboard holds in a test. Without it the bus is asked.

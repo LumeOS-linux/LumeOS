@@ -278,6 +278,8 @@ pub(crate) struct SharedState {
     pub(crate) escrito: Option<crate::escrito::Escrito>,
     /// The text that broke off, for the request after that one.
     pub(crate) meio: Option<crate::continua::Meio>,
+    /// The windows of a browser that never told of the page they show, each with its title, see `muda.rs`.
+    pub(crate) mudas: HashSet<(String, String)>,
     /// The turn whose model was asked anew in another process: that one only read what was done, and may do it again.
     pub(crate) begun_anew: Option<u64>,
     /// Whether the last part of the last text is in its field. `None`: the field does not tell.
@@ -525,6 +527,7 @@ impl SharedState {
             vazio: None,
             escrito: None,
             meio: None,
+            mudas: HashSet::new(),
             begun_anew: None,
             entrou: None,
             stopped_by: None,
@@ -1560,6 +1563,7 @@ async fn rest(shared: &Arc<Mutex<SharedState>>) {
         }
         st.before.forget();
         st.meio = None;
+        st.mudas.clear();
         (st.worker_pool.clone(), st.aimer.clone(), st.eyes.clone(), st.warm_deep.clone())
     };
     tokio::join!(pool.rest(), aimer.rest(), eyes.rest(), deep.rest());
