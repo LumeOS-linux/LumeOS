@@ -55,6 +55,7 @@ pub const NO_HUD: &str = "refused: this is for the user to press, or to allow on
      not done; do not try it another way: tell the user to open Lume Dive or to do it";
 pub const ENOUGH: &str = "refused: the user was already asked twice in this request. It was not done and they are not asked again; do not \
      try it another way: stop here and tell them what is left for them to do";
+pub const ENOUGH_OF_THE_DIRECT: &str = "refused: the user was already asked ten times in this request. It was not done and they are not asked again; tell them what is left";
 pub const TOO_LONG: &str = "refused: the name or the folder of the target is too long to show to the user whole. It was not done; do not try it another way";
 pub const PAGE_SILENT: &str = "refused: the page did not answer which site it is, so the user could not be asked. It was not done; look at the screen again";
 pub const TAKEN_BACK: &str = "refused: stopped by the user before the answer";
@@ -77,6 +78,8 @@ const EDITOR: &str = "org.lumeos.Edit";
 
 /// Questions in one request. Who gets one after another stops reading them, so the third stays with the user.
 const MOST_QUESTIONS: usize = 2;
+/// And of the direct Dive, which asks before each act of its kinds also when that was ordered.
+const MOST_OF_THE_DIRECT: usize = 10;
 
 /// What a yes is good for. All of it must be the same when the action goes out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -605,6 +608,8 @@ struct Inner {
     /// Where the user let the request type without Dive seeing where the cursor is.
     /// The last window that was in front. Nobody is while the HUD has the keyboard.
     front: Option<String>,
+    /// What the direct Dive did with the keyboard in the window of its last act.
+    hands: crate::pergunta::Hands,
 }
 
 #[derive(Clone, Copy)]
@@ -679,6 +684,14 @@ impl Desk {
         }
     }
 
+    pub(crate) fn hands(&self, window: &str) -> crate::pergunta::Hands {
+        self.inner().hands.clone().of(window)
+    }
+
+    pub(crate) fn keeps(&self, hands: crate::pergunta::Hands) {
+        self.inner().hands = hands;
+    }
+
     pub fn seat(&self, pid: i32) -> Seat {
         self.inner().huds.push(pid);
         Seat(self.clone(), pid)
@@ -686,16 +699,17 @@ impl Desk {
 
     /// Why the request of `task` gets no other question. The same act may be shown `again`
     /// once in a request.
-    fn denied(&self, task: u64, in_turn: bool, again: bool) -> Option<&'static str> {
+    fn denied(&self, task: u64, in_turn: bool, again: bool, is_direct: bool) -> Option<&'static str> {
+        let (most, enough) = if is_direct { (MOST_OF_THE_DIRECT, ENOUGH_OF_THE_DIRECT) } else { (MOST_QUESTIONS, ENOUGH) };
         let holds = |of: u64, at: Instant| of == task && (in_turn || at.elapsed() < NO_LASTS);
         let inner = self.inner();
         let denied = inner.denied.filter(|(of, at, _)| holds(*of, *at)).map(|(.., why)| why);
         let shown = inner.shown.filter(|shown| holds(shown.task, shown.since));
-        let enough = shown.and_then(|shown| match again {
+        let asked_enough = shown.and_then(|shown| match again {
             true => shown.again.then_some(CHANGED),
-            false => (shown.acts >= MOST_QUESTIONS).then_some(ENOUGH),
+            false => (shown.acts >= most).then_some(enough),
         });
-        denied.or(enough)
+        denied.or(asked_enough)
     }
 
     fn has_hud(&self) -> bool {
@@ -722,7 +736,7 @@ impl Desk {
 /// Whether a refusal ends the request there: nobody tries again, nor another way.
 pub fn is_final(why: &str) -> bool {
     let (why, _) = after_the_text(why);
-    [SAID_NO, NO_ANSWER, NO_HUD, ENOUGH, TAKEN_BACK, TOO_LONG, NOT_ASKED, MENU_CLOSED].contains(&why) || why.ends_with(OPEN_IT) || why.starts_with(PAY_IS_YOURS)
+    [SAID_NO, NO_ANSWER, NO_HUD, ENOUGH, ENOUGH_OF_THE_DIRECT, TAKEN_BACK, TOO_LONG, NOT_ASKED, MENU_CLOSED].contains(&why) || why.ends_with(OPEN_IT) || why.starts_with(PAY_IS_YOURS)
 }
 
 /// `why` by itself, when it is why the Enter of a text was not pressed, and whether it was.
@@ -745,6 +759,7 @@ fn in_portuguese(why: &str) -> Option<&'static str> {
         NOT_ASKED => pt::NOT_ASKED,
         NO_HUD => pt::NO_HUD,
         ENOUGH => pt::ENOUGH,
+        ENOUGH_OF_THE_DIRECT => pt::ENOUGH_OF_THE_DIRECT,
         TOO_LONG => pt::TOO_LONG,
         PAGE_SILENT => pt::PAGE_SILENT,
         TAKEN_BACK => pt::TAKEN_BACK,
@@ -955,11 +970,25 @@ pub fn closing(st: &SharedState, action: &WmAction, by_user: bool) -> Result<Opt
     if free && !private {
         return Ok(None);
     }
+    close_asks(st, window, private).map(Some)
+}
+
+/// The same for the direct Dive, where it does not count that the user asked for it: closing takes along what was not saved, or ends what
+/// runs inside.
+pub(crate) fn closing_always(st: &SharedState, id: &str) -> Result<Option<Subject>, String> {
+    let window = st.wm_state.windows.iter().find(|w| w.id == id).ok_or(WINDOW_GONE)?;
+    if !has_unsaved(window) && !crate::pergunta::runs_commands(window) {
+        return Ok(None);
+    }
+    close_asks(st, window, is_window_blocked(&window.app_id, &window.title, &st.config)).map(Some)
+}
+
+fn close_asks(st: &SharedState, window: &WmWindow, private: bool) -> Result<Subject, String> {
     let which = which(st, window);
-    if which.is_some() && st.wm_state.windows.iter().any(|w| w.id != *id && self::which(st, w) == which && (private || same_shown(w, window))) {
+    if which.is_some() && st.wm_state.windows.iter().any(|w| w.id != window.id && self::which(st, w) == which && (private || same_shown(w, window))) {
         return Err(TWINS.into());
     }
-    Ok(Some(Subject { private, which, role: "window".into(), name: "a janela toda".into(), ..Subject::of_window(Kind::Close, window) }))
+    Ok(Subject { private, which, role: "window".into(), name: "a janela toda".into(), ..Subject::of_window(Kind::Close, window) })
 }
 
 /// Whether a question would show the same title for both.
@@ -1170,7 +1199,7 @@ pub async fn can_ask(shared: &Arc<Mutex<SharedState>>, subject: &Subject) -> Res
     arm_kill_switch(shared).await?;
     let st = shared.lock().await;
     may_ask(&st, task).map_err(|why| left_for_them(why.into(), subject))?;
-    st.confirm.denied(task, st.active_cancel.is_some(), false).map_or(Ok(()), |why| Err(left_for_them(why.into(), subject)))
+    st.confirm.denied(task, st.active_cancel.is_some(), false, st.direct == Some(st.turns)).map_or(Ok(()), |why| Err(left_for_them(why.into(), subject)))
 }
 
 async fn open(
@@ -1189,7 +1218,7 @@ async fn open(
     }
     let in_turn = st.active_cancel.is_some();
     let desk = st.confirm.clone();
-    if let Some(why) = desk.denied(epoch, in_turn, again) {
+    if let Some(why) = desk.denied(epoch, in_turn, again, st.direct == Some(st.turns)) {
         return Err(why.into());
     }
     let (answer, said) = oneshot::channel();
@@ -1244,7 +1273,12 @@ fn bare(id: u64, subject: &Subject) -> Question {
 fn question(id: u64, subject: &Subject) -> Question {
     if let Some(app) = &subject.app {
         // `fits` let nothing through that would be cut here.
-        return Question { does: app.does, what: quoted(&subject.name, FILE_NAME_MAX), near: quoted(&subject.about, FILE_NAME_MAX), ..bare(id, subject) };
+        // What a line runs or sends may stand at its end, so `question.rs` gets all of it and shows how it begins and ends.
+        let whole = match (&subject.text, app.does) {
+            (Text::Read { fields, .. }, Does::InApp(InApp::RunLine | InApp::WriteLines | InApp::WriteBlind | InApp::MayBeTerminal)) => fields.first().map(|field| field.text.clone()),
+            _ => subject.text.shown(),
+        };
+        return Question { does: app.does, what: quoted(&subject.name, FILE_NAME_MAX), near: quoted(&subject.about, FILE_NAME_MAX), text: whole, ..bare(id, subject) };
     }
     // A button that closes is a click like any other, and has a name of its own.
     let closes = subject.kind == Kind::Close && (subject.keys.is_some() || subject.role == "window");

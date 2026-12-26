@@ -33,6 +33,7 @@ mod model_cli;
 mod named;
 mod open;
 mod peer;
+mod pergunta;
 mod porta;
 mod proof;
 mod quadro;

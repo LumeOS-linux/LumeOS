@@ -26,6 +26,8 @@ use crate::trace;
 /// How long a field has to take the keyboard after a click on it. The time only ends the wait.
 const FOCUS_IN: Duration = Duration::from_millis(600);
 const NEXT: Duration = Duration::from_millis(15);
+/// What the screen showed counts for no longer than this. After it the same is asked again.
+pub(crate) const AT_ONCE: Duration = Duration::from_millis(3);
 
 /// What the model wrote for.
 pub(crate) struct Visto {
@@ -305,7 +307,6 @@ impl Visto {
 
 /// The same, with the controls in hand since then: to get them may have taken a while. Then it goes.
 pub(crate) async fn ainda(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>, since: Instant) -> Result<(), String> {
-    const AT_ONCE: Duration = Duration::from_millis(3);
     if since.elapsed() > AT_ONCE {
         deixa(shared, vai, de).await?;
     }

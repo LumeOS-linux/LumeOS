@@ -3997,6 +3997,11 @@ fn runs_code(exe: &str) -> bool {
     RUNTIMES.contains(&plain) || exe.starts_with("wine")
 }
 
+/// Whether this is a window of the Dive or one that shows its settings, by what the window says of itself.
+pub(crate) fn is_of_the_dive(w: &lume_wm::WmWindow) -> bool {
+    is_own_window(&w.app_id) || shows_settings_file(&w.title) || shows_settings_folder(&w.app_id, &w.title)
+}
+
 /// Why the Dive neither clicks nor types in this window: it runs what it is given, or nobody knows
 /// what it is.
 pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
@@ -4006,7 +4011,7 @@ pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
     } else if why == Some(UNKNOWN_PROGRAM) {
         // Before the next ones, which still let the Dive scroll and focus.
         why
-    } else if names.iter().any(|n| is_own_window(n)) || shows_settings_file(&w.title) || shows_settings_folder(&w.app_id, &w.title) {
+    } else if names.iter().any(|n| is_own_window(n)) || is_of_the_dive(w) {
         // Only the user turns the Dive on.
         Some(SETTINGS_OFF)
     } else if names.iter().any(|n| commands_agents(n)) {
@@ -9783,7 +9788,7 @@ pub(crate) mod tests {
     pub(crate) fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {
         // as much as the daemon has
         let (events_tx, _) = broadcast::channel(256);
-        let mut st = SharedState::new(DiveConfig { enabled: true, ..DiveConfig::default() }, events_tx);
+        let mut st = SharedState::new(DiveConfig { enabled: true, asks: lume_dive_core::config::Asks::Never, ..DiveConfig::default() }, events_tx);
         st.comp = LumeCompBackend::with_socket(socket);
         st.status.mode = DiveMode::Act;
         st.deaf = false;
