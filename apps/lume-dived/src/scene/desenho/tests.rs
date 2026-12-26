@@ -626,6 +626,7 @@ async fn a_field_is_read_by_its_parts_unless_it_says_more_itself() {
         let olhar = crate::trava::Antes::le(&shared).await.olhar().expect("it tells");
         let client = shared.lock().await.scene_client.clone();
         assert_eq!(client.text_at(&olhar).await.as_deref(), says, "{name}");
+        assert_eq!(client.text_at(&crate::scene::tests::of_a_password(olhar)).await, None, "{name}: of a password nothing is read");
     }
 }
 
