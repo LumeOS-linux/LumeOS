@@ -276,6 +276,8 @@ pub(crate) struct SharedState {
     pub(crate) vazio: Option<crate::tecla::Vazio>,
     /// What the Dive wrote in the field that has the keyboard.
     pub(crate) escrito: Option<crate::escrito::Escrito>,
+    /// The text that broke off, for the request after that one.
+    pub(crate) meio: Option<crate::continua::Meio>,
     /// The turn whose model was asked anew in another process: that one only read what was done, and may do it again.
     pub(crate) begun_anew: Option<u64>,
     /// Whether the last part of the last text is in its field. `None`: the field does not tell.
@@ -522,6 +524,7 @@ impl SharedState {
             next_tecla: None,
             vazio: None,
             escrito: None,
+            meio: None,
             begun_anew: None,
             entrou: None,
             stopped_by: None,
@@ -1556,6 +1559,7 @@ async fn rest(shared: &Arc<Mutex<SharedState>>) {
             return;
         }
         st.before.forget();
+        st.meio = None;
         (st.worker_pool.clone(), st.aimer.clone(), st.eyes.clone(), st.warm_deep.clone())
     };
     tokio::join!(pool.rest(), aimer.rest(), eyes.rest(), deep.rest());
