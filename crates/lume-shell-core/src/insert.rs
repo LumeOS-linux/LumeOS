@@ -22,7 +22,9 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::Instant;
 
 /// What `lume-comp` takes at once, in bytes.
-const MOST: usize = 64 * 1024;
+const MOST: usize = 48 * 1024;
+/// The longest line it reads: a longer one it answers by hanging up.
+const LINE: usize = 64 * 1024;
 /// How long the first line may take. The second one has no limit: a long text
 /// is typed for as long as it is.
 const ANSWER: Duration = Duration::from_secs(3);
@@ -50,7 +52,7 @@ enum Why {
     Refused,
     /// None of it went in: nothing has the keyboard.
     NoField,
-    /// The keyboard went to something else half way.
+    /// The keyboard went to something else half way, or a key of it was held.
     InPart,
     /// It may have gone in, all, some or none.
     Unsure,
@@ -159,10 +161,10 @@ async fn read<T: serde::de::DeserializeOwned>(lines: &mut Lines<BufReader<OwnedR
 
 /// Asks the compositor at `path` to put `text` in the field.
 async fn send(path: &Path, text: &str) -> Sent {
-    if text.len() > MOST {
+    let request = serde_json::json!({"op": "insert_text", "text": text});
+    if text.len() > MOST || request.to_string().len() >= LINE {
         return Sent::Not(Why::Refused);
     }
-    let request = serde_json::json!({"op": "insert_text", "text": text});
     let until = Instant::now() + FOCUS;
     let mut is_known = false;
     loop {
@@ -186,7 +188,8 @@ async fn send(path: &Path, text: &str) -> Sent {
         }
         match first.reason.as_deref() {
             None => return Sent::Unknown,
-            Some("no_focus") if Instant::now() < until => tokio::time::sleep(FOCUS_STEP).await,
+            // `busy` is another one of ours that is still going in.
+            Some("no_focus" | "busy") if Instant::now() < until => tokio::time::sleep(FOCUS_STEP).await,
             Some("no_focus") => return Sent::Not(Why::NoField),
             // It started again since the bar told it who this is.
             Some("not_the_bar") if !is_known => {
@@ -291,9 +294,13 @@ mod tests {
 
     #[tokio::test]
     async fn one_that_stops_half_way_is_told_and_not_ended() {
-        let half = &[Says(&[r#"{"ok":true}"#, r#"{"done":false,"reason":"focus_changed","typed":9}"#])];
-        let (sent, asked) = sent(half).await;
-        assert_eq!((sent, asked.len()), (Sent::Not(Why::InPart), 1));
+        for half in [
+            &[Says(&[r#"{"ok":true}"#, r#"{"done":false,"reason":"focus_changed","typed":9}"#])],
+            &[Says(&[r#"{"ok":true}"#, r#"{"done":false,"reason":"key_held","typed":9}"#])],
+        ] {
+            let (sent, asked) = sent(half).await;
+            assert_eq!((sent, asked.len()), (Sent::Not(Why::InPart), 1));
+        }
     }
 
     #[tokio::test]
@@ -304,6 +311,8 @@ mod tests {
         let (sent_, _) = sent(&[NO_FOCUS]).await;
         assert_eq!(sent_, Sent::Not(Why::NoField));
         assert!(began.elapsed() >= FOCUS && began.elapsed() < FOCUS * 4);
+        let busy = &[Says(&[r#"{"ok":false,"reason":"busy"}"#]), IN];
+        assert_eq!(sent(busy).await.0, Sent::In);
     }
 
     /// The compositor started again: it is told who this is, once.
@@ -320,7 +329,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_old_compositor_and_one_that_says_no_are_told_apart() {
-        let old = &[Says(&[r#"{"ok":false,"error":"unknown variant `insert_text`"}"#])];
+        let old = &[Says(&[r#"{"ok":false,"error":"unknown variant `insert_text`, expected one of `snapshot`"}"#])];
         assert_eq!(sent(old).await.0, Sent::Unknown);
         for no in [
             &[Says(&[r#"{"ok":false,"reason":"locked"}"#])] as &[_],
@@ -336,6 +345,8 @@ mod tests {
         assert_eq!(send(&nobody, "a").await, Sent::Not(Why::Refused));
         let (path, asked) = compositor(&[IN]);
         assert_eq!(send(&path, &"a".repeat(MOST + 1)).await, Sent::Not(Why::Refused));
+        // Each of these is two bytes in the line.
+        assert_eq!(send(&path, &"\n".repeat(LINE / 2)).await, Sent::Not(Why::Refused));
         assert!(asked.lock().unwrap().is_empty());
         assert_eq!(send(&path, &"a".repeat(MOST)).await, Sent::In);
     }
