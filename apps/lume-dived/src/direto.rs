@@ -22,6 +22,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
+use crate::alvo::Lista;
 use crate::arrival::{self, Not};
 use crate::capture::{CapturedFrame, capture_screen};
 use crate::cena::{Cena, NoScene};
@@ -660,6 +661,8 @@ struct Look {
     shown: HashSet<String>,
     /// What the window in front said right before it.
     antes: trava::Antes,
+    /// The list of that moment.
+    listou: Option<Lista>,
 }
 
 fn ids(wm: &WmState) -> HashSet<String> {
@@ -737,6 +740,13 @@ fn not_seen(err: &str) -> String {
 async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) -> Result<Look, String> {
     let _time = times::part(shared, Part::Picture).await;
     let mut tries = 0;
+    let lists = async || {
+        refresh_windows(shared).await;
+        shows_nothing_private(shared).await?;
+        let wm = shared.lock().await.wm_state.clone();
+        Ok::<_, String>(Lista::le(shared, &wm).await)
+    };
+    let mut listou = lists().await?;
     loop {
         refresh_windows(shared).await;
         shows_nothing_private(shared).await?;
@@ -744,7 +754,8 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
         let (frame, wm) = picture(shared).await?;
         tries += 1;
         if tries < LOOKS && before.is_some_and(|before| before.base64 == frame.base64) {
-            tokio::time::sleep(SHOWS).await;
+            // Nobody waits for the list twice.
+            listou = tokio::join!(tokio::time::sleep(SHOWS), lists()).1?;
             continue;
         }
         if !is_seen_as_it_is(frame.width, frame.height) {
@@ -752,7 +763,7 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
         }
         let scene = tokio::time::timeout(LISTS_IN, crate::actions::refresh_scene(shared, "claude_fast")).await.ok();
         let names = of_the_user(&shared.lock().await.config);
-        return Ok(Look { frame, scene, windows: windows_of(&wm, &names), shown: ids(&wm), antes });
+        return Ok(Look { frame, scene, windows: windows_of(&wm, &names), shown: ids(&wm), antes, listou });
     }
 }
 
@@ -1187,12 +1198,19 @@ fn is_one_line(text: &str) -> bool {
     !text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
+/// Of an element of the list that the page made anew.
+pub(crate) const OTHER_NOW: &str = "it is not there any more";
+const TARGET_CHANGES: &str = "Parei: o que eu ia clicar mudou três vezes seguidas na tela, e não cliquei. Peça de novo quando ela parar.";
+/// A letter goes out a moment after the window was compared, and a box may come up in between.
+const BOX_CAME: &str = "Parei: abriu uma caixa ou outra página enquanto eu escrevia, e algumas letras podem ter caído nela. Confira na tela.";
+
 /// How often in a row nothing went out because the screen looked other than in the picture. The model writes the same again for each new
 /// one, and without an end it goes on for as long as the video does.
 #[derive(Default)]
 struct Moving {
     window: usize,
     place: usize,
+    target: usize,
 }
 
 impl Moving {
@@ -1201,6 +1219,7 @@ impl Moving {
     fn follows(&mut self, broken: Option<&str>, ran: bool, keyed: bool) {
         if ran {
             self.place = 0;
+            self.target = 0;
         }
         if keyed {
             self.window = 0;
@@ -1208,19 +1227,22 @@ impl Moving {
         match broken.and_then(trava::mexe) {
             Some(trava::Mexe::Janela) => self.window += 1,
             Some(trava::Mexe::Lugar) => self.place += 1,
+            Some(trava::Mexe::Alvo) => self.target += 1,
             None => {}
         }
     }
 
     /// Why it stops, for the user.
     fn ends(&self) -> Option<&'static str> {
-        self.says(EMPTY_HANDED)
+        // Two new looks, and it is another one still.
+        self.says(EMPTY_HANDED).or((self.target > 2).then_some(TARGET_CHANGES))
     }
 
     /// The same once it was so `often` in a row.
     fn says(&self, often: usize) -> Option<&'static str> {
         match () {
             () if self.window >= often => Some("Parei: a tela não para de mudar, e este programa não me diz o que mostra."),
+            () if self.target >= often => Some(TARGET_CHANGES),
             () if self.place >= often => Some("Parei: a tela não para de mudar no lugar em que eu ia clicar."),
             () => None,
         }
@@ -1259,6 +1281,8 @@ struct Round {
     wrote: bool,
     /// A text or a key did.
     keyed: bool,
+    /// A text was the last of all that did, whole or in part.
+    wrote_last: bool,
     /// What was opened last, when the Dive knows that it is no terminal.
     known: Option<daemon::Opening>,
     /// When each window that is on no picture was first in front of an act.
@@ -1410,6 +1434,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     // The lines of a scene: of the one that is under way, and of the one that is there as a whole.
     let (mut of_scene, mut drawn): (Vec<String>, HashSet<String>) = (Vec::new(), HashSet::new());
     let mut by_hand = ByHand::default();
+    // The window of the last picture, and whether the last thing that went out was a text.
+    let (mut wrote_in, mut wrote_last, mut broke): (Option<trava::Antes>, bool, bool) = (None, false, false);
     for round in 1usize.. {
         // Before each picture, and so before each input: the mark may be gone.
         if Allowed::here().is_none() {
@@ -1458,8 +1484,13 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             look.scene = Some(list_again(shared, &mut listed_before, scene).await);
         }
         // The page may have gone on while the picture was taken and the list was read, and then they are of two screens.
-        for _ in 0..2 {
-            if look.antes.vale(shared).await {
+        let mut listed_now = None;
+        for tries in 0..3 {
+            listed_now = match &look.scene {
+                Some(scene) => Some(Lista::de(shared, Arc::clone(scene)).await),
+                None => None,
+            };
+            if tries == 2 || look.antes.vale(shared).await && !listed_now.as_ref().is_some_and(|now| now.mudou(look.listou.as_ref())) {
                 break;
             }
             look = match self::look(shared, None).await {
@@ -1483,6 +1514,12 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             st.pictured = Some(direct::Pictured::of(st.turns, look.shown.clone()));
         }
         trava::Visto::de(shared, look.antes.clone(), look.scene.clone(), Some(look.frame.clone())).await;
+        trava::Visto::com_listas(shared, look.listou.take(), listed_now).await;
+        if let Some(was) = wrote_in.replace(look.antes.clone()).filter(|_| wrote_last)
+            && was.takes_letters(&look.antes, broke)
+        {
+            return ended(false, BOX_CAME);
+        }
         hands.is_of_another = false;
         if let Some(scene) = look.scene.clone() {
             // While the model thinks.
@@ -1648,6 +1685,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             break answer;
         };
         in_doubt |= this.in_doubt;
+        (wrote_last, broke) = (this.wrote_last, this.broken.is_some());
         moved |= this.moved;
         acted |= this.in_doubt || this.did || cena.as_ref().is_some_and(Cena::began);
         // Whatever way it ended: nothing is held while the model thinks.
@@ -1935,11 +1973,13 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
         Ok(()) => {
             this.keyed |= matches!(line.act, Act::Type { .. } | Act::TypeItem { .. } | Act::Press { .. });
             this.did |= does_something(&line.act);
+            this.wrote_last = matches!(line.act, Act::Type { .. } | Act::TypeItem { .. }) || this.wrote_last && !does_something(&line.act);
             this.moved |= matches!(line.act, Act::Move { .. });
             this.ran.push(line.said);
         }
         Err(why) => {
             this.in_doubt = !surely_nothing(&why);
+            this.wrote_last |= matches!(line.act, Act::Type { .. } | Act::TypeItem { .. }) && this.in_doubt;
             // What goes by the input says so itself, in `daemon::send_direct`.
             if this.in_doubt && matches!(line.act, Act::Sys { .. } | Act::Open { .. }) {
                 let mut st = shared.lock().await;
@@ -2006,10 +2046,10 @@ pub(crate) async fn aims_at(shared: &Arc<Mutex<SharedState>>, scene: &Scene, ele
     }
     trace::emit("direct.still", json!({ "first": format!("{first:?}"), "still": format!("{still:?}"), "new": is_new, "us": began.elapsed().as_micros() as u64 }));
     let why = match still {
-        Still::There(at) => return Ok(at),
+        Still::There { point, .. } => return Ok(point),
         Still::Untold if !is_new => return Ok(element.rect.center()),
         Still::Untold => "the app does not tell whether the list was of this window or of the one before it",
-        Still::Lost => "it is not there any more",
+        Still::Lost => OTHER_NOW,
         Still::Gone(why) => why,
     };
     Err(format!("não foi feito: nothing was clicked, for {why}. Go by the new picture and its list, or click a place of the picture"))
@@ -3069,6 +3109,40 @@ pub(crate) mod tests {
             assert!(!ok, "{name}: {summary}");
             assert_eq!(summary.to_lowercase().matches("confira na tela").count(), 1, "{name}: {summary}");
             assert!(!summary.contains("não saiu"), "{name}: {summary}");
+        }
+    }
+
+    /// A box or another page comes up while a text goes out: what is under way may fall into it, nothing goes after it, and the user hears so.
+    #[tokio::test]
+    async fn a_text_stops_at_a_box_or_another_page_and_the_user_hears_so() {
+        use crate::scene::tests::{OLHAR, campo, mostra};
+        const SITE: &str = "https://chat.com/c/1";
+        // What is there after how many inputs, and how many may go out. Two letters are one input, and here a space is one of them.
+        for (name, page, boxes, from, most, stops) in [
+            ("box", SITE, &["/caixa"][..], 3, 3, true),
+            ("page", "https://chat.com/c/2", &[][..], 3, 3, true),
+            // It came after the last letters, right before the Enter.
+            ("box-at-enter", SITE, &["/caixa"][..], 5, 5, true),
+            ("page-at-enter", "https://chat.com/c/2", &[][..], 5, 5, true),
+            // It is there already.
+            ("box-before", SITE, &["/caixa"][..], 0, 0, false),
+            // The page that searches as one writes is no other one.
+            ("same-page", "https://chat.com/c/1?q=oi", &[][..], 3, 3, false),
+            ("none", SITE, &[][..], 3, 6, false),
+        ] {
+            let name = format!("caixa-{name}");
+            let (cli, mind) = direct::tests::writes(&name, &[&["type \"a b c d e\"\npress enter\n"], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"]], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            let (sent, asked) = (Arc::clone(&seen), format!("{}.asked", cli.bin));
+            OLHAR.set(Some(Box::new(move |id| {
+                let is_there = daemon::tests::inputs(&sent) >= from && (from > 0 || std::fs::exists(&asked).unwrap_or_default());
+                Some(mostra(id, Some(if is_there { page } else { SITE }), Some(&campo()), if is_there { boxes } else { &[] }))
+            })));
+            let (_, ok, summary) = ends(&shared, task).await;
+            OLHAR.take();
+            let sent = daemon::tests::inputs(&seen);
+            assert_eq!(sent, most, "{name}: {summary}");
+            assert_eq!((ok, summary.contains("algumas letras podem ter caído nela")), (summary == "Enviei.", stops), "{name}: {summary}");
         }
     }
 

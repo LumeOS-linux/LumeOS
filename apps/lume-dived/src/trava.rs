@@ -17,6 +17,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::capture::CapturedFrame;
+use crate::alvo::{Lista, Viu};
 use crate::cena::Photo;
 use crate::daemon::{self, SharedState, refresh_windows};
 use crate::porta::{De, Presas, Vai};
@@ -26,6 +27,8 @@ use crate::trace;
 /// How long a field has to take the keyboard after a click on it. The time only ends the wait.
 const FOCUS_IN: Duration = Duration::from_millis(600);
 const NEXT: Duration = Duration::from_millis(15);
+/// How long an app has to say what stands in the line of a button, right before a click on it.
+const LINE_IN: Duration = Duration::from_millis(100);
 /// What the screen showed counts for no longer than this. After it the same is asked again.
 pub(crate) const AT_ONCE: Duration = Duration::from_millis(3);
 
@@ -43,6 +46,8 @@ pub(crate) struct Visto {
     saiu: bool,
     /// What the window said when the last act was compared.
     lido: Option<Olhar>,
+    /// The list right before the picture, and the one that the model got with it. See `alvo.rs`.
+    listas: (Option<Lista>, Option<Lista>),
 }
 
 /// An act went out that may have changed the screen.
@@ -75,6 +80,7 @@ pub(crate) enum Mudou {
 }
 
 const OTHER_LOOKS: &str = "the window does not look as in your picture, and its app tells nothing of itself";
+const OTHER_TARGET: &str = "what is there now is not what your picture has in that place";
 const OTHER_PLACE: &str = "it does not look as in your picture any more in that place";
 
 /// What went on moving. A video, a clock or a game never looks as in the picture that the model wrote for.
@@ -82,11 +88,13 @@ const OTHER_PLACE: &str = "it does not look as in your picture any more in that 
 pub(crate) enum Mexe {
     Janela,
     Lugar,
+    /// What the click was meant for.
+    Alvo,
 }
 
 /// Whether `why` is that something looks other than in the picture, and nothing else is known to have changed.
 pub(crate) fn mexe(why: &str) -> Option<Mexe> {
-    if why.contains(OTHER_LOOKS) { Some(Mexe::Janela) } else { why.contains(OTHER_PLACE).then_some(Mexe::Lugar) }
+    [(OTHER_LOOKS, Mexe::Janela), (OTHER_PLACE, Mexe::Lugar), (OTHER_TARGET, Mexe::Alvo), (crate::direto::OTHER_NOW, Mexe::Alvo)].into_iter().find_map(|(says, which)| why.contains(says).then_some(which))
 }
 
 impl Mudou {
@@ -113,7 +121,7 @@ impl Mudou {
             Self::Pagina => "another page is there than in your picture",
             Self::Caixa => "a box or a menu came up after your picture",
             Self::Foco => "the keyboard is somewhere else than in your picture",
-            Self::Alvo => "what is there now is not what your picture has in that place",
+            Self::Alvo => OTHER_TARGET,
             Self::Lugar => OTHER_PLACE,
             Self::Calado => "the app does not tell any more what it shows",
             Self::Imagem => OTHER_LOOKS,
@@ -149,6 +157,11 @@ impl Antes {
     /// Whether the app told both times what it shows, and it is something else now: another page, another box or another field.
     pub(crate) fn is_another(&self, now: &Self) -> bool {
         self.olhar.as_ref().zip(now.olhar.as_ref()).is_some_and(|(was, now)| !was.same(now))
+    }
+
+    /// Whether a box came up since, or, where a text `broke` off, another page is there.
+    pub(crate) fn takes_letters(&self, now: &Self, broke: bool) -> bool {
+        self.olhar.as_ref().zip(now.olhar.as_ref()).is_some_and(|(was, now)| was.has_a_new_box(now) || broke && was.is_of_another_path(now))
     }
 
     /// The same for the window and its page alone: nothing changes these but whoever goes there.
@@ -187,7 +200,14 @@ impl Visto {
     /// The picture that the model gets, what the window said right before it, and the list that was read with it.
     pub(crate) async fn de(shared: &Arc<Mutex<SharedState>>, antes: Antes, cena: Option<Arc<Scene>>, foto: Option<CapturedFrame>) {
         let mut st = shared.lock().await;
-        st.visto = Some(Self { turn: st.turns, janela: antes.janela, cena, olhar: antes.olhar, foto: foto.map(Arc::new), preso: None, saiu: false, lido: None });
+        st.visto = Some(Self { turn: st.turns, janela: antes.janela, cena, olhar: antes.olhar, foto: foto.map(Arc::new), preso: None, saiu: false, lido: None, listas: (None, None) });
+    }
+
+    /// And the lists around it.
+    pub(crate) async fn com_listas(shared: &Arc<Mutex<SharedState>>, before: Option<Lista>, now: Option<Lista>) {
+        if let Some(visto) = &mut shared.lock().await.visto {
+            visto.listas = (before, now);
+        }
     }
 }
 
@@ -438,17 +458,45 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) ->
         let rect = lume_dive_lines::scene::Rect { x: w.x.into(), y: w.y.into(), w: w.width.into(), h: w.height.into() };
         return parece(shared, foto, Mudou::Imagem, |was, now| was.is_alike(now, rect)).await;
     };
-    if let Some(cena) = &cena
+    lands(shared, at, &cena, &foto, &wm, &client).await?;
+    // What is dragged is let go of over something too.
+    if let Vai::Arrasto { pontos, .. } = vai
+        && !is_scene
+        && let Some(to) = pontos.last().copied().filter(|to| *to != at)
+    {
+        lands(shared, to, &cena, &foto, &wm, &client).await?;
+    }
+    Ok(())
+}
+
+/// Whether what is at `at` is what the model saw there.
+async fn lands(shared: &Arc<Mutex<SharedState>>, at: (f64, f64), cena: &Option<Arc<Scene>>, foto: &Option<Arc<CapturedFrame>>, wm: &lume_wm::WmState, client: &crate::scene::SceneClient) -> Result<(), Mudou> {
+    if let Some(cena) = cena
         && let Some(element) = cena.elements_at(at.0, at.1).into_iter().next()
     {
-        return match client.still(cena, element, &wm, false).await {
-            // Where it is now is still under the point that was meant.
-            Still::There(now) if (now.0 - at.0).abs() <= element.rect.w && (now.1 - at.1).abs() <= element.rect.h => Ok(()),
-            _ => Err(Mudou::Alvo),
+        // Where it is now is still under the point that was meant.
+        if !matches!(client.still(cena, element, wm, false).await, Still::There { rect, .. } if rect.contains(at.0, at.1)) {
+            return Err(Mudou::Alvo);
+        }
+        let listas = { shared.lock().await.visto.as_ref().map(|visto| visto.listas.clone()).unwrap_or_default() };
+        let mut viu = listas.1.as_ref().map_or(Viu::NaoDiz, |now| now.viu(listas.0.as_ref(), element, at));
+        if let (Viu::Mesmo, Some(list)) = (viu, listas.1.as_ref().filter(|list| list.asks_for_the_line(element))) {
+            viu = list.same_line(element, client.lines_of(&[element], LINE_IN).await.get(&element.obj).map(String::as_str));
+        }
+        return match viu {
+            Viu::Mesmo => Ok(()),
+            Viu::Outro => Err(Mudou::Alvo),
+            Viu::NaoDiz => {
+                let Some(w) = daemon::in_front(wm) else { return Err(Mudou::Janela) };
+                // All of its line, as wide as the window.
+                let (high, middle) = (element.rect.h.max(24.0), element.rect.center().1);
+                let line = lume_dive_lines::scene::Rect { x: w.x.into(), y: middle - high / 2.0, w: w.width.into(), h: high };
+                parece(shared, foto.clone(), Mudou::Alvo, |was, now| was.is_still(now, line)).await
+            }
         };
     }
     // Nothing of the list is there, so the picture has to tell.
-    parece(shared, foto, Mudou::Lugar, |was, now| was.is_alike_around(now, at)).await
+    parece(shared, foto.clone(), Mudou::Lugar, |was, now| was.is_alike_around(now, at)).await
 }
 
 /// Whether the screen looks as in the picture, by `is`.
@@ -590,11 +638,14 @@ pub(crate) mod tests {
         let mut cena = Scene::empty(1, Some(&win), "");
         cena.elements = vec![campo(), botao()];
         let antes = Antes::le(&shared).await;
-        Visto::de(&shared, antes, Some(Arc::new(cena)), Some(CapturedFrame { base64: "a".into(), ..CapturedFrame::default() })).await;
+        let cena = Arc::new(cena);
+        Visto::de(&shared, antes, Some(Arc::clone(&cena)), Some(CapturedFrame { base64: "a".into(), ..CapturedFrame::default() })).await;
+        let list = Lista::de(&shared, cena).await;
+        Visto::com_listas(&shared, Some(list.clone()), Some(list)).await;
         (shared, tela, sock, seen)
     }
 
-    async fn vai(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<(), String> {
+    pub(crate) async fn vai(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<(), String> {
         let presas = shared.lock().await.presas.clone();
         let vai = Vai::Entrada { ops, presas: &presas, janela: "1" };
         porta::passes(shared, &vai).await?;

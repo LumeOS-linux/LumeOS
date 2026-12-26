@@ -257,7 +257,7 @@ impl WindowMapping {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Still {
     /// It is there, and this is a point of it.
-    There((f64, f64)),
+    There { point: (f64, f64), rect: Rect },
     /// The app does not have that object any more. The page may have made it anew.
     Lost,
     /// It is not to be clicked, and why.
@@ -1235,7 +1235,7 @@ impl SceneClient {
     pub(crate) async fn still(&self, scene: &Scene, element: &Element, wm: &WmState, is_new: bool) -> Still {
         #[cfg(test)]
         if !self.has_app().await {
-            return Still::There(element.rect.center());
+            return Still::There { point: element.rect.center(), rect: element.rect };
         }
         let by = tokio::time::Instant::now() + STILL_IN;
         let (Ok(conn), Some(frame), Some(was)) = (self.connection().await, &scene.frame, scene.mapping) else { return Still::Untold };
@@ -1266,11 +1266,12 @@ impl SceneClient {
             return Still::Gone("it is out of sight now");
         };
         // It is the one, and only what may lie over it is left to ask. To find the unit of that takes too long here.
-        let Some(unit) = self.known_scale(frame, output_scale(wm, win)).await else { return Still::There(visible.center()) };
+        let there = |point| Still::There { point, rect: visible };
+        let Some(unit) = self.known_scale(frame, output_scale(wm, win)).await else { return there(visible.center()) };
         match tokio::time::timeout_at(by, point_of(&conn, frame, &now, &visible, mapping, unit)).await {
-            Ok(Ok(point)) => Still::There(point),
+            Ok(Ok(point)) => there(point),
             Ok(Err(Some(_))) => Still::Gone("something covers it now"),
-            Ok(Err(None)) | Err(_) => Still::There(visible.center()),
+            Ok(Err(None)) | Err(_) => there(visible.center()),
         }
     }
 
@@ -1545,6 +1546,19 @@ impl SceneClient {
     pub async fn text_around(&self, element: &Element) -> Option<Surroundings> {
         let conn = self.connection().await.ok()?;
         tokio::time::timeout(AROUND_TIMEOUT, text_around(&conn, &element.obj)).await.ok().flatten()
+    }
+
+    /// What stands in the line of each of `elements`, of those that told within `most`. It is only compared.
+    pub(crate) async fn lines_of(&self, elements: &[&Element], most: Duration) -> HashMap<ObjRef, String> {
+        #[cfg(test)]
+        if let Some(lines) = tests::LINES.with_borrow(|lines| lines.as_ref().map(|lines| elements.iter().filter_map(|e| Some((e.obj.clone(), lines(e)?))).collect())) {
+            return lines;
+        }
+        let by = tokio::time::Instant::now() + most;
+        let Ok(conn) = self.connection().await else { return HashMap::new() };
+        let conn = &conn;
+        let looks = elements.iter().map(|e| async move { Some((e.obj.clone(), tokio::time::timeout_at(by, line_of(conn, &e.obj)).await.ok()??)) });
+        join_all(looks).await.into_iter().flatten().collect()
     }
 
     /// Whether an element is part of a page. The list of a scene may have missed the page it is in, some
@@ -2216,6 +2230,17 @@ impl Olhar {
         self.pagina == now.pagina && self.caixas == now.caixas && self.same_keyboard(now)
     }
 
+    /// Whether the page is another one, and not only the same with something else in it, as while one searches.
+    pub(crate) fn is_of_another_path(&self, now: &Self) -> bool {
+        let path = |olhar: &Self| olhar.pagina.as_deref().and_then(|page| page.split(['?', '#']).next()).map(String::from);
+        path(self) != path(now)
+    }
+
+    /// Whether a box is there that was not. A menu is none.
+    pub(crate) fn has_a_new_box(&self, now: &Self) -> bool {
+        now.caixas.iter().any(|one| one.is_box && !self.caixas.contains(one))
+    }
+
     /// Whether the same page is there, without a box that was not. A menu of the app is no matter for a scene, which opens some.
     pub(crate) fn compara(&self, now: &Self, is_scene: bool) -> Result<(), crate::trava::Mudou> {
         use crate::trava::Mudou;
@@ -2530,6 +2555,25 @@ async fn terminal_at(conn: &zbus::Connection, obj: &ObjRef) -> Terminal {
 
 async fn attributes(conn: &zbus::Connection, obj: &ObjRef) -> Option<HashMap<String, String>> {
     call(conn, obj, ACCESSIBLE, "GetAttributes", &()).await?.body().deserialize().ok()
+}
+
+/// What is said beside `element` in its line: what the first box about it says that says anything but it.
+async fn line_of(conn: &zbus::Connection, element: &ObjRef) -> Option<String> {
+    const LEVELS: usize = 6;
+    let mut below = element.clone();
+    for _ in 0..LEVELS {
+        let up = parent(conn, &below).await?;
+        let role = read_role(conn, &up).await?;
+        if role == ROLE_FRAME || DOCUMENT_ROLES.contains(&role) {
+            return None;
+        }
+        let (texts, _) = texts_below(conn, children(conn, &up).await, element).await;
+        if !texts.is_empty() {
+            return Some(texts.join("\n"));
+        }
+        below = up;
+    }
+    None
 }
 
 async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surroundings> {
@@ -3145,6 +3189,11 @@ pub(crate) mod tests {
     thread_local! {
         /// The page of each window of a test. Without it the bus is asked.
         pub(crate) static PAGE: std::cell::RefCell<Option<Box<dyn Fn(&WmWindow) -> Option<PageNow>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// What stands in the line of an element of a test. Without it the bus is asked.
+        pub(crate) static LINES: std::cell::RefCell<Option<Box<dyn Fn(&Element) -> Option<String>>>> = const { std::cell::RefCell::new(None) };
     }
 
     thread_local! {

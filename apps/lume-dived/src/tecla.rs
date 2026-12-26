@@ -216,7 +216,7 @@ pub(crate) async fn de_novo(shared: &Arc<Mutex<SharedState>>, keys: &[String]) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use base64::Engine;
     use image::{Rgb, RgbImage};
 
@@ -240,7 +240,7 @@ mod tests {
 
     /// The screen with a line of text for each of `lines`. From 100 on it is the caret in that line, from 200 on one digit in it,
     /// [`PILL`] is what the pill of Dive says, and from [`MOVIE`] on there is a video.
-    fn drawn(lines: &[u32]) -> CapturedFrame {
+    pub(crate) fn drawn(lines: &[u32]) -> CapturedFrame {
         let mut paper = RgbImage::from_pixel(800, 600, Rgb([255; 3]));
         for line in lines {
             let (left, wide, high) = match line {

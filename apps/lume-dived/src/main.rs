@@ -7,6 +7,7 @@
 mod a11y;
 mod accept;
 mod actions;
+mod alvo;
 mod aim;
 mod arrival;
 mod before;
