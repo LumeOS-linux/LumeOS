@@ -48,14 +48,18 @@ fn sandbox() {
 }
 
 fn icon(n: usize) -> image::Handle {
-    let side = 128u32;
+    icon_of(n, 128)
+}
+
+fn icon_of(n: usize, side: u32) -> image::Handle {
+    let inner = side * 5 / 16..side * 11 / 16;
     let hue = n as f32 * 0.61;
     let channel = |shift: f32| (((hue + shift) * std::f32::consts::TAU).sin() * 90.0 + 150.0) as u8;
     let (r, g, b) = (channel(0.0), channel(0.33), channel(0.67));
     let flat: Vec<u8> = (0..side * side)
         .flat_map(|i| {
             let (x, y) = (i % side, i / side);
-            let bar = (40..88).contains(&x) && (40..88).contains(&y);
+            let bar = inner.contains(&x) && inner.contains(&y);
             if bar { [255, 255, 255, 255] } else { [r, g.saturating_sub((y / 3) as u8), b, 255] }
         })
         .collect();
@@ -104,6 +108,45 @@ impl Bench {
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), backend);
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
         Self { app, size, scale, renderer, cache: Cache::default(), now: Instant::now(), cursor: mouse::Cursor::Unavailable, sent: Vec::new(), deaf: false }
+    }
+
+    /// Full pages, as on a desk in use: `pages` of them, every icon its own
+    /// and of the very size of a tile, the shell's own apps drawn as such.
+    fn fill(&mut self, pages: usize) {
+        const OWN: [&str; 6] = ["Files", "Settings", "Ghostty", "Calculator", "Calendar", "System Monitor"];
+        const NAMES: [&str; 5] = ["Mail", "Visual Studio Code", "Maps", "Photos", "A Rather Long Name Indeed"];
+        let each = self.app.metrics.capacity();
+        let count = pages * each;
+        let id = |n: usize| match OWN.get(n % each) {
+            Some(own) if n < each => own.to_lowercase().replace(' ', "-"),
+            _ => format!("test.app{n}"),
+        };
+        self.app.all_apps = (0..count)
+            .map(|n| AppRow {
+                kind: "app".into(),
+                id: Some(id(n)),
+                name: if n < OWN.len() { OWN[n].into() } else { format!("{} {n}", NAMES[n % NAMES.len()]) },
+                sub: String::new(),
+                icon_name: None,
+                icon_file: Some(id(n)),
+                categories: Vec::new(),
+                wm_class: String::new(),
+                desktop_file: String::new(),
+            })
+            .collect();
+        self.app.by_id = self.app.all_apps.iter().map(|a| (a.app_id().to_string(), a.clone())).collect();
+        let _ = self.app.icons.fit(self.app.metrics.icon_sz * self.scale);
+        let side = self.app.icons.side();
+        let icons = (0..count).map(|n| (id(n), icon_of(n, side))).collect();
+        self.app.icons.insert_batch(crate::icons::Decoded { side, icons });
+        self.app.store.pages =
+            (0..pages).map(|p| (p * each..(p + 1) * each).map(|n| LaunchpadItem::app(id(n))).collect()).collect();
+        self.app.rebuild_pages();
+    }
+
+    /// The way in is over, and all that is done at rest is done.
+    fn rest(&mut self) {
+        self.settle();
     }
 
     /// One event through the view; the messages it sent (already handled by
@@ -943,7 +986,9 @@ fn gpu_ns() -> u64 {
     for fd in dir.flatten() {
         let Ok(text) = std::fs::read_to_string(fd.path()) else { continue };
         let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)).map(str::trim);
-        if let (Some(client), Some(gfx)) = (field("drm-client-id:"), field("drm-engine-gfx:")) {
+        // As amdgpu calls it, and as i915 does.
+        let engine = field("drm-engine-gfx:").or_else(|| field("drm-engine-render:"));
+        if let (Some(client), Some(gfx)) = (field("drm-client-id:"), engine) {
             let ns = gfx.trim_end_matches(" ns").trim().parse::<u64>().unwrap_or(0);
             clients.insert(client.to_string(), ns);
         }
@@ -958,61 +1003,76 @@ fn gpu_ns() -> u64 {
 #[test]
 #[ignore = "measures, needs a GPU"]
 fn frame_costs() {
+    // Read back once, as what comes with the first frame of all is not a scene's.
+    let read = |b: &mut Bench| {
+        let (pixels, ground) = (b.pixels(), b.app.look.veil().ground());
+        let (at, busy) = (Instant::now(), gpu_ns());
+        let _ = b.renderer.screenshot(pixels, b.scale, ground);
+        (at.elapsed().as_secs_f64() * 1000.0, (gpu_ns() - busy) as f64 / 1e6)
+    };
     for (size, scale) in [(Size::new(2560.0, 1440.0), 1.5), (Size::new(1920.0, 1200.0), 1.0)] {
-        let mut b = Bench::on(None, size, scale);
-        println!("{} {}x{} @ {scale}", b.renderer.name(), size.width, size.height);
-        let shown = b.app.window;
-        let pixels = b.pixels();
-        let scene = |b: &mut Bench, name: &str, frames: usize, step: &mut dyn FnMut(&mut Bench, usize)| {
-            let (mut ui, mut shot) = (Vec::new(), Vec::new());
-            let busy = gpu_ns();
-            for n in 0..frames {
-                let at = Instant::now();
-                step(b, n);
-                ui.push(at.elapsed().as_secs_f64() * 1000.0);
-                let at = Instant::now();
-                let _ = b.renderer.screenshot(pixels, b.scale, b.ground());
-                shot.push(at.elapsed().as_secs_f64() * 1000.0);
+        for turn in 0..5 {
+            let mut b = Bench::on(None, size, scale);
+            b.fill(4);
+            let px = b.pixels();
+            let what = format!("{}x{} turn {turn}", px.width, px.height);
+            if turn == 0 {
+                println!("{} {what}, {} tiles a page", b.renderer.name(), b.app.metrics.capacity());
             }
-            let gpu = (gpu_ns() - busy) as f64 / 1e6 / frames as f64;
-            let first = ui[0];
-            ui.sort_by(f64::total_cmp);
-            shot.sort_by(f64::total_cmp);
-            println!(
-                "{name:>10}: view+draw first {first:6.2} median {:6.2} worst {:6.2} ms | encode+gpu+read {:6.2} ms | gpu {gpu:6.2} ms/frame",
-                ui[frames / 2], ui[frames - 1], shot[frames / 2],
-            );
-        };
-        b.app.window = Some(window::Id::unique());
-        let id = b.app.window;
-        b.app.window = None;
-        scene(&mut b, "nothing", 60, &mut |b, _| cosmic::iced::core::Renderer::reset(&mut b.renderer, Rectangle::with_size(b.size)));
-        b.app.window = id.or(shown);
-        b.app.entrance = Entrance::moved_by_compositor();
-        scene(&mut b, "open", 1, &mut |b, _| {
-            b.frame(8);
-        });
-        b.settle();
-        scene(&mut b, "rest", 60, &mut |b, _| {
-            b.frame(16);
-        });
-        let (x, y) = b.tile(2);
-        b.point(x, y);
-        scene(&mut b, "hover", 12, &mut |b, _| {
-            b.frame(16);
-        });
-        b.settle();
-        let _ = b.app.update(Message::StepPage(1));
-        scene(&mut b, "slide", 20, &mut |b, _| {
-            b.frame(16);
-        });
-        b.settle();
-        let _ = b.app.update(Message::StepPage(-1));
-        b.settle();
-        scene(&mut b, "type", 6, &mut |b, n| {
-            let _ = b.app.update(Message::SearchInput("music"[..n.min(4) + 1].to_string()));
-            b.frame(16);
-        });
+            let shown = b.app.window.take();
+            b.app.window = Some(window::Id::unique());
+            cosmic::iced::core::Renderer::reset(&mut b.renderer, Rectangle::with_size(size));
+            read(&mut b);
+            b.app.window = shown;
+            b.app.entrance = Entrance::moved_by_compositor();
+
+            // Every frame of a scene: the view with its layout and drawing, then
+            // encoding, uploading and reading back, and the GPU's own time.
+            let scene = |b: &mut Bench, name: &str, frames: usize, step: &mut dyn FnMut(&mut Bench, usize)| {
+                let mut all: Vec<[f64; 3]> = (0..frames)
+                    .map(|n| {
+                        let at = Instant::now();
+                        step(b, n);
+                        let ui = at.elapsed().as_secs_f64() * 1000.0;
+                        let (shot, gpu) = read(b);
+                        [ui, shot, gpu]
+                    })
+                    .collect();
+                let first = all.remove(0);
+                let mid = |k: usize| {
+                    let mut of: Vec<f64> = all.iter().map(|f| f[k]).collect();
+                    of.sort_by(f64::total_cmp);
+                    of.get(of.len() / 2).copied().unwrap_or(0.0)
+                };
+                println!(
+                    "COST {what} {name} | first: view {:.2} encode {:.2} gpu {:.2} | then: view {:.2} encode {:.2} gpu {:.2}",
+                    first[0], first[1], first[2], mid(0), mid(1), mid(2),
+                );
+            };
+            scene(&mut b, "open", 6, &mut |b, _| {
+                b.frame(16);
+            });
+            b.rest();
+            read(&mut b);
+            for page in 1..4 {
+                let _ = b.app.update(Message::StepPage(1));
+                scene(&mut b, &format!("slide-{page}"), 20, &mut |b, _| {
+                    b.frame(16);
+                });
+                b.rest();
+                read(&mut b);
+            }
+            let (x, y) = b.tile(12);
+            b.point(x, y);
+            scene(&mut b, "hover", 12, &mut |b, _| {
+                b.frame(16);
+            });
+            b.rest();
+            scene(&mut b, "type", 6, &mut |b, n| {
+                let _ = b.app.update(Message::SearchInput("photos"[..n + 1].to_string()));
+                b.frame(16);
+            });
+        }
     }
 }
 
