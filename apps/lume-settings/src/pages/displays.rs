@@ -1567,7 +1567,8 @@ impl Page {
         look: &Look,
     ) -> Element<'a, Msg> {
         let (gap, pad) = if widgets::nevoa() { (lume_ui::tokens::now().group.detail_gap, 0) } else { (2.0, 4) };
-        let suffix = lume_ui::told::of(|| title.into(), suffix);
+        let title: std::borrow::Cow<'a, str> = title.into();
+        let suffix = lume_ui::told::of(|| title.to_string(), suffix);
         let mut left = widget::column::with_capacity(2)
             .spacing(gap)
             .push(text::<Msg>(title, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW));
