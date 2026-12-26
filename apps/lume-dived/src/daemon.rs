@@ -9732,7 +9732,7 @@ pub(crate) mod tests {
     /// The same, with an answer to `snapshot`: each state once, in order, and then the last one. It does not
     /// answer to a `None`.
     /// What the lume-comp at a socket says pressed the window of the Dive last, once each.
-    static PRESSES: std::sync::Mutex<Vec<(std::path::PathBuf, Value)>> = std::sync::Mutex::new(Vec::new());
+    static PRESSED: std::sync::Mutex<Vec<(std::path::PathBuf, Value)>> = std::sync::Mutex::new(Vec::new());
 
     pub(crate) fn fake_comp_showing(
         name: &str,
@@ -9820,7 +9820,7 @@ pub(crate) mod tests {
                             }
                             // What `who_pressed.rs` says: once.
                             Some("dive_last_press") => {
-                                let mut presses = PRESSES.lock().unwrap();
+                                let mut presses = PRESSED.lock().unwrap();
                                 let at = presses.iter().position(|(at, _)| *at == socket);
                                 at.map_or_else(|| json!({ "ok": true, "counts": false, "why": "none" }), |at| presses.remove(at).1)
                             }

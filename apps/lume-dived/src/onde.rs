@@ -107,7 +107,9 @@ pub(crate) fn is_let() -> bool {
     #[cfg(test)]
     return LET.get();
     #[cfg(not(test))]
-    !LET_WAS_SHUT.load(Ordering::Acquire) && stays(&LET_WAS_SHUT, let_now() == Lets::Yes)
+    {
+        !LET_WAS_SHUT.load(Ordering::Acquire) && stays(&LET_WAS_SHUT, let_now() == Lets::Yes)
+    }
 }
 
 /// Whether the user may let it act here: not in a machine of tests, where it may already, and only once lume-comp said that it can do it.

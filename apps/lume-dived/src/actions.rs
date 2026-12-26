@@ -4507,7 +4507,7 @@ async fn steps_now(
     let most = if actor == Actor::Agent { MAX_AGENT_STEPS } else { MAX_STEPS };
     if crate::onde::may_act() && !crate::onde::the_old_may_act() {
         // The brake says so too, after somebody was asked.
-        return Report::fail(crate::brake::OLD_WAY.into());
+        return Report::fail(crate::brake::OLD_WAY.to_string());
     }
     if raw.is_empty() || raw.len() > most {
         return Report::fail(format!("ops must have 1 to {most} steps"));

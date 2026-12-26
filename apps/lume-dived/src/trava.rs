@@ -793,8 +793,8 @@ pub(crate) mod tests {
     async fn the_enter_of_a_form_waits_for_a_yes_and_the_one_of_a_search_does_not() {
         use crate::confirm;
         let one_line = 1 << crate::scene::STATE_EDITABLE | 1 << crate::actions::STATE_SINGLE_LINE;
-        let search = || Element { id: 1, role: "entry", states: one_line, page: Some(1.0), ..element("Pesquisar", 100.0, 100.0, false) };
-        let form = || Element { id: 2, role: "entry", states: one_line, page: Some(1.0), ..element("Nome", 100.0, 300.0, false) };
+        let search = move || Element { id: 1, role: "entry", states: one_line, page: Some(1.0), ..element("Pesquisar", 100.0, 100.0, false) };
+        let form = move || Element { id: 2, role: "entry", states: one_line, page: Some(1.0), ..element("Nome", 100.0, 300.0, false) };
         for (name, on, answer, enters) in [("no", 2, Some(false), 0), ("nobody", 2, None, 0), ("yes", 2, Some(true), 1), ("search", 1, None, 1)] {
             let name = format!("trava-pergunta-{name}");
             let reply = format!("click #{on}\ntype \"Ana\"\npress enter\n");
