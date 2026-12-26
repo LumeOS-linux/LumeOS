@@ -2090,6 +2090,9 @@ pub fn always(press: Press, target: Option<&Target>, around: &Around) -> Verdict
     if few && starts(&name, ENDS_THE_COMPUTER) {
         return by("what turns the computer off", Verdict::Ask(Kind::Other));
     }
+    if around.draft && matches!(target.role, "button" | "icon") && KEEPS_OR_SENDS.contains(&name.trim()) {
+        return by("a button that may send the text beside it", Verdict::Ask(Kind::Send));
+    }
     if CALLS.contains(&name.trim()) {
         return by("what calls somebody", Verdict::Ask(Kind::Other));
     }
@@ -2098,6 +2101,8 @@ pub fn always(press: Press, target: Option<&Target>, around: &Around) -> Verdict
 
 /// What the name of a button that others notice begins with, beside those of [`SEND`].
 const SEEN_BY_OTHERS: &[&str] = &["seguir", "siga", "seguindo", "deixar de seguir", "follow", "following", "unfollow", "curtir", "curta", "descurtir", "like", "unlike", "gostei", "nao gostei", "dislike", "reagir", "react", "participar", "entrar no grupo", "join", "adicionar amigo", "add friend", "conectar", "connect"];
+/// All of the name of one that keeps what is written, or adds it where others get it by mail, as in a ticket. Which of them it is it does not say.
+const KEEPS_OR_SENDS: &[&str] = &["salvar", "save", "adicionar", "add"];
 /// All of the name of one that calls somebody or lets others see and hear the user. "Ligar" alone may turn on something else, and "Ligar o som" does.
 const CALLS: &[&str] = &[
     "ligar", "ligar agora", "chamar", "chamada", "ligacao", "videochamada", "chamada de voz", "chamada de video", "chamada de audio", "ligacao de voz", "iniciar chamada",
