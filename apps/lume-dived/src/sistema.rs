@@ -172,9 +172,9 @@ async fn act(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato) -> Result<
         "abrir" => by.open(ato).await,
         "fechar" => by.close(&ato.alvo).await,
         "matar" => by.force(&ato.alvo).await,
-        "focar" => by.window(&ato.alvo, "em frente", |id| WmAction::FocusWindow { id }, |w| w.focused).await,
+        "focar" => by.may_bring(&ato.alvo).await?.window(&ato.alvo, "em frente", |id| WmAction::FocusWindow { id }, |w| w.focused).await,
         "minimizar" => by.window(&ato.alvo, "minimizada", |id| WmAction::MinimizeWindow { id }, |w| w.minimized).await,
-        "restaurar" => by.restore(&ato.alvo).await,
+        "restaurar" => by.may_bring(&ato.alvo).await?.restore(&ato.alvo).await,
         "telacheia" => by.window(&ato.alvo, "em tela cheia", |id| WmAction::ToggleFullscreen { id }, |w| w.fullscreen).await,
         "mover" => by.move_to(ato).await,
         "monitor" => by.to_monitor(ato).await,
@@ -352,6 +352,21 @@ impl Hands<'_> {
         daemon::send_admitted(self.shared, self.epoch, &admitted, &action).await
     }
 
+    /// The names of the private windows of the user.
+    async fn private(self) -> Vec<String> {
+        crate::direto::of_the_user(&self.shared.lock().await.config)
+    }
+
+    /// Unless `said` is a private window of the user: with that one in front nothing more could be seen.
+    async fn may_bring(self, said: &str) -> Result<Self, String> {
+        let private = self.private().await;
+        if private.is_empty() {
+            return Ok(self);
+        }
+        let (_, found) = self.meant(said).await?;
+        crate::direto::private_of(&private, found.iter()).map_or(Ok(self), Err)
+    }
+
     /// The windows that `said` is about, at least one, and what to call them.
     async fn meant(self, said: &str) -> Result<(WmState, Vec<WmWindow>), String> {
         if names_the_front(said) && trava::esta_preso(&*self.shared.lock().await) {
@@ -367,7 +382,8 @@ impl Hands<'_> {
         if names_the_front(said) {
             return Err("nenhuma janela está em frente".into());
         }
-        let mut open: Vec<String> = wm.windows.iter().filter(|w| !is_the_dive(w)).map(title_of).collect();
+        let private = self.private().await;
+        let mut open: Vec<String> = wm.windows.iter().filter(|w| !is_the_dive(w) && crate::direto::private_of(&private, std::iter::once(*w)).is_none()).map(title_of).collect();
         open.dedup();
         Err(if open.is_empty() { "não há janela aberta".into() } else { format!("não achei a janela «{said}». Abertas: {}", open.join("; ")) })
     }
@@ -1509,6 +1525,21 @@ pub(crate) mod tests {
         assert_eq!((ids("Notas — Mozilla Firefox"), ids("firefox"), ids("org.app.X")), (vec!["5".to_string()], vec!["1".into(), "5".into()], vec!["3".into(), "4".into()]));
         // And to open it again by that name.
         assert_eq!(best("org.lumeos.Calc", all_apps().await).unwrap()[0].name, "Calculator");
+    }
+
+    /// A private window of the user is not brought to the front, and no title of one is told.
+    #[tokio::test]
+    async fn a_private_window_of_the_user_stays_where_it_is() {
+        system("private", &[]);
+        for (n, act) in ["focar", "restaurar"].into_iter().enumerate() {
+            let open = || showing(vec![titled("1", "firefox", "Loja", true), titled("2", "org.exemplo.Diario", "segredo", false)]);
+            let (sock, seen) = fake_comp_showing(&format!("sistema-private-{n}"), "ok", vec![open()]);
+            let shared = acting(&sock);
+            shared.lock().await.config.blocked_app_ids.push("diario".into());
+            assert_eq!(now(&shared, &[act, "Diario"]).await, Err("\u{201c}Diario\u{201d} está na sua lista de janelas privadas. Minimize-a e peça de novo.".into()), "{act}");
+            assert!(now(&shared, &[act, "Agenda"]).await.is_err_and(|why| why.contains("Loja") && !why.contains("segredo") && !why.contains("Diario")), "{act}");
+            assert!(!seen.lock().unwrap().iter().any(|op| op["op"] == "action"), "{act}");
+        }
     }
 
     /// A name of signs alone is that name or none: never the window in front, and never all of them.
