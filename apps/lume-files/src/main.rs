@@ -4860,30 +4860,26 @@ impl App {
                     .height(24)
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center);
-                if on {
-                    let button = widget::button::custom(glyph)
-                        .padding(0)
-                        .class(cosmic::style::Button::Custom {
-                            active: Box::new(|_, _| widget::button::Style::new()),
-                            disabled: Box::new(|_| widget::button::Style::new()),
-                            hovered: Box::new(move |_, _| {
-                                let mut st = widget::button::Style::new();
-                                st.background = Some(Background::Color(hover_bg));
-                                st.border_radius = 12.0.into();
-                                st
-                            }),
-                            pressed: Box::new(move |_, _| {
-                                let mut st = widget::button::Style::new();
-                                st.background = Some(Background::Color(hover_bg));
-                                st.border_radius = 12.0.into();
-                                st
-                            }),
-                        })
-                        .on_press(msg);
-                    told::called(name, button)
-                } else {
-                    glyph.into()
-                }
+                let button = widget::button::custom(glyph)
+                    .padding(0)
+                    .class(cosmic::style::Button::Custom {
+                        active: Box::new(|_, _| widget::button::Style::new()),
+                        disabled: Box::new(|_| widget::button::Style::new()),
+                        hovered: Box::new(move |_, _| {
+                            let mut st = widget::button::Style::new();
+                            st.background = Some(Background::Color(hover_bg));
+                            st.border_radius = 12.0.into();
+                            st
+                        }),
+                        pressed: Box::new(move |_, _| {
+                            let mut st = widget::button::Style::new();
+                            st.background = Some(Background::Color(hover_bg));
+                            st.border_radius = 12.0.into();
+                            st
+                        }),
+                    })
+                    .on_press_maybe(on.then_some(msg));
+                told::called(name, button)
             };
             widget::container(
                 widget::row::with_children(vec![
