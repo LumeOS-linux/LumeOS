@@ -70,7 +70,7 @@ pub fn of<'a, M: 'a>(_name: impl FnOnce() -> String, content: impl Into<Element<
 /// press on it does a thing: nothing is told of it.
 pub fn drawing<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     #[cfg(feature = "a11y")]
-    return told(content, Said { drawing: true, ..Said::default() });
+    return content.into();
     #[cfg(not(feature = "a11y"))]
     content.into()
 }
