@@ -1445,6 +1445,17 @@ fn stays_whole(text: &str) -> bool {
     text.starts_with("no pedido anterior") || ["confira", "ter sido aceito"].iter().any(|words| text.contains(words))
 }
 
+/// What the daemon says when Esc twice stopped it (`ESCAPED` in its `daemon.rs`). It may say more after it.
+const ESCAPED: &str = "Parei: você apertou Esc duas vezes.";
+/// lume-comp takes the controls away on Esc twice and lets go of the keys itself. A space that comes up so presses the button that has the
+/// keyboard, and nobody here knows whether one was down or a box had come up. The Stop button takes the keyboard off it first.
+const AFTER_ESC: &str = "Se abriu um aviso, confira na tela. Da próxima vez, prefira o botão Parar.";
+
+/// How a request ended that did not end well: with that at its end, once, if it was Esc twice.
+fn with_what_esc_may_do(text: String) -> String {
+    if text.starts_with(ESCAPED) && !text.contains(AFTER_ESC) { format!("{} {AFTER_ESC}", text.trim_end()) } else { text }
+}
+
 /// The first two lines of an answer.
 fn folded(text: &str) -> String {
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
@@ -1786,7 +1797,7 @@ impl Application for DiveApp {
                 DaemonEvent::TurnFinished { ok, summary } => {
                     self.turn_over();
                     self.ended_badly = !ok;
-                    self.bubble_text = summary;
+                    self.bubble_text = if ok { summary } else { with_what_esc_may_do(summary) };
                     // It stays until the next request or Esc: the user may be looking elsewhere when it comes.
                     self.bubble_updated_at = None;
                     self.fold = Fold::open();
@@ -1795,7 +1806,7 @@ impl Application for DiveApp {
                 DaemonEvent::Aborted { reason } => {
                     self.turn_over();
                     self.ended_badly = true;
-                    self.bubble_text = reason;
+                    self.bubble_text = with_what_esc_may_do(reason);
                     self.bubble_updated_at = None;
                     self.fold = Fold::open();
                     return self.sync_panel();
@@ -3331,7 +3342,8 @@ mod tests {
             // As `view` shows it.
             let whole = hud.current_bubble().unwrap();
             let shown = if hud.is_folded() { folded(&whole) } else { whole };
-            assert_eq!(shown == text, !folds, "{shown}");
+            // After Esc twice there is one more thing at the end.
+            assert_eq!(shown.starts_with(text), !folds, "{shown}");
             assert!(hud.bubble_height() <= ANSWER_MAX_H && hud.bubble_height() == answer_height(&shown), "{text}");
             // The pill, with its Stop button, is above it, and takes its clicks.
             assert_eq!(hud.interactive_rects()[0].height, PILL_H + 6.0);
@@ -3348,6 +3360,47 @@ mod tests {
         let mut hud = new();
         ends(&mut hud, aborted, &format!("Parei. {}{KEPT}", "palavra ".repeat(400)));
         assert!(!hud.is_folded() && hud.bubble_height() == ANSWER_MAX_H);
+    }
+
+    /// The daemon tells of the end more than once: as it stops, as the request ends, and again if it learns what became of the key.
+    #[test]
+    fn what_an_esc_may_have_done_is_told_with_it() {
+        // Another text there, and nobody would know it here.
+        let daemon = include_str!("../../lume-dived/src/daemon.rs");
+        assert!(daemon.contains(&format!("\nconst ESCAPED: &str = {ESCAPED:?};")), "the daemon says it in other words now");
+        const TOLD: &str = "Parei: você apertou Esc duas vezes. Se abriu um aviso, confira na tela. Da próxima vez, prefira o botão Parar.";
+        const KNOWS: &str = "Parei: você apertou Esc duas vezes. O Espaço estava em baixo: se um aviso tinha acabado de abrir, ele pode ter sido aceito. Confira na tela.";
+        let both = format!("{KNOWS} Se abriu um aviso, confira na tela. Da próxima vez, prefira o botão Parar.");
+        let aborted = |text: &str| DaemonEvent::Aborted { reason: text.into() };
+        let ended = |ok, text: &str| DaemonEvent::TurnFinished { ok, summary: text.into() };
+        for (events, reads) in [
+            (vec![aborted(ESCAPED)], TOLD),
+            (vec![ended(false, ESCAPED)], TOLD),
+            (vec![aborted(ESCAPED), ended(false, ESCAPED)], TOLD),
+            (vec![aborted(TOLD), ended(false, TOLD)], TOLD),
+            (vec![aborted(ESCAPED), ended(false, ESCAPED), aborted(KNOWS)], &both),
+            // An answer of the model.
+            (vec![ended(true, ESCAPED)], ESCAPED),
+        ] {
+            let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Event(DaemonEvent::ConfigUpdated { config: DiveConfig { enabled: true, ..DiveConfig::default() } })));
+            for event in events {
+                let _ = hud.update(Msg::Daemon(DaemonSignal::Event(event)));
+            }
+            hud.fold.since = Some(Instant::now().checked_sub(Duration::from_secs(3600)).unwrap());
+            let _ = hud.update(Msg::AnimTick);
+            assert_eq!((hud.current_bubble().as_deref(), hud.is_folded()), (Some(reads), false));
+            assert!(hud.bubble_height() == answer_height(reads) && hud.bubble_height() <= ANSWER_MAX_H, "{reads}");
+        }
+        // It was not Esc twice.
+        for other in ["Parei, como você pediu.", "Parei: você apertou Esc.", "Parei: a tela foi bloqueada.", "Parei: perdi o controle da tela.", "Parei: você trocou de janela.", "Parei: o Dive foi desligado.", "Parei. Ficou uma linha aberta no desenho: aperte Esc para fechar."] {
+            for event in [aborted(other), ended(false, other)] {
+                let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+                let _ = hud.update(Msg::Daemon(DaemonSignal::Event(event)));
+                assert_eq!(hud.bubble_text, other);
+            }
+        }
     }
 
     /// The daemon says how to stop after some of these, and that is under the pill. What waits counts the seconds at the end.
