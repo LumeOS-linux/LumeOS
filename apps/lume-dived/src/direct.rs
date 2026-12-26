@@ -814,6 +814,9 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
 
 /// How long after a key a box that it opened, or that took the keyboard from it, shows up in what the app tells: up to 9 ms were measured.
 const SHOWS_UP: Duration = Duration::from_millis(15);
+/// The same after a space, where the field does not show what came to it: a slow page says so late, and by then two more letters would be out and
+/// the key be up on a button. As long as a field that shows it may take, see `tecla::Entram`.
+const SHOWS_UP_LATE: Duration = Duration::from_millis(60);
 
 fn space(pressed: bool) -> DiveInputOp {
     DiveInputOp::KeySym { keysym: "space".into(), pressed }
@@ -869,7 +872,7 @@ async fn lets_go_of_the_space(shared: &Arc<Mutex<SharedState>>, passe: &Passe, i
     let stands = if is_in {
         Ok(())
     } else {
-        tokio::time::sleep_until((sent + SHOWS_UP).into()).await;
+        tokio::time::sleep_until((sent + SHOWS_UP_LATE).into()).await;
         let presas = shared.lock().await.presas.clone();
         let vai = Vai::Entrada { ops: &[DiveInputOp::TypeText { text: " ".into() }], presas: &presas, janela: id };
         tokio::time::timeout_at((sent + DOWN_FOR).into(), trava::deixa(shared, &vai, De::Texto(passe))).await.unwrap_or_else(|_| Err(TOO_SLOW.into()))
