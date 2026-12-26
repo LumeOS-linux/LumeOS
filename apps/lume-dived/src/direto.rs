@@ -166,6 +166,7 @@ How to work:
 - Write this in one reply: a click on a text field of the list and a type line, or type #N "text"; and after it enter or ctrl+s, only where the task needs that key. Fill in a form the same way, field after field.
 - Enter in a form or a message may send it: press it there only when the task says to send, search or confirm.
 - The keys that edit go in the same reply too, once the keyboard is in such a field: ctrl+a, ctrl+c, ctrl+x, ctrl+z, ctrl+y, backspace, delete, home, end, left and right. The last four also with ctrl or shift.
+- What a field holds already may be the user's own. Replace or erase it only when the task says to change, correct or clear it, when the task gives the new value of a form field, like a city, a date or an amount, or when it is a search field. Else keep it: press ctrl+end first, also when all of it is selected, and write behind it after a space. If the two do not belong in one field, write nothing there: use only say to ask the user, and stop. A gray hint is no text. When you did replace something, done says so.
 - End the reply after anything else that changes the screen, and go on from the next picture: any other click or key, a scroll, the enter or ctrl+s that ended a text, a drag, or a window that you close, move or bring to the front.
 - After open or sys abrir, the same reply may type one line of text, for the field in there that has the keyboard. Keys and clicks come in the next reply, from the next picture.
 - Go to an address with open. To search the web, open the address of the results, as open "https://www.google.com/search?q=words+to+search", or that of the site that the user named. Do not write in the address bar of the browser, neither after ctrl+l nor after a click on it.
@@ -3775,6 +3776,17 @@ pub(crate) mod tests {
     fn an_address_is_told_from_the_name_of_an_app() {
         for (what, url) in [("excalidraw.com", Some("https://excalidraw.com")), ("https://a.com/x", Some("https://a.com/x")), ("a.com/b?c=1", Some("https://a.com/b?c=1")), ("Bloco de notas", None), ("firefox", None)] {
             assert_eq!(address(what).as_deref(), url, "{what}");
+        }
+    }
+
+    /// An instruction and no lock: what the user had in a field is theirs.
+    #[test]
+    fn the_rules_keep_what_a_field_holds_already() {
+        let rules = rules(PIXELS);
+        let lines: Vec<_> = rules.lines().filter(|line| line.starts_with("- What a field holds already may be the user's own.")).collect();
+        let [line] = lines[..] else { panic!("once: {lines:?}") };
+        for says in ["Replace or erase it only when the task says to change, correct or clear it", "press ctrl+end first, also when all of it is selected, and write behind it after a space", "use only say to ask the user, and stop", "When you did replace something, done says so."] {
+            assert!(line.contains(says), "{says}: {line}");
         }
     }
 
