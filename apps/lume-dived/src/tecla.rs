@@ -454,6 +454,18 @@ pub(crate) mod tests {
     /// What the screen shows once lume-comp got that many inputs. It says `ok` to each of them, also to a key that nobody took.
     type Shows = &'static [(u64, &'static [u32])];
 
+    /// Counts each picture that is taken from here on, and does what was to be done after it.
+    fn counts_shots(shots: Arc<std::sync::atomic::AtomicUsize>) {
+        let then = capture::AFTER_SHOT.take();
+        capture::AFTER_SHOT.set(Some(Box::new(move || {
+            shots.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if let Some(then) = then {
+                then();
+            }
+            counts_shots(shots);
+        })));
+    }
+
     /// Two letters are one input. In one that `moves` a video runs all the time, with the `pill` that is the pill, and in a `slow` one
     /// what the last key does comes later. How the task ends for `replies`, how many inputs went out, and what the model read.
     async fn ends(name: &str, replies: &[&[&str]], shows: Shows) -> (bool, String, u64, String) {
@@ -491,10 +503,14 @@ pub(crate) mod tests {
         let sent = Arc::clone(&seen);
         let (is_slow, has_signs) = (name.contains("slow"), name.contains("signs"));
         let blinks = name.contains("next-line-blinks") || name.contains("one-look");
+        let shots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        if blinks {
+            counts_shots(Arc::clone(&shots));
+        }
         let moving = if name.contains("moves") { Some(MOVIE) } else { Some(PILL).filter(|_| name.contains("pill")) };
         let draws = tokio::spawn(async move {
             let (mut last, mut is, mut rounds): (u64, Vec<u32>, u32) = (0, Vec::new(), 0);
-            let (began, mut was_seen) = (Instant::now(), true);
+            let mut was_seen = true;
             loop {
                 let now = daemon::tests::inputs(&sent) as u64;
                 let is_new = now != last;
@@ -508,8 +524,9 @@ pub(crate) mod tests {
                     }
                 }
                 rounds += 1;
-                // By the clock: whoever looks every 300 ms finds it at one of two looks, however slow the machine is.
-                let is_seen = began.elapsed().as_millis() % 400 >= 100;
+                // By the pictures, and not by the clock: of two that follow each other one shows it, however slow the machine is. The first one is
+                // for the model, the second one of right before the Enter, and the fourth one is the first that is compared with that.
+                let is_seen = shots.load(std::sync::atomic::Ordering::Acquire) % 2 == 1;
                 if blinks && last == 2 && (is_new || is_seen != was_seen) {
                     was_seen = is_seen;
                     // The caret of the new line, and the seconds of the pill.
@@ -532,6 +549,9 @@ pub(crate) mod tests {
         draws.abort();
         OLHAR.take();
         LETTERS.take();
+        if blinks {
+            capture::AFTER_SHOT.take();
+        }
         capture::PICTURE.set(None);
         let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
         (ok, summary, daemon::tests::inputs(&seen) as u64, asked)

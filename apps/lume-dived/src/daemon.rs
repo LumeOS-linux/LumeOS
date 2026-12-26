@@ -20167,7 +20167,8 @@ sys.stdin.read()
                     let line: Value = serde_json::from_str(line).unwrap();
                     line["message"]["content"][1]["text"].as_str().unwrap().to_string()
                 };
-                lines.lines().map(text).collect()
+                // The last one may be on its way still.
+                lines.split_inclusive('\n').filter(|line| line.ends_with('\n')).map(text).collect()
             }
         }
 
