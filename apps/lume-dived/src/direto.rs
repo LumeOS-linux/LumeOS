@@ -1366,6 +1366,8 @@ struct Round {
     keyed: bool,
     /// A text was the last of all that did, whole or in part.
     wrote_last: bool,
+    /// All of that one went out, with an Enter at its end that sent it.
+    sent_it: bool,
     /// The page that this reply opened by its address, or the window of the app that it opened, and that its texts are for.
     page: Option<trava::Antes>,
     /// What was opened last, when the Dive knows that it is no terminal.
@@ -1519,8 +1521,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     // The lines of a scene: of the one that is under way, and of the one that is there as a whole.
     let (mut of_scene, mut drawn): (Vec<String>, HashSet<String>) = (Vec::new(), HashSet::new());
     let mut by_hand = ByHand::default();
-    // The screen of the last picture, or the page that the Dive opened after it, and whether the last thing that went out was a text.
-    let (mut wrote_in, mut opened_in, mut wrote_last, mut broke): (Option<trava::Antes>, Option<trava::Antes>, bool, bool) = (None, None, false, false);
+    // The screen of the last picture, or the page that the Dive opened after it, whether the last thing that went out was a text, and whether that ended
+    // in its Enter.
+    let (mut wrote_in, mut opened_in, mut wrote_last, mut sent_it, mut broke): (Option<trava::Antes>, Option<trava::Antes>, bool, bool, bool) = (None, None, false, false, false);
     for round in 1usize.. {
         // Before each picture, and so before each input: the mark may be gone.
         if Allowed::here().is_none() {
@@ -1606,6 +1609,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         let fell = match (opened, was) {
             _ if !wrote_last => None,
             (Some(page), _) => page.takes_letters_opened(&look.antes, broke, fell),
+            // What is there now came after its Enter, as after one that is pressed by itself.
+            _ if sent_it => None,
             (None, was) => was.and_then(|was| was.takes_letters(&look.antes, broke, fell)),
         };
         if let Some(fell) = fell {
@@ -1788,7 +1793,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             break answer;
         };
         in_doubt |= this.in_doubt;
-        (wrote_last, broke, opened_in) = (this.wrote_last, this.broken.is_some(), this.page.take());
+        (wrote_last, sent_it, broke, opened_in) = (this.wrote_last, this.sent_it, this.broken.is_some(), this.page.take());
         moved |= this.moved;
         acted |= this.in_doubt || this.did || cena.as_ref().is_some_and(Cena::began);
         // Whatever way it ended: nothing is held while the model thinks.
@@ -2081,12 +2086,14 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
             this.keyed |= matches!(line.act, Act::Type { .. } | Act::TypeItem { .. } | Act::Press { .. });
             this.did |= does_something(&line.act);
             this.wrote_last = matches!(line.act, Act::Type { .. } | Act::TypeItem { .. }) || this.wrote_last && !does_something(&line.act);
+            this.sent_it = ends_in_its_enter(&line.act) || this.sent_it && !does_something(&line.act);
             this.moved |= matches!(line.act, Act::Move { .. });
             this.ran.push(line.said);
         }
         Err(why) => {
             this.in_doubt = !surely_nothing(&why);
             this.wrote_last |= matches!(line.act, Act::Type { .. } | Act::TypeItem { .. }) && this.in_doubt;
+            this.sent_it &= !this.in_doubt;
             // What goes by the input says so itself, in `daemon::send_direct`.
             if why.contains(lume_wm::SHORT_TEXT) {
                 // Nothing says where the rest went, and an Enter would send what is there.
@@ -2099,6 +2106,11 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
             this.broken = Some(format!("{:?} failed: {why}", line.said));
         }
     }
+}
+
+/// Whether the one line break of a text is its last letter. Right before that one the window, the page and the field are compared once more.
+fn ends_in_its_enter(act: &Act) -> bool {
+    matches!(act, Act::Type { text, .. } | Act::TypeItem { text, .. } if text.find('\n').is_some_and(|at| at > 0 && at + 1 == text.len()))
 }
 
 /// Whether a line that failed for `why` did nothing at all. Anything else than these is a doubt.
@@ -3650,6 +3662,90 @@ pub(crate) mod tests {
             assert_eq!(sent, most, "{name}: {summary}");
             assert_eq!((ok, summary.contains("algumas letras podem ter caído nela")), (summary == "Enviei.", stops), "{name}: {summary}");
             assert_eq!(summary == PAGE_CHANGED, name.contains("talk"), "{name}: {summary}");
+        }
+    }
+
+    /// "Procura X e abre o primeiro" in one reply, with the Enter in the text. What came after that Enter is looked at and the request goes on, with one
+    /// text and one Enter in all; nothing else of the reply goes out. What came before it, or a text that did not go out whole, ends it as ever.
+    #[tokio::test]
+    async fn what_comes_after_the_enter_of_a_text_is_looked_at_and_what_comes_before_it_ends_it() {
+        use crate::scene::tests::{OLHAR, campo, mostra};
+        const SITE: &str = "https://chat.com/c/1";
+        const FOUND: &str = "https://chat.com/achados";
+        const SEARCH: &str = "type \"abcd\\n\"\nclick 100 50\n";
+        const TWO: &str = "type \"abcd\\ncd\\n\"\nclick 100 50\n";
+        const IN_PART_SO: &str = "Não terminei: o último passo pode ter saído em parte. Confira na tela antes de pedir de novo.";
+        // What the model writes; the page, the boxes and the window in front after how many inputs (two letters are one, and so is an Enter); whether
+        // the user is asked, and says what; how many inputs go out for the text, whether the click of the second reply does, and what is read.
+        for (name, reply, (page, boxes, window), from, asks, (inputs, clicks), reads) in [
+            ("goes-on", SEARCH, (FOUND, &[][..], "1"), 3, None, (3, true), "Abri."),
+            ("same-page", SEARCH, (SITE, &[][..], "1"), 3, None, (3, true), "Abri."),
+            ("box", SEARCH, (SITE, &["/caixa"][..], "1"), 3, None, (3, true), "Abri."),
+            ("window", SEARCH, (SITE, &[][..], "2"), 3, None, (3, true), "Abri."),
+            ("page-before", SEARCH, (FOUND, &[][..], "1"), 2, None, (2, false), BOX_CAME),
+            ("box-before", SEARCH, (SITE, &["/caixa"][..], "1"), 2, None, (2, false), BOX_CAME),
+            ("window-before", SEARCH, (SITE, &[][..], "2"), 2, None, (2, false), IN_PART_SO),
+            ("amid", SEARCH, (FOUND, &[][..], "1"), 1, None, (1, false), BOX_CAME),
+            // A line break amid the text sends the first half, and the other half is for the page that was there.
+            ("two-breaks", TWO, (FOUND, &[][..], "1"), 3, None, (3, false), BOX_CAME),
+            // And where a field takes it as a part of the text, the last one is no Enter that is known to send.
+            ("two-breaks-lines", TWO, (FOUND, &[][..], "1"), 5, None, (5, false), BOX_CAME),
+            ("asked", SEARCH, (FOUND, &[][..], "1"), 3, Some(true), (3, true), "Abri."),
+            ("refused", SEARCH, (FOUND, &[][..], "1"), 3, Some(false), (0, false), ""),
+        ] {
+            let name = format!("enter-no-texto-{name}");
+            let done: &[&str] = &["done \"Abri.\"\n"];
+            let (cli, mind) = direct::tests::writes(&name, &[&[reply], if clicks { &["click 100 50\n"] } else { done }, done, done], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "procura abcd e abre o primeiro", mind).await;
+            if asks.is_some() {
+                shared.lock().await.config.asks = lume_dive_core::config::Asks::Always;
+            }
+            let mut cards = crate::confirm::tests::cards(&*shared.lock().await);
+            let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
+            let shows = |front: &str| {
+                let windows: Vec<_> = ["1", "2"].iter().map(|id| daemon::tests::window(id, "firefox", (0, 0, 800, 600), *id == front)).collect();
+                WmState { focused_window: Some(front.into()), windows, ..WmState::default() }
+            };
+            daemon::tests::after_inputs(&sock, 0, shows("1"));
+            daemon::tests::after_inputs(&sock, from, shows(window));
+            let (sent, has_lines) = (Arc::clone(&seen), name.contains("lines"));
+            OLHAR.set(Some(Box::new(move |id| {
+                let is_there = daemon::tests::inputs(&sent) >= from;
+                let mut field = campo();
+                field.states |= u64::from(has_lines) << crate::scene::STATE_MULTI_LINE;
+                Some(mostra(id, Some(if is_there { page } else { SITE }), Some(&field), if is_there { boxes } else { &[] }))
+            })));
+            let mut asked_for = 0;
+            let (_, ok, summary) = {
+                let mut ended = std::pin::pin!(ends(&shared, task));
+                loop {
+                    tokio::select! {
+                        ended = &mut ended => break ended,
+                        // The one for the click of the second reply is not of the text.
+                        Some((_, answer)) = cards.recv() => {
+                            asked_for += usize::from(daemon::tests::inputs(&seen) == 0);
+                            tokio::time::sleep(crate::confirm::TOO_SOON + Duration::from_millis(20)).await;
+                            answer.send(asks == Some(true)).unwrap();
+                        }
+                    }
+                }
+            };
+            OLHAR.take();
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            let ops = direct::tests::sent(&seen);
+            let typed: String = ops.iter().filter_map(direct::tests::typed).collect();
+            let clicked = ops.iter().filter(|op| op["type"] == "pointer_click").count();
+            assert_eq!((clicked, daemon::tests::inputs(&seen) - clicked), (usize::from(clicks), inputs), "{name}: {summary}: {typed:?}: {asked}");
+            assert_eq!(typed.matches("ab").count(), usize::from(inputs > 0), "{name}: {typed:?}");
+            assert_eq!(asked_for, usize::from(asks.is_some()), "{name}: {summary}");
+            if asks != Some(false) {
+                assert_eq!((ok, summary.as_str()), (clicks, reads), "{name}: {asked}");
+            }
+            if clicks {
+                // That the text and its Enter went out, and that the click did not.
+                let heard = asked.lines().nth(1).unwrap();
+                assert!(heard.contains("1 command(s) of your last reply ran") && heard.contains("click 100 50"), "{name}: {heard}");
+            }
         }
     }
 
