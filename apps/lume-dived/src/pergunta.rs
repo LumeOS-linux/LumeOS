@@ -1411,8 +1411,8 @@ pub(crate) mod tests {
         let shared = room("held", When::Always).await;
         let mut cards = cards(&*shared.lock().await);
         let held = Presas { teclas: vec!["Control_L".into()], ..Presas::default() };
-        let enter = combo(&["enter"]);
-        assert_eq!(antes(&shared, &Vai::Entrada { ops: &enter, presas: &held, janela: SCREEN }, None).await.unwrap_err(), HELD);
+        let key = combo(&["d"]);
+        assert_eq!(antes(&shared, &Vai::Entrada { ops: &key, presas: &held, janela: SCREEN }, None).await.unwrap_err(), HELD);
         assert!(cards.none_came());
         // What needs no question goes out all the same.
         let moves = [DiveInputOp::PointerMoveAbs { x: 1.0, y: 1.0 }];
@@ -1553,7 +1553,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn settings_asks_before_each_text_and_each_enter() {
         const COMMAND: &str = "sh -c \"rm -r fotos\"";
-        let window = |app_id: &str| WmWindow { id: "s".into(), app_id: app_id.into(), title: "Settings".into(), focused: true, ..WmWindow::default() };
+        // With a program behind it, or nobody could tell which one it is and nothing would go there.
+        let runs = Runs::new();
+        let window = |app_id: &str| WmWindow { id: "s".into(), app_id: app_id.into(), title: "Settings".into(), focused: true, pid: runs.0.id(), ..WmWindow::default() };
         let shows = async |name: &str, app_id: &str, when| {
             let shared = room(&format!("settings-{name}"), when).await;
             shared.lock().await.wm_state = WmState { windows: vec![window(app_id)], focused_window: Some("s".into()), ..WmState::default() };
@@ -1716,8 +1718,8 @@ pub(crate) mod tests {
     async fn nothing_is_written_in_a_file_that_the_system_runs() {
         let shared = room("runs-later", When::Always).await;
         let window = |id: &str, app_id: &str, title: &str| WmWindow { id: id.into(), app_id: app_id.into(), title: title.into(), ..WmWindow::default() };
-        let run = [("test:lume-edit", "\u{2022} .zshrc"), ("test:lume-edit", "lume.service"), ("test:lume-edit", "abrir.desktop"), ("org.lumeos.Edit", "copia.sh"), ("org.gnome.gedit", "*.zshrc (~/) - gedit"), ("org.kde.kate", "jogo.desktop — Kate")];
-        let free = [("test:lume-edit", "lista.txt"), ("org.kde.kate", "lista.txt — Kate"), ("com.exemplo.Notas", "Notas... (3)"), ("firefox", "copia.sh - Firefox")];
+        let run = [("test:lume-edit", "\u{2022} .zshrc"), ("test:lume-edit", "lume.service"), ("test:lume-edit", "abrir.desktop"), ("org.lumeos.Edit", "copia.sh"), ("org.gnome.gedit", "*.zshrc (~/) - gedit"), ("org.xfce.mousepad", "~/jogo.desktop - Mousepad")];
+        let free = [("test:lume-edit", "lista.txt"), ("org.xfce.mousepad", "~/lista.txt - Mousepad"), ("com.exemplo.Notas", "Notas... (3)"), ("firefox", "copia.sh - Firefox")];
         let middle = DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: DiveMouseButton::Middle, count: 1 };
         let writes = [typed("rm -r fotos"), typed("a"), key(&["enter"]), key(&["ctrl", "s"]), key(&["ctrl", "v"]), key(&["shift", "insert"]), key(&["a"]), key(&["space"]), key(&["delete"]), middle];
         for (n, (app_id, title)) in run.iter().chain(&free).enumerate() {

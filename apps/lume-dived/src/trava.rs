@@ -820,6 +820,7 @@ pub(crate) mod tests {
                 cena
             });
             crate::scene::tests::OLHAR.set(Some(Box::new(move |id| Some(mostra(id, SITE, Some(&has()), &[])))));
+            crate::scene::tests::ADDRESS.set(SITE);
             let answers = async {
                 let Ok(Some((question, says))) = tokio::time::timeout(Duration::from_secs(8), cards.recv()).await else { return false };
                 assert!(question.line().contains("Enter"), "{name}: {}", question.line());
@@ -836,6 +837,7 @@ pub(crate) mod tests {
                 tokio::join!(crate::direto::tests::ends(&shared, task), answers)
             };
             crate::scene::tests::OLHAR.take();
+            crate::scene::tests::ADDRESS.set(None);
             crate::actions::tests::describe_screen(None);
             let ops: Vec<serde_json::Value> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).collect();
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();

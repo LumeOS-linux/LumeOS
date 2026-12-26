@@ -1562,7 +1562,7 @@ pub(crate) mod tests {
             let (sock, seen) = fake_comp_showing(&format!("sistema-private-{n}"), "ok", vec![open()]);
             let shared = acting(&sock);
             shared.lock().await.config.blocked_app_ids.push("diario".into());
-            assert_eq!(now(&shared, &[act, "Diario"]).await, Err("\u{201c}Diario\u{201d} está na sua lista de janelas privadas, e com ela à vista eu não vejo a tela. Abra-a você.".into()), "{act}");
+            assert_eq!(now(&shared, &[act, "Diario"]).await, Err("não foi feito: \u{201c}Diario\u{201d} está na sua lista de janelas privadas, e com ela à vista eu não vejo a tela. Abra-a você.".into()), "{act}");
             assert!(now(&shared, &[act, "Agenda"]).await.is_err_and(|why| why.contains("Loja") && !why.contains("segredo") && !why.contains("Diario")), "{act}");
             assert!(!seen.lock().unwrap().iter().any(|op| op["op"] == "action"), "{act}");
         }
