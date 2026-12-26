@@ -346,6 +346,18 @@ impl Bench {
         )
     }
 
+    /// One of [`SHEETS`], open.
+    fn stage(&mut self, section: Section, which: &str) {
+        self.app.pages.stage(section, which);
+        if which == "cor" {
+            let open = match section {
+                Section::Appearance => PageMsg::Appearance(pages::appearance::Msg::OpenPicker),
+                _ => PageMsg::Decorations(pages::decorations::Msg::BorderPick(0)),
+            };
+            let _ = self.app.update(Message::Page(open));
+        }
+    }
+
     fn focus_next(&mut self) {
         use cosmic::iced::core::widget::operation::focusable::focus_next;
         self.operate(focus_next::<()>());
@@ -2162,6 +2174,57 @@ fn a_sheet_starts_on_the_button_that_changes_nothing() {
     assert_eq!(b.operate(count()).unwrap().focused, None);
 }
 
+/// What a page can ask in a sheet over itself, and the rows of note.
+const SHEETS: &[(Section, &str)] = &[
+    (Section::Displays, "telas"),
+    (Section::Shortcuts, "novo"),
+    (Section::Shortcuts, "gravando"),
+    (Section::Shortcuts, "conflito"),
+    (Section::Wifi, "senha"),
+    (Section::Wifi, "senha-erro"),
+    (Section::Wifi, "senha-permissao"),
+    (Section::Wifi, "senha-falha"),
+    (Section::Wifi, "senha-longa"),
+    (Section::Wifi, "linha-permissao"),
+    (Section::Wifi, "linha-falha"),
+    (Section::Wifi, "rede"),
+    (Section::Wifi, "rede-aberta"),
+    (Section::Bluetooth, "esquecer"),
+    (Section::Bluetooth, "parear-pin"),
+    (Section::Bluetooth, "parear-mostra"),
+    (Section::Bluetooth, "parear-confirma"),
+    (Section::Updates, "reiniciar"),
+    (Section::Devices, "parear"),
+    (Section::Devices, "parear-lendo"),
+    (Section::Devices, "parear-copiado"),
+    (Section::Devices, "parear-sem-relay"),
+    (Section::Devices, "parear-sem-token"),
+    (Section::Devices, "parear-parado"),
+    (Section::Devices, "parear-reiniciando"),
+    (Section::Devices, "parear-falhou"),
+    (Section::Devices, "parear-ausente"),
+    (Section::Devices, "chave-comeco"),
+    (Section::Devices, "chave-preparando"),
+    (Section::Devices, "chave-comparar"),
+    (Section::Devices, "chave-comparar-fim"),
+    (Section::Devices, "chave-falta"),
+    (Section::Devices, "chave-gravando"),
+    (Section::Devices, "chave-pronto"),
+    (Section::Devices, "chave-diferentes"),
+    (Section::Devices, "chave-desconhecida"),
+    (Section::Devices, "chave-quase"),
+    (Section::Devices, "chave-sem-cabo"),
+    (Section::Devices, "chave-espera"),
+    (Section::Devices, "chave-tablet-comparar"),
+    (Section::Devices, "linha-antigo"),
+    (Section::Devices, "linha-fechado"),
+    (Section::Devices, "linha-falta-pc"),
+    (Section::Devices, "linha-com-chave"),
+    (Section::Devices, "pasta"),
+    (Section::Appearance, "cor"),
+    (Section::Decorations, "cor"),
+];
+
 /// Every sheet drawn off screen, light, dark and with large letters. Raw RGBA
 /// in `/tmp/lume-settings-folhas/<page>-<sheet>-<look>-<w>x<h>.rgba`.
 #[test]
@@ -2169,71 +2232,16 @@ fn a_sheet_starts_on_the_button_that_changes_nothing() {
 fn sheets_snapshot() {
     let out = "/tmp/lume-settings-folhas";
     let _ = std::fs::create_dir_all(out);
-    let shown = [
-        (Section::Displays, "telas"),
-        (Section::Shortcuts, "novo"),
-        (Section::Shortcuts, "gravando"),
-        (Section::Shortcuts, "conflito"),
-        (Section::Wifi, "senha"),
-        (Section::Wifi, "senha-erro"),
-        (Section::Wifi, "senha-permissao"),
-        (Section::Wifi, "senha-falha"),
-        (Section::Wifi, "senha-longa"),
-        (Section::Wifi, "linha-permissao"),
-        (Section::Wifi, "linha-falha"),
-        (Section::Wifi, "rede"),
-        (Section::Wifi, "rede-aberta"),
-        (Section::Bluetooth, "esquecer"),
-        (Section::Bluetooth, "parear-pin"),
-        (Section::Bluetooth, "parear-mostra"),
-        (Section::Bluetooth, "parear-confirma"),
-        (Section::Updates, "reiniciar"),
-        (Section::Devices, "parear"),
-        (Section::Devices, "parear-lendo"),
-        (Section::Devices, "parear-copiado"),
-        (Section::Devices, "parear-sem-relay"),
-        (Section::Devices, "parear-sem-token"),
-        (Section::Devices, "parear-parado"),
-        (Section::Devices, "parear-reiniciando"),
-        (Section::Devices, "parear-falhou"),
-        (Section::Devices, "parear-ausente"),
-        (Section::Devices, "chave-comeco"),
-        (Section::Devices, "chave-preparando"),
-        (Section::Devices, "chave-comparar"),
-        (Section::Devices, "chave-comparar-fim"),
-        (Section::Devices, "chave-falta"),
-        (Section::Devices, "chave-gravando"),
-        (Section::Devices, "chave-pronto"),
-        (Section::Devices, "chave-diferentes"),
-        (Section::Devices, "chave-desconhecida"),
-        (Section::Devices, "chave-quase"),
-        (Section::Devices, "chave-sem-cabo"),
-        (Section::Devices, "chave-espera"),
-        (Section::Devices, "chave-tablet-comparar"),
-        (Section::Devices, "linha-antigo"),
-        (Section::Devices, "linha-fechado"),
-        (Section::Devices, "linha-falta-pc"),
-        (Section::Devices, "linha-com-chave"),
-        (Section::Devices, "pasta"),
-        (Section::Appearance, "cor"),
-        (Section::Decorations, "cor"),
-    ];
+    let shown = SHEETS;
     let _alone = own_letters();
     for (look, dark, letters, size) in
         [("claro", false, 1.0, (1100, 760)), ("escuro", true, 1.0, (1100, 760)), ("grande", false, 1.4, (1100, 760)), ("minima", true, 1.4, (900, 600))]
     {
         lume_ui::text::set_scale(letters);
-        for (section, which) in shown {
+        for &(section, which) in shown {
             let mut b = Bench::with_look(section, dark);
             b.size = Size::new(size.0 as f32, size.1 as f32);
-            b.app.pages.stage(section, which);
-            if which == "cor" {
-                let open = match section {
-                    Section::Appearance => PageMsg::Appearance(pages::appearance::Msg::OpenPicker),
-                    _ => PageMsg::Decorations(pages::decorations::Msg::BorderPick(0)),
-                };
-                let _ = b.app.update(Message::Page(open));
-            }
+            b.stage(section, which);
             assert_eq!(b.app.pages.has_modal(section), !which.starts_with("linha"), "{which}");
             let px = b.screenshot();
             std::fs::write(format!("{out}/{}-{which}-{look}-{}x{}.rgba", section.info().id, size.0, size.1), px).unwrap();
@@ -2665,6 +2673,56 @@ mod told {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// What is asked over a page is told, each answer by its name, and never
+    /// what is written in a field for a password.
+    #[test]
+    fn what_a_page_asks_is_told_and_by_name() {
+        let mut wrong = Vec::new();
+        for &(section, which) in SHEETS {
+            let mut b = Bench::new(section);
+            b.stage(section, which);
+            let _ = b.frame(400);
+            let update = b.told();
+            let mute = unnamed(&update);
+            if !mute.is_empty() {
+                wrong.push(format!("{section:?}, {which}: {} with no name: {mute:?}", mute.len()));
+            }
+            if update.nodes.iter().any(|(_, n)| n.role() == Role::PasswordInput && n.value().is_some()) {
+                wrong.push(format!("{section:?}, {which}: a password is told"));
+            }
+            if update.nodes[0].1.author_id() != Some(COMPLETE) {
+                wrong.push(format!("{section:?}, {which}: something in it is silent"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The seconds go by beside them: who read the button before one went
+    /// still presses that button.
+    #[test]
+    fn what_ends_a_countdown_is_the_same_as_it_goes() {
+        use pages::displays::Msg;
+        for (name, is_it) in [("Keep Changes", (|m| matches!(m, Msg::Keep)) as fn(&Msg) -> bool), ("Revert", |m| matches!(m, Msg::Revert))] {
+            let mut b = Bench::new(Section::Displays);
+            b.app.pages.stage(Section::Displays, "telas");
+            let find = |b: &mut Bench| {
+                let update = b.told();
+                let of = |(id, n): &&(NodeId, Node)| n.supports_action(Action::Click) && words(&update, *id) == [name];
+                let all: Vec<_> = update.nodes.iter().filter(of).map(|(id, _)| *id).collect();
+                assert_eq!(all.len(), 1, "{name}");
+                all[0]
+            };
+            let was = find(&mut b);
+            for _ in 0..3 {
+                let _ = b.app.update(Message::Page(PageMsg::Displays(Msg::Countdown(0))));
+                b.draw();
+            }
+            assert_eq!(find(&mut b), was, "{name}");
+            let said = b.ask(was, Action::Click, None);
+            assert!(matches!(&said[..], [Message::Page(PageMsg::Displays(m))] if is_it(m)), "{name}: {said:?}");
+        }
     }
 
     #[test]
