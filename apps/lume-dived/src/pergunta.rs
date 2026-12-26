@@ -56,8 +56,8 @@ pub(crate) const NO_HOLD: &str = "não foi feito: in this app the Dive cannot le
 /// What the user reads when the model insists on that.
 pub(crate) const SAYS_NO_HOLD: &str = "Parei: neste programa não arrasto por partes, e nada foi movido. Peça de novo, dizendo o que mover e para onde.";
 pub(crate) const TOGETHER: &str = "refused: two things in one step need the user's yes. Nothing was sent; do them one at a time";
-pub(crate) const LINE_UNSEEN: &str = "refused: Enter may run what is written there, and the Dive cannot show the user all of it. Write it anew: in the launcher after super+space, \
-     and in a field after ctrl+a; or click what is to open";
+pub(crate) const LINE_UNSEEN: &str = "refused: Enter may run what is written there, and the Dive cannot show the user all of it. In the launcher write it anew after super+space; \
+     elsewhere click what is to open, or stop and say so to the user. Erase nothing that is there";
 pub(crate) const RUNS_LATER: &str = "refused: that is a file that the system runs by itself or as a program. The direct Dive neither writes nor names one; the user does that";
 pub(crate) const PASTE_UNSEEN: &str = "refused: what is pasted in Settings may be a command, and the Dive cannot show it to the user. Nothing was pasted; write the text";
 const NOT_KNOWN: &str = "refused: the direct Dive does not do this to a window or to the desktop";
