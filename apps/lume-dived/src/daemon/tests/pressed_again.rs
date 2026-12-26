@@ -436,7 +436,7 @@ async fn a_text_that_is_gone_is_told_at_the_end() {
         let pages = vec![chat("Conversa", &[]), chat("Conversa", &[]), chat("Conversa", &[("button", "Fechar", 300.0, 400.0)])];
         let (seen, said, ok) = follows(name, "manda bom dia na conversa", pages, &steps).await;
         assert_eq!((texts(&seen).len(), ok, said.matches("confira se foi enviado").count()), (1, false, 1), "{name}: {said}");
-        assert!(said.starts_with("Digitei o texto, e o campo está vazio agora"), "{name}: {said}");
+        assert!(said.to_lowercase().contains("digitei o texto, e o campo está vazio agora; confira se foi enviado"), "{name}: {said}");
     }
 }
 

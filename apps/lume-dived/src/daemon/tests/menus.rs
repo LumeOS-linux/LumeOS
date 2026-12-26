@@ -1254,7 +1254,7 @@ async fn an_open_menu_does_not_hide_what_was_done_before_it() {
         ("in-doubt", vec![first, menu, nothing()], vec![(2, open())], None, false, "Fiz, sem ver o efeito: "),
         ("one-plan", vec![both, nothing()], vec![(2, open())], None, false, "Fiz, sem ver o efeito: "),
         // the menu itself is what it did, also when the model wanted more
-        ("only-gtk", vec![plan(json!([click("Arquivo")]), true), nothing()], vec![(1, hidden())], Some((1, gtk())), true, ""),
+        ("only-gtk", vec![plan(json!([click("Arquivo")]), true), nothing(), nothing()], vec![(1, hidden())], Some((1, gtk())), true, ""),
     ] {
         let says: Vec<&str> = says.iter().map(String::as_str).collect();
         let (ok, answer, asked) = loop_over(&format!("menu-after-{name}"), "põe em negrito e abre o menu Arquivo", &says, page(vec![]), later, turns).await;
@@ -1693,7 +1693,9 @@ async fn an_order_to_erase_is_spent_by_the_entry_that_does_it_and_not_by_the_one
 async fn an_entry_that_erases_at_once_erases_one_thing_for_one_order() {
     let (sock, seen) = fake_comp_showing("menu-spends-twice", "ok", vec![Some(here())]);
     let shared = acting(&sock);
-    let cli = sees("menu-spends-twice", &json!({ "found": true, "x": 320, "y": 280 }));
+    // The same process is asked about each picture.
+    let found = json!({ "type": "result", "result": json!({ "found": true, "x": 320, "y": 280 }).to_string() });
+    let cli = FakeCli::saying("menu-spends-twice", &format!("while read -r line; do printf '%s\\n' '{found}'; done"));
     shared.lock().await.config.claude_bin = Some(cli.bin.clone());
     a_picture();
     only_asks(&shared, "exclui este arquivo").await;

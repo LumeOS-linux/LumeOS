@@ -415,11 +415,11 @@ async fn request(name: &str, after: AfterEnter) -> (usize, bool, String) {
 async fn a_message_that_left_its_field_takes_one_question() {
     let (asked, ok, said) = request("sent-once", AfterEnter::Leaves).await;
     assert_eq!((asked, ok, said.as_str()), (1, true, "Enviei o texto. O campo ficou vazio depois do Enter."));
-    // the other way round nobody says that it was sent
+    // The other way round nobody says that it was sent. The model says that it is done, and the user reads that nobody could tell.
     for (name, after) in [("sent-refused", AfterEnter::Says("Não foi possível enviar", false)), ("sent-stays", AfterEnter::Stays)] {
         let (asked, ok, said) = request(name, after).await;
-        assert_eq!((asked, ok), (2, false), "{name}: {said}");
-        assert!(!said.contains("nviei"), "{name}: {said}");
+        assert_eq!((asked, ok), (2, true), "{name}: {said}");
+        assert!(!said.contains("nviei") && said.ends_with("não consegui conferir."), "{name}: {said}");
     }
 }
 
@@ -723,8 +723,10 @@ async fn a_field_that_went_empty_is_not_typed_into_again() {
         ("gone-late", &["", "", "", "", "", "", "", "", "", "", "bom dia a todos", ""], 1),
         // what was there before, for as long as anybody waits: the page may show it later still
         ("other-rest", &["antigo"], 1),
-        // it lost letters in the middle, and does so again; or they come so slowly that nobody saw all of them
-        ("lost-middle", &["bom a todos"], 2), ("slow", &["b", "b", "b", "b", "b", "bo", "bo", "bo", "bo", "bo", "bom", "bom", "bom", "bom", "bom", "bom d", "bom d", "bom d", "bom d", "bom d", "bom di", "bom di", "bom di", "bom di", "bom di", "bom dia", "bom dia", "bom dia", "bom dia", "bom dia", "bom dia a", "bom dia a", "bom dia a", "bom dia a", "bom dia a", "bom dia a t"], 1),
+        // it lost a word in the middle: the page may have taken that one
+        ("lost-middle", &["bom a todos"], 1),
+        // the letters come so slowly that nobody saw all of them
+        ("slow", &["b", "b", "b", "b", "b", "bo", "bo", "bo", "bo", "bo", "bom", "bom", "bom", "bom", "bom", "bom d", "bom d", "bom d", "bom d", "bom d", "bom di", "bom di", "bom di", "bom di", "bom di", "bom dia", "bom dia", "bom dia", "bom dia", "bom dia", "bom dia a", "bom dia a", "bom dia a", "bom dia a", "bom dia a", "bom dia a t"], 1),
     ] {
         for insists in [false, true] {
             let name = format!("{name}-{insists}");
@@ -763,7 +765,7 @@ async fn a_field_that_went_empty_is_not_typed_into_again() {
             assert_eq!((typed(&typing.seen).len(), typing.enters()), (times, 0), "{name}: {said}");
             assert!(!said.starts_with("Pronto") && !said.starts_with("Enviei"), "{name}: {said}");
             if times == 1 && !["slow", "other-rest"].iter().any(|other| name.starts_with(other)) {
-                let left = if ["gone-part", "gone-commas"].iter().any(|part| name.starts_with(part)) { "só mostra uma parte dele" } else { "está vazio" };
+                let left = if ["gone-part", "gone-commas", "lost-middle"].iter().any(|part| name.starts_with(part)) { "só mostra uma parte dele" } else { "está vazio" };
                 assert!(said.contains(&format!("o campo {left} agora; confira se foi enviado")) && !said.contains("não mostra"), "{name}: {said}");
             }
         }

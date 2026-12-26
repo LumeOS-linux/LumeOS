@@ -20144,7 +20144,9 @@ sys.stdin.read()
         #[tokio::test]
         async fn every_refusal_either_goes_back_or_ends_it() {
             let left = LEFT_TO_THE_USER.iter().map(|(kind, words)| (format!("{ONLY_THE_USER}{kind}, so the Dive refused"), *words));
-            let listed = IN_PLAIN_WORDS.iter().map(|(start, words)| (format!("{start} and more of it"), *words));
+            // What follows this one is the name of the file, and the user reads that.
+            let more = |start: &str| if start == lumeos_apps::ANOTHER_FILE { "" } else { " and more of it" };
+            let listed = IN_PLAIN_WORDS.iter().map(|(start, words)| (format!("{start}{}", more(start)), *words));
             let lost = "\"Nome\" lost the keyboard while the text was typed, so part of it may be elsewhere; Enter was not pressed";
             for (i, (error, words)) in left.chain(listed).chain([(lost.to_string(), "perdeu o teclado")]).enumerate() {
                 let turn = run(&format!("fixed{i}"), &[CLICK, GIVES_UP], vec![failed(&error)]).await;

@@ -8789,12 +8789,13 @@ pub(crate) mod tests {
                     drop(hud);
                     let _ = (app.kill(), app.wait());
                 }
-                // The editor has no rule for cutting: it is turned down, and nobody is asked, also with a HUD there.
+                // The editor has no rule for cutting: it is turned down, and nobody is asked, also with a HUD there. It does not say what has
+                // the keyboard, and that is looked at first.
                 let mut editor = open("lume-edit", "notas.txt", "arruma isso").await;
                 {
                     let mut hud = crate::confirm::tests::cards(&*shared.lock().await);
                     let why = refused(&[combo("ctrl+x")]).await;
-                    assert!(why.starts_with("keyboard shortcuts are off "), "{why}");
+                    assert_eq!(why, NO_TREE);
                     let step = json!({ "type": "key", "keys": ["ctrl", "x"] });
                     assert!(run(&shared, &[step]).await.error.is_some());
                     assert!(sent() == 0 && hud.none_came());
@@ -8933,7 +8934,10 @@ pub(crate) mod tests {
                     assert_eq!(desk.lock().unwrap().under, under, "{said}, {closes:?}: a click on what was under the menu");
                     // Long enough open, it is clicked in as if it had stayed.
                     let goes = closes.is_none() || closes > Some(0) && clicks > 0;
-                    assert_eq!((done.err().as_deref(), clicks), ((!goes).then_some(crate::confirm::MENU_CLOSED), usize::from(goes)), "{said}, {closes:?}");
+                    // Closed right as the yes is looked at, what is told is that the screen is another one.
+                    let why = done.err();
+                    let is_told = if goes { why.is_none() } else { why.as_deref().is_some_and(|why| why == crate::confirm::MENU_CLOSED || closes > Some(0) && why == crate::confirm::CHANGED) };
+                    assert!(is_told && clicks == usize::from(goes), "{said}, {closes:?}: {clicks} {why:?}");
                     assert!(hud.none_came(), "{said}: asked once");
                     {
                         let mut desk = desk.lock().unwrap();
@@ -9025,7 +9029,9 @@ pub(crate) mod tests {
                     assert_eq!(dispatch_ops(&shared, &[op]).await.err(), None, "{keys:?}");
                     shared.lock().await.turn_guard = TurnGuard::default();
                     assert_eq!(run(&shared, &[step(keys)]).await.error, None, "{keys:?}");
-                    assert_eq!(sent(), before + 2, "{keys:?}");
+                    // Two Escapes go ahead of the first: the user may have left the search open.
+                    let escapes = if keys == ["ctrl", "End"] { 2 } else { 0 };
+                    assert_eq!(sent(), before + 2 + escapes, "{keys:?}");
                 }
                 assert!(run(&shared, &[step(&["ctrl", "s"])]).await.error.unwrap().starts_with(ONLY_THE_USER), "nobody asked to save");
                 shared.lock().await.asked = "salva".into();
@@ -9590,14 +9596,15 @@ pub(crate) mod tests {
         /// The Tab may be taken back in an editor, and a text that went after another one is not sent.
         #[test]
         fn after_a_tab_that_stays_backspace_goes_and_enter_does_not() {
-            let mut desk = Desk::new(Some(0), vec![widget("Assunto", ENTRY, "velho")]);
+            // In a search Enter asks nobody, so only what the Dive does not know holds it back.
+            let mut desk = Desk::new(Some(0), vec![widget("Buscar", ENTRY, "velho")]);
             desk.keeps_tab = true;
             on("after_a_tab_that_stays_backspace_goes_and_enter_does_not", desk, async |shared, desk| {
                 assert_eq!(run_at(&shared, &[key("Tab"), key("BackSpace")]).await.error, None);
                 later(&shared).await;
                 assert_eq!(run_at(&shared, &[key("Tab"), json!({ "type": "key_combo", "keys": ["ctrl", "a"] })]).await.error.as_deref(), Some(TAB_UNSEEN));
                 desk.lock().unwrap().acted.clear();
-                // asked for, or the Enter is refused before any of it: here it is held back because nobody read the text
+                // held back because nobody read the text
                 shared.lock().await.asked = "aperta tab, escreve oi e manda".into();
                 for steps in [vec![key("Tab"), sends("oi")], vec![key("Tab"), types("oi"), key("Return")]] {
                     later(&shared).await;
@@ -9857,8 +9864,9 @@ pub(crate) mod tests {
                         desk.widgets[1].name = "0 palavras";
                     }
                     {
+                        // Each is a request of its own: after three that failed nothing would go out at all.
                         let mut st = shared.lock().await;
-                        st.turn_guard = TurnGuard::default();
+                        (st.turn_guard, st.agent_guard) = (TurnGuard::default(), TurnGuard::for_agent());
                         st.text_is_unsure(false);
                     }
                     let report = run_at(&shared, &[types(&text)]).await;
