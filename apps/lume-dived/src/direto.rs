@@ -3094,7 +3094,11 @@ pub(crate) mod tests {
         const PATH: &str = "path 60 55 90 80 60 105";
         const STEPS: &str = "move 60 55\nhold mouse\nmove 60 105\nrelease mouse";
         const BOARD: &str = "Excalidraw Whiteboard - Chromium";
-        let on = |name: &str, role| Scene { elements: vec![Element { role, ..element(name, 100.0, 200.0, false) }], ..Scene::empty(1, None, "") };
+        let on = |name: &str, role| {
+            let mut there = Scene::empty(1, None, "");
+            there.elements = vec![Element { role, ..element(name, 100.0, 200.0, false) }];
+            there
+        };
         let blank = || Scene::empty(1, None, "");
         let cat = "desenha um gato";
         // The title of the window, what the model writes each time, whether a question may come, how it ends, after how many questions to the
@@ -3125,7 +3129,11 @@ pub(crate) mod tests {
                     st.config.asks = lume_dive_core::config::Asks::Always;
                 }
             }
-            crate::actions::tests::describe_screen(Some(Scene { window_id: "1".into(), ..there }));
+            crate::actions::tests::describe_screen(Some({
+                let mut there = there;
+                there.window_id = "1".into();
+                there
+            }));
             let stop = task.abort_handle();
             let ended = tokio::select! {
                 ended = ends(&shared, task) => Some(ended),
