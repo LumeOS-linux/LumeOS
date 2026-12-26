@@ -31,13 +31,19 @@ pub struct Numbers {
     of: HashMap<Thing, NodeId>,
 }
 
-/// The names in a tree, by the number they have in it.
+/// The names in a tree, by the number they have in it: the id a widget was
+/// given, or the one its node says (`author_id`), for what is one thing
+/// wherever it is and is no id of the program's.
 #[must_use]
 pub fn names(tree: &A11yTree) -> HashMap<NodeId, String> {
     tree.root()
         .iter()
         .chain(tree.children())
         .filter_map(|n| match n.id() {
+            _ if n.node().author_id().is_some_and(|name| !name.is_empty()) => {
+                let name = n.node().author_id()?.to_string();
+                Some((crate::described::number(n.id()), name))
+            }
             A11yId::Widget(crate::Id(Internal::Custom(_, name))) => {
                 Some((crate::described::number(n.id()), name.to_string()))
             }
@@ -143,6 +149,10 @@ impl Numbers {
             .iter()
             .map(|(id, node)| {
                 let mut node = node.clone();
+                // Of use here alone, but for the window's own.
+                if *id != root {
+                    node.clear_author_id();
+                }
                 let children = all(node.children());
                 node.set_children(children);
                 for (ids, set, clear) in [
@@ -293,6 +303,23 @@ mod tests {
         // Two of one name are nobody in particular.
         let twice = w.say(list(&["b", "b"]));
         assert!(twice[0].0 != twice[1].0 && twice.iter().all(|t| t.0 != first[1].0));
+    }
+
+    /// A row of files: the id is the widget's own, and the file is its node's.
+    #[test]
+    fn a_name_the_node_says_does_as_the_id_s() {
+        let row = |file: &str, place: u64| {
+            let mut tree = node(Role::Button, "open", Id::from(PLACES + place));
+            tree.root_mut()[0].node_mut().set_author_id(file);
+            tree
+        };
+        let mut w = Window::new();
+        let first = w.say(A11yTree::join([row("/a", 1), row("/b", 2)].into_iter()));
+        let after = w.say(row("/b", 1));
+        assert_eq!(after, [(first[1].0, PLACES + 1)]);
+        // Two that say the same are nobody in particular.
+        let twice = w.say(A11yTree::join([row("/b", 1), row("/b", 2)].into_iter()));
+        assert!(twice.iter().all(|t| t.0 != after[0].0));
     }
 
     /// The price of it: beside a clock, what has no name is another at every
