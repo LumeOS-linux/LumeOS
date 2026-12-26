@@ -470,7 +470,7 @@ async fn text_of(client: &SceneClient, field: &Element, title: &str, parts: &mut
     match text {
         Some(text) => Text::Read { fields: vec![Field { name: String::new(), text, code }], unread: false },
         None => {
-            parts.fields.push(Part { obj: field.obj.clone(), name: String::new(), code, says: None });
+            parts.fields.push(Piece { obj: field.obj.clone(), name: String::new(), code, says: None });
             by_parts(client, &[field]).await
         }
     }
@@ -504,7 +504,7 @@ async fn text_of_form(client: &SceneClient, scene: &Scene, title: &str, parts: &
             Some(text) if text.trim().is_empty() => {}
             Some(text) => found.push(Field { name: field.name.clone(), text, code }),
             None => {
-                parts.fields.push(Part { obj: field.obj.clone(), name: field.name.clone(), code, says: None });
+                parts.fields.push(Piece { obj: field.obj.clone(), name: field.name.clone(), code, says: None });
                 unread = true;
             }
         }
@@ -575,13 +575,13 @@ pub struct Field {
 /// them after the yes, and that is what the question shows. Nothing is read a second time for it, and none of this decides what a yes is good for.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Parts {
-    fields: Vec<Part>,
+    fields: Vec<Piece>,
     /// There are more fields than were looked at.
     has_more: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct Part {
+struct Piece {
     obj: ObjRef,
     name: String,
     code: bool,
@@ -1819,9 +1819,9 @@ pub(crate) mod tests {
     /// What the parts of a field say stands in the question as the text of a plain field does, and nothing that was not read passes for read.
     #[test]
     fn the_text_of_an_editor_made_of_parts_is_in_the_question() {
-        let part = |name: &str, says: Option<&str>, code: bool| Part { obj: ObjRef::for_test("a", name), name: name.into(), code, says: says.map(String::from) };
+        let part = |name: &str, says: Option<&str>, code: bool| Piece { obj: ObjRef::for_test("a", name), name: name.into(), code, says: says.map(String::from) };
         let long = "bom dia pessoal ".repeat(40);
-        let line = |text: Text, fields: Vec<Part>, has_more: bool, unread: bool| {
+        let line = |text: Text, fields: Vec<Piece>, has_more: bool, unread: bool| {
             let asks = Subject { kind: Kind::Send, name: "Enviar".into(), text, unread, parts: Parts { fields, has_more }, ..delete_album() };
             question(1, &asks).line()
         };

@@ -7970,9 +7970,6 @@ async fn run_plan_steps(shared: &Arc<Mutex<SharedState>>, ops: &[serde_json::Val
         if let (true, Some(scene)) = (report.changed.as_deref().is_some_and(|c| c.starts_with("the page changed")), &report.scene) {
             shared.lock().await.wm_state.windows.iter_mut().take(1).for_each(|w| w.title.clone_from(&scene.title));
         }
-        if let Some(title) = tests::SHOWS_THEN.take() {
-            shared.lock().await.wm_state.windows[0].title = title.into();
-        }
         return report;
     }
     // The cursor shows the name of each target, not words of the model.
@@ -20164,8 +20161,6 @@ sys.stdin.read()
         /// A program that stands for the one of the box for a file.
         pub(super) static PORTAL: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
         /// What the next batches of the Fast loop come back with, instead of touching anything.
-        /// The title that the window in front has right after the next of them, which the report knows nothing of.
-        pub(super) static SHOWS_THEN: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
         static STAGED: std::cell::RefCell<std::collections::VecDeque<Report>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
         /// What each request that the Fast loop gave up on would tell the next model.
         static CLIMBED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -21931,9 +21926,13 @@ sys.stdin.read()
             let shared = acting(&sock);
             let script = Script::new("moment", &[CLICK]);
             let (_keep, cancel) = watch::channel(false);
-            // Behind the look after the click, and before the next one.
-            SHOWS_THEN.set(Some("Salvo"));
-            turn_on(&shared, &script, vec![worked("clicked \"Salvar\"", NOTHING, "")], cancel).await;
+            both(turn_on(&shared, &script, vec![worked("clicked \"Salvar\"", NOTHING, "")], cancel), async {
+                while STAGED.with(|s| !s.borrow().is_empty()) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                shared.lock().await.wm_state.windows[0].title = "Salvo".into();
+            })
+            .await;
             let st = shared.lock().await;
             assert_eq!((st.status.phase, script.asked().len()), (DivePhase::Idle, 1), "{:?}", st.status.last_message);
         }
