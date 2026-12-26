@@ -221,7 +221,7 @@ mod tests {
     use crate::{actions, confirm, direct, direto, porta, trava};
 
     /// How a task ends that writes, is asked about its Enter and gets a yes: `says` is what the field holds by what was typed so far and how
-    /// long the yes is ago, and a box `opens` so long after it. The end, and how many Enters went out.
+    /// long ago it was read first after the yes, and a box `opens` so long after that. The end, and how many Enters went out.
     async fn sends(name: &str, reply: &str, opens: Option<Duration>, says: impl Fn(&str, Option<Duration>) -> Option<String> + 'static) -> (String, usize) {
         const SITE: &str = "https://conversa.com/a";
         let name = format!("escrito-{name}");
@@ -239,21 +239,24 @@ mod tests {
             (cena.window_id, cena.app_id, cena.elements) = ("1".into(), "firefox".into(), vec![field()]);
             cena
         });
-        let yes = std::rc::Rc::new(std::cell::Cell::new(None::<Instant>));
-        let asked = std::rc::Rc::clone(&yes);
-        let is_open = move || opens.zip(asked.get()).is_some_and(|(after, yes)| yes.elapsed() >= after);
+        let (yes, read) = (std::rc::Rc::new(std::cell::Cell::new(false)), std::rc::Rc::new(std::cell::Cell::new(None::<Instant>)));
+        let first = std::rc::Rc::clone(&read);
+        let is_open = move || opens.zip(first.get()).is_some_and(|(after, read)| read.elapsed() >= after);
         OLHAR.set(Some(Box::new(move |id| Some(mostra(id, Some(SITE), Some(&field()), if is_open() { &["/caixa"] } else { &[] })))));
         crate::scene::tests::ADDRESS.set(Some(SITE));
         let (said, sent) = (std::rc::Rc::clone(&yes), Arc::clone(&seen));
         SAYS.set(Some(Box::new(move || {
             let typed: String = direct::tests::sent(&sent).iter().filter_map(direct::tests::typed).collect();
-            says(&typed, said.get().map(|at| at.elapsed()))
+            if said.get() && read.get().is_none() {
+                read.set(Some(Instant::now()));
+            }
+            says(&typed, read.get().map(|at| at.elapsed()))
         })));
         LETTERS.set(Some(Box::new(|| Some(0))));
         let answers = async {
             while let Ok(Some((_, answer))) = tokio::time::timeout(Duration::from_secs(8), cards.recv()).await {
                 tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
-                yes.set(Some(Instant::now()));
+                yes.set(true);
                 answer.send(true).unwrap();
             }
         };

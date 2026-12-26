@@ -464,6 +464,7 @@ pub(crate) mod tests {
         let moving = if name.contains("moves") { Some(MOVIE) } else { Some(PILL).filter(|_| name.contains("pill")) };
         let draws = tokio::spawn(async move {
             let (mut last, mut is, mut rounds): (u64, Vec<u32>, u32) = (0, Vec::new(), 0);
+            let (began, mut was_seen) = (Instant::now(), true);
             loop {
                 let now = daemon::tests::inputs(&sent) as u64;
                 let is_new = now != last;
@@ -477,9 +478,12 @@ pub(crate) mod tests {
                     }
                 }
                 rounds += 1;
-                if blinks && last == 2 && rounds % 50 == 0 {
+                // By the clock: whoever looks every 300 ms finds it at one of two looks, however slow the machine is.
+                let is_seen = began.elapsed().as_millis() % 400 >= 100;
+                if blinks && last == 2 && (is_new || is_seen != was_seen) {
+                    was_seen = is_seen;
                     // The caret of the new line, and the seconds of the pill.
-                    let now: Vec<u32> = is.iter().copied().filter(|line| rounds % 100 == 0 || *line < 100).chain([PILL].into_iter().filter(|_| rounds % 100 == 0)).collect();
+                    let now: Vec<u32> = is.iter().copied().filter(|line| is_seen || *line < 100).chain([PILL].into_iter().filter(|_| is_seen)).collect();
                     capture::PICTURE.set(Some(drawn(&now)));
                 }
                 if has_signs && last == 2 && rounds % 150 == 0 {
@@ -488,7 +492,7 @@ pub(crate) mod tests {
                     capture::PICTURE.set(Some(drawn(&is)));
                 }
                 let more = moving.map(|line| if line == PILL { line + rounds / 20 % 2 } else { line + rounds / 20 % 20 }).filter(|line| *line == PILL || *line >= MOVIE);
-                if is_new || moving.is_some() && rounds % 20 == 0 {
+                if is_new && !(blinks && last == 2) || moving.is_some() && rounds % 20 == 0 {
                     capture::PICTURE.set(Some(drawn(&is.iter().copied().chain(more).collect::<Vec<_>>())));
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
