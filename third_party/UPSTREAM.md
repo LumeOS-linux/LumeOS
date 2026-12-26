@@ -76,6 +76,7 @@ Every upstream license is preserved verbatim in its corresponding `third_party/<
 
 ### 7. `third_party/accesskit_unix`
 - **Who asks (`src/context.rs`):** `wash2/accesskit` 6c20249 as it is, but for the property it follows: it knew `ScreenReaderEnabled` alone, which `at-spi2-core` 2.62 does not have, so that no window was ever described. It follows the name `org.lumeos.ReadsWindows` too, and not `IsEnabled`, a setting that stays on. An error of the bus no longer panics the thread.
+- **The search in a window (`src/atspi/interfaces/collection.rs`):** `Collection.GetMatches` by states and roles, on windows only.
 
 ---
 

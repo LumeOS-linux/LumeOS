@@ -113,7 +113,14 @@ impl Said {
     ) -> Option<(TreeUpdate, HashMap<NodeId, NodeId>)> {
         let window = self.windows.get_mut(&id).filter(|_| self.is_on)?;
         let root = window.root;
-        let bare = || (iced_accessibility::bare(root, frame.title), HashMap::new());
+        let bare = || (iced_accessibility::bare(
+                root,
+                frame.title,
+                (
+                    f64::from(frame.size.width) * frame.scale,
+                    f64::from(frame.size.height) * frame.scale,
+                ),
+            ), HashMap::new());
         let Some((tree, focus)) = tree else {
             return Some(bare());
         };
@@ -338,6 +345,10 @@ mod tests {
             update.nodes[1].1.bounds(),
             Some(Rect::new(0.0, 0.0, 12.5, 12.5))
         );
+        let whole = Some(Rect::new(0.0, 0.0, 125.0, 125.0));
+        assert_eq!(update.nodes[0].1.bounds(), whole);
+        let covered = said.tell(id, &larger, None).unwrap();
+        assert_eq!(covered.nodes[0].1.bounds(), whole);
     }
 
     /// The rows of a list with no names: each its words and its button.

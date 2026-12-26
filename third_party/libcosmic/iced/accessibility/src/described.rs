@@ -97,8 +97,8 @@ pub const COMPLETE: &str = "org.lumeos.complete";
 
 /// The window `root` called `title`, with nothing said of what is in it.
 #[must_use]
-pub fn bare(root: NodeId, title: &str) -> TreeUpdate {
-    of_window(root, title, Vec::new(), Vec::new(), root)
+pub fn bare(root: NodeId, title: &str, size: (f64, f64)) -> TreeUpdate {
+    of_window(root, title, size, Vec::new(), Vec::new(), root)
 }
 
 /// The window `root` called `title`, `size` big, with what is seen of `tree`
@@ -147,7 +147,7 @@ pub fn described(
         .map(|id| number(&A11yId::from(id.clone())))
         .filter(|id| reached.contains(id))
         .unwrap_or(root);
-    let mut update = of_window(root, title, tops, nodes, focus);
+    let mut update = of_window(root, title, size, tops, nodes, focus);
     if is_complete {
         update.nodes[0].1.set_author_id(COMPLETE);
     }
@@ -157,6 +157,7 @@ pub fn described(
 fn of_window(
     root: NodeId,
     title: &str,
+    size: (f64, f64),
     tops: Vec<NodeId>,
     mut nodes: Vec<(NodeId, Node)>,
     focus: NodeId,
@@ -165,6 +166,7 @@ fn of_window(
     if !title.is_empty() {
         window.set_label(title);
     }
+    window.set_bounds(Rect::new(0.0, 0.0, size.0, size.1));
     window.set_children(tops);
     nodes.insert(0, (root, window));
     TreeUpdate {
@@ -263,8 +265,8 @@ mod tests {
         assert_eq!(focus(list(&[(2, 0.0)]), 2), NodeId(2));
         assert_eq!(focus(list(&[(2, 200.0)]), 2), ROOT, "out of sight");
         assert_eq!(focus(list(&[(2, 0.0)]), 8), ROOT, "one that says nothing");
-        assert_eq!(bare(ROOT, "w").focus, ROOT);
-        assert_eq!(bare(ROOT, "w").nodes.len(), 1);
+        assert_eq!(bare(ROOT, "w", SIZE).focus, ROOT);
+        assert_eq!(bare(ROOT, "w", SIZE).nodes.len(), 1);
     }
 
     #[test]
@@ -275,7 +277,7 @@ mod tests {
         };
         let rows = || list(&[(2, 0.0), (3, 30.0)]);
         assert!(is_complete(rows()) && is_complete(A11yTree::default()));
-        assert_eq!(bare(ROOT, "w").nodes[0].1.author_id(), None);
+        assert_eq!(bare(ROOT, "w", SIZE).nodes[0].1.author_id(), None);
         // However deep it is, and whatever became of what is around it.
         let with = |tree| A11yTree::join([rows(), tree].into_iter());
         assert!(!is_complete(with(A11yTree::unsaid())));

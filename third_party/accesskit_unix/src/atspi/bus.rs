@@ -106,6 +106,14 @@ impl Bus {
                 NodeAccessibleInterface::new(bus_name.clone(), node.clone()),
             )
             .await?;
+            // lume: see `CollectionInterface`.
+            if node.role().is_ok_and(|role| role == atspi::Role::Frame) {
+                self.register_interface(
+                    &path,
+                    CollectionInterface::new(bus_name.clone(), node.clone()),
+                )
+                .await?;
+            }
         }
         if new_interfaces.contains(Interface::Action) {
             self.register_interface(&path, ActionInterface::new(node.clone()))
@@ -162,6 +170,8 @@ impl Bus {
         if old_interfaces.contains(Interface::Accessible) {
             self.unregister_interface::<NodeAccessibleInterface>(&path)
                 .await?;
+            // Only a window had it: that it is not there is no error.
+            let _ = self.unregister_interface::<CollectionInterface>(&path).await;
         }
         if old_interfaces.contains(Interface::Action) {
             self.unregister_interface::<ActionInterface>(&path).await?;

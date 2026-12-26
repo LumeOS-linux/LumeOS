@@ -136,7 +136,12 @@ impl NodeAccessibleInterface {
     }
 
     fn get_interfaces(&self) -> fdo::Result<InterfaceSet> {
-        self.node.interfaces().map_err(self.map_error())
+        let mut interfaces = self.node.interfaces().map_err(self.map_error())?;
+        // lume: a window is searched as a whole.
+        if self.node.role().is_ok_and(|role| role == Role::Frame) {
+            interfaces.insert(Interface::Collection);
+        }
+        Ok(interfaces)
     }
 }
 
