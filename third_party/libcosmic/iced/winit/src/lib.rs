@@ -506,7 +506,7 @@ where
                                     dyn winit::window::Window + 'static,
                                 > = Arc::from(window);
                                 #[cfg(feature = "a11y")]
-                                self.init_adapter(
+                                let root = self.init_adapter(
                                     event_loop,
                                     id,
                                     window.clone(),
@@ -527,7 +527,7 @@ where
                                 #[cfg(feature = "a11y")]
                                 self.process_event(
                                     event_loop,
-                                    Some(Event::A11yAdapter(id)),
+                                    Some(Event::A11yAdapter(id, root)),
                                 );
                             }
                             Control::Exit => {
@@ -616,12 +616,32 @@ where
                             }
                             #[cfg(feature = "a11y")]
                             Control::InitAdapter(id, window) => {
-                                self.init_adapter(event_loop, id, window);
+                                let root =
+                                    self.init_adapter(event_loop, id, window);
 
                                 self.process_event(
                                     event_loop,
-                                    Some(Event::A11yAdapter(id)),
+                                    Some(Event::A11yAdapter(id, root)),
                                 );
+                            }
+                            #[cfg(feature = "a11y")]
+                            Control::A11yTree(id, update) => {
+                                if let Some((_, adapter)) =
+                                    self.adapters.get_mut(&id)
+                                {
+                                    adapter.update_if_active(|| *update);
+                                }
+                            }
+                            #[cfg(feature = "a11y")]
+                            Control::A11yFocused(id, window, is_focused) => {
+                                if let Some((_, adapter)) =
+                                    self.adapters.get_mut(&id)
+                                {
+                                    adapter.process_event(
+                                        window.as_ref(),
+                                        &WindowEvent::Focused(is_focused),
+                                    );
+                                }
                             }
                             #[cfg(feature = "a11y")]
                             Control::Cleanup(id) => {
@@ -646,11 +666,8 @@ where
             event_loop: &(dyn winit::event_loop::ActiveEventLoop + 'static),
             id: core::window::Id,
             window: Arc<dyn winit::window::Window + 'static>,
-        ) {
+        ) -> u64 {
             use crate::a11y::*;
-            use iced_accessibility::accesskit::{
-                ActivationHandler, Node, NodeId, Role, Tree, TreeUpdate,
-            };
             use iced_accessibility::accesskit_winit::Adapter;
 
             let node_id = iced_runtime::core::id::window_node_id();
@@ -658,6 +675,7 @@ where
             let activation_handler = WinitActivationHandler {
                 proxy: self.control_sender.clone(),
                 title: String::new(),
+                root: node_id,
             };
 
             let action_handler = WinitActionHandler {
@@ -682,6 +700,7 @@ where
                     ),
                 ),
             );
+            node_id
         }
     }
 
@@ -716,7 +735,7 @@ enum Event<Message: 'static> {
     #[cfg(feature = "a11y")]
     AccessibilityEnabled(bool),
     #[cfg(feature = "a11y")]
-    A11yAdapter(window::Id),
+    A11yAdapter(window::Id, u64),
     Winit(winit::window::WindowId, winit::event::WindowEvent),
     AboutToWait,
     UserEvent(Action<Message>),
@@ -747,6 +766,12 @@ enum Control {
     AccessibilityEnabled(bool),
     #[cfg(feature = "a11y")]
     InitAdapter(window::Id, Arc<dyn winit::window::Window>),
+    /// lume: what is on the window now.
+    #[cfg(feature = "a11y")]
+    A11yTree(window::Id, Box<iced_accessibility::accesskit::TreeUpdate>),
+    /// lume: whether the window has the keyboard.
+    #[cfg(feature = "a11y")]
+    A11yFocused(window::Id, Arc<dyn winit::window::Window>, bool),
     PlatformSpecific(crate::platform_specific::Event),
     AboutToWait,
     Winit(winit::window::WindowId, winit::event::WindowEvent),
@@ -815,7 +840,7 @@ async fn run_instance<P>(
     let mut dnd_surface_id: Option<window::Id> = None;
 
     #[cfg(feature = "a11y")]
-    let mut a11y_enabled = false;
+    let mut said = a11y::Said::default();
 
     #[cfg(all(feature = "linux-theme-detection", target_os = "linux"))]
     let mut system_theme = {
@@ -1370,6 +1395,28 @@ async fn run_instance<P>(
                 platform_specific_handler
                     .update_subsurfaces(id, window.raw.rwh_06_window_handle());
                 draw_span.finish();
+                // lume: what was just drawn is what is told, if anybody asks.
+                #[cfg(feature = "a11y")]
+                if said.is_on() {
+                    #[cfg(wayland_platform)]
+                    let is_covered = platform_specific_handler.has_popup(id);
+                    #[cfg(not(wayland_platform))]
+                    let is_covered = false;
+                    let tree = (!is_covered)
+                        .then(|| {
+                            interface.a11y_described(&window.renderer, cursor)
+                        })
+                        .flatten();
+                    if let Some(update) = said.tell(
+                        id,
+                        &window.state.title,
+                        window.state.logical_size(),
+                        tree,
+                    ) {
+                        _ = control_sender
+                            .start_send(Control::A11yTree(id, Box::new(update)));
+                    }
+                }
                 let frame_drawn = Instant::now();
                 let frame_size = (physical_size.width, physical_size.height);
 
@@ -1528,6 +1575,14 @@ async fn run_instance<P>(
                 else {
                     continue;
                 };
+                #[cfg(feature = "a11y")]
+                if let winit::event::WindowEvent::Focused(is_focused) = &event {
+                    _ = control_sender.start_send(Control::A11yFocused(
+                        id,
+                        window.raw.clone(),
+                        *is_focused,
+                    ));
+                }
                 // Initiates a drag resize window state when found.
                 if let Some(func) = window.drag_resize_window_func.as_mut() {
                     if func(
@@ -1909,17 +1964,39 @@ async fn run_instance<P>(
             }
             #[cfg(feature = "a11y")]
             Event::Accessibility(id, action_request) => {
-                match action_request.action {
-                    iced_accessibility::accesskit::Action::Focus => {
-                        // TODO send a command for this
+                // lume: only of what is told of now. What was asked of
+                // something else goes nowhere, not to who has its number.
+                if !said.knows(id, action_request.target_node) {
+                    continue;
+                }
+                if matches!(
+                    action_request.action,
+                    iced_accessibility::accesskit::Action::Focus
+                ) && let Some(window) = window_manager.get_mut(id)
+                {
+                    wake!(id, window);
+                    if let Some(interface) = user_interfaces.get_mut(&id) {
+                        let mut give =
+                            a11y::GiveFocus::to(action_request.target_node);
+                        interface.operate(&window.renderer, &mut give);
+                        if give.is_there() {
+                            interface.operate(&window.renderer, &mut give);
+                            operated = true;
+                            window.raw.request_redraw();
+                        }
                     }
-                    _ => {}
                 }
                 events.push((Some(id), conversion::a11y(action_request)));
             }
             #[cfg(feature = "a11y")]
             Event::AccessibilityEnabled(enabled) => {
-                a11y_enabled = enabled;
+                said.keep(|id| window_manager.get(id).is_some());
+                said.turn(enabled);
+                if enabled {
+                    for (_, window) in window_manager.iter_mut() {
+                        window.raw.request_redraw();
+                    }
+                }
             }
             Event::PlatformSpecific(e) => {
                 crate::platform_specific::handle_event(
@@ -2169,9 +2246,16 @@ async fn run_instance<P>(
                 }
             }
             #[cfg(feature = "a11y")]
-            Event::A11yAdapter(window_id) => {
+            Event::A11yAdapter(window_id, root) => {
+                said.opened(window_id, root);
                 if let Some(window) = window_manager.get_mut(window_id) {
                     window.state.set_a11y_ready(true);
+                }
+                // A popup covers some of the window it is of.
+                if said.is_on() {
+                    for (_, window) in window_manager.iter_mut() {
+                        window.raw.request_redraw();
+                    }
                 }
             }
             _ => {}

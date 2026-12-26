@@ -1807,7 +1807,7 @@ where
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
         use iced_accessibility::{
-            A11yId, A11yNode, A11yTree,
+            A11yNode, A11yTree,
             accesskit::{Node, NodeId, Rect, Role},
         };
         if !matches!(state.state, tree::State::Some(_)) {
@@ -1875,62 +1875,11 @@ where
             node.set_labelled_by(label.clone());
         }
 
-        let content = layout.children().next().unwrap();
-        let content_bounds = content.bounds();
-
-        let mut scrollbar_node = Node::new(Role::ScrollBar);
-        if matches!(state.state, tree::State::Some(_)) {
-            let state = state.state.downcast_ref::<State>();
-            let scrollbars = Scrollbars::new(
-                state,
-                self.direction,
-                content_bounds,
-                content_bounds,
-            );
-            for (window, content, offset, scrollbar) in scrollbars
-                .x
-                .iter()
-                .map(|s| {
-                    (window.width, content_bounds.width, state.offset_x, s)
-                })
-                .chain(scrollbars.y.iter().map(|s| {
-                    (window.height, content_bounds.height, state.offset_y, s)
-                }))
-            {
-                let scrollbar_bounds = scrollbar.total_bounds;
-                let is_hovered = cursor.is_over(scrollbar_bounds);
-                let Rectangle {
-                    x,
-                    y,
-                    width,
-                    height,
-                } = scrollbar_bounds;
-                let bounds = Rect::new(
-                    x as f64,
-                    y as f64,
-                    (x + width) as f64,
-                    (y + height) as f64,
-                );
-                scrollbar_node.set_bounds(bounds);
-                // TODO: hover
-                // if is_hovered {
-                //     scrollbar_node.set_hovered();
-                // }
-                scrollbar_node
-                    .set_controls(vec![A11yId::Widget(self.id.clone()).into()]);
-                scrollbar_node.set_numeric_value(
-                    100.0 * offset.absolute(window, content) as f64
-                        / scrollbar_bounds.height as f64,
-                );
-            }
-        }
-
-        let child_tree = A11yTree::join(
-            [
-                child_tree,
-                A11yTree::leaf(scrollbar_node, self.scrollbar_id.clone()),
-            ]
-            .into_iter(),
+        // lume: where each thing is once scrolled, and only what is seen. No
+        // node for the bar: it was there with none, and nowhere.
+        let child_tree = child_tree.seen_through(
+            (f64::from(translation.x), f64::from(translation.y)),
+            bounds,
         );
         A11yTree::node_with_child_tree(
             A11yNode::new(node, self.id.clone()),

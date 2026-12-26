@@ -28,8 +28,16 @@ impl From<u64> for A11yId {
 
 impl From<Id> for A11yId {
     fn from(id: Id) -> Self {
-        assert!(!matches!(id.0, Internal::Set(_)));
-        Self::Widget(id)
+        // lume: a set is the ids of the nodes of one widget, its own first.
+        match id.0 {
+            Internal::Set(ids) => ids
+                .into_iter()
+                .next()
+                .map_or(Self::Widget(Id(Internal::Unique(0))), |own| {
+                    Id(own).into()
+                }),
+            _ => Self::Widget(id),
+        }
     }
 }
 

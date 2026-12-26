@@ -615,6 +615,45 @@ where
         )
     }
 
+    /// lume: what is on the window, and who has the keyboard in it. `None`
+    /// with an overlay open: it covers some of the rest, and does not say what.
+    #[cfg(feature = "a11y")]
+    pub fn a11y_described(
+        &mut self,
+        renderer: &Renderer,
+        cursor: mouse::Cursor,
+    ) -> Option<(iced_accessibility::A11yTree, Option<widget::Id>)> {
+        let viewport = Rectangle::with_size(self.bounds);
+        if self
+            .root
+            .as_widget_mut()
+            .overlay(
+                &mut self.state,
+                Layout::new(&self.base),
+                renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .is_some()
+        {
+            return None;
+        }
+
+        let mut who = widget::operation::focusable::find_focused();
+        self.root.as_widget_mut().operate(
+            &mut self.state,
+            Layout::new(&self.base),
+            renderer,
+            &mut widget::operation::black_box(&mut who),
+        );
+        let focus = match widget::Operation::finish(&who) {
+            widget::operation::Outcome::Some(id) => Some(id),
+            _ => None,
+        };
+
+        Some((self.a11y_nodes(cursor), focus))
+    }
+
     /// Find widget with given id
     pub fn find(&self, id: &widget::Id) -> Option<&widget::Tree> {
         self.state.find(id)

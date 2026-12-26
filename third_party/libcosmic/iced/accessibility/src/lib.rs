@@ -1,10 +1,12 @@
 mod a11y_tree;
+mod described;
 pub mod id;
 mod node;
 mod traits;
 
 pub use a11y_tree::*;
 pub use accesskit;
+pub use described::*;
 pub use id::*;
 pub use node::*;
 pub use traits::*;

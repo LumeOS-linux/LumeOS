@@ -770,10 +770,9 @@ where
             (y + height) as f64,
         );
 
-        let mut node = Node::new(Role::Paragraph);
-
-        // TODO is the name likely different from the content?
-        node.set_label(self.fragment.to_string().into_boxed_str());
+        // lume: a label, which is what a button is called by.
+        let mut node = Node::new(Role::Label);
+        node.set_value(self.fragment.to_string().into_boxed_str());
         node.set_bounds(bounds);
 
         // TODO make this configurable

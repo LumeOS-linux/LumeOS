@@ -7,8 +7,8 @@ use cosmic::iced::advanced::renderer::Headless;
 use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
 use cosmic::iced::widget::button as plain;
 use cosmic::iced::{Event, Size, mouse};
-use cosmic::iced_accessibility::accesskit::{Action, ActionRequest, NodeId, TreeId};
-use cosmic::iced_accessibility::{A11yId, Id};
+use cosmic::iced_accessibility::accesskit::{Action, ActionRequest, Node, NodeId, Role, TreeId};
+use cosmic::iced_accessibility::{A11yId, Id, described};
 use cosmic::widget::{self, text};
 
 /// What `action`, asked of the `n`th of the `buttons` in `view`, gets out of it.
@@ -78,4 +78,61 @@ fn the_plain_button_answers_by_its_name_too() {
     };
     assert_eq!(asked(row(), 2, 0, Action::Click), ["save"]);
     assert_eq!(asked(row(), 2, 1, Action::Click), ["close"]);
+}
+
+type Told = Option<(Vec<(String, f64, f64)>, Option<String>)>;
+
+/// The buttons a window tells of, by name, with their top and foot, and the
+/// one with the keyboard; `None` if it tells of nothing.
+fn told<'a>(view: Element<'a, &'static str>, height: f32, first: impl FnOnce(&mut UserInterface<'a, &'static str, cosmic::Theme, cosmic::Renderer>, &mut cosmic::Renderer)) -> Told {
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+    let size = Size::new(300.0, height);
+    let mut ui = UserInterface::build(view, size, Cache::default(), &mut renderer);
+    first(&mut ui, &mut renderer);
+    let (tree, focus) = ui.a11y_described(&renderer, mouse::Cursor::Unavailable)?;
+    let update = described(NodeId(9_000_000_000), "w", (300.0, f64::from(height)), tree, focus.as_ref()).expect("a tree");
+    let of = |id: &NodeId| update.nodes.iter().find(|(n, _)| n == id).map(|(_, n)| n);
+    // As the consumer calls a button: its own name, or the labels in it.
+    let name = |n: &Node| n.label().map_or_else(|| n.children().iter().filter_map(of).filter(|c| c.role() == Role::Label).filter_map(|c| c.value()).collect::<Vec<_>>().join(" "), str::to_string);
+    let mut all: Vec<_> = update.nodes.iter().filter(|(_, n)| n.role() == Role::Button).map(|(_, n)| (name(n), n.bounds().unwrap().y0, n.bounds().unwrap().y1)).collect();
+    all.sort_by(|a, b| a.1.total_cmp(&b.1));
+    Some((all, of(&update.focus).filter(|n| n.role() == Role::Button).map(name)))
+}
+
+fn block(name: &'static str) -> Element<'static, &'static str> {
+    named(name).width(100).height(40).on_press(name).into()
+}
+
+#[test]
+fn a_button_is_called_by_its_words_and_told_where_it_is_scrolled_to() {
+    use cosmic::iced::advanced::widget::operation::scrollable::{AbsoluteOffset, scroll_to};
+    let view = || {
+        let rows = widget::column::with_children(vec![block("one"), block("two"), block("three"), block("four")]);
+        widget::scrollable(rows).id(Id::new("list")).height(100).into()
+    };
+    let at = |all: Told| all.unwrap().0;
+    let row = |name: &str, top: f64, foot: f64| (name.to_string(), top, foot);
+    assert_eq!(at(told(view(), 100.0, |_, _| ())), [row("one", 0.0, 40.0), row("two", 40.0, 80.0), row("three", 80.0, 100.0)]);
+    let down = |ui: &mut UserInterface<'_, _, _, _>, r: &mut cosmic::Renderer| ui.operate(r, &mut scroll_to::<()>(Id::new("list"), AbsoluteOffset { x: Some(0.0), y: Some(50.0) }));
+    assert_eq!(at(told(view(), 100.0, down)), [row("two", 0.0, 30.0), row("three", 30.0, 70.0), row("four", 70.0, 100.0)]);
+}
+
+#[test]
+fn the_one_with_the_keyboard_is_told() {
+    use cosmic::iced::advanced::widget::operation::focusable;
+    let view = || widget::column::with_children(vec![block("save"), block("close")]).into();
+    assert_eq!(told(view(), 100.0, |_, _| ()).unwrap().1, None);
+    let give = |ui: &mut UserInterface<'_, _, _, _>, r: &mut cosmic::Renderer| ui.operate(r, &mut focusable::focus::<()>(Id::new("close")));
+    assert_eq!(told(view(), 100.0, give).unwrap().1.as_deref(), Some("close"));
+}
+
+#[test]
+fn under_a_dialog_the_window_tells_of_nothing() {
+    let under = |open: bool| {
+        let p = widget::popover(block("save"));
+        if open { p.popup(block("sure?")).into() } else { p.into() }
+    };
+    assert_eq!(told(under(false), 100.0, |_, _| ()).unwrap().0.len(), 1);
+    assert_eq!(told(under(true), 100.0, |_, _| ()), None);
 }
