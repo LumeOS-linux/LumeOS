@@ -33,6 +33,11 @@ fn is_interpreter(bin: &str) -> bool {
     INTERPRETERS.contains(&name) || name.starts_with("python") || name.starts_with("perl")
 }
 
+/// Why any other app is turned down.
+pub(crate) const NOT_ON_THE_LIST: &str = "is not an app the Dive may open";
+/// And a name that would do for several.
+pub(crate) const MORE_THAN_ONE: &str = "it may be more than one app, and which one is for the user to say: ask them";
+
 /// The allowlist: what a name means, the binaries to try in order, and whether it takes an address.
 /// Lume apps by their id or common name, and the browsers.
 fn known(name: &str) -> Option<(&'static [&'static str], bool)> {
@@ -52,6 +57,24 @@ fn known(name: &str) -> Option<(&'static [&'static str], bool)> {
     })
 }
 
+/// What people call an app of [`known`], and no name of a program: one that calls itself so is not trusted, see [`is_known`]. In small letters and without accents. A browser without its name says not which, and a terminal stays out.
+fn by_its_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "editor de texto" | "text editor" => "lume-edit",
+        "arquivos" => "lume-files",
+        "ajustes" | "configuracoes" => "lume-settings",
+        "calculadora" => "lume-calc",
+        "visualizador" => "lume-viewer",
+        "monitor do sistema" => "lume-monitor",
+        "google chrome" => "chrome",
+        _ => return None,
+    })
+}
+
+fn without_article(name: &str) -> &str {
+    ["o ", "a ", "os ", "as ", "the "].iter().find_map(|article| name.strip_prefix(article)).unwrap_or(name)
+}
+
 /// Whether `bin` is a program that this names, and so no terminal in disguise.
 pub(crate) fn is_known(bin: &str) -> bool {
     known(bin.rsplit('/').next().unwrap_or_default()).is_some()
@@ -59,8 +82,8 @@ pub(crate) fn is_known(bin: &str) -> bool {
 
 /// Whether people call an app this, so that who opens it means no file. In small letters and without accents.
 pub(crate) fn is_an_app(name: &str) -> bool {
-    const SAID: [&str; 12] = ["editor de texto", "calculadora", "arquivos", "ajustes", "configuracoes", "google chrome", "text editor", "visualizador", "terminal", "monitor do sistema", "navegador", "bloco de notas"];
-    known(name).is_some() || SAID.contains(&name)
+    const SAID: [&str; 3] = ["terminal", "navegador", "bloco de notas"];
+    known(name).is_some() || by_its_name(name).is_some() || SAID.contains(&name)
 }
 
 /// An `http(s)://` address with a host and nothing hidden in it.
@@ -103,7 +126,9 @@ pub fn plan(
     // Neither by name nor through an alias, whatever the alias is called.
     let alias = alias_command(config, name);
     let program = |cmd: &str| Path::new(cmd).file_name().is_some_and(|n| is_terminal(&n.to_string_lossy()));
-    if is_terminal(name) || alias.as_deref().is_some_and(|cmd| cmd.split_whitespace().any(program)) {
+    let said = crate::router::normalize_pt(name);
+    let said = without_article(&said);
+    if is_terminal(name) || is_terminal(said) || alias.as_deref().is_some_and(|cmd| cmd.split_whitespace().any(program)) {
         return Err(TERMINALS_OFF.into());
     }
     let refuse_url = |what: &str| format!("'{what}' does not take an address");
@@ -119,8 +144,11 @@ pub fn plan(
         return Ok(Launch { bin: cmd, args: vec![] });
     }
     // 2. The Lume apps and the browsers.
-    let (bins, takes_url) = known(&lower).ok_or_else(|| {
-        format!("'{name}' is not an app the Dive may open: the Lume apps, a browser, or an alias the user saved")
+    if ["navegador", "browser"].contains(&said) {
+        return Err(format!("'{name}' {NOT_ON_THE_LIST}: {MORE_THAN_ONE}"));
+    }
+    let (bins, takes_url) = known(&lower).or_else(|| known(said)).or_else(|| known(by_its_name(said)?)).ok_or_else(|| {
+        format!("'{name}' {NOT_ON_THE_LIST}: the Lume apps, a browser, or an alias the user saved")
     })?;
     let bin = bins.iter().find(|b| installed(b)).unwrap_or(&bins[0]).to_string();
     if url.is_some() && !takes_url {
@@ -160,15 +188,43 @@ mod tests {
         let cfg = DiveConfig::default();
         for app in [
             "com.microsoft.VSCode.UrlHandler", "gnome-disk-image-writer", "gnome-disks", "gcr-prompter",
-            "Text Editor", "org.gnome.TextEditor", "code", "kitty", "ghostty",
+            "org.gnome.TextEditor", "code", "kitty", "ghostty", "Navegador", "o navegador", "browser", "Bloco de notas", "Editor de texto do GNOME", "Editor de Fotos",
         ] {
             let refused = plan(Some(app), Some("https://a.b"), &[], &cfg, &yes);
             assert!(refused.is_err(), "{app}: {refused:?}");
             assert!(plan(Some(app), None, &[], &cfg, &yes).is_err(), "{app}");
         }
+        // One that may be several is not guessed.
+        for (app, asks) in [("Navegador", true), ("o navegador", true), ("Bloco de notas", false)] {
+            assert_eq!(plan(Some(app), None, &[], &cfg, &yes).unwrap_err().contains(MORE_THAN_ONE), asks, "{app}");
+        }
+        // «Text Editor» is what people call ours, and that takes no address.
+        assert_eq!(plan(Some("Text Editor"), None, &[], &cfg, &yes).unwrap().bin, "lume-edit");
+        assert!(plan(Some("Text Editor"), Some("https://a.b"), &[], &cfg, &yes).is_err());
         // the Lume apps open, without an address
         assert_eq!(plan(Some("lume-viewer"), None, &[], &cfg, &yes).unwrap().bin, "lume-viewer");
         assert!(plan(Some("files"), Some("https://a.b"), &[], &cfg, &yes).is_err());
+    }
+
+    #[test]
+    fn an_app_of_the_list_opens_by_the_name_that_people_give_it() {
+        let cfg = DiveConfig::default();
+        for (name, bin) in [
+            ("Editor de texto", "lume-edit"), ("Text Editor", "lume-edit"), ("Arquivos", "lume-files"), ("Ajustes", "lume-settings"), ("Configurações", "lume-settings"),
+            ("configuracoes", "lume-settings"), ("CALCULADORA", "lume-calc"), ("editor de Texto", "lume-edit"), ("a calculadora", "lume-calc"), ("os arquivos", "lume-files"), ("O Editor", "lume-edit"), ("as configurações", "lume-settings"), ("Visualizador", "lume-viewer"), ("Monitor do Sistema", "lume-monitor"),
+        ] {
+            assert_eq!(plan(Some(name), None, &[], &cfg, &yes), Ok(Launch { bin: bin.into(), args: vec![] }), "{name}");
+            assert!(plan(Some(name), Some("https://a.b"), &[], &cfg, &yes).is_err(), "{name}: with an address");
+            // A program that calls itself so is none of them.
+            assert!(!is_known(&format!("/opt/{}", crate::router::normalize_pt(name))), "{name}");
+        }
+        for out in ["terminal", "navegador", "bloco de notas"] {
+            assert_eq!(by_its_name(out), None, "{out}");
+        }
+        assert_eq!(plan(Some("Google Chrome"), Some("https://a.b"), &[], &cfg, &yes), plan(Some("chrome"), Some("https://a.b"), &[], &cfg, &yes));
+        // What the user calls something else goes first.
+        let own = DiveConfig { app_aliases: vec![AppAlias { spoken: "calculadora".into(), command: "qalculate".into() }], ..DiveConfig::default() };
+        assert_eq!(plan(Some("Calculadora"), None, &[], &own, &yes).unwrap().bin, "qalculate");
     }
 
     #[test]
@@ -178,7 +234,7 @@ mod tests {
             AppAlias { spoken: "preto".into(), command: "ghostty".into() },
             AppAlias { spoken: "caminho".into(), command: "/usr/bin/foot".into() },
         ];
-        for app in ["terminal", "Terminal", "lume-term", "term", "foot", "kitty", "preto", "ghostty", "caminho", "/usr/bin/foot"] {
+        for app in ["terminal", "Terminal", "o terminal", "lume-term", "term", "foot", "kitty", "preto", "ghostty", "caminho", "/usr/bin/foot"] {
             assert_eq!(plan(Some(app), None, &[], &cfg, &yes), Err(TERMINALS_OFF.to_string()), "{app}");
         }
     }

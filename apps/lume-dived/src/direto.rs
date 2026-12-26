@@ -2611,7 +2611,13 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             let url = address(what);
             let app = if url.is_some() { None } else { Some(what.trim().to_string()) };
             let (before, at) = (on_the_heap(|| before_it(shared, url.is_some())).await, Instant::now());
-            on_the_heap(|| daemon::open_direct(shared, url, app)).await?;
+            let other = app.clone();
+            // That one has questions of its own, so the model asks for it itself.
+            on_the_heap(|| daemon::open_direct(shared, url, app)).await.map_err(|why| match why {
+                why if why.contains(crate::open::MORE_THAN_ONE) => format!("{why} with say, and stop. Then open that one by its own name; one that open does not know opens with sys abrir"),
+                why if why.contains(crate::open::NOT_ON_THE_LIST) => format!("{why}. Another installed app opens with sys abrir {:?}", other.unwrap_or_default()),
+                why => why,
+            })?;
             on_the_heap(|| this.waits_for(shared, before, at)).await;
             Ok(())
         }
@@ -3431,6 +3437,20 @@ pub(crate) mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// `open` knows few apps, and the model hears how the others open. Nothing is opened for it that way, and a terminal is none of them.
+    #[tokio::test]
+    async fn an_app_that_open_does_not_know_is_told_with_the_way_that_does() {
+        for (name, app, says) in [("other", "Photoshop", Some("sys abrir \\\"Photoshop\\\"")), ("several", "Navegador", Some("which one is for the user to say")), ("terminal", "Terminal", None)] {
+            let (cli, mind) = direct::tests::writes(&format!("open-{name}"), &[&[&format!("open \"{app}\"\n")], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, seen, task) = direct::tests::turn_of(&format!("open-{name}"), "abre isso", mind).await;
+            let (_, _, summary) = ends(&shared, task).await;
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!(asked.contains("sys abrir"), says.is_some(), "{name}: {summary}: {asked}");
+            assert!(says.is_none_or(|says| asked.contains(says)), "{name}: {summary}: {asked}");
+            assert_eq!(daemon::tests::inputs(&seen), 0, "{name}");
+        }
     }
 
     /// A box with a field comes up between two texts for a page. It is no part of what they are for.
