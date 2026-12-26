@@ -31,6 +31,35 @@ struct Window {
     is_wrong: bool,
 }
 
+/// lume: the windows that lost the keyboard to a menu of their own: to who
+/// reads them they are still the ones in use.
+#[derive(Default)]
+pub(crate) struct Lent(std::collections::HashSet<core::window::Id>);
+
+impl Lent {
+    /// The window has the keyboard, or no longer has it, with one of its menus
+    /// open (`is_held`) or not. What there is to say of it.
+    pub fn focused(
+        &mut self,
+        id: core::window::Id,
+        is_focused: bool,
+        is_held: bool,
+    ) -> Option<bool> {
+        if !is_focused && is_held {
+            let _ = self.0.insert(id);
+            return None;
+        }
+        let _ = self.0.remove(&id);
+        Some(is_focused)
+    }
+
+    /// Whether the window is to be told as no longer in use: its menus closed,
+    /// and the keyboard is not back. If it comes back, it is told again.
+    pub fn is_over(&mut self, id: core::window::Id, is_held: bool) -> bool {
+        !is_held && self.0.remove(&id)
+    }
+}
+
 /// The window that is told of.
 pub(crate) struct Frame<'a> {
     pub title: &'a str,
@@ -527,6 +556,25 @@ mod tests {
         };
         assert_eq!(said.whose(id, &W, under(), button), None);
         assert_eq!(said.tell(id, &W, under()).unwrap().nodes.len(), 1);
+    }
+
+    #[test]
+    fn a_window_is_in_use_while_its_own_menu_has_the_keyboard() {
+        let [id, other] = std::array::from_fn(|_| core::window::Id::unique());
+        let mut lent = Lent::default();
+        assert_eq!(lent.focused(id, true, false), Some(true));
+        // A menu opens and takes it: nothing is said, till it closes.
+        assert_eq!(lent.focused(id, false, true), None);
+        assert!(!lent.is_over(id, true));
+        assert!(!lent.is_over(other, false));
+        assert!(lent.is_over(id, false));
+        assert!(!lent.is_over(id, false), "once");
+        // It is given back.
+        assert_eq!(lent.focused(id, false, true), None);
+        assert_eq!(lent.focused(id, true, false), Some(true));
+        assert!(!lent.is_over(id, false));
+        // To another program, with no menu open.
+        assert_eq!(lent.focused(id, false, false), Some(false));
     }
 
     /// A popup with these buttons, a row of 20 points each.

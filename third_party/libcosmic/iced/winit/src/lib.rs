@@ -845,6 +845,8 @@ async fn run_instance<P>(
     // they were told.
     #[cfg(feature = "a11y")]
     let mut untold: Vec<window::Id> = Vec::new();
+    #[cfg(all(feature = "a11y", wayland_platform))]
+    let mut lent = a11y::Lent::default();
 
     #[cfg(all(feature = "linux-theme-detection", target_os = "linux"))]
     let mut system_theme = {
@@ -1058,6 +1060,18 @@ async fn run_instance<P>(
         // lume: what was drawn is told once the frame is on its way.
         #[cfg(wayland_platform)]
         let _changed = platform_specific_handler.popups_changed();
+        #[cfg(all(feature = "a11y", wayland_platform))]
+        for id in &_changed {
+            if lent.is_over(*id, platform_specific_handler.has_popup(*id))
+                && let Some(window) = window_manager.get(*id)
+            {
+                _ = control_sender.start_send(Control::A11yFocused(
+                    *id,
+                    window.raw.clone(),
+                    false,
+                ));
+            }
+        }
         #[cfg(feature = "a11y")]
         if said.is_on() {
             #[cfg(wayland_platform)]
@@ -1679,11 +1693,21 @@ async fn run_instance<P>(
                 };
                 #[cfg(feature = "a11y")]
                 if let winit::event::WindowEvent::Focused(is_focused) = &event {
-                    _ = control_sender.start_send(Control::A11yFocused(
+                    #[cfg(wayland_platform)]
+                    let said = lent.focused(
                         id,
-                        window.raw.clone(),
                         *is_focused,
-                    ));
+                        platform_specific_handler.has_popup(id),
+                    );
+                    #[cfg(not(wayland_platform))]
+                    let said = Some(*is_focused);
+                    if let Some(is_focused) = said {
+                        _ = control_sender.start_send(Control::A11yFocused(
+                            id,
+                            window.raw.clone(),
+                            is_focused,
+                        ));
+                    }
                 }
                 // Initiates a drag resize window state when found.
                 if let Some(func) = window.drag_resize_window_func.as_mut() {
