@@ -440,15 +440,22 @@ impl DiveConfig {
         self.save_to(&config_path())
     }
 
-    /// Writes all of it, unless there is something at `path` that cannot be read: that stays as it is.
+    /// Writes all of it, unless there is something at `path` that cannot be read: that stays as it is. So does whether the user lets the Dive
+    /// act, which is no setting (see [`crate::let_act`]).
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
-        if matches!(stored(path), Stored::Unreadable) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "the settings file is there and cannot be read"));
+        let lets = match stored(path) {
+            Stored::Unreadable => return Err(io::Error::new(io::ErrorKind::InvalidData, "the settings file is there and cannot be read")),
+            Stored::Read(mut file, _) => file.remove(crate::let_act::FIELD),
+            Stored::Absent => None,
+        };
+        let mut file = serde_json::to_value(self)?;
+        if let (Some(lets), Some(file)) = (lets, file.as_object_mut()) {
+            file.insert(crate::let_act::FIELD.into(), lets);
         }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        write_whole(path, &serde_json::to_vec_pretty(self)?)
+        write_whole(path, &serde_json::to_vec_pretty(&file)?)
     }
 
     pub fn resolved_bin(&self, engine: DiveEngine) -> String {
@@ -468,7 +475,7 @@ impl DiveConfig {
 }
 
 /// What there is at the place of the settings file.
-enum Stored {
+pub(crate) enum Stored {
     /// Nothing at all, not even a link that leads nowhere.
     Absent,
     /// Something this version cannot read whole.
@@ -477,7 +484,7 @@ enum Stored {
     Read(Map<String, Value>, Box<DiveConfig>),
 }
 
-fn stored(path: &Path) -> Stored {
+pub(crate) fn stored(path: &Path) -> Stored {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(_) if fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) => return Stored::Absent,
@@ -490,7 +497,7 @@ fn stored(path: &Path) -> Stored {
 }
 
 /// Whoever reads `path` finds the old file or the new one, never half of one, also after a crash.
-fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     let mut file = fs::File::create(&tmp)?;
     if let Ok(old) = fs::metadata(path) {

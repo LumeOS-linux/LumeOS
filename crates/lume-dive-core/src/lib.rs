@@ -9,6 +9,7 @@
 pub mod clock;
 pub mod config;
 pub mod keys;
+pub mod let_act;
 pub mod overlay;
 pub mod paths;
 pub mod protocol;
