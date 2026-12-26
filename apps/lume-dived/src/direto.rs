@@ -759,19 +759,34 @@ fn not_seen(err: &str) -> String {
     if err.ends_with(PUT_AWAY) { err.into() } else { format!("Não consegui ver a tela: {err}") }
 }
 
+/// The windows of now, for a picture that goes to the model: not before a private one that went away is drawn no more. Nothing is held down
+/// here, for each round lets go of all of it. The pictures that the Dive takes for itself go to nobody and do not wait.
+async fn refresh_when_nothing_fades(shared: &Arc<Mutex<SharedState>>) {
+    loop {
+        refresh_windows(shared).await;
+        let arrivals = shared.lock().await.arrivals.clone();
+        if arrivals.fades().is_none() {
+            return;
+        }
+        doing::waits(shared, doing::FOR_THE_PRIVATE).await;
+        arrivals.is_gone().await;
+        doing::now(shared, doing::LOOKS.into()).await;
+    }
+}
+
 /// The picture, once it shows something else than `before` or after a few tries.
 async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) -> Result<Look, String> {
     let _time = times::part(shared, Part::Picture).await;
     let mut tries = 0;
     let lists = async || {
-        refresh_windows(shared).await;
+        refresh_when_nothing_fades(shared).await;
         shows_nothing_private(shared).await?;
         let wm = shared.lock().await.wm_state.clone();
         Ok::<_, String>(Lista::le(shared, &wm).await)
     };
     let mut listou = lists().await?;
     loop {
-        refresh_windows(shared).await;
+        refresh_when_nothing_fades(shared).await;
         shows_nothing_private(shared).await?;
         let antes = trava::Antes::le(shared).await;
         let (frame, wm) = picture(shared).await?;

@@ -115,6 +115,80 @@ async fn a_direct_request_that_breaks_off_ends_its_turn_too() {
     assert!(shared.lock().await.comp_turn.is_none());
 }
 
+/// A private window that went away is drawn for a while. The picture for the model waits for that with nothing held down, the user reads why,
+/// and a stop ends it with no picture and no act.
+#[tokio::test]
+async fn a_direct_request_waits_for_a_private_window_with_nothing_held() {
+    use crate::capture::{AFTER_SHOT, FADES_FOR};
+    use crate::doing::{FOR_THE_PRIVATE, WAIT};
+    stands_in();
+    for (what, goes_away, stops) in [("first", true, false), ("after-an-act", true, false), ("first-stopped", true, true), ("after-an-act-stopped", true, true), ("nothing", false, false)] {
+        let name = format!("direct-fades-{what}");
+        let (sock, seen) = fake_comp(&name, "ok");
+        let shared = acting(&sock);
+        let cli = writes(&name, &[&["hold ctrl\nwait 200\n"], &["done \"Pronto.\"\n"]], false).0;
+        shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let is_first = what.starts_with("first");
+        if is_first {
+            shared.lock().await.arrivals.lost();
+        }
+        let began = Instant::now();
+        assert!(start_prompt_turn(&shared, "desenha uma caixa".into(), None, None).await.ok, "{name}");
+        let later = {
+            let (shared, seen) = (Arc::clone(&shared), Arc::clone(&seen));
+            async move {
+                while goes_away && !is_first && !crate::direct::tests::sent(&seen).iter().any(|op| op.to_string().contains("Control")) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                if goes_away && !is_first {
+                    shared.lock().await.arrivals.lost();
+                }
+            }
+        };
+        let is_shot = std::rc::Rc::new(std::cell::Cell::new(false));
+        let listens = async {
+            let (mut told, mut before) = (None, 0);
+            loop {
+                match tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("it ends").unwrap() {
+                    DaemonEvent::StepLog { step } if step.kind == WAIT && step.detail == FOR_THE_PRIVATE => {
+                        told = Some(Instant::now());
+                        assert!(shared.lock().await.presas.teclas.is_empty(), "{name}: nothing is held");
+                        before = crate::direct::tests::sent(&seen).len();
+                        let shoots = std::rc::Rc::clone(&is_shot);
+                        AFTER_SHOT.set(Some(Box::new(move || shoots.set(true))));
+                        if stops {
+                            assert!(dispatch_request(ClientRequest::Stop, &shared).await.ok, "{name}");
+                        }
+                    }
+                    DaemonEvent::TurnFinished { .. } => return (told, before),
+                    _ => {}
+                }
+            }
+        };
+        let ((told, before), ()) = tokio::join!(listens, later);
+        assert_eq!(told.is_some(), goes_away, "{name}");
+        if let Some(told) = told {
+            assert_eq!(told.elapsed() >= FADES_FOR - Duration::from_millis(300), !stops, "{name}: {:?}", told.elapsed());
+        } else {
+            assert!(began.elapsed() < Duration::from_secs(10), "{name}");
+        }
+        if stops {
+            tokio::time::sleep(FADES_FOR * 2).await;
+            assert_eq!(crate::direct::tests::sent(&seen).len(), before, "{name}: no act after it");
+        }
+        assert_eq!(is_shot.get(), goes_away && !stops, "{name}: no picture after it");
+        AFTER_SHOT.set(None);
+    }
+    // The pictures that the Dive takes for itself, as to look at a drawing half way, wait for nobody.
+    let (sock, _seen) = fake_comp("direct-fades-own", "ok");
+    let shared = acting(&sock);
+    shared.lock().await.arrivals.lost();
+    let began = Instant::now();
+    assert!(crate::direto::picture(&shared).await.is_ok());
+    assert!(began.elapsed() < FADES_FOR / 2, "{:?}", began.elapsed());
+}
+
 /// The user reads the Esc that lume-comp hears, for what is under way and once it stopped.
 #[tokio::test]
 async fn the_user_reads_how_many_escapes_it_takes() {
