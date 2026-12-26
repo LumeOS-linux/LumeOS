@@ -623,6 +623,10 @@ mod tests {
         static HAS_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Only the model does so then.
         static STAYS_THERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// With the yes the Dive has the controls no more, and gets none.
+        static LOSES_THE_LEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// With the yes the rule of the pages is there, which lets no Enter out in such a field.
+        static TAKES_NO_ENTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[test]
@@ -912,6 +916,11 @@ mod tests {
                         tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
                         yes.set(true);
                         HAS_LEFT.set(LEAVES.get() && !STAYS_THERE.get());
+                        crate::como_texto::tests::IS_ON.set(TAKES_NO_ENTER.get());
+                        if LOSES_THE_LEASE.get() {
+                            crate::daemon::tests::refuses(&name, "dive_acquire", serde_json::json!({ "ok": false, "error": "refused: something new" }));
+                            crate::daemon::drop_the_lease(&shared).await;
+                        }
                         if TOUCHES.get() > 0 {
                             TOUCHES.set(TOUCHES.get() - 1);
                             crate::daemon::tests::hand_in(&touched, "1");
@@ -921,6 +930,7 @@ mod tests {
                 }
             }
         };
+        crate::como_texto::tests::IS_ON.set(false);
         (SAYS.take(), OLHAR.take(), crate::scene::tests::FIELD.take());
         (FIELDS.take(), OTHERS.take(), LETTERS.take());
         crate::scene::tests::ADDRESS.set(None);
@@ -1027,6 +1037,94 @@ mod tests {
         LEAVES.set(false);
         STAYS_THERE.set(false);
         HAS_LEFT.set(false);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Whatever keeps it back after the yes ends the request, also what nobody knows yet: the model, which says that it sent it, is not asked again. What
+    /// surely did not go out is told so, and of what went out in part, or may have, nobody reads that it was not sent.
+    #[tokio::test]
+    async fn after_a_yes_whatever_keeps_it_back_ends_the_request() {
+        use lume_wm::DiveReason as R;
+        const SAME: Holds = |typed, _| Some(typed.into());
+        const ALL: [R; 17] = [
+            R::TargetNotPinned, R::TargetGone, R::FocusElsewhere, R::PointerElsewhere, R::PointerGrabbed, R::WindowDragged, R::LeaseLost, R::SessionLocked, R::BatchRunning,
+            R::KeyHeld, R::NotConfirmed, R::NoTextInput, R::FieldChanged, R::InputMethodInUse, R::UserInWindow, R::LinesInTerminal, R::Unknown,
+        ];
+        // One more reason has to come in there too.
+        let _ = |reason: R| match reason {
+            R::TargetNotPinned | R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::WindowDragged | R::LeaseLost | R::SessionLocked | R::BatchRunning
+            | R::KeyHeld | R::NotConfirmed | R::NoTextInput | R::FieldChanged | R::InputMethodInUse | R::UserInWindow | R::LinesInTerminal | R::Unknown => (),
+        };
+        let refusal = |reason: serde_json::Value, done: Option<u64>| {
+            let mut answer = serde_json::json!({ "ok": false, "error": "refused: something new" });
+            if !reason.is_null() {
+                answer["reason"] = reason;
+            }
+            if let Some(done) = done {
+                (answer["ops_done"], answer["typed"]) = (done.into(), 0.into());
+            }
+            answer
+        };
+        let name_of = |reason: R| serde_json::to_value(reason).unwrap();
+        let mut cases: Vec<(String, By, serde_json::Value, bool)> = Vec::new();
+        for reason in ALL {
+            for done in [0, 1] {
+                cases.push((format!("{reason:?}-{done}"), By::Click("Enviar"), refusal(name_of(reason), Some(done)), done > 0));
+            }
+        }
+        for (by, done) in [(By::Click("Enviar"), 0), (By::Click("Enviar"), 1), (By::Enter, 0), (By::Enter, 1), (By::Click(""), 0)] {
+            cases.push((format!("of-tomorrow-{done}"), by, refusal("one_of_tomorrow".into(), Some(done)), done > 0));
+            cases.push((format!("no-reason-{done}"), by, refusal(serde_json::Value::Null, Some(done)), done > 0));
+        }
+        // Nobody knows how far it came.
+        cases.push(("uncounted".into(), By::Click("Enviar"), refusal(name_of(R::SessionLocked), None), true));
+        (LEAVES.set(true), STAYS_THERE.set(true));
+        let mut wrong = Vec::new();
+        for (name, by, answer, is_out) in cases {
+            let name = format!("kept-back-{by:?}-{name}").replace(['(', ')', '"'], "-");
+            crate::daemon::tests::refuses(&format!("mudou-{name}"), if by == By::Enter { "Return" } else { "pointer_click" }, answer);
+            let (lines, acts, _, summary) = asked_of(&name, by, SAME, false).await;
+            let tells = if is_out { summary.contains("pode ter sido enviada") && !summary.contains("não fiz") } else { summary.contains("não fiz") };
+            if (lines.len(), acts) != (1, 1) || !summary.starts_with("Parei") || summary.contains("Enviei") || !tells {
+                wrong.push(format!("{name}: {lines:?}, {acts}: {summary}"));
+            }
+        }
+        // Before it goes out: no lease, and what the second look at it says.
+        for (name, by, flag) in [("no-lease", By::Click("Enviar"), &LOSES_THE_LEASE), ("second-look", By::Enter, &TAKES_NO_ENTER)] {
+            flag.set(true);
+            let (lines, acts, _, summary) = asked_of(&format!("kept-back-{name}"), by, SAME, false).await;
+            flag.set(false);
+            if (lines.len(), acts) != (1, 0) || !summary.starts_with("Parei") || summary.contains("Enviei") || !summary.contains("não fiz este envio") {
+                wrong.push(format!("{name}: {lines:?}, {acts}: {summary}"));
+            }
+        }
+        (LEAVES.set(false), STAYS_THERE.set(false));
+        assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// What sends nothing goes back to the model when it is turned down, with a question or without one, and a yes is for one act: once it went out it
+    /// says nothing of what comes after it.
+    #[tokio::test]
+    async fn only_what_the_yes_was_for_ends_the_request() {
+        const SAME: Holds = |typed, _| Some(typed.into());
+        (LEAVES.set(true), STAYS_THERE.set(true));
+        let mut wrong = Vec::new();
+        // No text of the Dive is close to the first button.
+        let alone = Beside { holds: SAME, fields: 1, is_all: true, wrote: false };
+        for (name, by, beside, what, asked, acts) in [
+            ("a-common-button", By::Click("Agora não"), Some(alone), "pointer_click", 0, 1),
+            ("what-erases", By::Click("Excluir"), None, "pointer_click", 1, 1),
+            ("after-it-went", By::Click("Enviar"), None, "pointer_scroll", 1, 1),
+        ] {
+            let name = format!("goes-back-{name}");
+            let answer = serde_json::json!({ "ok": false, "error": "refused: something new", "reason": "window_dragged", "ops_done": 0, "typed": 0 });
+            crate::daemon::tests::refuses(&format!("mudou-{name}"), what, answer);
+            let (lines, clicks, _, summary) = asked_beside(&name, by, SAME, false, beside).await;
+            if (lines.len(), clicks) != (asked, acts) || summary.contains("não fiz este envio") || summary.contains("pode ter sido enviada") || summary.contains("algo me impediu") {
+                wrong.push(format!("{name}: {lines:?}, {clicks}: {summary}"));
+            }
+        }
+        (LEAVES.set(false), STAYS_THERE.set(false));
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 

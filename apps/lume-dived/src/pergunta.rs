@@ -104,7 +104,7 @@ fn unseen(asked: &Subject) -> Option<String> {
 /// have sent the same thing: a model that sees it there would say that it sent it.
 fn without_a_yes(vai: &Vai<'_>, kind: Kind, why: String) -> String {
     if GONE_WITH_IT.contains(&&*why) {
-        return with_what_is_left(left_by(vai, kind), why);
+        return with_what_is_left(left_by(vai, kind), CHANGED, why);
     }
     let left = match vai {
         _ if kind == Kind::Send => NOT_SENT,
@@ -124,19 +124,29 @@ fn left_by(vai: &Vai<'_>, kind: Kind) -> Option<&'static str> {
 }
 
 /// `why`, with that the request ends here. A reason that ends it in its own words stays as it is.
-fn with_what_is_left(left: Option<&'static str>, why: String) -> String {
+fn with_what_is_left(left: Option<&'static str>, begins: &str, why: String) -> String {
     let has_its_own = nobody_can(&why).or(ends_without_a_yes(&why)).or(crate::escrito::acaba(&why)).or(crate::direct::ends_with(&why)).is_some();
     match left {
-        Some(left) if !has_its_own => format!("{}{why}{left}", if GONE_WITH_IT.iter().any(|gone| why.contains(gone)) { String::new() } else { format!("{CHANGED}: ") }),
+        Some(left) if !has_its_own => format!("{}{why}{left}", if GONE_WITH_IT.iter().any(|gone| why.contains(gone)) { String::new() } else { format!("{begins}: ") }),
         _ => why,
     }
 }
 
-/// To call when something that the user said yes to did not go out. Whether it was to send is known from the question. Then the request ends: a model
-/// that hears it does something else and says that it sent it.
+/// Something else than the screen that changed kept back what the user said yes to.
+const HINDERED: &str = "it was kept back after the user said yes";
+
+/// To call when something that the user said yes to did not go out, for whatever reason that is not one of [`nao_saiu`]. All of them end the request,
+/// also one that nobody knows yet. Only a stop has its own end.
+pub(crate) async fn impedido(shared: &Arc<Mutex<SharedState>>, why: String) -> String {
+    let left = shared.lock().await.por_enviar;
+    if why.contains(crate::daemon::STOPPED) { why } else { with_what_is_left(left, HINDERED, why) }
+}
+
+/// To call when something that the user said yes to did not go out, as the screen is another one. Whether it was to send is known from the question.
+/// Then the request ends: a model that hears it does something else and says that it sent it.
 pub(crate) async fn nao_saiu(shared: &Arc<Mutex<SharedState>>, why: String) -> String {
     let left = shared.lock().await.por_enviar;
-    with_what_is_left(left, why)
+    with_what_is_left(left, CHANGED, why)
 }
 
 /// Of something that the user said yes to, when a click or a key of it went out before it broke off, or nobody knows. It begins otherwise than what surely did nothing.
@@ -158,6 +168,8 @@ pub(crate) fn ends_without_a_yes(why: &str) -> Option<&'static str> {
     match () {
         () if why.contains(NOT_SENT) && is_gone => Some("Parei: a tela mudou enquanto eu esperava a sua resposta, e eu não fiz este envio. Confira na tela."),
         () if why.contains(NO_ENTER) && is_gone => Some("Parei: a tela mudou enquanto eu esperava a sua resposta, e eu não apertei Enter. Confira na tela como ficou."),
+        () if why.contains(NOT_SENT) && why.contains(HINDERED) => Some("Parei: algo me impediu depois da sua resposta, e eu não fiz este envio. Confira na tela."),
+        () if why.contains(NO_ENTER) && why.contains(HINDERED) => Some("Parei: algo me impediu depois da sua resposta, e eu não apertei Enter. Confira na tela como ficou."),
         () if why.contains(NOT_SENT) && said_no => Some("Parei: você disse «não», e eu não fiz este envio. Confira na tela se a mensagem foi enviada."),
         () if why.contains(NOT_SENT) => Some("Parei: não tive a sua resposta a tempo, e eu não fiz este envio. Confira na tela se a mensagem foi enviada."),
         () if why.contains(NO_ENTER) && said_no => Some("Parei: você disse «não», e eu não apertei Enter. Confira na tela como ficou."),
@@ -242,6 +254,7 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
         return Err(HELD.into());
     }
     let kind = first.kind;
+    shared.lock().await.disse_sim = false;
     let left = &std::sync::atomic::AtomicUsize::new(ASKS_ANEW);
     let first = &std::sync::Mutex::new(Some(first));
     let said: Result<Resposta, String> = confirm::until_done(shared, |yes: Option<Yes>| {
@@ -285,10 +298,14 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
         }
     })
     .await;
-    if said.is_err() {
-        shared.lock().await.mostrado = None;
-    }
-    said.map_err(|why| without_a_yes(vai, kind, why))
+    let Err(why) = said else { return said };
+    let after_a_yes = {
+        let mut st = shared.lock().await;
+        st.mostrado = None;
+        st.disse_sim
+    };
+    let why = without_a_yes(vai, kind, why);
+    Err(if after_a_yes { impedido(shared, why).await } else { why })
 }
 
 /// So often the user is asked once more about the same thing, as what stood there changed. A field that changes by itself would never end.
@@ -2535,6 +2552,26 @@ pub(crate) mod tests {
                 assert!(said.is_none_or(|said| said.starts_with("Parei: a tela mudou") && said.contains(tells.unwrap_or("este envio")) && said.contains("Confira na tela")), "{kind:?} {gone}: {said:?}");
             }
         }
+    }
+
+    /// Any reason will do, also none at all. Only what has an end of its own keeps it, and where nothing was to be sent the model hears it.
+    #[tokio::test]
+    async fn what_kept_it_back_after_a_yes_ends_the_request_whatever_it_was() {
+        let shared = room("kept-back", When::Always).await;
+        for (left, says) in [(Some(NOT_SENT), "eu não fiz este envio"), (Some(NO_ENTER), "eu não apertei Enter")] {
+            shared.lock().await.por_enviar = left;
+            for why in ["", "refused: the session is locked", "one that nobody knows", TERMINALS_OFF] {
+                let why = impedido(&shared, why.into()).await;
+                assert!(ends_without_a_yes(&why).is_some_and(|said| said.starts_with("Parei: algo me impediu") && said.contains(says)), "{why}");
+            }
+            let of_the_screen = impedido(&shared, confirm::WINDOW_GONE.into()).await;
+            assert!(ends_without_a_yes(&of_the_screen).is_some_and(|said| said.starts_with("Parei: a tela mudou") && said.contains(says)), "{of_the_screen}");
+            for own in [NO_DOCS.to_string(), format!("{MAY_BE_SENT}refused: no"), crate::daemon::STOPPED.into()] {
+                assert_eq!(impedido(&shared, own.clone()).await, own);
+            }
+        }
+        shared.lock().await.por_enviar = None;
+        assert_eq!(impedido(&shared, "refused: no".into()).await, "refused: no", "nothing was to be sent");
     }
 
     #[test]

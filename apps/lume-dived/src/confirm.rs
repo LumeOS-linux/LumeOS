@@ -1056,7 +1056,9 @@ where
                 // What stands around it may be all that changed, and the same words again would not tell.
                 now.again = true;
             }
+            shared.lock().await.disse_sim = false;
             let (said, front) = ask(shared, &now, asked.is_some()).await?;
+            shared.lock().await.disse_sim = true;
             yes = Some(said);
             tokio::time::sleep(QUESTION_LEAVES).await;
             // One that stays behind is left there.

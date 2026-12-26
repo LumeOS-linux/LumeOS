@@ -1031,9 +1031,14 @@ async fn first_part(shared: &Arc<Mutex<SharedState>>, text: &str, ops: Vec<DiveI
             let (entram, (), cursor) = tokio::join!(tecla::escreve(shared), escrito::comeca(shared), cursor);
             (entram, cursor)
         };
-        let (sent, elsewhere) = daemon::send_direct(shared, ops.clone(), &id, &passe, if is_of_a_scene { De::TextoDaCena(&passe) } else { De::Texto(&passe) }).await;
+        let (mut sent, elsewhere) = daemon::send_direct(shared, ops.clone(), &id, &passe, if is_of_a_scene { De::TextoDaCena(&passe) } else { De::Texto(&passe) }).await;
+        // No part of it went out before.
+        if !is_of_a_scene && passe.sim && let Err(why) = sent {
+            sent = Err(after_a_yes(shared, why, elsewhere, true).await);
+        }
+        let is_over = passe.sim && sent.as_ref().err().is_some_and(|why| crate::pergunta::ends_without_a_yes(why).is_some());
         went = sent.map(|()| (id, passe, reads));
-        if !elsewhere {
+        if !elsewhere || is_over {
             break;
         }
     }
@@ -1353,6 +1358,18 @@ pub(crate) async fn send_to(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInput
     went
 }
 
+/// Why `why` ends the request, as the user said yes to what did not go out, and a model that hears it may say that it did. `is_whole`: nothing else of
+/// the same act went out before. Of a text that broke off `ficou.rs` tells how much is there. What went out, and nobody knows whether the app took it, is
+/// for the model to look at, and `daemon::send_direct` says when a part of it went out.
+async fn after_a_yes(shared: &Arc<Mutex<SharedState>>, why: String, elsewhere: bool, is_whole: bool) -> String {
+    match () {
+        () if [daemon::UNANSWERED, daemon::TAKEN_UNCONFIRMED].contains(&&*why) => why,
+        () if elsewhere || why.starts_with("não foi feito") || reached_nobody(&why) => crate::pergunta::nao_saiu(shared, why).await,
+        () if is_whole => crate::pergunta::impedido(shared, why).await,
+        () => why,
+    }
+}
+
 async fn first_of(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windows: Vec<String>, de: De<'_>) -> Result<String, String> {
     let mut went = Err(NOBODY_THERE.to_string());
     for id in &windows {
@@ -1378,9 +1395,8 @@ async fn first_of(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windo
             }
         };
         let (mut sent, elsewhere) = daemon::send_direct(shared, ops.clone(), id, passe, de).await;
-        // What surely did not go out after a yes, and only that.
-        if passe.sim && let Err(why) = &sent && (elsewhere || why.starts_with("não foi feito") || reached_nobody(why)) {
-            sent = Err(crate::pergunta::nao_saiu(shared, why.clone()).await);
+        if passe.sim && let Err(why) = sent {
+            sent = Err(after_a_yes(shared, why, elsewhere, matches!(de, De::Ia)).await);
         }
         // The yes was for this window, and what the next one says would take the place of why the request ends.
         let is_over = passe.sim && sent.as_ref().err().is_some_and(|why| crate::pergunta::ends_without_a_yes(why).is_some());

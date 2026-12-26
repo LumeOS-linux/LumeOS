@@ -280,6 +280,8 @@ pub(crate) struct SharedState {
     pub(crate) mostrado: Option<crate::escrito::Mostrado>,
     /// What does not go out when the act that the user was asked about last does not: see `pergunta::nao_saiu`.
     pub(crate) por_enviar: Option<&'static str>,
+    /// They answered the last question with yes. The next one begins without it.
+    pub(crate) disse_sim: bool,
     /// The windows where the hand of the user ends what the Dive does.
     pub(crate) maos: Vec<crate::mao::Mao>,
     /// The window in front when the last picture was taken, with the count of then: turn, window, count.
@@ -546,6 +548,7 @@ impl SharedState {
             escrito: None,
             mostrado: None,
             por_enviar: None,
+            disse_sim: false,
             maos: Vec::new(),
             mao_na_foto: None,
             sem_ver: None,
@@ -10142,6 +10145,18 @@ pub(crate) mod tests {
     pub(crate) const TURNS_DOWN_CLICKS: &str = "turns-down-clicks";
     /// The same, once the click went out.
     pub(crate) const TURNS_DOWN_LATE: &str = "turns-down-late";
+    /// What the fakes in a folder of that name answer to whatever has that word in it.
+    static REFUSES: std::sync::Mutex<Vec<(String, &str, Value)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(crate) fn refuses(name: &str, what: &'static str, answer: Value) {
+        REFUSES.lock().unwrap().push((format!("-{name}/"), what, answer));
+    }
+
+    fn refused_here(socket: &Path, req: &Value) -> Option<Value> {
+        let (socket, req) = (socket.to_string_lossy(), req.to_string());
+        REFUSES.lock().unwrap().iter().find(|(name, what, _)| socket.contains(name) && req.contains(what)).map(|(.., answer)| answer.clone())
+    }
+
     /// The part of the name of a fake that counts the hand of the user.
     pub(crate) const COUNTS_HANDS: &str = "counts-hands";
 
@@ -10266,8 +10281,10 @@ pub(crate) mod tests {
                         let off = req["op"].as_str().filter(|op| ["dive_acquire", "dive_turn", "dive_turn_check", "dive_input"].contains(op)).and_then(|_| off_by_file(&socket));
                         let by_hand = answer_to_a_hand(&socket, &req);
                         let text = if by_hand.is_some() { None } else { answer_to_a_text(&socket, &req) };
+                        let refused_by_name = refused_here(&socket, &req);
                         let reply = match req["op"].as_str() {
                             _ if off.is_some() => off.unwrap(),
+                            _ if refused_by_name.is_some() => refused_by_name.unwrap(),
                             _ if by_hand.is_some() => by_hand.unwrap(),
                             _ if text.is_some() => text.unwrap(),
                             Some("dive_acquire") if PUTS_TEXT.lock().unwrap().iter().any(|(at, _)| *at == socket) => {
