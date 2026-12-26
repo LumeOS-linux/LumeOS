@@ -261,8 +261,12 @@ async fn a_click_over_something_else_is_no_act_of_the_dive_and_may_be_tried_agai
     }
 }
 
-#[tokio::test]
-async fn after_a_click_over_something_else_the_model_looks_again_and_never_says_that_it_is_done() {
+#[test]
+fn after_a_click_over_something_else_the_model_looks_again_and_never_says_that_it_is_done() {
+    stack::stays_within("a click the old way", looks_again_after_a_click_over_something_else);
+}
+
+async fn looks_again_after_a_click_over_something_else() {
     let click = |x: i32| json!({ "type": "click", "x": x, "y": 200 });
     let plan = |x: i32| json!({ "say": "Pronto.", "ops": [click(x)], "continue_loop": false }).to_string();
     // nothing went out: the same click again, until the tries are over

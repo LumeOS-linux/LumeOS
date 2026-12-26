@@ -789,8 +789,12 @@ pub(crate) mod tests {
 
     /// All the way with the question: a click on a field, its text and Enter in one reply. In the picture the keyboard is in the search, where
     /// Enter sends nothing, so whoever goes by that list lets the one of the form out.
-    #[tokio::test]
-    async fn the_enter_of_a_form_waits_for_a_yes_and_the_one_of_a_search_does_not() {
+    #[test]
+    fn the_enter_of_a_form_waits_for_a_yes_and_the_one_of_a_search_does_not() {
+        crate::daemon::tests::stack::stays_within("a form the direct way, with a question", fills_in_a_form);
+    }
+
+    async fn fills_in_a_form() {
         use crate::confirm;
         let one_line = 1 << crate::scene::STATE_EDITABLE | 1 << crate::actions::STATE_SINGLE_LINE;
         let search = move || Element { id: 1, role: "entry", states: one_line, page: Some(1.0), ..element("Pesquisar", 100.0, 100.0, false) };

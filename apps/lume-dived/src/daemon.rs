@@ -9656,6 +9656,8 @@ pub(crate) mod tests {
 
     mod another_comp;
 
+    pub(crate) mod stack;
+
     mod comes_on;
 
     mod only_looks;
