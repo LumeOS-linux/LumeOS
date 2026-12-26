@@ -1677,6 +1677,7 @@ impl SceneClient {
     /// What that field holds, in the order it is read, with nothing for a picture in it.
     pub(crate) async fn text_at(&self, olhar: &Olhar) -> Option<String> {
         const MOST: usize = 400;
+        const DEEP: usize = 40;
         if olhar.foco.iter().any(|has| has.role == ROLE_PASSWORD) {
             return None;
         }
@@ -1684,35 +1685,8 @@ impl SceneClient {
         if let Some(says) = tests::SAYS.with_borrow(|says| says.as_ref().map(|says| says())).or_else(|| tests::LETTERS.with_borrow(Option::is_some).then_some(None)) {
             return says;
         }
-        enum Part {
-            Says(String),
-            Is(ObjRef),
-        }
-        let conn = &self.connection().await.ok()?;
-        let (mut parts, mut read) = (vec![Part::Is(olhar.campo()?.0)], 0);
-        // Each one that has others in it makes way for these, so what is deeper in stays where it stands.
-        while parts.iter().any(|part| matches!(part, Part::Is(_))) {
-            read += parts.iter().filter(|part| matches!(part, Part::Is(_))).count();
-            if read > MOST {
-                return None;
-            }
-            let looks = parts.into_iter().map(|part| async move {
-                let obj = match part {
-                    Part::Says(_) => return Some(vec![part]),
-                    Part::Is(obj) => obj,
-                };
-                let kids = to_refs(call(conn, &obj, ACCESSIBLE, "GetChildren", &()).await?.body().deserialize::<Vec<(String, OwnedObjectPath)>>().ok()?);
-                if !kids.is_empty() {
-                    return Some(kids.into_iter().map(Part::Is).collect());
-                }
-                match call(conn, &obj, TEXT, "GetText", &(0i32, -1i32)).await {
-                    Some(reply) => Some(vec![Part::Says(reply.body().deserialize().ok()?)]),
-                    None => PICTURE_ROLES.contains(&read_role(conn, &obj).await?).then(Vec::new),
-                }
-            });
-            parts = join_all(looks).await.into_iter().collect::<Option<Vec<_>>>()?.into_iter().flatten().collect();
-        }
-        Some(parts.iter().map(|part| if let Part::Says(text) = part { text.as_str() } else { "" }).collect::<Vec<_>>().join(" "))
+        let conn = self.connection().await.ok()?;
+        text_of(&conn, olhar.campo()?.0, &std::sync::atomic::AtomicUsize::new(MOST), DEEP).await
     }
 
     pub(crate) async fn letters_of(&self, obj: &ObjRef) -> Option<i32> {
@@ -2793,6 +2767,29 @@ async fn line_of(conn: &zbus::Connection, of: &Element) -> Option<String> {
         below = up;
     }
     None
+}
+
+/// What `obj` says with all that is in it, by the parts that have no others. `None` as well where it says more than they do: some programs have
+/// the words in the whole, and only what is no word in the parts.
+fn text_of<'a>(conn: &'a zbus::Connection, obj: ObjRef, left: &'a std::sync::atomic::AtomicUsize, deep: usize) -> std::pin::Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    Box::pin(async move {
+        if deep == 0 || left.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1)).is_err() {
+            return None;
+        }
+        let (own, kids) = tokio::join!(call(conn, &obj, TEXT, "GetText", &(0i32, -1i32)), call(conn, &obj, ACCESSIBLE, "GetChildren", &()));
+        let own = own.and_then(|own| own.body().deserialize::<String>().ok());
+        let kids = to_refs(kids?.body().deserialize::<Vec<(String, OwnedObjectPath)>>().ok()?);
+        if kids.is_empty() {
+            return match own {
+                Some(own) => Some(own),
+                None => PICTURE_ROLES.contains(&read_role(conn, &obj).await?).then(String::new),
+            };
+        }
+        let parts = join_all(kids.into_iter().map(|kid| text_of(conn, kid, left, deep - 1))).await.into_iter().collect::<Option<Vec<_>>>()?.join(" ");
+        let letters = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).count();
+        own.is_none_or(|own| letters(&own) <= letters(&parts)).then_some(parts)
+    })
 }
 
 async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surroundings> {

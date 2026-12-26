@@ -83,6 +83,8 @@ fn answer(call: &zbus::Message, all: &[Thing], searches: bool) -> zbus::Message 
     match method.as_str() {
         "GetChildren" => reply(h, &refs(below(&path))),
         "GetRole" => reply(h, &this.role),
+        // What is in "/page/campo" says its name as its text.
+        "GetText" if path.starts_with("/page/campo") && this.role != IMAGE => reply(h, &this.name),
         "GetExtents" => reply(h, &(this.at,)),
         "GetState" => reply(h, &vec![states(this) as u32, 0]),
         "GetAttributes" => reply(h, &HashMap::<&str, &str>::new()),
@@ -604,6 +606,27 @@ async fn a_page_that_changes_is_no_other_line_for_a_button_beside_it() {
     let (before, later, other) = (of("10 décimos", "Ana").await, of("11 décimos", "Ana").await, of("10 décimos", "Caio").await);
     assert_eq!((later.viu_at(&before, tab), later.viu_at(&before, row)), (Viu::Mesmo, Viu::Mesmo));
     assert_eq!((other.viu_at(&before, tab), other.viu_at(&before, row)), (Viu::Mesmo, Viu::Outro));
+}
+
+/// What is in a field is read by its parts, in their order. Where the whole says more than its parts do nobody knows it by them.
+#[tokio::test]
+async fn a_field_is_read_by_its_parts_unless_it_says_more_itself() {
+    let part = |path: &str, role: u32, name: &str| thing(&format!("/page/campo{path}"), role, name, (100, 100, 400, 40));
+    for (name, whole, parts, says) in [
+        ("alone", "oi, tudo bem", vec![], Some("oi, tudo bem")),
+        // What is deeper in stays where it stands.
+        ("parts", "\u{fffc}", vec![part("/a", PARAGRAPH, "oi"), part("/b", PART, "\u{fffc}"), part("/b/c", PARAGRAPH, "tudo"), part("/d", PARAGRAPH, "bem")], Some("oi tudo bem")),
+        ("the-same-twice", "oi tudo bem", vec![part("/a", PARAGRAPH, "oi tudo"), part("/b", PARAGRAPH, "bem")], Some("oi tudo bem")),
+        ("a-picture", "\u{fffc}", vec![part("/a", PARAGRAPH, "chego já"), part("/b", IMAGE, "sorriso")], Some("chego já ")),
+        ("more-itself", "oi \u{fffc} tudo bem", vec![part("/a", LINK, "Ana")], None),
+    ] {
+        let mut all = vec![page("/page", "https://conversa.com/a", WHOLE), focused(thing("/page/campo", ENTRY, whole, (100, 100, 400, 40)))];
+        all.extend(parts);
+        let shared = browser("", "Conversa", all).await;
+        let olhar = crate::trava::Antes::le(&shared).await.olhar().expect("it tells");
+        let client = shared.lock().await.scene_client.clone();
+        assert_eq!(client.text_at(&olhar).await.as_deref(), says, "{name}");
+    }
 }
 
 /// What the browser lists below its address bar is a page beside the page. Another site may take its name, and is a second page all the same.
