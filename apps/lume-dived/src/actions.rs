@@ -12,6 +12,7 @@
 //! The voice model acts like a person: a few steps at a time, single keys and no shortcuts, the
 //! address bar only for addresses, and it stops between two steps when the user speaks.
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -1574,7 +1575,12 @@ async fn look_at_menu(shared: &Arc<Mutex<SharedState>>, mut aimed: Aimed) -> Res
     Ok(aimed)
 }
 
-async fn resolve(
+#[inline(never)]
+fn resolve(shared: &Arc<Mutex<SharedState>>, target: &Target, space: Option<&str>) -> Pin<Box<impl Future<Output = Result<Aimed, String>>>> {
+    Box::pin(resolved(shared, target, space))
+}
+
+async fn resolved(
     shared: &Arc<Mutex<SharedState>>,
     target: &Target,
     space: Option<&str>,
@@ -1870,7 +1876,15 @@ async fn send_once(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: 
 ///
 /// While the user holds a button of the mouse lume-comp turns everything down. That is waited for, as a window that
 /// moves is. Each try is checked anew, so what the user let go of somewhere else leaves the picture old.
-async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut Aimed) -> Result<(), String> {
+///
+/// On the heap, as [`press`] and [`resolve`]: a step has several of each, and without optimizations every one of them takes
+/// its own place on the stack below it. See `daemon::carry_on_the_heap`.
+#[inline(never)]
+fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut Aimed) -> Pin<Box<impl Future<Output = Result<(), String>>>> {
+    Box::pin(sent_at(shared, op, aimed))
+}
+
+async fn sent_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut Aimed) -> Result<(), String> {
     const HELD_WITHIN: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(4) };
     let ops = [op];
     let by = Instant::now() + HELD_WITHIN;
@@ -1938,7 +1952,12 @@ fn is_of_the_click(wm: &WmState, id: &str, clicked: &str, known: &[(String, u32)
     id == clicked || of(id).is_none() && now.is_some() && now == of(clicked)
 }
 
-async fn press(
+#[inline(never)]
+fn press(shared: &Arc<Mutex<SharedState>>, aimed: &mut Aimed, button: DiveMouseButton, count: u8) -> Pin<Box<impl Future<Output = Result<(), String>>>> {
+    Box::pin(pressed(shared, aimed, button, count))
+}
+
+async fn pressed(
     shared: &Arc<Mutex<SharedState>>,
     aimed: &mut Aimed,
     button: DiveMouseButton,
@@ -4483,7 +4502,7 @@ pub async fn run_steps(
     // Under the generation it starts with (or its turn's): a stop from now on refuses its input.
     let turn = { shared.lock().await.turns };
     let time = times::part(shared, Part::Hands).await;
-    let report = as_task(shared, Box::pin(steps_now(shared, raw, reason, space, actor, began))).await;
+    let report = as_task(shared, steps_on_the_heap(shared, raw, reason, space, actor, began)).await;
     drop(time);
     let mut st = shared.lock().await;
     st.was_told(report.error.as_deref());
@@ -4493,6 +4512,19 @@ pub async fn run_steps(
         st.broadcast_status();
     }
     report
+}
+
+/// [`steps_now`], made off the stack of whoever waits for it: see `daemon::carry_on_the_heap`.
+#[inline(never)]
+fn steps_on_the_heap(
+    shared: &Arc<Mutex<SharedState>>,
+    raw: &[Value],
+    reason: Option<String>,
+    space: Option<&str>,
+    actor: Actor,
+    began: Option<Pinned>,
+) -> Pin<Box<impl Future<Output = Report>>> {
+    Box::pin(steps_now(shared, raw, reason, space, actor, began))
 }
 
 async fn steps_now(
@@ -4676,7 +4708,7 @@ async fn steps_now(
             tips = Some(words);
         }
         crate::doing::step(shared, &steps, i, &now).await;
-        let ran = Box::pin(run_step(shared, step, reason.as_deref(), space, actor, &mut hand, began.take())).await;
+        let ran = step_on_the_heap(shared, step, reason.as_deref(), space, actor, &mut hand, began.take()).await;
         match ran {
             Ok(line) => {
                 report.fates.push(match step {
@@ -5086,6 +5118,20 @@ async fn aims_again(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, at: &Targ
     }
     let st = shared.lock().await;
     if to_type { st.was_pressed(aim) } else { st.was_pressed_for_good(aim) }
+}
+
+/// The same for [`run_step`].
+#[inline(never)]
+fn step_on_the_heap(
+    shared: &Arc<Mutex<SharedState>>,
+    step: &Step,
+    reason: Option<&str>,
+    space: Option<&str>,
+    actor: Actor,
+    hand: &mut Hand,
+    began: Option<Pinned>,
+) -> Pin<Box<impl Future<Output = Result<String, String>>>> {
+    Box::pin(run_step(shared, step, reason, space, actor, hand, began))
 }
 
 async fn run_step(

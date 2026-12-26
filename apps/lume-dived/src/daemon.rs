@@ -13,6 +13,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -3063,7 +3064,7 @@ async fn carry_out_in_sight(req: ClientRequest, shared: &Arc<Mutex<SharedState>>
     let tool = crate::doing::of_a_tool(&req);
     let turn = { let st = shared.lock().await; st.turn_open.then_some(st.turns) };
     if turn.is_none() || steps.is_none() && tool.is_none() {
-        return Box::pin(carry_out(req, shared)).await;
+        return carry_on_the_heap(req, shared).await;
     }
     let act = match (tool, steps) {
         (Some((now, act)), _) => {
@@ -3079,7 +3080,7 @@ async fn carry_out_in_sight(req: ClientRequest, shared: &Arc<Mutex<SharedState>>
             steps.iter().map(|step| crate::doing::of(step, &scene, crate::doing::As::Act)).collect::<Vec<_>>()
         }
     };
-    let reply = Box::pin(carry_out(req, shared)).await;
+    let reply = carry_on_the_heap(req, shared).await;
     let ran = match reply.payload.as_ref().and_then(|payload| payload["done"].as_array()) {
         _ if reply.ok => usize::MAX,
         done => done.map_or(0, Vec::len),
@@ -3092,6 +3093,13 @@ async fn carry_out_in_sight(req: ClientRequest, shared: &Arc<Mutex<SharedState>>
     drop(st);
     crate::doing::waits(shared, crate::doing::FOR_THE_MODEL).await;
     reply
+}
+
+/// [`carry_out`] on the heap. It is as large as the largest of all requests, and a function of its own makes it: without
+/// optimizations it would lie on the stack of whoever waits for it, a few times over, for as long as it runs.
+#[inline(never)]
+fn carry_on_the_heap(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Pin<Box<impl Future<Output = DaemonReply>>> {
+    Box::pin(carry_out(req, shared))
 }
 
 async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
