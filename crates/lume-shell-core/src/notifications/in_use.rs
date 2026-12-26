@@ -370,6 +370,19 @@ pub fn folders(run: &Path) -> [PathBuf; 3] {
     ["lume-sidecar", "lume-mirror", "lume-universal"].map(|dir| run.join(dir))
 }
 
+/// Tells `touch` of every change in them. The bar is often there before who
+/// writes in them, and makes them as they would: `lume-comp` puts no socket in
+/// a folder that others can open.
+pub fn watch(run: &Path, touch: &tokio::sync::mpsc::UnboundedSender<()>) {
+    use std::os::unix::fs::DirBuilderExt;
+    for dir in folders(run) {
+        if let Err(err) = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
+            log::warn!("in use: {}: {err}", dir.display());
+        }
+        tokio::spawn(crate::file_watch::watch_dir_to_channel("in use", dir, touch.clone(), || ()));
+    }
+}
+
 /// What the files tell.
 pub struct Found {
     pub seen: Seen,
@@ -756,6 +769,28 @@ mod tests {
         let n = of(vec![device("S22 Ultra", Way::Cable), Device::default()]);
         assert_eq!(n.body, "S22 Ultra · Cable\nAndroid device");
         assert_eq!(Way::of("bt").name(), Some("Bluetooth"));
+    }
+
+    #[tokio::test]
+    async fn the_folders_it_makes_are_closed_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = std::env::temp_dir().join(format!("lume-in-use-made-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&run);
+        std::fs::create_dir(&run).unwrap();
+        let (touch, mut touched) = tokio::sync::mpsc::unbounded_channel();
+        watch(&run, &touch);
+        // Each says so once, when it is being watched.
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(5), touched.recv()).await.unwrap().unwrap();
+        }
+        for dir in folders(&run) {
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{} is {mode:o}", dir.display());
+        }
+        // And they are watched.
+        std::fs::write(run.join("lume-sidecar/sessions.json"), "{}").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), touched.recv()).await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&run);
     }
 
     #[test]

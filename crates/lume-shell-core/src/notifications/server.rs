@@ -324,10 +324,8 @@ async fn in_use_loop(
 ) {
     let run = in_use::runtime_dir();
     let (touch, mut touched) = mpsc::unbounded_channel::<()>();
-    for dir in in_use::folders(&run) {
-        // It ends with `touched`, when this does.
-        tokio::spawn(crate::file_watch::watch_dir_to_channel("in use", dir, touch.clone(), || ()));
-    }
+    // It ends with `touched`, when this does.
+    in_use::watch(&run, &touch);
     let (told, mut heard) = mpsc::unbounded_channel();
     let mut watch = in_use::Watch::default();
     let (fails, mut failed) = mpsc::unbounded_channel();
