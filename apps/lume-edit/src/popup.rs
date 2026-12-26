@@ -29,6 +29,7 @@ use cosmic::iced::platform_specific::shell::commands::popup::{destroy_popup, get
 use cosmic::iced::{Alignment, Background, Color, Event, Length, Limits, Point, Rectangle, Size, Vector, mouse, window};
 use cosmic::widget;
 use lume_ui::palette::{FrameColors, Palette, PopupGlass};
+use lume_ui::told;
 
 use crate::context::Edit;
 use crate::menu::Toggle;
@@ -371,7 +372,7 @@ fn row_view<'a>(row: Row, g: &PopupGlass) -> Element<'a, Message> {
         .align_y(Alignment::Center)
         .into(),
         Row::Zoom(percent) => {
-            let disc = |icon: widget::icon::Handle, message: Message| -> Element<'a, Message> {
+            let disc = |icon: widget::icon::Handle, name: &'static str, message: Message| -> Element<'a, Message> {
                 let button = widget::button::custom(
                     widget::container(widget::icon::icon(icon).size(16)).center(Length::Fill),
                 )
@@ -380,16 +381,16 @@ fn row_view<'a>(row: Row, g: &PopupGlass) -> Element<'a, Message> {
                 .padding(0)
                 .class(veiled(g, DISC / 2.0))
                 .on_press(message);
-                lume_ui::relief::relief(button, g.disc, DISC / 2.0).into()
+                lume_ui::relief::relief(told::called(name, button), g.disc, DISC / 2.0).into()
             };
             let reset = widget::button::custom(label(format!("{percent}%"), g.fg).font(cosmic::font::semibold()))
                 .padding([6, 10])
                 .class(veiled(g, ROW_RADIUS))
                 .on_press(Message::ZoomReset);
             widget::row::with_children(vec![
-                disc(lume_ui::icons::remove(), Message::ZoomOut),
+                disc(lume_ui::icons::remove(), "Zoom Out", Message::ZoomOut),
                 widget::container(reset).center_x(Length::Fill).into(),
-                disc(lume_ui::icons::add(), Message::ZoomIn),
+                disc(lume_ui::icons::add(), "Zoom In", Message::ZoomIn),
             ])
             .height(ZOOM_H)
             .padding([0, 4])
@@ -405,7 +406,7 @@ fn row_view<'a>(row: Row, g: &PopupGlass) -> Element<'a, Message> {
             ])
             .spacing(24)
             .align_y(Alignment::Center);
-            widget::button::custom(content)
+            let item = widget::button::custom(content)
                 .width(Length::Fill)
                 .height(ROW_H)
                 .padding([0, 12])
@@ -427,8 +428,8 @@ fn row_view<'a>(row: Row, g: &PopupGlass) -> Element<'a, Message> {
                 .height(ROW_H)
                 .padding([0, 12])
                 .class(veiled(g, ROW_RADIUS))
-                .on_press(Message::Toggle(toggle))
-                .into()
+                .on_press(Message::Toggle(toggle));
+            told::ticked(on, item)
         }
     }
 }
@@ -480,6 +481,16 @@ impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for RightPress<'_
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
         self.content.as_widget_mut().operate(tree, layout, renderer, operation);
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout, tree, cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.content.as_widget().a11y_covers(layout, tree, out);
     }
 
     fn update(

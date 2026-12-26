@@ -607,3 +607,127 @@ fn a_press_changes_nothing_of_what_the_keyboard_does() {
     assert_eq!(window.keyboard(), search);
     assert_eq!(window.typed(), "a");
 }
+
+/// What the window says to who reads it and not its pixels (the feature `a11y`).
+#[cfg(feature = "a11y")]
+mod told {
+    use cosmic::iced_accessibility::accesskit::{Action as Asked, Node, NodeId, Role, Toggled, TreeUpdate};
+    use cosmic::iced_accessibility::{COMPLETE, described};
+
+    use super::*;
+
+    const ROOT: NodeId = NodeId(9_000_000_000);
+
+    fn read(ui: &mut UserInterface<'_, Message, cosmic::Theme, cosmic::Renderer>, renderer: &cosmic::Renderer) -> TreeUpdate {
+        let (tree, focus) = ui.a11y_described(renderer, mouse::Cursor::Unavailable).expect("nothing over it");
+        described(ROOT, "Editor", (f64::from(SIZE.width), f64::from(SIZE.height)), tree, focus.as_ref()).expect("a tree")
+    }
+
+    fn words(update: &TreeUpdate, id: NodeId) -> Vec<String> {
+        let node = &update.nodes.iter().find(|(i, _)| *i == id).expect("a node").1;
+        let own = [node.label(), node.value()].into_iter().flatten().filter(|w| !w.trim().is_empty()).map(String::from);
+        own.chain(node.children().iter().flat_map(|c| words(update, *c))).collect()
+    }
+
+    fn all<'u>(update: &'u TreeUpdate, name: &str) -> Vec<&'u Node> {
+        let used = update.nodes.iter().filter(|(_, n)| n.supports_action(Asked::Click));
+        let is_it = |id: NodeId, n: &Node| n.label().map_or_else(|| words(update, id).iter().any(|w| w == name), |own| own == name);
+        used.filter(|(id, n)| is_it(*id, n)).map(|(_, n)| n).collect()
+    }
+
+    /// All of it is told, what is used has a name, and `names` are there;
+    /// nothing of the text is.
+    fn holds(update: &TreeUpdate, names: &[&str], what: &str) {
+        for (id, n) in &update.nodes {
+            let mute = n.supports_action(Asked::Click) && words(update, *id).is_empty();
+            assert!(!mute, "{what}: with no name: {n:#?}");
+            let field = matches!(n.role(), Role::TextInput | Role::PasswordInput);
+            assert!(!field || n.label().or(n.placeholder()).is_some(), "{what}: a field with no name: {n:#?}");
+        }
+        for name in names {
+            assert!(!all(update, name).is_empty(), "{what}: no {name}");
+        }
+        assert_eq!(update.nodes[0].1.author_id(), Some(COMPLETE), "{what}: something in it is silent");
+        assert!(!format!("{update:?}").contains(WRITTEN), "{what}: what is written in it is told");
+    }
+
+    fn window_of(window: &mut Window) -> TreeUpdate {
+        window.with(|ui, renderer| read(ui, renderer))
+    }
+
+    fn of(window: &mut Window, which: impl Fn(&App) -> cosmic::Element<'_, Message>) -> TreeUpdate {
+        let mut ui = UserInterface::build(which(&window.app), SIZE, Cache::default(), &mut window.renderer);
+        read(&mut ui, &window.renderer)
+    }
+
+    #[test]
+    fn all_of_the_window_is_told_and_by_name_but_what_is_written() {
+        let mut window = Window::new("told");
+        let update = window_of(&mut window);
+        holds(&update, &["Sidebar", "New Tab", "Open", "Save", "Find", "More", "note.txt"], "the window");
+        let texts: Vec<_> = update.nodes.iter().filter(|(_, n)| n.role() == Role::MultilineTextInput).collect();
+        assert_eq!(texts.len(), 1);
+        assert_eq!(update.focus, texts[0].0, "the text has the keyboard");
+        assert!(update.nodes.iter().any(|(_, n)| n.value().is_some_and(|v| v.starts_with("Ln 1, Col "))), "the caret's place");
+
+        window.send(Message::NewTab);
+        window.rests();
+        let title = window.app.doc().title.clone();
+        let update = window_of(&mut window);
+        holds(&update, &[&title], "two tabs");
+        let shown: Vec<_> = all(&update, &title).iter().filter_map(|n| n.is_selected()).collect();
+        assert_eq!(shown, [true], "the new one is the one shown");
+    }
+
+    #[test]
+    fn what_opens_over_the_text_is_told_and_by_name() {
+        let mut window = Window::new("told-open");
+        window.send(Message::Find(find::Message::OpenReplace));
+        window.rests();
+        let update = window_of(&mut window);
+        holds(&update, &["Match Case", "Regular Expression", "Previous", "Next", "Replace", "All", "Done"], "the search");
+        let was = window.app.config.find_case_sensitive;
+        assert_eq!(all(&update, "Match Case")[0].toggled(), Some(Toggled::from(was)));
+        window.send(Message::Find(find::Message::ToggleCaseSensitive));
+        let update = window_of(&mut window);
+        assert_eq!(all(&update, "Match Case")[0].toggled(), Some(Toggled::from(!was)));
+        window.send(Message::Find(find::Message::Close));
+        window.rests();
+
+        window.send(Message::MenuToggle);
+        window.rests();
+        assert!(window.app.menu);
+        let update = window_of(&mut window);
+        holds(&update, &["Zoom Out", "Zoom In", "New Tab", "Wrap Text", "Show Line Numbers", "Close the menu"], "the menu");
+        assert_eq!(all(&update, "Wrap Text")[0].toggled(), Some(Toggled::from(window.app.config.word_wrap)));
+        assert!(all(&update, "New Tab")[0].toggled().is_none());
+        window.send(Message::MenuClose);
+        window.rests();
+
+        window.send(Message::Recent(recent::Message::Toggle));
+        window.rests();
+        let update = window_of(&mut window);
+        holds(&update, &["Browse Files…"], "the recent ones");
+        window.send(Message::Recent(recent::Message::Close));
+
+        window.send(Message::TabClose(0));
+        window.rests();
+        let update = of(&mut window, |app| Application::dialog(app).expect("it asks"));
+        holds(&update, &["Cancel", "Discard", "Save"], "what is not saved");
+    }
+
+    #[test]
+    fn the_menus_of_their_own_are_told_and_by_name() {
+        let mut window = Window::new("told-popup");
+        window.app.material = popup::material_of(lume_ui::palette::Palette::current().with_popup_material(Some(0.5))).map(popup::Material::glass);
+        for (kind, names) in [
+            (popup::Kind::Main, &["Zoom Out", "Zoom In", "New Tab", "Save As…", "Wrap Text"][..]),
+            (popup::Kind::Context { has_selection: true }, &["Cut", "Copy", "Paste", "Select All"][..]),
+        ] {
+            let id = window::Id::unique();
+            window.app.popup = Some(popup::Popup { id, kind });
+            let update = of(&mut window, |app| app.view_window(id));
+            holds(&update, names, &format!("{kind:?}"));
+        }
+    }
+}

@@ -741,6 +741,45 @@ where
         operation.focusable(self.id.as_ref(), layout.bounds(), state);
     }
 
+    /// lume: that it is there and where, never what is written in it.
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        _tree: &widget::Tree,
+        _cursor: mouse::Cursor,
+    ) -> cosmic::iced_accessibility::A11yTree {
+        use cosmic::iced_accessibility::A11yTree;
+        use cosmic::iced_accessibility::accesskit::{Action, Node, Rect, Role};
+
+        let Some(id) = &self.id else {
+            return A11yTree::unsaid();
+        };
+        let b = layout.bounds();
+        let mut node = Node::new(Role::MultilineTextInput);
+        node.add_action(Action::Focus);
+        node.set_bounds(Rect::new(
+            f64::from(b.x),
+            f64::from(b.y),
+            f64::from(b.x + b.width),
+            f64::from(b.y + b.height),
+        ));
+        A11yTree::leaf(node, id.clone())
+    }
+
+    /// lume: a click there is its own.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        _tree: &widget::Tree,
+        out: &mut Vec<cosmic::iced_accessibility::Over>,
+    ) {
+        use cosmic::iced_accessibility::{Cover, Over};
+        let b = layout.bounds();
+        out.push(Over::new(b.x, b.y, b.width, b.height, Cover::Taken));
+    }
+
     fn mouse_interaction(
         &self,
         tree: &widget::Tree,

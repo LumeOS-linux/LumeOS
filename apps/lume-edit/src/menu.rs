@@ -15,6 +15,7 @@ use cosmic::iced::{Alignment, Length};
 use cosmic::widget;
 use cosmic_edit::Config;
 use cosmic_text::Edit;
+use lume_ui::told;
 
 use crate::{App, Message};
 
@@ -107,7 +108,7 @@ impl App {
         }
         let (numbers, line) = self.shows();
         let zoom = widget::row::with_children(vec![
-            lume_ui::circle_button(lume_ui::icons::remove(), Some(Message::ZoomOut)),
+            told::called("Zoom Out", lume_ui::circle_button(lume_ui::icons::remove(), Some(Message::ZoomOut))),
             widget::container(
                 widget::button::custom(
                     widget::text::body(format!("{}%", self.zoom_percent()))
@@ -120,7 +121,7 @@ impl App {
             )
             .center_x(Length::Fill)
             .into(),
-            lume_ui::circle_button(lume_ui::icons::add(), Some(Message::ZoomIn)),
+            told::called("Zoom In", lume_ui::circle_button(lume_ui::icons::add(), Some(Message::ZoomIn))),
         ])
         .align_y(Alignment::Center);
 
@@ -141,10 +142,10 @@ impl App {
         ]);
         let card = lume_ui::popover_card(content).width(Length::Fixed(280.0));
         // A press on the card itself must not reach the scrim below.
-        let card = widget::mouse_area(card).on_press(Message::Nop);
+        let card = widget::mouse_area(card).only_covers().on_press(Message::Nop);
         // Fades in, dropping 6 px and growing from 96 % under the button.
         let card = lume_ui::appear(card, p, -6.0, 0.96);
-        widget::mouse_area(
+        told::called("Close the menu", widget::mouse_area(
             widget::container(card)
                 // Under the ⋯, the last control before the `⌄`.
                 .padding([lume_ui::framed::STRIP_H - 2.0, crate::chrome::MORE_X, 0.0, 0.0])
@@ -152,8 +153,7 @@ impl App {
                 .height(Length::Fill)
                 .align_x(Alignment::End),
         )
-        .on_press(Message::MenuClose)
-        .into()
+        .on_press(Message::MenuClose))
     }
 
     /// The zoom, as a percentage of the configured font size.
@@ -194,10 +194,10 @@ fn check_item<'a>(label: &'a str, on: bool, on_press: Message) -> Element<'a, Me
     let content = widget::row::with_children(vec![widget::text::body(label).width(Length::Fill).into(), mark])
         .spacing(24)
         .align_y(Alignment::Center);
-    widget::button::custom(content)
+    let item = widget::button::custom(content)
         .width(Length::Fill)
         .padding([8, 12])
         .class(lume_ui::flat_class(0.0, lume_ui::tokens::RADIUS_POPOVER - 6.0))
-        .on_press(on_press)
-        .into()
+        .on_press(on_press);
+    told::ticked(on, item)
 }

@@ -383,16 +383,15 @@ impl App {
 /// `card` under the bar's controls, over the window: a press beside it sends
 /// `close`, one on it `nop`.
 pub fn under_bar<'a>(card: Element<'a, Message>, close: Message, nop: Message) -> Element<'a, Message> {
-    let card = widget::mouse_area(card).on_press(nop);
-    widget::mouse_area(
+    let card = widget::mouse_area(card).only_covers().on_press(nop);
+    lume_ui::told::called("Close the menu", widget::mouse_area(
         container(card)
             .padding(Padding { top: menu_y(), right: popover_x(), ..Padding::ZERO })
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End),
     )
-    .on_press(close)
-    .into()
+    .on_press(close))
 }
 
 /// Where the menu and the list of recent documents end, from the window's
