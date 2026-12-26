@@ -65,9 +65,18 @@ pub struct DiveStatus {
     /// lume-comp said that one Esc stops the Dive (`one_escape`). Without that it takes two.
     #[serde(default)]
     pub one_escape: bool,
+    /// The turn that runs only looks, and lume-comp said that it listens for Esc twice all the same.
+    #[serde(default)]
+    pub esc_ends_the_look: bool,
     /// What there is to say about the accessibility of the session, if anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accessibility: Option<Accessibility>,
+    /// The Dive may not act on this machine, whatever its settings say.
+    #[serde(default)]
+    pub only_looks_here: bool,
+    /// The user still has to read what goes to the AI: until then the Dive does not come on.
+    #[serde(default)]
+    pub has_to_tell: bool,
     /// The last turn that began, counted since the daemon did.
     #[serde(default)]
     pub turn: u64,
@@ -145,6 +154,9 @@ pub enum ClientRequest {
     UpdateConfig { config: crate::config::DiveConfig },
     /// The user clicked "Control" in the HUD: whether the Dive may act.
     SetControl { on: bool },
+    /// The user read in the window what goes to the AI, in the text of this number ([`crate::config::TOLD`]), and clicked that they
+    /// understood. Before that the Dive does not come on.
+    Understood { told: u32 },
     /// The user, with the Dive off: the accessibility that it turned on goes off again.
     GiveAccessibilityBack,
     /// Submit a user instruction to the active subscription AI backend (`agy` or `claude`).

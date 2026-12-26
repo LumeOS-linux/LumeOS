@@ -188,7 +188,9 @@ pub fn begin_turn(origin: &str) -> String {
 
 #[cfg(test)]
 thread_local! {
-    /// How the turns of this test were closed: nothing is written in a test.
+    /// What would be written down: nothing is, in a test.
+    pub(crate) static EMITTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// How the turns of this test were closed.
     pub(crate) static CLOSED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -230,6 +232,9 @@ pub fn end_turn(outcome: &str) {
 
 /// Writes one event. `fields` must be a JSON object; its keys are merged into the envelope.
 pub fn emit(ev: &str, fields: Value) {
+    let fields = if crate::onde::acts_here() { fields } else { crate::onde::recorded(&fields) };
+    #[cfg(test)]
+    EMITTED.with_borrow_mut(|all| all.push(json!({ "ev": ev, "fields": fields }).to_string()));
     let Some(tracer) = TRACER.get() else { return };
     let mut line = Map::new();
     line.insert("v".into(), json!(SCHEMA_VERSION));
@@ -560,8 +565,13 @@ pub fn print_stats(days: usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// What was to be written down since the last time.
+    pub(crate) fn noted() -> Vec<String> {
+        EMITTED.take()
+    }
 
     #[test]
     fn what_the_user_read_is_kept_without_what_was_typed() {

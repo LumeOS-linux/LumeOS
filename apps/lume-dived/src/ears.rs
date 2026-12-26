@@ -118,7 +118,7 @@ struct Recorder {
 
 impl Recorder {
     fn open(target: Option<&str>, rate: u32, name: &str) -> io::Result<Self> {
-        crate::session::reach("microphone").map_err(io::Error::other)?;
+        crate::onde::may_hear().and_then(|()| crate::session::reach("microphone")).map_err(io::Error::other)?;
         let mut cmd = Command::new("pw-record");
         cmd.args(["--raw", "--channels", "1", "--format", "s16", "--rate", &rate.to_string()]);
         if let Some(target) = target {
@@ -196,7 +196,7 @@ fn level(samples: &[i16]) -> f32 {
 /// The output is a stream and not a source, which keeps it out of the list of microphones and out
 /// of the choice of the default one.
 async fn start_canceller(device: Option<&str>) -> Result<(Child, String), String> {
-    crate::session::reach("microphone")?;
+    crate::onde::may_hear().and_then(|()| crate::session::reach("microphone"))?;
     const READY: Duration = Duration::from_millis(1500);
     let name = format!("lume-dive-ear-{}", std::process::id());
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
@@ -421,6 +421,17 @@ impl Listener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two places that open the microphone, whoever asks them.
+    #[tokio::test]
+    async fn the_microphone_does_not_open_where_the_dive_only_looks() {
+        use crate::onde::{Lock, SHUT};
+        let tries = async || [Recorder::open(None, 16_000, "x").err().unwrap().to_string(), start_canceller(None).await.err().unwrap()];
+        assert!(tries().await.iter().all(|why| why.contains("in tests")), "with the machine open only the test holds it");
+        SHUT.set(vec![Lock::Brake]);
+        assert!(tries().await.iter().all(|why| why.contains("has no voice")));
+        SHUT.set(vec![]);
+    }
 
     /// A chunk with this level.
     fn sound(db: f32) -> Vec<i16> {

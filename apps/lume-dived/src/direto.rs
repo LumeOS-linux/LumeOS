@@ -321,6 +321,7 @@ impl Talk {
     }
 
     async fn exchange(&mut self, line: &str, out: &UnboundedSender<Sign>, spent: &mut Spent, trip: &mut Trip) -> Result<bool, String> {
+        crate::onde::may_help()?;
         self.stdin.write_all(line.as_bytes()).await.map_err(|err| format!("warm Claude stdin write failed: {err}"))?;
         let _ = self.stdin.flush().await;
         spent.sent();

@@ -43,6 +43,9 @@ pub const DIVE_TOOLS: [&str; 7] = [
 /// for Keyper alone to say (`keyper.rs`).
 const ENVIRONMENT: [&str; 8] = ["HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TZ", "XDG_RUNTIME_DIR"];
 
+/// Where a program keeps what it writes, unless it is told otherwise. In the folder of the user it would stay on the disk.
+const KEPT_IN: [&str; 3] = ["XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"];
+
 /// Marks a model process and everything it starts, with the turn it may act in (see `peer.rs`).
 pub const MARK: &str = "LUME_DIVE_MODEL";
 
@@ -81,6 +84,8 @@ pub fn claude(bin: &str, reach: Reach) -> Result<Command, String> {
         .env("ANTHROPIC_AUTH_TOKEN", key.reveal())
         // A folder with no login in it, so that there is none to go back to.
         .env("CLAUDE_CONFIG_DIR", own_dir("lume-dive-claude")?)
+        // It writes there what the tools said, and those folders are in memory too.
+        .envs(KEPT_IN.map(|name| (name, own_dir("lume-dive-claude"))).into_iter().filter_map(|(name, dir)| Some((name, dir.ok()?))))
         // It talks to Keyper and to nobody else, and a refusal is told at once: by itself it tries for minutes, and
         // waits half of one when Keyper has no room. What may pass is asked once more by who asked, who
         // knows what was done already (`refusal::may_pass`).
@@ -176,7 +181,7 @@ pub(crate) mod tests {
     /// A CLI that writes down how it was started and answers "ok".
     pub(crate) struct FakeCli {
         pub(crate) bin: String,
-        calls: PathBuf,
+        pub(crate) calls: PathBuf,
     }
 
     struct Call {
@@ -312,10 +317,13 @@ pub(crate) mod tests {
         assert_eq!(var("ANTHROPIC_AUTH_TOKEN"), Some("invented-keyper-key"));
         assert!(!call.args.iter().any(|arg| arg.contains("invented-keyper-key")), "never in an argument");
         assert!(var("CLAUDE_CONFIG_DIR").unwrap().contains("/lume-dive-claude"));
+        for name in KEPT_IN {
+            assert_eq!(var(name), var("CLAUDE_CONFIG_DIR"), "{name}: nothing of it stays on the disk");
+        }
         assert_eq!(var("CLAUDE_CODE_MAX_RETRIES"), Some("0"));
         for var in &call.env {
             let name = var.split('=').next().unwrap();
-            assert!(name == MARK || OURS.contains(&name) || ENVIRONMENT.contains(&name), "the model got {name}");
+            assert!(name == MARK || OURS.contains(&name) || KEPT_IN.contains(&name) || ENVIRONMENT.contains(&name), "the model got {name}");
             // Nothing of `every_model_uses_keyper_whatever_the_session_says`, also if that list grows.
             assert!(!var.contains("invented") || name == "ANTHROPIC_AUTH_TOKEN", "the model got {name} of the session");
             assert!(!var.contains("10.0.0.1"), "the model got {name} of the session");

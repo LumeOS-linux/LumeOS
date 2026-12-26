@@ -796,6 +796,11 @@ fn no_lease_id() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "lume-comp dive_acquire missing lease_id")
 }
 
+/// The number of a turn that nobody has, see [`DiveLeaseClient::is_open_at`].
+pub const ONLY_ASKS: u64 = u64::MAX;
+/// What `lume-comp` answers to that, word for word, while the screen is open.
+pub const NO_SUCH_TURN: &str = "refused: the turn is over";
+
 /// Persistent Unix-socket client owning a Lume Dive control lease on `lume-comp`.
 ///
 /// Keeping the socket open binds the lease lifetime to this handle: dropping it closes
@@ -855,6 +860,24 @@ impl DiveLeaseClient {
     /// until it is given back.
     pub async fn can_act_at(path: &Path) -> io::Result<bool> {
         Ok(Self::serves_at(path).await? != Serves::TooOld)
+    }
+
+    /// Whether the screen is open. It is asked with a lease for a turn that nobody has: `lume-comp` looks at the lock first and at the turn
+    /// next, so nothing is given, nothing is taken from whoever has a lease, and nobody is told. One from before `dive_turn` gives it, and it
+    /// is given back. Any other answer, and none, is an error.
+    pub async fn is_open_at(path: &Path) -> io::Result<()> {
+        let asked = async {
+            let (_reader, writer, answer) = Self::ask_for(path, DiveMode::Guide, "lume-dived", Some(ONLY_ASKS)).await?;
+            let resp = read_response(&answer)?;
+            if !resp.ok {
+                let why = resp.error.unwrap_or_else(|| "lume-comp dive_acquire failed".into());
+                return if why == NO_SUCH_TURN { Ok(()) } else { Err(io::Error::other(why)) };
+            }
+            let back = serde_json::to_string(&WmRequest::DiveRelease { lease_id: resp.lease_id.ok_or_else(no_lease_id)? }).map_err(io::Error::other)?;
+            let _ = writer.try_write(format!("{back}\n").as_bytes());
+            Ok(())
+        };
+        tokio::time::timeout(IO_TIMEOUT, asked).await.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "lume-comp did not answer")))
     }
 
     /// The same, and whether it listens for the Dive already.

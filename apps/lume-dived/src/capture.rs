@@ -17,7 +17,6 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use lume_dive_core::config::DiveConfig;
-use lume_dive_core::safety::is_window_blocked;
 use lume_wm::lume_comp::LumeCompBackend;
 use lume_wm::{WmState, WmWindow};
 use serde::Serialize;
@@ -215,6 +214,9 @@ pub async fn picture_of_now(
         let asked = Instant::now();
         let before = comp.snapshot().await.ok();
         let mut us = asked.elapsed();
+        if before.is_none() && !crate::onde::acts_here() {
+            return Err(crate::onde::NOBODY_TOLD.into());
+        }
         let mut frame = capture_screen(before.as_ref().unwrap_or(wm), config, window_id, max_dim_override).await?;
         let asked = Instant::now();
         let after = comp.snapshot().await.ok();
@@ -223,7 +225,10 @@ pub async fn picture_of_now(
             // It may have come to the front meanwhile.
             still_shareable(after, config)?;
         }
-        let (Some(before), Some(after)) = (before, after) else { return Ok(frame) };
+        let (Some(before), Some(after)) = (before, after) else {
+            // Where the Dive may act the window in front was looked at before the picture.
+            return if crate::onde::acts_here() { Ok(frame) } else { Err(crate::onde::NOBODY_TOLD.into()) };
+        };
         let same = same_windows(&before, &after);
         let count = after.windows.len();
         trace::emit("picture.windows", json!({ "us": us.as_micros() as u64, "windows": count, "same": same, "try": tries }));
@@ -255,6 +260,10 @@ impl ScreenCache {
 
     /// Returns a fresh cached fullscreen capture if captured within `max_age`.
     pub async fn get_fresh(&self, max_age: Duration) -> Option<CapturedFrame> {
+        // Where the Dive only looks each picture is taken and looked at anew.
+        if !crate::onde::acts_here() {
+            return None;
+        }
         let guard = self.latest.lock().await;
         guard
             .as_ref()
@@ -300,12 +309,13 @@ impl ScreenCache {
 /// The window in use, when it is one the user keeps private. One behind it, beside it or on another screen stops
 /// nothing: what it shows is in the picture, and the user chose that over a Dive that does not look.
 fn private_in_front<'a>(wm: &'a WmState, config: &DiveConfig) -> Option<&'a WmWindow> {
-    crate::daemon::in_front(wm).filter(|win| is_window_blocked(&win.app_id, &win.title, config))
+    crate::daemon::in_front(wm).filter(|win| crate::onde::is_private_window(win, config))
 }
 
 /// Whether a frame taken earlier (the cache keeps them up to 1.8 s) may still go to a model now:
 /// looking may have been turned off, or a private window come to the front, since.
 pub fn still_shareable(wm: &WmState, config: &DiveConfig) -> Result<(), String> {
+    crate::onde::may_show(wm, config)?;
     if !config.share_pictures {
         return Err("looking at the screen is turned off in the HUD (Picture)".into());
     }
@@ -319,6 +329,8 @@ pub fn still_shareable(wm: &WmState, config: &DiveConfig) -> Result<(), String> 
 thread_local! {
     /// What a test gets for a picture, when it has one to give.
     pub(crate) static PICTURE: std::cell::RefCell<Option<CapturedFrame>> = const { std::cell::RefCell::new(None) };
+    /// Why no picture can be taken, also where a test without one would get a blank one.
+    pub(crate) static CAMERA_FAILS: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     /// What a test gets for each look at one place of the screen, in this order. After the last one all of them are the same.
     pub(crate) static PATCHES: std::cell::RefCell<Vec<Option<Vec<u8>>>> = const { std::cell::RefCell::new(Vec::new()) };
     /// What happens right after the next one is taken.
@@ -357,7 +369,7 @@ pub async fn capture_screen(
         None => crate::daemon::in_front(wm_state),
     };
     if let Some(win) = target_window
-        && is_window_blocked(&win.app_id, &win.title, config)
+        && crate::onde::is_private_window(win, config)
     {
         return Err(format!(
             "capture blocked: sensitive window '{}' ({}) is on the privacy blocklist",
@@ -367,6 +379,9 @@ pub async fn capture_screen(
     // A test must never take a picture of the screen of whoever runs it.
     #[cfg(test)]
     if true {
+        if let Some(why) = CAMERA_FAILS.get() {
+            return Err(why.into());
+        }
         let shot = PICTURE.with_borrow(|given| given.clone().ok_or_else(|| "no pictures in tests".into()));
         if let Some(then) = AFTER_SHOT.take() {
             then();
@@ -374,6 +389,8 @@ pub async fn capture_screen(
         return shot;
     }
     crate::session::reach("picture of the screen")?;
+    let comp = crate::session::comp();
+    crate::onde::is_open(comp.socket_path()).await?;
     let max_dim = max_dim_override
         .unwrap_or(config.max_capture_dim)
         .clamp(320, 2560);
@@ -448,6 +465,8 @@ pub async fn capture_screen(
     .map_err(|_| "screen capture timed out (grim)".to_string())?
     .map_err(|e| format!("failed to spawn grim: {e}"))?;
 
+    // It may have been locked meanwhile.
+    crate::onde::is_open(comp.socket_path()).await?;
     if output.status.success() && !output.stdout.is_empty() {
         // Sent exactly as `grim` encoded it: re-encoding costs CPU and blurs small text, and a
         // drawn coordinate grid did not help any model aim (see `bench/README.md`).
@@ -500,6 +519,7 @@ pub async fn capture_screen(
     .map_err(|_| "screen capture timed out (grim)".to_string())?
     .map_err(|e| format!("failed to spawn grim: {e}"))?;
 
+    crate::onde::is_open(comp.socket_path()).await?;
     if !png_out.status.success() {
         let stderr = String::from_utf8_lossy(&png_out.stderr);
         return Err(format!("grim failed: {}", stderr.trim()));

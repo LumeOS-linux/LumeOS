@@ -932,7 +932,7 @@ pub(crate) async fn scene_of(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> 
     let (client, blocked) = {
         let st = shared.lock().await;
         let blocked = focused_window(wm)
-            .is_some_and(|w| is_window_blocked(&w.app_id, &w.title, &st.config));
+            .is_some_and(|w| crate::onde::is_private_window(w, &st.config));
         (st.scene_client.clone(), blocked)
     };
     // Sensitive windows are never read, not even their labels.
@@ -954,7 +954,7 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
     if !config.share_pictures {
         return Err("looking at the screen is turned off in the HUD (Picture)".into());
     }
-    if is_window_blocked(&win.app_id, &win.title, &config) {
+    if crate::onde::is_private_window(win, &config) {
         return Err("a private window is in front, so Dive does not look".into());
     }
     let started = Instant::now();
@@ -986,7 +986,7 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
 /// Whether a password manager is open in a tab or side bar of the window `scene` reads: no picture
 /// of it goes to a model.
 pub fn private_tab(scene: &Scene, config: &DiveConfig) -> bool {
-    scene.shows_tab(|name| is_window_blocked(name, name, config))
+    scene.shows_tab(|name| crate::onde::is_private(name, name, config))
 }
 
 /// Drops a picture with a password manager open in a tab or side bar, and files the others.
@@ -1002,7 +1002,7 @@ async fn keep_public(
         trace::emit("picture.failed", json!({ "error": "a private tab is open" }));
         return None;
     }
-    trace::picture(&frame, trigger, config.keep_pictures);
+    trace::picture(&frame, trigger, crate::onde::keeps_pictures(&config));
     Some(frame)
 }
 
@@ -4534,7 +4534,7 @@ async fn steps_now(
             return Report::fail(DIVE_OFF);
         }
         if st.mode() != DiveMode::Act {
-            return Report::fail("Guide mode is on: switch the HUD to Act mode to allow control");
+            return Report::fail(crate::onde::why_not("Guide mode is on: switch the HUD to Act mode to allow control"));
         }
         if let Some(win) = focused_window(&wm)
             && is_window_blocked(&win.app_id, &win.title, &st.config)
