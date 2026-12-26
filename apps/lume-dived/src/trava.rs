@@ -310,8 +310,8 @@ pub(crate) fn is_alt(key: &str) -> bool {
     key.to_lowercase().starts_with("alt")
 }
 
-/// Whether `ops` may change the screen, and where the one plain click is that they are. To move and to scroll shows more of the same thing, a
-/// key that only goes with others does nothing by itself, and letters go where the keyboard is. With such a key held all of it does more. To let
+/// Whether `ops` may change the screen, and where the one plain click is that they are. The wheel puts other things where these were, and a
+/// browser tells of the old places for a while. To move changes nothing, a key that only goes with others does nothing by itself, and letters go where the keyboard is. With such a key held all of it does more. To let
 /// go of Super opens the launcher, and of Alt the menu of the window when nothing went out with it: a stroke in between makes it a copy.
 fn muda(ops: &[DiveInputOp], presas: &Presas) -> Option<Option<(f64, f64)>> {
     if !presas.teclas.is_empty() && ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. } | DiveInputOp::PointerScroll { .. })) {
@@ -321,7 +321,7 @@ fn muda(ops: &[DiveInputOp], presas: &Presas) -> Option<Option<(f64, f64)>> {
         return Some(Some((*x, *y)));
     }
     let changes = |op: &DiveInputOp| match op {
-        DiveInputOp::PointerClick { .. } | DiveInputOp::KeyCombo { .. } => true,
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerScroll { .. } | DiveInputOp::KeyCombo { .. } => true,
         DiveInputOp::PointerButton { pressed, .. } => *pressed,
         DiveInputOp::KeySym { keysym, pressed: true } => !with_others(keysym),
         _ => false,
@@ -693,7 +693,7 @@ pub(crate) mod tests {
             (key("Return", false), None),
             (text(), None),
             (DiveInputOp::PointerMoveAbs { x: 1.0, y: 2.0 }, None),
-            (DiveInputOp::PointerScroll { dx: 0.0, dy: 3.0 }, None),
+            (DiveInputOp::PointerScroll { dx: 0.0, dy: 3.0 }, Some(None)),
         ] {
             assert_eq!(muda(std::slice::from_ref(&op), &Presas::default()), wanted, "{op:?}");
         }
@@ -786,7 +786,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn nothing_follows_an_act_that_may_change_the_screen() {
         let still = || mostra("1", SITE, Some(&campo()), &[]);
-        for (name, act) in [("click", click(&botao())), ("enter", tecla(&["Return"])), ("ctrl-l", tecla(&["ctrl", "l"])), ("ctrl-tab", tecla(&["ctrl", "Tab"])), ("save", tecla(&["ctrl", "s"])), ("paste", tecla(&["ctrl", "v"])), ("up", tecla(&["Up"]))] {
+        for (name, act) in [("click", click(&botao())), ("enter", tecla(&["Return"])), ("ctrl-l", tecla(&["ctrl", "l"])), ("ctrl-tab", tecla(&["ctrl", "Tab"])), ("save", tecla(&["ctrl", "s"])), ("paste", tecla(&["ctrl", "v"])), ("up", tecla(&["Up"])), ("down-a-page", tecla(&["Page_Down"])), ("space", tecla(&["space"]))] {
             for ms in [0, 50, 700] {
                 let (shared, ..) = vista(&format!("{name}-{ms}"), Some(still())).await;
                 assert!(vai(&shared, &act).await.is_ok(), "{name}");
@@ -805,6 +805,29 @@ pub(crate) mod tests {
             assert!(porta::passes(&shared, &Vai::Janela(&act)).await.is_ok(), "another window by its name");
             assert!(vai(&shared, &texto()).await.is_err());
         }
+    }
+
+    /// The lists tell the old places of a page that was just scrolled, before and after, so they would find nothing wrong with the next click.
+    /// Another turn of the wheel goes out, and so does the pointer.
+    #[tokio::test]
+    async fn after_the_wheel_only_the_wheel_goes_out() {
+        let still = || mostra("1", SITE, Some(&campo()), &[]);
+        let wheel = [DiveInputOp::PointerMoveAbs { x: 100.0, y: 200.0 }, DiveInputOp::PointerScroll { dx: 0.0, dy: 900.0 }];
+        let (shared, ..) = vista("wheel", Some(still())).await;
+        assert!(vai(&shared, &wheel).await.is_ok() && vai(&shared, &wheel).await.is_ok() && vai(&shared, &[DiveInputOp::PointerMoveAbs { x: 5.0, y: 5.0 }]).await.is_ok());
+        for next in [click(&botao()), click(&campo()), texto(), tecla(&["Return"])] {
+            assert!(vai(&shared, &next).await.is_err_and(|why| why.contains("may have changed the screen")), "{next:?}");
+        }
+        let presas = Presas::default();
+        let (from, to) = (botao().rect.center(), (400.0, 400.0));
+        let drag = Vai::Arrasto { pontos: &[from, to], presas: &presas, janela: "1" };
+        assert!(porta::passes(&shared, &drag).await.is_err_and(|why| why.contains("may have changed the screen")));
+        // With the next picture the click is for what is there.
+        let (cena, (before, now)) = shared.lock().await.visto.as_ref().map(|seen| (seen.cena.clone(), seen.listas.clone())).unwrap();
+        let antes = Antes::le(&shared).await;
+        Visto::de(&shared, antes, cena, Some(CapturedFrame { base64: "a".into(), ..CapturedFrame::default() })).await;
+        Visto::com_listas(&shared, before, now).await;
+        assert_eq!(vai(&shared, &click(&botao())).await, Ok(()));
     }
 
     /// Super alone opens the launcher, and Alt alone a menu, and both of them do it as they go up.

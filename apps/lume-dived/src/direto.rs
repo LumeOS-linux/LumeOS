@@ -160,7 +160,7 @@ How to work:
 - Write this in one reply: a click on a text field of the list and a type line, or type #N "text"; and after it enter or ctrl+s, only where the task needs that key. Fill in a form the same way, field after field.
 - Enter in a form or a message may send it: press it there only when the task says to send, search or confirm.
 - The keys that edit go in the same reply too, once the keyboard is in such a field: ctrl+a, ctrl+c, ctrl+x, ctrl+z, ctrl+y, backspace, delete, home, end, left and right. The last four also with ctrl or shift.
-- End the reply after anything else that changes the screen, and go on from the next picture: any other click or key, the enter or ctrl+s that ended a text, a drag, or a window that you close, move or bring to the front.
+- End the reply after anything else that changes the screen, and go on from the next picture: any other click or key, a scroll, the enter or ctrl+s that ended a text, a drag, or a window that you close, move or bring to the front.
 - After open or sys abrir, the same reply may type one line of text, for the field in there that has the keyboard. Keys and clicks come in the next reply, from the next picture.
 - Go to an address with open. To search the web, open the address of the results, as open "https://www.google.com/search?q=words+to+search", or that of the site that the user named. Do not write in the address bar of the browser, neither after ctrl+l nor after a click on it.
 - Use ctrl+t for a new tab, ctrl+c and ctrl+v for the clipboard. On this computer ctrl is the shortcut key.
