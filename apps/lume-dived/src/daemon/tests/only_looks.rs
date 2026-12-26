@@ -469,14 +469,15 @@ async fn a_picture_waits_until_a_private_window_that_went_away_is_drawn_no_more(
         ("closed", vault(), None, true),
         ("minimized", vault(), Some(WmWindow { minimized: true, ..vault() }), true),
         ("on-another-desktop", vault(), Some(WmWindow { workspace_id: 2, ..vault() }), true),
+        ("only-the-picture-knows", vault(), None, true),
         ("nothing-private", page(), None, false),
     ] {
         let (sock, _) = fake_comp_showing(&format!("only-looks-fades-{name}"), "ok", vec![Some(with(after.clone()))]);
         let shared = acting(&sock);
         shared.lock().await.config.told = Some(TOLD);
         update_wm_state(&mut *shared.lock().await, with(Some(before)));
-        // The request itself is the first to hear that it is gone.
-        assert!(refresh_windows(&shared).await, "{name}");
+        // The request itself is the first to hear that it is gone, or even the picture.
+        assert!(name == "only-the-picture-knows" || refresh_windows(&shared).await, "{name}");
         let went = Instant::now();
         PICTURE.set(Some(taken()));
         let shot = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -518,7 +519,7 @@ async fn a_picture_waits_until_a_private_window_that_went_away_is_drawn_no_more(
 /// knows what was there.
 #[tokio::test]
 async fn the_wait_for_a_private_window_is_told_and_a_stop_ends_it() {
-    use crate::capture::{FADES_FOR, PICTURE};
+    use crate::capture::{AFTER_SHOT, FADES_FOR, PICTURE};
     use crate::doing::{FOR_THE_PRIVATE, WAIT};
     shut(&ALL);
     for (way, prompt) in [("short", "o que tem nessa tela?"), ("long", "compara os dois projetos")] {
@@ -532,6 +533,9 @@ async fn the_wait_for_a_private_window_is_told_and_a_stop_ends_it() {
                 (st.config.told, st.config.claude_bin, st.status.mode) = (Some(TOLD), Some(cli.bin.clone()), DiveMode::Guide);
             }
             PICTURE.set(Some(taken()));
+            let is_shot = std::rc::Rc::new(std::cell::Cell::new(false));
+            let shoots = std::rc::Rc::clone(&is_shot);
+            AFTER_SHOT.set(Some(Box::new(move || shoots.set(true))));
             let mut events = shared.lock().await.events_tx.subscribe();
             match what {
                 "vault" => [true, false].map(|is_in_sight| shared.try_lock().unwrap().arrivals.private(is_in_sight)).into_iter().collect(),
@@ -563,9 +567,28 @@ async fn the_wait_for_a_private_window_is_told_and_a_stop_ends_it() {
             } else if told {
                 assert!(took >= FADES_FOR - Duration::from_millis(50), "{name}: {took:?}");
             }
-            assert_eq!(heard.exists(), !stops, "{name}");
+            assert_eq!((heard.exists(), is_shot.get()), (!stops, !stops), "{name}");
         }
     }
+    // A model at work asks for another one.
+    let (sock, _) = fake_comp("only-looks-fades-tool", "ok");
+    let shared = acting(&sock);
+    shared.lock().await.config.told = Some(TOLD);
+    for stops in [true, false] {
+        let is_shot = std::rc::Rc::new(std::cell::Cell::new(false));
+        let shoots = std::rc::Rc::clone(&is_shot);
+        AFTER_SHOT.set(Some(Box::new(move || shoots.set(true))));
+        shared.lock().await.arrivals.lost();
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if stops {
+                assert!(Box::pin(dispatch_request(ClientRequest::Stop, &shared)).await.ok);
+            }
+        };
+        let (look, ()) = tokio::join!(Box::pin(dispatch_request(a_look(), &shared)), stop);
+        assert_eq!((look.ok, is_shot.get()), (!stops, !stops), "{stops}: {:?}", look.error);
+    }
+    AFTER_SHOT.set(None);
     shut(&[]);
 }
 

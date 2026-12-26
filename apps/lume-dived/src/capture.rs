@@ -250,6 +250,13 @@ pub async fn picture_of_now(
         if before.is_none() && !crate::onde::acts_here() {
             return Err(crate::onde::NOBODY_TOLD.into());
         }
+        if let Some(before) = &before {
+            arrivals.private(crate::onde::private_in_sight(before, config).is_some());
+            if arrivals.fades().is_some() {
+                // It went away since the daemon last heard of the windows.
+                continue;
+            }
+        }
         let mut frame = capture_screen(before.as_ref().unwrap_or(wm), config, window_id, max_dim_override).await?;
         let asked = Instant::now();
         let after = comp.snapshot().await.ok();
@@ -322,6 +329,10 @@ impl ScreenCache {
 
     /// Fires a non-blocking speculative background capture (deduplicated) while the user speaks.
     pub fn trigger_speculative(&self, comp: LumeCompBackend, arrivals: Arrivals, wm_state: WmState, config: DiveConfig) {
+        if !crate::onde::acts_here() {
+            // Nobody would get it, see `get_fresh`.
+            return;
+        }
         let cache = self.clone();
         tokio::spawn(async move {
             // Skip if we already have a sub-700ms frame or another capture is already running.
