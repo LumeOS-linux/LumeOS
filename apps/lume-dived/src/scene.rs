@@ -1513,6 +1513,20 @@ impl SceneClient {
         tokio::time::timeout(PAGES_IN * 2, look).await.ok().flatten().unwrap_or(false)
     }
 
+    /// Whether the browser in `win` has a bar for the address, by what it tells right now. `None` when it tells nothing.
+    pub(crate) async fn has_a_bar(&self, win: &WmWindow, wm: &WmState) -> Option<bool> {
+        #[cfg(test)]
+        if let Some(said) = tests::BAR.with_borrow(|bar| bar.as_ref().map(|bar| bar())) {
+            return said;
+        }
+        let look = async {
+            let conn = self.connection().await.ok()?;
+            let frame = find_frame(&conn, win, wm).await.ok()??;
+            Some(address_bar(&conn, &frame).await.is_some())
+        };
+        tokio::time::timeout(PAGES_IN, look).await.ok()?
+    }
+
     /// The page of `win`, the window in front. `None` when it does not tell.
     pub(crate) async fn page_in(&self, win: &WmWindow, wm: &WmState) -> Option<PageNow> {
         #[cfg(test)]
@@ -3655,6 +3669,8 @@ pub(crate) mod tests {
     thread_local! {
         /// Whether the page is told of in a test. Without it it is.
         pub(crate) static TELLS: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> = const { std::cell::RefCell::new(None) };
+        /// Whether the browser has a bar for the address in a test. Without it the bus is asked.
+        pub(crate) static BAR: std::cell::RefCell<Option<Box<dyn Fn() -> Option<bool>>>> = const { std::cell::RefCell::new(None) };
         /// Whether what is listed is of the browser itself.
         pub(crate) static BESIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Whether the caret goes to the end of the field in a test. Without it the bus is asked.

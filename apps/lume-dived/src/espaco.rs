@@ -8,7 +8,7 @@
 //! say: a switcher that the user brings up over the launcher may get a part of the text before it is seen.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lume_dive_core::config::Asks as When;
 use lume_dive_core::keys;
@@ -20,6 +20,7 @@ use crate::daemon::{SharedState, app_of_lumeos};
 use crate::direct::SCREEN;
 use crate::pergunta::{Act, acts_of, as_shortcuts, runs_commands};
 use crate::porta::Vai;
+use crate::scene::SceneClient;
 
 /// The apps of LumeOS where no button takes a space. One that is measured comes in with its name, and one that fails goes out.
 const APPS: &[&str] = &["lume-edit"];
@@ -27,11 +28,15 @@ const APPS: &[&str] = &["lume-edit"];
 const LAUNCHER: bool = true;
 /// And for a terminal. Where the user keeps the Dive out of them, as it is out of the box, that is told in its own words.
 const TERMINALS: bool = false;
+/// And for a window of a browser without a bar for the address, as one of an installed page: there is one place less for the keyboard to go.
+const WITHOUT_A_BAR: bool = true;
 
 /// The layer of the launcher, see `lume-launcher-ui`.
 const NAMESPACE: &str = "lume_launcher_rs";
 /// How long lume-comp may take to say that it is there.
 const TOLD_IN: Duration = Duration::from_millis(100);
+/// How long a browser may take to tell of its bar: one that is slow is none without it.
+const BAR_IN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2000 });
 
 const NO_SPACE: &str = "refused: in this app a space may press a button that comes up under the text, so a text with a space does not go there, in whole or in parts, and no key space into a field. Nothing was typed. \
      If the same service has a page, open that in the browser with open. If not, tell the user so with say, and stop. The app:";
@@ -77,9 +82,10 @@ pub(crate) async fn confere(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> 
         return Ok(());
     }
     if actions::is_browser(&window.app_id) {
-        return Ok(());
-    }
-    if is_a_key && client.olha(window, &wm).await.is_some_and(|olhar| olhar.campo().is_none()) {
+        if without_a_bar_takes() || !lacks_a_bar(&client, window, &wm).await {
+            return Ok(());
+        }
+    } else if is_a_key && client.olha(window, &wm).await.is_some_and(|olhar| olhar.campo().is_none()) {
         // It is told of no field, so this is a key like any other, and asked about as ever.
         return Ok(());
     }
@@ -111,6 +117,26 @@ fn called(w: &WmWindow) -> String {
     let id = w.app_id.trim();
     let last = id.rsplit('.').next().filter(|last| !last.is_empty()).unwrap_or(id);
     if last.is_empty() { "este programa".into() } else { last.to_string() }
+}
+
+fn without_a_bar_takes() -> bool {
+    #[cfg(test)]
+    if let Some(takes) = tests::WITHOUT.get() {
+        return takes;
+    }
+    WITHOUT_A_BAR
+}
+
+/// Whether the window has no bar for the address, by what it tells right now. That it did not tell yet is no proof.
+async fn lacks_a_bar(client: &SceneClient, window: &WmWindow, wm: &WmState) -> bool {
+    let began = Instant::now();
+    while client.has_a_bar(window, wm).await != Some(true) {
+        if began.elapsed() >= BAR_IN {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
 }
 
 /// The Dive pressed what opens the launcher. It may have closed one that was open, and that is asked about in [`is_the_launcher`].
@@ -157,9 +183,11 @@ pub(crate) mod tests {
     use crate::confirm::tests::cards;
     use crate::daemon::tests::{inputs, window};
     use crate::direct::tests::{sent, turn_of, typed, writes};
-    use crate::scene::tests::{OLHAR, campo, mostra};
+    use crate::scene::tests::{BAR, OLHAR, campo, mostra};
 
     thread_local! {
+        /// What stands for [`WITHOUT_A_BAR`].
+        pub(crate) static WITHOUT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         /// Whether the launcher is there.
         pub(crate) static LAYER: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> = const { std::cell::RefCell::new(None) };
     }
@@ -230,6 +258,25 @@ pub(crate) mod tests {
             assert!(!ends || inputs(&seen) == 0, "{name}");
             assert_eq!(said.starts_with("Não escrevi nada em «"), ends, "{name}: {said}");
         }
+    }
+
+    /// A window of a browser that has no bar for the address: with the one line above it is as any other app. One that is slow to tell of its bar
+    /// has one.
+    #[tokio::test]
+    async fn a_browser_without_a_bar_takes_a_space_as_long_as_that_is_said() {
+        let (sock, _seen) = crate::daemon::tests::fake_comp("espaco-barra", "ok");
+        let shared = crate::daemon::tests::acting(&sock);
+        shared.lock().await.wm_state = WmState { focused_window: Some("1".into()), windows: vec![window("1", "chrome-teams.com__-Default", (0, 0, 800, 600), true)], ..WmState::default() };
+        let free = crate::porta::Presas::default();
+        let vai = Vai::Texto { tudo: "bom dia", presas: &free, janela: "1" };
+        for (takes, bar_after, goes) in [(true, None, true), (false, None, false), (false, Some(0), true), (false, Some(120), true)] {
+            WITHOUT.set(Some(takes));
+            let began = Instant::now();
+            BAR.set(Some(Box::new(move || Some(bar_after.is_some_and(|after| began.elapsed() >= Duration::from_millis(after))))));
+            assert_eq!(confere(&shared, &vai).await.is_ok(), goes, "{takes} {bar_after:?}");
+        }
+        WITHOUT.set(None);
+        BAR.set(None);
     }
 
     /// Out of the box no text goes to a terminal, and the user reads so. With that turned off a space does not go there either.
