@@ -378,7 +378,8 @@ impl Overlay for Toasts {
                 .padding(Padding { top: self.top(output), right: SIDE, left: bleed(), bottom: 0.0 })
                 .width(Length::Fill)
                 .align_x(Alignment::End);
-            return lume_ui::pace::paced(body, busy, |_| Msg::Tick);
+            let _ = busy;
+            return body.into();
         }
 
         if keys.len() > 1 && self.deck_expanded {
