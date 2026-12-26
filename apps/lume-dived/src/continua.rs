@@ -83,7 +83,9 @@ pub(crate) const MIXED: &str = "Parei antes de enviar: no campo está também o 
 pub(crate) const ENTER_LEFT: &str = "the Enter at its end did NOT go out: only what was missing of the text did, and all of it stands in its field now. That text was not sent. If it is to be sent, press enter alone in the next reply";
 /// And the user, when the model ends with that Enter still missing.
 pub(crate) const SAYS_ENTER_LEFT: &str = "Escrevi o que faltava do texto, mas não apertei Enter, e não enviei esta mensagem. Confira e envie.";
-/// The same before what the model says, where a click since then may have sent it.
+/// And where the model ends before it wrote what is missing: the field has a part of the text.
+pub(crate) const SAYS_HALF: &str = "Parei: o texto está só a meio no campo, e não enviei esta mensagem. Confira antes de enviar.";
+/// The same as for the Enter, before what the model says, where a click since then may have sent it.
 pub(crate) const MAY_BE_SENT: &str = "Não apertei Enter: confira na tela se a mensagem foi enviada.";
 
 /// What the next text is to do.
