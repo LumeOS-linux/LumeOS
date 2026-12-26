@@ -35,7 +35,7 @@ pub fn one_of<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
 ) -> Element<'a, M> {
     #[cfg(feature = "a11y")]
-    return Element::new(called::Called { content: content.into(), name: _name().into(), key: Some(_key()) });
+    return content.into();
     #[cfg(not(feature = "a11y"))]
     content.into()
 }
