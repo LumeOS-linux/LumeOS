@@ -1146,6 +1146,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for StyleMini {
         layout::Node::new(limits.resolve(Length::Fill, Length::Fixed(self.height), Size::ZERO))
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, _: Layout<'_>, _: &Tree, _: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        // A drawing: what it shows is said by the words beside it.
+        cosmic::iced_accessibility::A11yTree::default()
+    }
+
     fn draw(
         &self,
         _tree: &Tree,

@@ -588,6 +588,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Shot {
         layout::Node::new(limits.max())
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, _: Layout<'_>, _: &Tree, _: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        // A drawing: what it shows is said by the words beside it.
+        cosmic::iced_accessibility::A11yTree::default()
+    }
+
     fn draw(
         &self,
         _tree: &Tree,

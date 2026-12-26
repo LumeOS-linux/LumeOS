@@ -369,6 +369,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Desktop<'_, M> {
         layout::Node::with_children(wall.size(), vec![wall])
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, _: Layout<'_>, _: &Tree, _: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        // A drawing: what it shows is said by the words beside it.
+        cosmic::iced_accessibility::A11yTree::default()
+    }
+
     fn draw(
         &self,
         tree: &Tree,
@@ -402,6 +408,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Over {
 
     fn layout(&mut self, _tree: &mut Tree, _renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
         layout::Node::new(limits.max())
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, _: Layout<'_>, _: &Tree, _: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        // A drawing: what it shows is said by the words beside it.
+        cosmic::iced_accessibility::A11yTree::default()
     }
 
     fn draw(

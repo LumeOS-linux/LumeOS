@@ -496,7 +496,7 @@ where
             lume_ui::shell::select::with_icon(icon, says, open, Some(press()), Length::Shrink, look.palette)
         };
         let (trigger, open) = (field(false), Some(field(true)));
-        return Element::new(LumeSelect { trigger, open, labels, selected, on_select: Box::new(on_select), look: *look });
+        return Element::new(LumeSelect { trigger, open, labels, selected, on_select: Box::new(on_select), look: *look, #[cfg(feature = "a11y")] id: widget::Id::unique() });
     }
 
     let mut trigger_parts: Vec<Element<'a, M>> = Vec::with_capacity(3);
@@ -532,6 +532,8 @@ where
         selected,
         on_select: Box::new(on_select),
         look: *look,
+        #[cfg(feature = "a11y")]
+        id: widget::Id::unique(),
     })
 }
 
@@ -581,6 +583,20 @@ struct LumeSelect<'a, M> {
     selected: Option<usize>,
     on_select: Box<dyn Fn(usize) -> M>,
     look: Look,
+    /// what whoever reads the window knows it by.
+    #[cfg(feature = "a11y")]
+    id: widget::Id,
+}
+
+impl<M> LumeSelect<'_, M> {
+    fn open(&self, select_id: u64, layout: Layout<'_>) {
+        // Convert virtual (unscrolled FastWheel) layout bounds into
+        // true window-relative coordinates for Wayland xdg_positioner.
+        let b = layout.bounds();
+        let v = layout.virtual_offset();
+        let trigger = Rectangle { x: b.x - v.x, y: b.y - v.y, width: b.width, height: b.height };
+        send_open(OpenRequest { select_id, trigger, labels: self.labels.clone(), selected: self.selected });
+    }
 }
 
 impl<'a, M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for LumeSelect<'a, M> {
@@ -705,21 +721,57 @@ impl<'a, M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Lume
         }
         if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
             if cursor.is_over(layout.bounds()) && !self.labels.is_empty() {
-                // Convert virtual (unscrolled FastWheel) layout bounds into
-                // true window-relative coordinates for Wayland xdg_positioner.
-                let b = layout.bounds();
-                let v = layout.virtual_offset();
-                let trigger = Rectangle { x: b.x - v.x, y: b.y - v.y, width: b.width, height: b.height };
-                send_open(OpenRequest {
-                    select_id: state.id,
-                    trigger,
-                    labels: self.labels.clone(),
-                    selected: self.selected,
-                });
+                self.open(state.id, layout);
                 shell.capture_event();
                 shell.request_redraw();
             }
         }
+        #[cfg(feature = "a11y")]
+        if let Event::A11y(id, asked) = event
+            && cosmic::iced_accessibility::IdEq::eq(&self.id, id)
+        {
+            if matches!(asked.action, cosmic::iced_accessibility::accesskit::Action::Click) && !self.labels.is_empty() {
+                self.open(state.id, layout);
+                shell.request_redraw();
+            }
+            shell.capture_event();
+        }
+    }
+
+    #[cfg(feature = "a11y")]
+    fn id(&self) -> Option<widget::Id> {
+        Some(self.id.clone())
+    }
+
+    #[cfg(feature = "a11y")]
+    fn set_id(&mut self, id: widget::Id) {
+        self.id = id;
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, _: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        use cosmic::iced_accessibility::accesskit::{Action, HasPopup, Node, Rect, Role};
+        let b = layout.bounds();
+        let mut node = Node::new(Role::ComboBox);
+        node.set_bounds(Rect::new(f64::from(b.x), f64::from(b.y), f64::from(b.x + b.width), f64::from(b.y + b.height)));
+        node.set_has_popup(HasPopup::Listbox);
+        node.set_expanded(ACTIVE_SELECT_ID.load(Ordering::Relaxed) == tree.state.downcast_ref::<State>().id);
+        if let Some(says) = self.selected.and_then(|i| self.labels.get(i)) {
+            node.set_value(says.as_str());
+        }
+        if self.labels.is_empty() {
+            node.set_disabled();
+        } else {
+            node.add_action(Action::Click);
+        }
+        cosmic::iced_accessibility::A11yTree::leaf(node, self.id.clone())
+    }
+
+    /// A click there is its own.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, _: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let b = layout.bounds();
+        out.push(cosmic::iced_accessibility::Over::new(b.x, b.y, b.width, b.height, cosmic::iced_accessibility::Cover::Taken));
     }
 
     fn mouse_interaction(

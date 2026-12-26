@@ -192,7 +192,7 @@ impl<'a, M: Clone + 'static> Segmented<'a, M> {
                 item.into()
             };
             // Its neighbours are nearer than a ring round it.
-            stop::chosen(crate::shell::focus::ring(item, m.thumb_radius, &p).inside().marked(marked), active)
+            stop::chosen(crate::told::chosen(active, crate::shell::focus::ring(item, m.thumb_radius, &p).inside().marked(marked)), active)
         });
         let row = widget::row::with_children(items.collect::<Vec<Element<'a, M>>>()).spacing(t.gap).align_y(Alignment::Center);
         container(stop::along(row, stop::Along::Columns, &p))

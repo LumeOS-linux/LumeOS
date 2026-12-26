@@ -154,6 +154,8 @@ pub mod tahoe {
             on_change: Some(Box::new(on_change)),
             on_release: None,
             palette,
+            #[cfg(feature = "a11y")]
+            id: cosmic::widget::Id::unique(),
         }
     }
 
@@ -166,6 +168,9 @@ pub mod tahoe {
         on_change: Option<Box<dyn Fn(f32) -> M + 'a>>,
         on_release: Option<M>,
         palette: Palette,
+        /// what whoever reads the window knows it by.
+        #[cfg(feature = "a11y")]
+        id: cosmic::widget::Id,
     }
 
     impl<'a, M: Clone + 'a> Slider<'a, M> {
@@ -408,8 +413,64 @@ pub mod tahoe {
                         shell.capture_event();
                     }
                 }
+                #[cfg(feature = "a11y")]
+                Event::A11y(id, asked) if cosmic::iced_accessibility::IdEq::eq(&self.id, id) => {
+                    use cosmic::iced_accessibility::accesskit::{Action, ActionData};
+                    // As a press on the value and the end of it.
+                    if let (Action::SetValue, Some(ActionData::NumericValue(to))) = (asked.action, &asked.data)
+                        && to.is_finite()
+                    {
+                        let v = snap(*to as f32, *self.range.start(), *self.range.end(), self.step);
+                        if (v - self.value).abs() > f32::EPSILON {
+                            shell.publish(on_change(v));
+                            if let Some(m) = self.on_release.clone() {
+                                shell.publish(m);
+                            }
+                        }
+                    }
+                    shell.capture_event();
+                }
                 _ => {}
             }
+        }
+
+        #[cfg(feature = "a11y")]
+        fn id(&self) -> Option<cosmic::widget::Id> {
+            Some(self.id.clone())
+        }
+
+        #[cfg(feature = "a11y")]
+        fn set_id(&mut self, id: cosmic::widget::Id) {
+            self.id = id;
+        }
+
+        #[cfg(feature = "a11y")]
+        fn a11y_nodes(&self, layout: Layout<'_>, _: &Tree, _: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+            use cosmic::iced_accessibility::accesskit::{Action, Node, Rect, Role};
+            let b = layout.bounds();
+            let mut node = Node::new(Role::Slider);
+            node.set_bounds(Rect::new(f64::from(b.x), f64::from(b.y), f64::from(b.x + b.width), f64::from(b.y + b.height)));
+            node.set_min_numeric_value(f64::from(*self.range.start()));
+            node.set_max_numeric_value(f64::from(*self.range.end()));
+            node.set_numeric_value(f64::from(self.value));
+            if self.step > 0.0 {
+                node.set_numeric_value_step(f64::from(self.step));
+            }
+            if self.on_change.is_some() {
+                node.add_action(Action::SetValue);
+            } else {
+                node.set_disabled();
+            }
+            cosmic::iced_accessibility::A11yTree::leaf(node, self.id.clone())
+        }
+
+        /// lume: a click there is its own, but not when it is off.
+        #[cfg(feature = "a11y")]
+        fn a11y_covers(&self, layout: Layout<'_>, _: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+            use cosmic::iced_accessibility::{Cover, Over};
+            let b = layout.bounds();
+            let how = if self.on_change.is_some() { Cover::Taken } else { Cover::Drawn };
+            out.push(Over::new(b.x, b.y, b.width, b.height, how));
         }
 
         fn mouse_interaction(

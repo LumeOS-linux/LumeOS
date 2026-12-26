@@ -2587,3 +2587,117 @@ fn arrows_snapshot() {
         }
     }
 }
+
+/// What the window says of itself to who asks: whoever acts on it does on
+/// what it says, where it says.
+#[cfg(feature = "a11y")]
+mod told {
+    use super::*;
+    use cosmic::iced_accessibility::accesskit::{Action, ActionData, ActionRequest, Node, NodeId, Role, TreeId, TreeUpdate};
+    use cosmic::iced_accessibility::{COMPLETE, described};
+
+    const ROOT: NodeId = NodeId(9_000_000_000);
+
+    impl Bench {
+        fn told(&mut self) -> TreeUpdate {
+            let id = self.app.win.expect("window id");
+            let size = self.size;
+            let mut ui = UserInterface::build(self.app.view_window(id), size, std::mem::take(&mut self.cache), &mut self.renderer);
+            let (tree, focus) = ui.a11y_described(&self.renderer, mouse::Cursor::Unavailable).expect("nothing over it");
+            self.cache = ui.into_cache();
+            described(ROOT, "Settings", (f64::from(size.width), f64::from(size.height)), tree, focus.as_ref()).expect("a tree")
+        }
+
+        fn ask(&mut self, of: NodeId, action: Action, data: Option<ActionData>) -> Vec<Message> {
+            let request = ActionRequest { action, target_tree: TreeId::ROOT, target_node: of, data };
+            self.send(Event::A11y(widget::Id::from(of.0), request)).0
+        }
+    }
+
+    /// Every word in `id`, its own first.
+    fn words(update: &TreeUpdate, id: NodeId) -> Vec<String> {
+        let node = &update.nodes.iter().find(|(i, _)| *i == id).expect("a node").1;
+        let own = [node.label(), node.value()].into_iter().flatten().filter(|w| !w.trim().is_empty()).map(String::from);
+        own.chain(node.children().iter().flat_map(|c| words(update, *c))).collect()
+    }
+
+    fn is_used(n: &Node) -> bool {
+        [Action::Click, Action::Focus, Action::SetValue].iter().any(|a| n.supports_action(*a))
+    }
+
+    /// The switches and the rest that have no words in them are named by what
+    /// is written beside them.
+    fn unnamed(update: &TreeUpdate) -> Vec<(Role, Option<[i32; 4]>)> {
+        let wordless = [Role::Switch, Role::Slider, Role::ComboBox, Role::TextInput, Role::PasswordInput];
+        let used = update.nodes.iter().filter(|(_, n)| is_used(n));
+        let mute = used.filter(|(id, n)| {
+            if wordless.contains(&n.role()) { n.label().is_none_or(|l| l.trim().is_empty()) } else { words(update, *id).is_empty() }
+        });
+        mute.map(|(_, n)| (n.role(), n.bounds().map(|b| [b.x0, b.y0, b.x1, b.y1].map(|v| v as i32)))).collect()
+    }
+
+    fn pages() -> impl Iterator<Item = Section> {
+        sections::ALL.iter().map(|i| i.section)
+    }
+
+    #[test]
+    fn each_page_is_told_whole_and_by_name() {
+        let mut wrong = Vec::new();
+        for section in pages() {
+            let mut b = Bench::new(section);
+            populate_for_pixel_check(&mut b, section);
+            b.size.height = 4000.0;
+            let update = b.told();
+            let mute = unnamed(&update);
+            if !mute.is_empty() {
+                wrong.push(format!("{section:?}: {} with no name: {mute:?}", mute.len()));
+            }
+            if update.nodes[0].1.author_id() != Some(COMPLETE) {
+                wrong.push(format!("{section:?}: something in it is silent"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_place_of_the_sidebar_is_told_and_a_click_on_it_goes_there() {
+        let mut b = Bench::new(Section::Appearance);
+        let find = |b: &mut Bench, name: &str| {
+            let update = b.told();
+            let of = |(id, n): &&(NodeId, Node)| n.supports_action(Action::Click) && words(&update, *id).iter().any(|w| w == name);
+            let (id, n) = update.nodes.iter().find(of).unwrap_or_else(|| panic!("no {name}"));
+            (*id, n.is_selected())
+        };
+        assert_eq!(find(&mut b, Section::Appearance.info().label).1, Some(true));
+        let (id, chosen) = find(&mut b, Section::Audio.info().label);
+        assert_eq!(chosen, Some(false));
+        b.ask(id, Action::Click, None);
+        assert_eq!(b.app.section, Section::Audio);
+        assert_eq!(find(&mut b, Section::Audio.info().label).1, Some(true));
+    }
+
+    /// What is asked of a switch and of a slider is what the pointer would do.
+    #[test]
+    fn a_switch_and_a_slider_do_as_they_are_asked() {
+        for (section, role) in [(Section::Dock, Role::Switch), (Section::Dock, Role::Slider)] {
+            let mut b = Bench::new(section);
+            b.size.height = 4000.0;
+            let all = |b: &mut Bench| -> Vec<(NodeId, String, Option<bool>, Option<f64>, Option<f64>)> {
+                let update = b.told();
+                let used = update.nodes.iter().filter(|(_, n)| n.role() == role && is_used(n));
+                used.map(|(id, n)| (*id, n.label().unwrap_or_default().into(), n.toggled().map(|t| t == true.into()), n.numeric_value(), n.max_numeric_value())).collect()
+            };
+            let was = all(&mut b);
+            let (id, name, on, value, most) = was.first().unwrap_or_else(|| panic!("no {role:?} in {section:?}")).clone();
+            let said = if role == Role::Switch {
+                b.ask(id, Action::Click, None)
+            } else {
+                let to = if value == most { 0.0 } else { most.expect("its most") };
+                b.ask(id, Action::SetValue, Some(ActionData::NumericValue(to)))
+            };
+            assert!(!said.is_empty(), "{name}: nothing was sent");
+            let now = all(&mut b).into_iter().find(|n| n.1 == name).expect("it is still there");
+            assert_ne!((now.2, now.3), (on, value), "{name}");
+        }
+    }
+}

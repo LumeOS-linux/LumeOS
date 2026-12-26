@@ -56,6 +56,16 @@ pub fn chosen<'a, M: 'a>(_it_is: bool, content: impl Into<Element<'a, M>>) -> El
     content.into()
 }
 
+/// `content` has a control that is told nothing by its own words (a switch, a
+/// slider, a list to choose from, a field): it is of what is written by it,
+/// `name`. What else is there keeps its own name, and is said to be of it.
+pub fn of<'a, M: 'a>(_name: impl FnOnce() -> String, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    #[cfg(feature = "a11y")]
+    return told(content, Said { of: Some(_name()), ..Said::default() });
+    #[cfg(not(feature = "a11y"))]
+    content.into()
+}
+
 /// What is said of a control besides what it says itself.
 #[cfg(feature = "a11y")]
 #[derive(Default)]
@@ -64,6 +74,7 @@ struct Said<'a> {
     key: Option<String>,
     ticked: Option<bool>,
     chosen: Option<bool>,
+    of: Option<String>,
 }
 
 #[cfg(feature = "a11y")]
@@ -184,7 +195,20 @@ mod called {
 
         fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> A11yTree {
             let mut inside = self.content.as_widget().a11y_nodes(layout, tree, cursor);
-            let is_used = |n: &Node| n.supports_action(Action::Click) || n.supports_action(Action::Focus) || n.is_disabled();
+            let is_used = |n: &Node| n.supports_action(Action::Click) || n.supports_action(Action::Focus) || n.supports_action(Action::SetValue) || n.is_disabled();
+            if let Some(of) = &self.said.of {
+                let wordless = [Role::Switch, Role::Slider, Role::ComboBox, Role::TextInput, Role::PasswordInput];
+                let name = |n: &mut Node| {
+                    if wordless.contains(&n.role()) && n.label().is_none_or(|own| own.trim().is_empty()) {
+                        n.set_label(of.as_str());
+                    } else if is_used(n) && n.description().is_none() {
+                        n.set_description(of.as_str());
+                    }
+                };
+                inside.root_mut().iter_mut().for_each(|n| name(n.node_mut()));
+                inside.children_mut().iter_mut().for_each(|n| name(n.node_mut()));
+                return inside;
+            }
             for n in inside.root_mut().iter_mut().filter(|n| is_used(n.node())) {
                 let (n, said) = (n.node_mut(), &self.said);
                 if let Some(name) = &said.name {

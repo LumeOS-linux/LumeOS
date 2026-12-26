@@ -104,6 +104,19 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Names<'_, M> {
         layout::Node::with_children(size, nodes)
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let Some(lines) = layout.children().next() else { return cosmic::iced_accessibility::A11yTree::default() };
+        self.parts[0].as_widget().a11y_nodes(lines, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        if let Some(lines) = layout.children().next() {
+            self.parts[0].as_widget().a11y_covers(lines, &tree.children[0], out);
+        }
+    }
+
     fn draw(
         &self,
         tree: &Tree,
@@ -198,6 +211,18 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for LineOrMany<'_, M> {
         if many { self.0[1].as_widget_mut().layout(&mut tree.children[1], renderer, limits) } else { line }
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let i = tree.state.downcast_ref::<Many>().0;
+        self.0[i].as_widget().a11y_nodes(layout, &tree.children[i], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let i = tree.state.downcast_ref::<Many>().0;
+        self.0[i].as_widget().a11y_covers(layout, &tree.children[i], out);
+    }
+
     fn draw(
         &self,
         tree: &Tree,
@@ -245,6 +270,16 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for InAButton<'_, M> {
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
         self.0.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.0.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.0.as_widget().a11y_covers(layout, &tree.children[0], out);
     }
 
     fn draw(

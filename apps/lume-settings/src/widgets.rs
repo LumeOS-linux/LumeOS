@@ -21,7 +21,7 @@ use lume_ui::shell::button::{Kind, Size as ButtonSize, button};
 use lume_ui::shell::dialog::{Dialog, dialog, scrim};
 use lume_ui::shell::focus;
 use lume_ui::text::Style;
-use lume_ui::tokens;
+use lume_ui::{told, tokens};
 
 use crate::look::Look;
 
@@ -252,6 +252,18 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for HeadAndTail<'a, M> {
         )
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let parts = self.parts.iter().zip(&tree.children).zip(layout.children());
+        cosmic::iced_accessibility::A11yTree::join(parts.map(|((part, tree), layout)| part.as_widget().a11y_nodes(layout, tree, cursor)))
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let parts = self.parts.iter().zip(&tree.children).zip(layout.children());
+        parts.for_each(|((part, tree), layout)| part.as_widget().a11y_covers(layout, tree, out));
+    }
+
     fn draw(
         &self,
         tree: &Tree,
@@ -331,6 +343,18 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for Around<'a, M> {
         let around = Size::new(size.width + 2.0 * CHOSEN_ROOM, size.height + 2.0 * CHOSEN_ROOM);
         let mark = self.mark.as_widget_mut().layout(&mut tree.children[1], renderer, &layout::Limits::new(around, around));
         layout::Node::with_children(size, vec![content, mark.move_to((-CHOSEN_ROOM, -CHOSEN_ROOM))])
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let parts = [&self.content, &self.mark].iter().zip(&tree.children).zip(layout.children());
+        cosmic::iced_accessibility::A11yTree::join(parts.map(|((part, tree), layout)| part.as_widget().a11y_nodes(layout, tree, cursor)))
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let parts = [&self.content, &self.mark].iter().zip(&tree.children).zip(layout.children());
+        parts.for_each(|((part, tree), layout)| part.as_widget().a11y_covers(layout, tree, out));
     }
 
     fn draw(
@@ -533,11 +557,10 @@ pub fn row<'a, M: 'a>(
     suffix: impl Into<Element<'a, M>>,
     look: &Look,
 ) -> Element<'a, M> {
-    let left = row_text(title.into(), subtitle, look.fg, look.fg_subtle);
-    widget::row::with_children(vec![
-        left,
-        suffix.into(),
-    ])
+    let title = title.into();
+    let suffix = told::of(|| title.to_string(), suffix);
+    let left = row_text(title, subtitle, look.fg, look.fg_subtle);
+    widget::row::with_children(vec![left, suffix])
     .spacing(Form::now().row_gap)
     .align_y(Alignment::Center)
     .into()
@@ -564,11 +587,10 @@ pub fn switch_row_disabled<'a, M: Clone + 'static>(
     look: &Look,
 ) -> Element<'a, M> {
     let (fg, sub_c) = off_inks(look);
-    let left = row_text(title.into(), subtitle, fg, sub_c);
-    let sw: Element<'a, M> = lume_ui::shell::switch::switch(value, move |_| noop.clone(), look.palette)
-        .tahoe()
-        .disabled()
-        .into();
+    let title = title.into();
+    let sw = lume_ui::shell::switch::switch(value, move |_| noop.clone(), look.palette).tahoe().disabled();
+    let sw = told::of(|| title.to_string(), sw);
+    let left = row_text(title, subtitle, fg, sub_c);
     widget::row::with_children(vec![left, sw])
         .spacing(Form::now().row_gap)
         .align_y(Alignment::Center)
@@ -694,6 +716,16 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for SliderWidget<'a, M> {
         self.input.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.input.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.input.as_widget().a11y_covers(layout, &tree.children[0], out);
+    }
+
     fn draw(
         &self,
         _tree: &Tree,
@@ -811,6 +843,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for SliderFace {
 
     fn layout(&mut self, _tree: &mut Tree, _renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
         layout::Node::new(limits.resolve(Length::Fill, Length::Fixed(18.0), Size::ZERO))
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, _: Layout<'_>, _: &Tree, _: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        // A drawing: what it shows is said by the words beside it.
+        cosmic::iced_accessibility::A11yTree::default()
     }
 
     fn draw(
@@ -1131,7 +1169,9 @@ pub fn slider_row<'a, M: 'a>(
     bottom: f32,
     look: &Look,
 ) -> Element<'a, M> {
-    let left = row_text(title.into(), subtitle, look.fg, look.fg_subtle);
+    let title = title.into();
+    let slider = told::of(|| title.to_string(), slider);
+    let left = row_text(title, subtitle, look.fg, look.fg_subtle);
     let form = Form::now();
     let ctl = widget::row::with_children(vec![
         widget::container(slider).width(Length::Fixed(form.slider_w)).into(),
@@ -1159,7 +1199,9 @@ pub fn slider_row_disabled<'a, M: 'a>(
     look: &Look,
 ) -> Element<'a, M> {
     let (fg, sub_c) = off_inks(look);
-    let left = row_text(title.into(), subtitle, fg, sub_c);
+    let title = title.into();
+    let slider = told::of(|| title.to_string(), slider);
+    let left = row_text(title, subtitle, fg, sub_c);
     let form = Form::now();
     let ctl = widget::row::with_children(vec![
         widget::container(slider).width(Length::Fixed(form.slider_w)).into(),
@@ -1187,6 +1229,8 @@ pub fn slider_column<'a, M: 'a>(
     max_label: &'a str,
     look: &Look,
 ) -> Element<'a, M> {
+    let title = title.into();
+    let slider = told::of(|| title.to_string(), slider);
     let head = widget::row::with_children(vec![
         widget::container(text::<M>(title, FONT_ROW, look.fg, Weight::Medium)).width(Length::Fill).into(),
         text::<M>(value, 12.0, look.fg_subtle, Weight::Normal).into(),
@@ -1210,7 +1254,7 @@ pub fn slider_column<'a, M: 'a>(
         text::<M>(max_label, 11.0, look.fg_subtle, Weight::Normal).into(),
     ])
     .width(Length::Fill);
-    widget::column::with_children(vec![head.into(), slider.into(), ticks.into(), ends.into()])
+    widget::column::with_children(vec![head.into(), slider, ticks.into(), ends.into()])
         .spacing(4)
         .width(Length::FillPortion(1))
         .into()
@@ -1531,13 +1575,15 @@ pub fn lead_row<'a, M: 'a>(
     look: &Look,
 ) -> Element<'a, M> {
     let form = Form::now();
+    let title = title.into();
+    let end = told::of(|| title.to_string(), end);
     let mut words = widget::column::with_capacity(2)
         .spacing(form.lines_gap)
         .push(one_line(text::<M>(title, FONT_ROW, look.fg, WEIGHT_ROW)));
     if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
         words = words.push(one_line(text::<M>(sub, FONT_SUB, look.fg_subtle, WEIGHT_BODY)));
     }
-    widget::row::with_children(vec![lead.into(), self::words(widget::container(words).width(Length::Fill).clip(true)), end.into()])
+    widget::row::with_children(vec![lead.into(), self::words(widget::container(words).width(Length::Fill).clip(true)), end])
         .spacing(form.row_gap)
         .align_y(Alignment::Center)
         .into()
@@ -1892,7 +1938,7 @@ pub fn segmented_control_enabled<'a, T: Copy + PartialEq + 'static, M: Clone + '
             if full_width {
                 btn = btn.width(Length::FillPortion(1));
             }
-            btn.into()
+            told::chosen(is_active, btn)
         })
         .collect();
 
@@ -2077,6 +2123,16 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for DemoOpen<'a, M> {
         self.content.as_widget_mut().layout(tree, renderer, limits)
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout, tree, cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.content.as_widget().a11y_covers(layout, tree, out);
+    }
+
     fn draw(
         &self,
         tree: &Tree,
@@ -2235,6 +2291,16 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for HoverBg<'a, M> {
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
         self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.content.as_widget().a11y_covers(layout, &tree.children[0], out);
     }
 
     fn draw(
@@ -2424,6 +2490,19 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for SvgPlate<'a, M> {
         let bounds = limits.resolve(Length::Fixed(self.size), Length::Fixed(self.size), Size::ZERO);
         let child = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, &fixed);
         layout::Node::with_children(bounds, vec![child])
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let Some(at) = layout.children().next() else { return cosmic::iced_accessibility::A11yTree::default() };
+        self.content.as_widget().a11y_nodes(at, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        if let Some(at) = layout.children().next() {
+            self.content.as_widget().a11y_covers(at, &tree.children[0], out);
+        }
     }
 
     fn draw(
@@ -2649,6 +2728,16 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for ScrollSpy<'a, M> {
         self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.content.as_widget().a11y_covers(layout, &tree.children[0], out);
+    }
+
     fn draw(
         &self,
         tree: &Tree,
@@ -2749,6 +2838,16 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for EdgeFadeScroll<'a, M>
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
         self.inner.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.inner.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.inner.as_widget().a11y_covers(layout, &tree.children[0], out);
     }
 
     fn draw(
@@ -2918,6 +3017,16 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TopDivider<'a, M> {
         self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.content.as_widget().a11y_covers(layout, &tree.children[0], out);
+    }
+
     fn draw(
         &self,
         tree: &Tree,
@@ -3036,6 +3145,18 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for LastWhole<'_, M> {
         layout::Node::with_children(Size::new((x - self.spacing).max(0.0), height), nodes)
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let parts = self.parts.iter().zip(&tree.children).zip(layout.children());
+        cosmic::iced_accessibility::A11yTree::join(parts.map(|((part, tree), layout)| part.as_widget().a11y_nodes(layout, tree, cursor)))
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let parts = self.parts.iter().zip(&tree.children).zip(layout.children());
+        parts.for_each(|((part, tree), layout)| part.as_widget().a11y_covers(layout, tree, out));
+    }
+
     fn draw(
         &self,
         tree: &Tree,
@@ -3124,6 +3245,16 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TopFadeHeader<'a, M> 
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
         self.header.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.header.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.header.as_widget().a11y_covers(layout, &tree.children[0], out);
     }
 
     fn draw(
@@ -3244,6 +3375,18 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for DecorativeOverlay<'a,
         let over_limits = layout::Limits::new(Size::ZERO, size);
         let over = self.children[1].as_widget_mut().layout(&mut tree.children[1], renderer, &over_limits);
         layout::Node::with_children(size, vec![base, over])
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let parts = self.children.iter().zip(&tree.children).zip(layout.children());
+        cosmic::iced_accessibility::A11yTree::join(parts.map(|((part, tree), layout)| part.as_widget().a11y_nodes(layout, tree, cursor)))
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let parts = self.children.iter().zip(&tree.children).zip(layout.children());
+        parts.for_each(|((part, tree), layout)| part.as_widget().a11y_covers(layout, tree, out));
     }
 
     fn draw(
@@ -3374,6 +3517,18 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TileOverlay<'a, M> {
             nodes.push(self.children[1].as_widget_mut().layout(&mut tree.children[1], renderer, &over_limits));
         }
         layout::Node::with_children(size, nodes)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let parts = self.children.iter().zip(&tree.children).zip(layout.children());
+        cosmic::iced_accessibility::A11yTree::join(parts.map(|((part, tree), layout)| part.as_widget().a11y_nodes(layout, tree, cursor)))
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let parts = self.children.iter().zip(&tree.children).zip(layout.children());
+        parts.for_each(|((part, tree), layout)| part.as_widget().a11y_covers(layout, tree, out));
     }
 
     fn draw(
@@ -3537,6 +3692,16 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for ViewportSpy<'a, M> {
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.content.as_widget().a11y_covers(layout, &tree.children[0], out);
+    }
+
     fn draw(
         &self,
         tree: &Tree,
@@ -3632,6 +3797,16 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for BoundsYSpy<'a, M> {
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.content.as_widget().a11y_covers(layout, &tree.children[0], out);
+    }
+
     fn draw(
         &self,
         tree: &Tree,
@@ -3725,6 +3900,16 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TopGapDivider<'a, M> 
         viewport: &Rectangle,
     ) {
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.content.as_widget().a11y_covers(layout, &tree.children[0], out);
     }
 
     fn draw(
@@ -3881,6 +4066,16 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for GroupWindowSpy<'a, M>
             }
         }
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.content.as_widget().a11y_covers(layout, &tree.children[0], out);
     }
 
     fn draw(

@@ -90,6 +90,20 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for EvenRow<'_, M> {
         over.max().unwrap_or_default()
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let offset = layout.virtual_offset();
+        let cards = self.cards.iter().zip(&tree.children).zip(layout.children());
+        cosmic::iced_accessibility::A11yTree::join(cards.map(|((card, tree), at)| card.as_widget().a11y_nodes(at.with_virtual_offset(offset), tree, cursor)))
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let offset = layout.virtual_offset();
+        let cards = self.cards.iter().zip(&tree.children).zip(layout.children());
+        cards.for_each(|((card, tree), at)| card.as_widget().a11y_covers(at.with_virtual_offset(offset), tree, out));
+    }
+
     fn draw(
         &self,
         tree: &Tree,

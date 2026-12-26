@@ -712,10 +712,8 @@ impl App {
         } else {
             widgets::hover_bg(row, Color::from_rgba(0.50, 0.53, 0.59, 0.12), 9.0)
         };
-        widget::mouse_area(item)
-            .interaction(iced::mouse::Interaction::Pointer)
-            .on_press(Message::Select(info.section))
-            .into()
+        let item = widget::mouse_area(item).interaction(iced::mouse::Interaction::Pointer).on_press(Message::Select(info.section));
+        lume_ui::told::chosen(active, item)
     }
 
     /// LumeOS account card at the top of the sidebar (matches settings-lume.html `.s-profile`).
@@ -961,20 +959,20 @@ impl App {
         use lume_ui::symbol::{sym, symbol};
         let p = self.ctx.look.palette;
         let t = lume_ui::tokens::now();
-        let arrow = |glyph, on: bool, message: Message| -> Element<'_, Message> {
+        let arrow = |glyph, on: bool, name: &'static str, message: Message| -> Element<'_, Message> {
             let color = if on { p.fg } else { p.off(p.fg, t.control.disabled) };
             let glyph = widget::container(symbol(glyph, 13.0, Weight::Medium).class(cosmic::style::Text::Color(color))).center_x(NAV_BTN).center_y(frame::tool_h());
             if !on {
                 return glyph.into();
             }
-            widget::mouse_area(widgets::hover_bg(glyph, p.control.fill_2, t.control.radius_small))
+            let arrow = widget::mouse_area(widgets::hover_bg(glyph, p.control.fill_2, t.control.radius_small))
                 .interaction(iced::mouse::Interaction::Pointer)
-                .on_press(message)
-                .into()
+                .on_press(message);
+            lume_ui::told::called(name, arrow)
         };
         let nav = widget::row::with_children(vec![
-            arrow(sym::CHEVRON_LEFT, !self.back.is_empty(), Message::Back),
-            arrow(sym::CHEVRON_RIGHT, !self.forward.is_empty(), Message::Forward),
+            arrow(sym::CHEVRON_LEFT, !self.back.is_empty(), "Back", Message::Back),
+            arrow(sym::CHEVRON_RIGHT, !self.forward.is_empty(), "Forward", Message::Forward),
         ])
         .spacing(NAV_GAP);
         let name = |section: Section, color: Color, strong: bool| {
@@ -1017,7 +1015,7 @@ impl App {
     fn content(&self) -> Element<'_, Message> {
         use lume_ui::symbol::{sym, symbol};
         let look = self.ctx.look;
-        let nav_btn = |s, on: bool, msg: Message| -> Element<'_, Message> {
+        let nav_btn = |s, on: bool, name: &'static str, msg: Message| -> Element<'_, Message> {
             let c = if on { look.fg } else { Color { a: 0.30, ..look.fg } };
             let glyph = widget::container(symbol(s, 11.5, Weight::Semibold).class(cosmic::style::Text::Color(c)))
                 .width(26)
@@ -1025,10 +1023,10 @@ impl App {
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center);
             if on {
-                widget::mouse_area(widgets::hover_bg(glyph, look.control_hover, 12.0))
+                let arrow = widget::mouse_area(widgets::hover_bg(glyph, look.control_hover, 12.0))
                     .interaction(iced::mouse::Interaction::Pointer)
-                    .on_press(msg)
-                    .into()
+                    .on_press(msg);
+                lume_ui::told::called(name, arrow)
             } else {
                 glyph.into()
             }
@@ -1041,8 +1039,8 @@ impl App {
         );
         let nav = widget::container(
             widget::row::with_children(vec![
-                nav_btn(sym::CHEVRON_LEFT, !self.back.is_empty(), Message::Back),
-                nav_btn(sym::CHEVRON_RIGHT, !self.forward.is_empty(), Message::Forward),
+                nav_btn(sym::CHEVRON_LEFT, !self.back.is_empty(), "Back", Message::Back),
+                nav_btn(sym::CHEVRON_RIGHT, !self.forward.is_empty(), "Forward", Message::Forward),
             ])
             .spacing(1)
             .align_y(Alignment::Center),
