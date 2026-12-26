@@ -887,7 +887,6 @@ async fn nothing_of_the_dive_of_before_goes_out_where_the_user_lets_it_act() {
     use crate::brake::OLD_WAY;
     use crate::onde::LET;
     let (sock, seen) = fake_comp("one-way-brake", "ok");
-    let shared = acting(&sock);
     let (ops, only, focus) = (vec![DiveInputOp::PointerScroll { dx: 0.0, dy: 10.0 }], Pinned::anywhere("1"), lume_wm::WmAction::FocusWindow { id: "1".into() });
     let (looked, field) = (crate::actions::Seen::of("1"), crate::scene::tests::element("Nome", 0.0, 0.0, false));
     let all = each_of_before(&ops, &only, &looked, &focus, &field);
@@ -900,15 +899,17 @@ async fn nothing_of_the_dive_of_before_goes_out_where_the_user_lets_it_act() {
         let shared = acting(&sock);
         assert_eq!(Brake::admit(&shared, action).await.map(|_| ()), Err(OLD_WAY.into()), "{name}");
     }
-    // The direct one does, each act by the pass that the door made for it.
+    // The direct one does, each act by the pass that the door made for it. The fake shows the windows of the daemon that came last.
+    let shared = acting(&sock);
     let passe = porta::passes(&shared, &porta::Vai::Janela(&focus)).await.unwrap();
     for (name, action) in [("window", Action::Direct(&focus, &passe)), ("program", Action::Program(&passe)), ("open", Action::Opens(None, None, &passe)), ("controls", Action::Lease)] {
-        assert!(Brake::admit(&shared, &action).await.is_ok(), "{name}");
+        assert_eq!(Brake::admit(&shared, &action).await.map(|_| ()), Ok(()), "{name}");
     }
     // A window comes back after a question, and nothing else is done to it by that word.
     let close = lume_wm::WmAction::CloseWindow { id: "1".into() };
-    assert!(Brake::admit(&shared, &Action::Back(&focus)).await.is_ok());
-    assert!(Brake::admit(&shared, &Action::Back(&close)).await.is_err());
+    assert_eq!(Brake::admit(&shared, &Action::Back(&focus)).await.map(|_| ()), Ok(()));
+    let why = Brake::admit(&shared, &Action::Back(&close)).await.map(|_| ()).unwrap_err();
+    assert!(why.contains("only comes back to the front"), "{why}");
     // «Não é para você salvar», and a model that saves all the same.
     shared.lock().await.asked = "não é para você salvar".into();
     let before = asked_to_act(&seen).len();
