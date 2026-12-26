@@ -335,6 +335,21 @@ fn vez_de(before: &[Vec<char>; 2], whole: &str, went: usize, text: &str, says: &
 mod tests {
     use super::*;
 
+    /// The next request reads which text broke off, and nothing of one for a password.
+    #[tokio::test]
+    async fn the_text_that_broke_off_is_told_unless_it_was_for_a_password() {
+        use crate::scene::tests::{campo, mostra, of_a_password};
+        let (sock, _seen) = crate::daemon::tests::fake_comp("continua-tells", "ok");
+        let shared = crate::daemon::tests::acting(&sock);
+        let field = || mostra("1", Some("https://chat.com/c/1"), Some(&campo()), &[]);
+        for (name, broke, tells) in [("field", Some(field()), true), ("password", Some(of_a_password(field())), false), ("whole", None, false)] {
+            let broke = broke.map(|field| Quebra { field, before: [Vec::new(), Vec::new()], went: 3 });
+            shared.lock().await.meio = Some(Meio { turn: 0, janela: Some("1".into()), text: "abacate".into(), prior: String::new(), broke, told: false, apart: None, mixed: None });
+            let told = super::tells(&shared).await;
+            assert_eq!((told.contains("abacate"), told.is_empty()), (tells, !tells), "{name}: {told}");
+        }
+    }
+
     #[test]
     fn only_what_is_missing_of_a_text_goes_out_after_its_beginning() {
         let so = |rest: &str| Vez::So(rest.into());
