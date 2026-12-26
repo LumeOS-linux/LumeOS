@@ -981,7 +981,11 @@ async fn run_instance<P>(
                     holds: popup.holds,
                     at: popup.at.map(point),
                     opener: (from.0 + size.0 / 2.0, from.1 + size.1 / 2.0),
-                    drawn: if popup.is_drawn { look!(popup.id) } else { None },
+                    drawn: if popup.is_drawn && !popup.is_gone {
+                        look!(popup.id)
+                    } else {
+                        None
+                    },
                 });
             }
             #[cfg(wayland_platform)]

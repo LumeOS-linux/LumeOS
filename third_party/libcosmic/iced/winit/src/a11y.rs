@@ -90,19 +90,24 @@ pub(crate) fn owners(
 
 /// What there is to tell of a window with `popups` that hold it, for one drawn
 /// at `scale`: them alone. Nothing until each one is drawn where the
-/// compositor put it.
+/// compositor put it, nor of one that is on its way out or outlived the one it
+/// was opened from: nobody knows where that is.
 pub(crate) fn of_menus(popups: Vec<Popup>, scale: f64) -> Seen {
     let held: Vec<_> = popups.into_iter().filter(|p| p.holds).collect();
     let ids: Vec<_> = held.iter().map(|p| p.id).collect();
     let (mut menus, mut focus) = (Vec::with_capacity(held.len()), None);
     for popup in held {
+        let of = match popup.of {
+            Some(of) => Some(ids.iter().position(|id| *id == of)?),
+            None => None,
+        };
         let drawn = popup.drawn?;
         let (tree, has_keyboard) = drawn.seen?;
         // The last to open has it, if more than one says so.
         focus = has_keyboard.or(focus);
         let points = |length: f32| f64::from(length) * drawn.scale;
         menus.push(iced_accessibility::Menu {
-            of: popup.of.and_then(|of| ids.iter().position(|id| *id == of)),
+            of,
             at: popup.at?,
             size: (points(drawn.size.width), points(drawn.size.height)),
             opener: popup.opener,
@@ -611,6 +616,19 @@ mod tests {
         }
         assert_eq!(bare.nodes.len(), 1);
         assert_eq!(bare.nodes[0].1.author_id(), None);
+    }
+
+    /// Counted from the window's corner, it would be told where it is not.
+    #[test]
+    fn a_submenu_with_no_menu_leaves_the_window_bare() {
+        let (mut said, id) = open();
+        said.turn(true);
+        let _ = said.tell(id, &W, None).unwrap();
+        let menu = popup((30.0, 30.0), 1.0, &[2]);
+        let mut sub = popup((80.0, 0.0), 1.0, &[7]);
+        sub.of = Some(menu.id);
+        drop(menu);
+        assert_eq!(said.tell(id, &W, of_menus(vec![sub], 1.0)), None);
     }
 
     /// What was told while it was open, and asked for after it closed.

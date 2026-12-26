@@ -20,6 +20,8 @@ pub(crate) struct Popup {
     pub anchor: Rectangle<i32>,
     /// It drew itself since it was last put anywhere.
     pub is_drawn: bool,
+    /// It left the screen (its opacity goes to 0), and is not closed yet.
+    pub is_gone: bool,
 }
 
 /// All of them, from the first to open, by their surface.
@@ -59,6 +61,7 @@ impl<K: PartialEq> Popups<K> {
             at: None,
             anchor,
             is_drawn: false,
+            is_gone: false,
         };
         self.changed.push(popup.toplevel);
         self.open.push((surface, popup));
@@ -98,6 +101,31 @@ impl<K: PartialEq> Popups<K> {
             .iter()
             .map(|(_, p)| p)
             .filter(move |p| p.toplevel == toplevel)
+    }
+
+    /// Those there are for who reads the window, with the ones that left as
+    /// `is_gone` says. One of these that holds nothing is not there for
+    /// anybody; one that does still has the click, and nothing to show.
+    #[cfg(any(feature = "a11y", test))]
+    pub fn there(
+        &self,
+        toplevel: window::Id,
+        is_gone: impl Fn(window::Id) -> bool,
+    ) -> Vec<Popup> {
+        self.of(toplevel)
+            .map(|p| Popup {
+                is_gone: is_gone(p.id),
+                ..*p
+            })
+            .filter(|p| p.holds || !p.is_gone)
+            .collect()
+    }
+
+    /// It sets out for somewhere, or to leave.
+    pub fn sets_out(&mut self, id: window::Id) {
+        if let Some((_, p)) = self.open.iter().find(|(_, p)| p.id == id) {
+            self.changed.push(p.toplevel);
+        }
     }
 
     #[cfg(any(feature = "a11y", test))]
@@ -149,6 +177,24 @@ mod tests {
         popups.closed(&1);
         assert!(!popups.is_held(w));
         assert_eq!(popups.of(w).count(), 1);
+    }
+
+    #[test]
+    fn one_that_left_and_has_the_click_is_still_counted_and_a_tip_is_not() {
+        let [w, menu, tip] = std::array::from_fn(|_| window::Id::unique());
+        let mut popups = Popups::default();
+        popups.opened(1, menu, (&0, w), true, AT);
+        popups.opened(2, tip, (&0, w), false, AT);
+        let there = |popups: &Popups<i32>, gone: &[window::Id]| {
+            let all = popups.there(w, |id| gone.contains(&id));
+            all.iter().map(|p| (p.id, p.is_gone)).collect::<Vec<_>>()
+        };
+        assert_eq!(there(&popups, &[]), [(menu, false), (tip, false)]);
+        assert_eq!(there(&popups, &[menu, tip]), [(menu, true)]);
+        let _ = popups.take_changed();
+        popups.sets_out(menu);
+        popups.sets_out(w);
+        assert_eq!(popups.take_changed(), [w]);
     }
 
     #[test]

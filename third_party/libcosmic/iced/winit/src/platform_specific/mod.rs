@@ -84,17 +84,16 @@ impl PlatformSpecific {
         self.wayland.has_popup(toplevel)
     }
 
-    /// lume: the popups there are. One that left (opacity 0) and holds nothing
-    /// is not there for anybody.
+    /// lume: the popups there are.
     #[cfg(all(wayland_platform, feature = "a11y"))]
     pub(crate) fn popups(
         &self,
         toplevel: window::Id,
     ) -> Vec<wayland::popups::Popup> {
         let motions = &self.wayland.motions;
-        let is_gone = |id| motions.get(&id).is_some_and(|m| m.was_gone());
-        let of = self.wayland.popups.of(toplevel);
-        of.filter(|p| p.holds || !is_gone(p.id)).copied().collect()
+        self.wayland.popups.there(toplevel, |id| {
+            motions.get(&id).is_some_and(|m| m.was_gone())
+        })
     }
 
     /// lume: whether it is a popup that is told in the window it is of.
@@ -165,6 +164,7 @@ impl PlatformSpecific {
         }
 
         let surface = window.and_then(|window| self.wl_surface(id, window));
+        self.wayland.popups.sets_out(id);
         let motions = self.wayland.motions.entry(id).or_default();
         let draw_now = motions.was_gone()
             && motion.to.opacity.is_some_and(|opacity| opacity > 0.0);
