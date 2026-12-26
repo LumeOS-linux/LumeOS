@@ -170,12 +170,18 @@ impl Antes {
         self.olhar.as_ref().zip(now.olhar.as_ref()).is_some_and(|(was, now)| !was.same(now))
     }
 
-    /// What came up under a text that went out: a box, or, where it `broke` off, another page. A page where one searches changes its address
-    /// with each letter, and is the same.
-    pub(crate) fn takes_letters(&self, now: &Self, broke: bool) -> Option<Caiu> {
+    /// The same, but the lists and menus. A suggestion that comes late or goes away is of no key.
+    pub(crate) fn is_another_place(&self, now: &Self) -> bool {
+        self.olhar.as_ref().zip(now.olhar.as_ref()).is_some_and(|(was, now)| !was.same_but_lists(now))
+    }
+
+    /// What came up under a text that went out: a box, or, where the reply `broke` off, another page. A page where one searches changes its
+    /// address with each letter, and is the same. `fell`: some of the text may be in the box. One that opens once all of it is in its field,
+    /// as a calendar or a notice, is a thing to go on with.
+    pub(crate) fn takes_letters(&self, now: &Self, broke: bool, fell: bool) -> Option<Caiu> {
         let (was, now) = self.olhar.as_ref().zip(now.olhar.as_ref())?;
         match () {
-            () if was.has_a_new_box(now) || broke && was.is_of_another_path(now) => Some(Caiu::Nela),
+            () if fell && was.has_a_new_box(now) || broke && was.is_of_another_path(now) => Some(Caiu::Nela),
             () if broke && was.is_of_another_page(now) && !was.searches() => Some(Caiu::Endereco),
             () => None,
         }

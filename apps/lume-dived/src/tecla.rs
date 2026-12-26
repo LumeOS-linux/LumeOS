@@ -98,6 +98,12 @@ impl Entram {
     /// So many parts in a row that did not show up, and this field does not tell of them.
     const LATE: usize = 3;
 
+    /// Whether the last part, which went out at `sent`, is in the field too. `None`: it does not tell any more.
+    pub(crate) async fn todas(&mut self, sent: Instant) -> Option<bool> {
+        let tells = self.chegou(sent).await;
+        (tells || self.late > 0).then_some(self.late == 0)
+    }
+
     /// `false`: there is no use in asking again.
     pub(crate) async fn chegou(&mut self, sent: Instant) -> bool {
         loop {
@@ -212,7 +218,10 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, was: &Arc<Tecla>, last: Optio
     let unknown = |comes_late| Some((Sinal::Mexe(Arc::clone(was)), comes_late));
     let Ok((foto, wm)) = direto::picture(shared).await else { return unknown(false) };
     let antes = Antes::le(shared).await;
-    if was.antes.is_elsewhere(&antes) || was.antes.is_another(&antes) {
+    let searches = was.antes.searches();
+    let is_of_a_field = is_enter(&[was.name.clone()]) && was.antes.has_a_field();
+    let is_another = if is_of_a_field && !searches { was.antes.is_another_place(&antes) } else { was.antes.is_another(&antes) };
+    if was.antes.is_elsewhere(&antes) || is_another {
         told("elsewhere");
         return None;
     }
@@ -249,9 +258,7 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, was: &Arc<Tecla>, last: Optio
         told("nothing");
         return Some((Sinal::Nada(Arc::clone(was)), true));
     }
-    let searches = was.antes.searches();
     // One that did not answer may hold any number.
-    let is_of_a_field = is_enter(&[was.name.clone()]) && was.antes.has_a_field();
     if (left.is_some() || is_of_a_field) && !searches {
         // The text stands where it stood. A clock, a message that came in or the words of a call changed the rest.
         told("beside");
@@ -388,9 +395,11 @@ pub(crate) mod tests {
         capture::PICTURE.set(Some(drawn(&[])));
         let searches = name.contains("searches");
         let has_field = searches || name.contains("-of-") || name.contains("-from-");
+        let (sent, lists) = (Arc::clone(&seen), name.contains("late-list"));
         OLHAR.set(Some(Box::new(move |id| {
+            let after = daemon::tests::inputs(&sent) > 1;
             let field = if searches { crate::scene::Element { name: "Pesquisar".into(), ..campo() } } else { campo() };
-            Some(mostra(id, None, Some(&field).filter(|_| has_field), &[]))
+            Some(mostra(id, None, Some(&field).filter(|_| has_field), if lists && after { &["/lista"] } else { &[] }))
         })));
         if name.contains("title") {
             let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
@@ -487,6 +496,9 @@ pub(crate) mod tests {
             ("hint-short-from-3-2-3", &[WRITES, SENT], &[(1, &[1, 101]), (2, &[1, 102])], true, LOOK, 2),
             ("hint-paragraph-from-4-2-4", &[WRITES, SENT], &[(1, &[1, 101]), (2, &[1, 102])], true, LOOK, 2),
             ("one-letter-from-1-1-1", &[WRITES, SENT], taken, true, LOOK, 2),
+            // Suggestions that come late are no sign that the message went, and where one searches they are.
+            ("late-list-of-2", &[WRITES, SENT], &[(1, &[1]), (2, &[1, 3])], true, LOOK, 2),
+            ("late-list-searches-of-2", &[WRITES, SENT], &[(1, &[1]), (2, &[1, 3])], true, "Enviei.", 2),
             ("line-of-3", &[WRITES, SENT], &[(1, &[1, 101]), (2, &[1, 102])], true, LOOK, 2),
             ("lost-of-2", &[WRITES, SENT], lost, false, ENTER, 2),
             ("searches-of-2", &[WRITES, SENT], &[(1, &[1]), (2, &[1, 3, 4])], true, "Enviei.", 2),

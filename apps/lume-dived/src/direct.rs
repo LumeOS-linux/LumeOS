@@ -681,6 +681,10 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
     // One for all of it.
     let mut passe: Option<Arc<Passe>> = None;
     let mut entram: Option<tecla::Entram> = None;
+    if !is_of_a_scene {
+        // So it stays when the text breaks off.
+        shared.lock().await.entrou = Some(false);
+    }
     while at < letters.len() {
         tokio::time::sleep_until((start + gaps(at)).into()).await;
         if let (Some(all), Some(last)) = (&mut entram, record.last)
@@ -749,6 +753,12 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
         }
     }
     record.end = "done";
+    if !is_of_a_scene {
+        // A line break at the end may have sent it all, and then nothing of it is in the field.
+        let all = entram.as_mut().filter(|_| letters.last() != Some(&'\n')).zip(record.last);
+        let entrou = if let Some((all, last)) = all { all.todas(record.began + last).await } else { None };
+        shared.lock().await.entrou = entrou;
+    }
     if let Some(passe) = &passe {
         passe.foi(shared).await;
     }

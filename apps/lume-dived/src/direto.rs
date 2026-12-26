@@ -1526,7 +1526,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         trava::Visto::de(shared, look.antes.clone(), look.scene.clone(), Some(look.frame.clone())).await;
         trava::Visto::com_listas(shared, look.listou.take(), listed_now).await;
         if let Some(was) = wrote_in.replace(look.antes.clone()).filter(|_| wrote_last)
-            && let Some(fell) = was.takes_letters(&look.antes, broke)
+            && let Some(fell) = was.takes_letters(&look.antes, broke, shared.lock().await.entrou.map_or(broke, |all| !all))
         {
             return ended(false, match fell {
                 trava::Caiu::Nela => BOX_CAME,
@@ -3141,7 +3141,7 @@ pub(crate) mod tests {
     /// A box or another page comes up while a text goes out: what is under way may fall into it, nothing goes after it, and the user hears so.
     #[tokio::test]
     async fn a_text_stops_at_a_box_or_another_page_and_the_user_hears_so() {
-        use crate::scene::tests::{OLHAR, campo, mostra};
+        use crate::scene::tests::{LETTERS, OLHAR, campo, mostra};
         const SITE: &str = "https://chat.com/c/1";
         // What is there after how many inputs, and how many may go out. Two letters are one input, and here a space is one of them.
         for (name, page, boxes, from, most, stops) in [
@@ -3156,11 +3156,22 @@ pub(crate) mod tests {
             ("talk", "https://chat.com/c/1?chat=2", &[][..], 3, 3, false),
             ("talk-at-enter", "https://chat.com/c/1?chat=2", &[][..], 5, 5, false),
             ("searching", "https://chat.com/c/1?q=oi", &[][..], 3, 3, false),
+            // The field tells that all of the text is in it, or that the last letters are not. After an `only` comes no Enter.
+            ("whole-box-at-enter", SITE, &["/caixa"][..], 5, 5, false),
+            ("lost-box-at-enter", SITE, &["/caixa"][..], 5, 5, true),
+            ("whole-only-box", SITE, &["/caixa"][..], 5, 5, false),
+            ("lost-only-box", SITE, &["/caixa"][..], 5, 5, true),
+            ("only-box", SITE, &["/caixa"][..], 5, 5, false),
             ("none", SITE, &[][..], 3, 6, false),
         ] {
             let name = format!("caixa-{name}");
-            let (cli, mind) = direct::tests::writes(&name, &[&["type \"a b c d e\"\npress enter\n"], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"]], false);
+            let (cli, mind) = direct::tests::writes(&name, &[if name.contains("only") { &["type \"a b c d e\"\n"] } else { &["type \"a b c d e\"\npress enter\n"] }, &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"]], false);
             let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            if name.contains("whole") || name.contains("lost") {
+                // The first part is one letter, and each other one a space and a letter.
+                let (sent, most) = (Arc::clone(&seen), if name.contains("lost") { 4 } else { 5 });
+                LETTERS.set(Some(Box::new(move || Some((2 * i32::try_from(daemon::tests::inputs(&sent).min(most)).unwrap() - 1).max(0)))));
+            }
             let (sent, asked, searches) = (Arc::clone(&seen), format!("{}.asked", cli.bin), name.contains("searching"));
             OLHAR.set(Some(Box::new(move |id| {
                 let is_there = daemon::tests::inputs(&sent) >= from && (from > 0 || std::fs::exists(&asked).unwrap_or_default());
@@ -3169,6 +3180,7 @@ pub(crate) mod tests {
             })));
             let (_, ok, summary) = ends(&shared, task).await;
             OLHAR.take();
+            LETTERS.take();
             let sent = daemon::tests::inputs(&seen);
             assert_eq!(sent, most, "{name}: {summary}");
             assert_eq!((ok, summary.contains("algumas letras podem ter caído nela")), (summary == "Enviei.", stops), "{name}: {summary}");

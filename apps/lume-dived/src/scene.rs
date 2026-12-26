@@ -2290,6 +2290,12 @@ impl Olhar {
         self.pagina == now.pagina && same_boxes && self.same_keyboard(now)
     }
 
+    /// The same, whatever lists and menus are open.
+    pub(crate) fn same_but_lists(&self, now: &Self) -> bool {
+        let boxes = |olhar: &Self| Self { caixas: olhar.caixas.iter().filter(|one| one.is_box).cloned().collect(), ..olhar.clone() };
+        boxes(self).same(&boxes(now))
+    }
+
     /// Whether the page is another one, and not only the same with something else in it, as while one searches.
     pub(crate) fn is_of_another_path(&self, now: &Self) -> bool {
         let path = |olhar: &Self| olhar.pagina.as_deref().and_then(|page| page.split(['?', '#']).next()).map(String::from);

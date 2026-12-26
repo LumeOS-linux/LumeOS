@@ -266,6 +266,8 @@ pub(crate) struct SharedState {
     pub(crate) tecla: Option<Arc<crate::tecla::Tecla>>,
     pub(crate) next_tecla: Option<crate::tecla::Tecla>,
     pub(crate) vazio: Option<crate::tecla::Vazio>,
+    /// Whether the last part of the last text is in its field. `None`: the field does not tell.
+    pub(crate) entrou: Option<bool>,
     /// See `direct::takers`.
     pub(crate) pictured: Option<crate::direct::Pictured>,
     /// See `lapis::gives_the_lock_back`.
@@ -503,6 +505,7 @@ impl SharedState {
             tecla: None,
             next_tecla: None,
             vazio: None,
+            entrou: None,
             stopped_by: None,
             newest_lease: 0,
             windows_news: 0,
