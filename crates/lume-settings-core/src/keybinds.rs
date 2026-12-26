@@ -664,7 +664,8 @@ hl.bind("SUPER + J", CustomFn, { description = "desc first", repeating = true })
         let mut all = Vec::new();
         for one in keys.split(" or ") {
             let (mods, last) = one.rsplit_once(" + ").map_or(("", one), |(mods, last)| (mods, last));
-            if last.contains("..") || ["Arrows", "Left/Right", "Tab", "-/+", "I/J/K/L"].contains(&last) {
+            let last = last.replace(" / ", "/");
+            if last.contains("..") || ["Arrows", "Left/Right", "Tab", "-/+", "I/J/K/L"].contains(&last.as_str()) {
                 continue;
             }
             for key in last.split('/').filter(|key| !key.is_empty()) {
@@ -684,7 +685,8 @@ hl.bind("SUPER + J", CustomFn, { description = "desc first", repeating = true })
     /// Every shortcut shown is one that the lume-comp of `LUME_COMP_DIR` has. Without that nothing is compared.
     #[test]
     fn what_is_shown_is_what_lume_comp_has() {
-        assert_eq!(as_lume_comp("Super + Alt + J/L"), ["Super+Alt+J", "Super+Alt+L"]);
+        assert_eq!(as_lume_comp("Super + Alt + J / L"), ["Super+Alt+J", "Super+Alt+L"]);
+        assert!(as_lume_comp("Super + I / J / K / L or Super + - / +").is_empty());
         assert_eq!(as_lume_comp("Super + Alt + +"), ["Super+Alt+Equal"]);
         let Some(dir) = std::env::var_os("LUME_COMP_DIR") else {
             eprintln!("Skipping: no LUME_COMP_DIR, nothing compared");
