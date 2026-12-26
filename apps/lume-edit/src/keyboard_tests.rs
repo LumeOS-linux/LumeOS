@@ -664,11 +664,17 @@ mod told {
     fn all_of_the_window_is_told_and_by_name_but_what_is_written() {
         let mut window = Window::new("told");
         let update = window_of(&mut window);
-        holds(&update, &["Sidebar", "New Tab", "Open", "Save", "Find", "More", "note.txt"], "the window");
+        holds(&update, &["Sidebar", "New Tab", "Open", "Save", "Find", "More"], "the window");
         let texts: Vec<_> = update.nodes.iter().filter(|(_, n)| n.role() == Role::MultilineTextInput).collect();
         assert_eq!(texts.len(), 1);
         assert_eq!(update.focus, texts[0].0, "the text has the keyboard");
         assert!(update.nodes.iter().any(|(_, n)| n.value().is_some_and(|v| v.starts_with("Ln 1, Col "))), "the caret's place");
+
+        window.send(Message::Sidebar(sidebar::Message::Toggle));
+        window.rests();
+        let update = window_of(&mut window);
+        holds(&update, &["note.txt", "inside"], "the sidebar");
+        assert_eq!(all(&update, "note.txt").iter().filter_map(|n| n.is_selected()).collect::<Vec<_>>(), [true], "the file shown");
 
         window.send(Message::NewTab);
         window.rests();
