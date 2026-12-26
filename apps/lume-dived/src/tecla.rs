@@ -620,17 +620,23 @@ pub(crate) mod tests {
         assert!(letters.is_none() && took < Duration::from_millis(400), "{letters:?} {took:?}");
     }
 
-    /// The connection breaks off once a message went. Another process goes on, and it sends the same again: not without a yes, also where the
-    /// user wants no questions.
+    /// Once a message went, the connection breaks off, or the model falls mute at the next question. Another process goes on, and it sends the
+    /// same again: not without a yes, also where the user wants no questions.
     #[tokio::test]
-    async fn nothing_is_sent_twice_without_a_yes_after_the_connection_broke_off() {
+    async fn nothing_is_sent_twice_without_a_yes_by_another_process() {
         use crate::confirm;
         use crate::direct::tests::{Does, does};
         use lume_dive_core::config::Asks;
-        const SENDS: &[Does] = &[Does::Says("type \"oi\"\npress enter\n"), Does::Fails("API Error: Connection error.")];
-        for (name, asks, at_least) in [("asks", Asks::Always, 2), ("asks-never", Asks::Never, 1)] {
+        const SENDS: Does = Does::Says("type \"oi\"\npress enter\n");
+        const BREAKS: &[&[Does]] = &[&[SENDS, Does::Fails("API Error: Connection error.")]];
+        const MUTE: &[&[Does]] = &[&[SENDS, Does::Ends], &[Does::Hangs]];
+        let mut fell = Vec::new();
+        for (name, answers, asks, at_least) in
+            [("asks", BREAKS, Asks::Always, 2), ("asks-never", BREAKS, Asks::Never, 1), ("mute-asks", MUTE, Asks::Always, 2), ("mute-never", MUTE, Asks::Never, 1)]
+        {
+            let is_mute = answers.len() > 1;
             let name = format!("tecla-again-{name}");
-            let (cli, mind) = does(&name, &[SENDS]);
+            let (cli, mind) = does(&name, answers);
             let (shared, seen, task) = direct::tests::turn_of(&name, "manda oi", mind).await;
             shared.lock().await.config.asks = asks;
             capture::PICTURE.set(Some(drawn(&[])));
@@ -656,7 +662,7 @@ pub(crate) mod tests {
                 capture::PICTURE.set(Some(drawn(&[5, 6])));
                 std::future::pending::<()>().await
             };
-            let (_, ok, summary) = tokio::select! {
+            let (read, ok, summary) = tokio::select! {
                 end = direto::tests::ends(&shared, task) => end,
                 () = answers => unreachable!(),
                 () = paints => unreachable!(),
@@ -665,10 +671,13 @@ pub(crate) mod tests {
             crate::scene::tests::ADDRESS.set(None);
             capture::PICTURE.set(None);
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
-            assert!(!ok && asked.lines().count() > 1, "{name}: it went on in another process: {summary}");
-            assert!(asked.lines().nth(1).unwrap().contains("Commands of this task that ran already") && asked.lines().nth(1).unwrap().contains("the screen as it is now"), "{name}: {asked}");
-            assert!(enters(&seen) == 1 && count.get() >= at_least, "{name}: {} went, {} questions: {summary}", enters(&seen), count.get());
+            let is_another = |line: &str| line.contains("Commands of this task that ran already") && line.contains("the screen as it is now");
+            assert!(asked.lines().skip(1).any(is_another) && read.iter().any(|line| line == direto::ASKS_AGAIN) == is_mute, "{name}: it went on in another process: {summary}, {read:?}");
+            if ok || enters(&seen) != 1 || count.get() < at_least {
+                fell.push(format!("{name}: {} went, {} questions: {summary}", enters(&seen), count.get()));
+            }
         }
+        assert!(fell.is_empty(), "{fell:#?}");
     }
 
     /// How long a password is stays with the user.

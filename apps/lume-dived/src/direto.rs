@@ -71,16 +71,16 @@ const SLOW: Duration = if cfg!(test) { Duration::from_millis(500) } else { Durat
 const MUTE: Duration = if cfg!(test) { Duration::from_millis(1500) } else { Duration::from_secs(10) };
 /// The other one gets longer: after it there is nobody else to ask.
 const MUTE_AGAIN: Duration = MUTE.saturating_mul(2);
-/// One that said that it thinks may do so without another sign.
 /// How long an answer may take to end after its `done`. Nothing in it is carried out any more.
 const ENDS_IN: Duration = if cfg!(test) { Duration::from_millis(1000) } else { Duration::from_secs(3) };
 /// The end of an answer came where none can be. Nobody knows any more which question the next words are for.
 pub(crate) const OUT_OF_ORDER: &str = "a resposta da IA veio fora de ordem";
 pub(crate) const REST_LEFT: &str = "Desenhei, mas não fiz o resto do pedido: a resposta da IA não acabou.";
+/// One that said that it thinks may do so without another sign.
 const THINKS: Duration = if cfg!(test) { Duration::from_millis(2500) } else { Duration::from_secs(25) };
 /// Nobody takes calls at the port of Keyper.
 const CUT_OFF: &str = "Sem ligação com a IA";
-const ASKS_AGAIN: &str = "A IA não respondeu, tentando de novo";
+pub(crate) const ASKS_AGAIN: &str = "A IA não respondeu, tentando de novo";
 /// The whole conversation goes along with each question, so after this many pictures another process goes on.
 const PICTURES: u32 = 12;
 /// Lines of before that another process is told of.
@@ -270,6 +270,16 @@ static SPARE: Mutex<Option<Talk>> = Mutex::const_new(None);
 fn who(config: &DiveConfig, thinks: Thinks) -> Who {
     let model = config.claude_model.as_deref().map(str::trim).filter(|model| !model.is_empty()).unwrap_or("sonnet");
     (claude_bin(config), model.to_string(), thinks)
+}
+
+/// The only way to another process. In the first round nothing was done yet: it goes to one only before the first act of an answer. After
+/// that the new one only reads of what the request did, and may do it again.
+async fn anew(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, round: usize) -> Result<Talk, String> {
+    if round > 1 {
+        let mut st = shared.lock().await;
+        st.begun_anew = Some(st.turns);
+    }
+    Talk::take(config).await
 }
 
 impl Talk {
@@ -1575,16 +1585,10 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         }
         let mut now = match talk.take() {
             Some(talk) => talk,
-            None => {
-                if round > 1 {
-                    let mut st = shared.lock().await;
-                    st.begun_anew = Some(st.turns);
-                }
-                match Talk::take(config).await {
-                    Ok(talk) => talk,
-                    Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty())),
-                }
-            }
+            None => match anew(shared, config, round).await {
+                Ok(talk) => talk,
+                Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty())),
+            },
         };
         // For the process that gets it: another one saw nothing yet.
         let question = |fresh: bool| {
@@ -1703,7 +1707,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 again = true;
                 this = Round { drawn: drawn.clone(), is_taken, to_draw: is_to_draw(request), by_hand, ..Round::default() };
                 doing::waits(shared, ASKS_AGAIN).await;
-                now = match Talk::take(config).await {
+                now = match anew(shared, config, round).await {
                     Ok(talk) => talk,
                     Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty())),
                 };
@@ -1711,6 +1715,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             }
             if answer.is_none() && !is_mute && cena.as_ref().is_some_and(Cena::began) {
                 // The one way to go on after a `done`: the model may be asked for what is missing in the drawing, or for the rest of the task.
+                this.let_go = hands.let_go(shared).await.or(this.let_go.take());
                 let began = Instant::now();
                 has_ended = matches!(tokio::time::timeout(ENDS_IN, &mut ask).await, Ok(Ok(_)));
                 trace::emit("direct.rest", json!({ "ended": has_ended, "ms": began.elapsed().as_millis() as u64 }));
