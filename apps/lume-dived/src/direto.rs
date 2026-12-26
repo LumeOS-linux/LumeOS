@@ -2399,7 +2399,7 @@ pub(crate) mod tests {
         let (paper, chat): (Shown, Shown) = (&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, false)]);
         // The program, what is there before and then, what comes after the text, and whether the next reply presses Enter.
         let mut cases: Vec<(String, &str, Shown, Shown, String, bool)> = Vec::new();
-        for (place, program, before, then) in [("cold", "foot", text, one), ("another", "foot", one, two), ("named", "caderno", text, notes), ("late", "caderno", text, notes), ("page", "navegador", paper, chat)] {
+        for (place, program, before, then) in [("cold", "foot", text, one), ("another", "foot", one, two), ("named", "caderno", text, notes), ("late", "caderno", text, notes), ("later", "caderno", text, notes), ("page", "navegador", paper, chat)] {
             cases.push((format!("{place}-enter"), program, before, then, format!("{LS}press enter\n"), true));
         }
         for (place, program, before, then) in [("cold", "foot", text, one), ("page", "navegador", paper, chat)] {
@@ -2426,13 +2426,14 @@ pub(crate) mod tests {
             daemon::tests::after_inputs(&sock, 0, showing(before));
             let ran = dir.join("ran");
             let (is_late, own) = (name.contains("late"), program == "caderno");
+            let takes = if name.contains("later") { "1.5" } else { "0.3" };
             let runs = tokio::spawn(async move {
                 while !ran.exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 // One whose name says nothing, and that opens its terminal at once, or a moment after its window came.
-                let opens = if is_late { "sleep 0.3; exec cat /dev/ptmx" } else { "exec cat /dev/ptmx" };
-                let own = own.then(|| daemon::tests::start(std::path::Path::new("/bin/sh"), &[std::path::Path::new("-c"), std::path::Path::new(opens)]));
+                let opens = if is_late { format!("sleep {takes}; exec cat /dev/ptmx") } else { "exec cat /dev/ptmx".into() };
+                let own = own.then(|| daemon::tests::start(std::path::Path::new("/bin/sh"), &[std::path::Path::new("-c"), std::path::Path::new(&opens)]));
                 let mut now = showing(then);
                 if let Some(own) = &own {
                     now.windows[0].pid = own.id();
