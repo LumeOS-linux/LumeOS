@@ -54,11 +54,29 @@ pub(crate) fn is_younger(pid: u32, ago: Duration) -> bool {
 }
 
 /// The same, and `None` where nobody can tell.
-pub(crate) fn began_within(pid: u32, ago: Duration) -> Option<bool> {
-    // What the kernel counts in for everybody else, whatever it runs with.
-    const TICKS: f64 = 100.0;
-    let up = fs::read_to_string("/proc/uptime").ok().and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok());
-    up.zip(started(pid)).map(|(up, start)| up - start as f64 / TICKS <= ago.as_secs_f64())
+fn began_within(pid: u32, ago: Duration) -> Option<bool> {
+    uptime().zip(started(pid)).map(|(up, start)| up - start as f64 / TICKS <= ago.as_secs_f64())
+}
+
+/// Whether the process began since `at`, for the one that `at` is the order to begin of. `None` where nobody can tell.
+pub(crate) fn began_since(pid: u32, at: Instant) -> Option<bool> {
+    // The clock is read first: what passes until `at` is asked only gives more time.
+    let up = uptime()?;
+    let ago = at.elapsed();
+    Some(is_since(up, started(pid)?, ago))
+}
+
+/// A process that began at `start`, by a clock at `up` now: both leave out what is less than a tick, so it looks up to one older than it is.
+fn is_since(up: f64, start: u64, ago: Duration) -> bool {
+    const LEFT_OUT: f64 = 1.0 / TICKS;
+    up - start as f64 / TICKS <= ago.as_secs_f64() + LEFT_OUT
+}
+
+/// What the kernel counts in for everybody else, whatever it runs with.
+const TICKS: f64 = 100.0;
+
+fn uptime() -> Option<f64> {
+    fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()
 }
 
 /// Why the Dive neither clicks nor types in one of `programs`, after what was seen of them.
@@ -131,6 +149,14 @@ pub(crate) mod tests {
 
     fn later() -> Instant {
         Instant::now() + Duration::from_secs(5)
+    }
+
+    /// The order goes out at 100.0099 s, and the process begins right then, which the kernel tells as 100.00. One that began 30 ms before is older.
+    #[test]
+    fn a_process_that_began_with_the_order_is_not_older_than_it() {
+        for (up, start, ago, is) in [(100.02, 10000, 10_200, true), (100.05, 10000, 10_100, false), (103.0, 10000, 3_000_000, true), (103.0, 9995, 3_000_000, false)] {
+            assert_eq!(is_since(up, start, Duration::from_micros(ago)), is, "{up} {start} {ago}");
+        }
     }
 
     #[test]
