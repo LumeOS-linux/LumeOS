@@ -883,30 +883,42 @@ fn the_pages_a_turn_away_are_there_before_the_turn() {
     assert!(b.app.ready_pages.is_empty() && !b.app.settled);
 }
 
+/// What goes through the view, as Tab and what reads it do, and finds things
+/// `width` or more to the right: past the edge of the screen.
+struct PastTheEdge {
+    width: f32,
+    found: usize,
+}
+
+impl cosmic::iced::core::widget::Operation for PastTheEdge {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn cosmic::iced::core::widget::Operation)) {
+        operate(self);
+    }
+
+    fn container(&mut self, _id: Option<&cosmic::iced::core::widget::Id>, bounds: Rectangle) {
+        self.found += usize::from(bounds.x >= self.width);
+    }
+}
+
 #[test]
-fn a_page_got_ready_is_not_for_the_keyboard_nor_the_pointer() {
-    let mut plain = a_bench_of_pages(1);
-    let mut ready = a_bench_of_pages(3);
-    plain.settle();
-    ready.settle();
-    assert_eq!(ready.app.ready_pages, [0, 1]);
-    // As many stops for Tab as with one page.
-    let stops = |b: &mut Bench| {
-        use cosmic::iced::core::widget::operation::{self, Operation, Outcome};
+fn a_page_got_ready_is_not_there_for_the_keyboard() {
+    let mut b = a_bench_of_pages(3);
+    b.settle();
+    assert_eq!(b.app.ready_pages, [0, 1], "it is in the view");
+    let past = |b: &mut Bench| {
         let id = b.app.window.expect("a window");
         let cache = std::mem::take(&mut b.cache);
         let mut ui = UserInterface::build(b.app.view_window(id), b.size, cache, &mut b.renderer);
-        let mut count = operation::focusable::count();
-        ui.operate(&b.renderer, &mut operation::black_box(&mut count));
-        let found = match count.finish() {
-            Outcome::Some(found) => found.total,
-            _ => panic!("it counts"),
-        };
+        let mut look = PastTheEdge { width: b.size.width, found: 0 };
+        ui.operate(&b.renderer, &mut look);
         b.cache = ui.into_cache();
-        found
+        look.found
     };
-    let dots = stops(&mut ready) as isize - stops(&mut plain) as isize;
-    assert!((0..=5).contains(&dots), "the dots and the arrows at most, not a page of tiles: {dots}");
+    assert_eq!(past(&mut b), 0, "and nothing that goes through it gets there");
+    // On the way to it, it is.
+    let _ = b.app.update(Message::StepPage(1));
+    b.frame(16);
+    assert!(past(&mut b) > 0);
 }
 
 #[test]
