@@ -34,7 +34,7 @@ const ARMS_AFTER: Duration = Duration::from_millis(700);
 /// again. `HOW_TO_STOP` stands for the Esc of the lume-comp that runs.
 const TELLS: &str = "Se você liberar, o Dive passa a agir neste computador: clica, escreve, arrasta, abre programas e mexe nas janelas, para fazer o que você pedir.\n\
      Antes de apagar, enviar ou comprar, e quando não sabe o que um botão faz, ele pergunta e espera. O «Sim» só vale pelo mouse, pelo touchpad ou pela tela deste computador. Para dizer não, serve também a palavra, o tablet ou o celular.\n\
-     Ele nunca mexe em terminal, nem em outro lugar que dê comandos ao sistema. Em programa que ele não reconhece, também não mexe.\n\
+     Ele não mexe em terminal, nem em outro lugar que dê comandos ao sistema. Se uma página não diz se tem um terminal dentro, ele pergunta antes. Em programa que ele não reconhece, não mexe.\n\
      Ao agir, ele envia à IA a foto da tela como ela está, também com um gerenciador de senhas ou a tela do celular à vista. Isto muda o que você leu ao ligar: aquela proteção só vale quando ele só olha.\n\
      Com uma janela da sua lista de privadas à vista, nada é enviado e o Dive avisa.\n\
      Ele pode errar. Para parar, HOW_TO_STOP, ou use o botão de parar, na janela dele.\n\
@@ -207,8 +207,9 @@ pub(crate) mod tests {
         for part in [
             "clica, escreve, arrasta, abre programas",
             "Antes de apagar, enviar ou comprar",
-            "nunca mexe em terminal",
-            "programa que ele não reconhece, também não mexe",
+            "Ele não mexe em terminal, nem em outro lugar",
+            "Se uma página não diz se tem um terminal dentro, ele pergunta antes.",
+            "Em programa que ele não reconhece, não mexe.",
             "a foto da tela como ela está, também com um gerenciador de senhas",
             "aquela proteção só vale quando ele só olha",
             "Com uma janela da sua lista de privadas à vista, nada é enviado e o Dive avisa.",

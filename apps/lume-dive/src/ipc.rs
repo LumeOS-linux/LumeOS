@@ -66,11 +66,6 @@ pub async fn says_yes(req: ClientRequest) -> Result<(), String> {
     crate::wire::says_yes(&daemon_socket(), &req).await
 }
 
-/// Sends the yes to a question, and says whether it counts.
-pub async fn says_yes(req: ClientRequest) -> Result<(), String> {
-    crate::wire::says_yes(&daemon_socket(), &req).await
-}
-
 /// Sends a one-shot [`ClientRequest`] to `lume-dived`.
 pub async fn send_request(req: ClientRequest) -> Result<(), String> {
     crate::wire::tell(&daemon_socket(), &req).await
