@@ -80,7 +80,15 @@ struct Arrived {
     last: HashMap<String, u64>,
     /// When something of what lume-comp said was missed: any window may have been in it.
     lost: u64,
+    /// Whether a private window was in sight the last time.
+    is_private: bool,
+    /// When the last one of them went away.
+    went: Option<Instant>,
 }
+
+/// How long a private window that went away may still be drawn. lume-comp takes it off its list at once, and shrinks or fades it after
+/// that: for a third of a second, and never for more than 4 s, however slow its settings make it.
+pub(crate) const FADES_FOR: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 4250 });
 
 impl Arrivals {
     /// More of them than this are not told apart.
@@ -112,6 +120,27 @@ impl Arrivals {
         let mut all = self.inner();
         all.news += 1;
         all.lost = all.news;
+    }
+
+    /// Whether lume-comp says that a private window is in sight now.
+    pub(crate) fn private(&self, is_in_sight: bool) {
+        let mut all = self.inner();
+        if all.is_private && !is_in_sight {
+            all.went = Some(Instant::now());
+        }
+        all.is_private = is_in_sight;
+    }
+
+    /// Ends when the private window that went away last is not drawn any more.
+    async fn is_gone(&self) {
+        loop {
+            let left = self.inner().went.and_then(|went| FADES_FOR.checked_sub(went.elapsed())).unwrap_or_default();
+            if left.is_zero() {
+                return;
+            }
+            trace::emit("picture.waits", json!({ "ms": left.as_millis() as u64 }));
+            tokio::time::sleep(left).await;
+        }
     }
 }
 
@@ -209,6 +238,7 @@ pub async fn picture_of_now(
 ) -> Result<CapturedFrame, String> {
     let mut tries = 1;
     loop {
+        arrivals.is_gone().await;
         // This first: what comes up from here on is news, whether the reading has it or not.
         let at = arrivals.now();
         let asked = Instant::now();

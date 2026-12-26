@@ -451,6 +451,69 @@ async fn without_the_windows_of_before_and_after_there_is_no_picture() {
     shut(&[]);
 }
 
+/// lume-comp takes a window off its list before it is done drawing it. The Dive itself tells the user to minimize a vault and ask again.
+#[tokio::test]
+async fn a_picture_waits_until_a_private_window_that_went_away_is_drawn_no_more() {
+    use crate::capture::{AFTER_SHOT, FADES_FOR, PICTURE};
+    shut(&ALL);
+    let with = |other: Option<WmWindow>| {
+        let mut wm = alone("1", "firefox", PLACE);
+        wm.workspaces = [1, 2].map(|id| lume_wm::WmWorkspace { id, active: id == 1, ..Default::default() }).into();
+        wm.windows[0].workspace_id = 1;
+        wm.windows.extend(other);
+        wm
+    };
+    let vault = || WmWindow { workspace_id: 1, ..window("2", "org.keepassxc.KeePassXC", (0, 0, 300, 200), false) };
+    let page = || WmWindow { workspace_id: 1, ..window("2", "chromium", (0, 0, 300, 200), false) };
+    for (name, before, after, waits) in [
+        ("closed", vault(), None, true),
+        ("minimized", vault(), Some(WmWindow { minimized: true, ..vault() }), true),
+        ("on-another-desktop", vault(), Some(WmWindow { workspace_id: 2, ..vault() }), true),
+        ("nothing-private", page(), None, false),
+    ] {
+        let (sock, _) = fake_comp_showing(&format!("only-looks-fades-{name}"), "ok", vec![Some(with(after.clone()))]);
+        let shared = acting(&sock);
+        shared.lock().await.config.told = Some(TOLD);
+        update_wm_state(&mut *shared.lock().await, with(Some(before)));
+        // The request itself is the first to hear that it is gone.
+        assert!(refresh_windows(&shared).await, "{name}");
+        let went = Instant::now();
+        PICTURE.set(Some(taken()));
+        let shot = std::rc::Rc::new(std::cell::Cell::new(None));
+        let at = std::rc::Rc::clone(&shot);
+        AFTER_SHOT.set(Some(Box::new(move || at.set(Some(Instant::now())))));
+        let (comp, arrivals, wm, config) = {
+            let st = shared.lock().await;
+            (st.comp.clone(), st.arrivals.clone(), st.wm_state.clone(), st.config.clone())
+        };
+        assert!(picture_of_now(&comp, &arrivals, &wm, &config, None, None).await.is_ok(), "{name}");
+        let after = shot.get().unwrap().duration_since(went);
+        assert_eq!(after >= FADES_FOR - Duration::from_millis(50), waits, "{name}: {after:?}");
+        // Once it is gone nobody waits again.
+        let again = Instant::now();
+        assert!(picture_of_now(&comp, &arrivals, &wm, &config, None, None).await.is_ok(), "{name}");
+        assert!(again.elapsed() < FADES_FOR / 2, "{name}: {:?}", again.elapsed());
+    }
+    // It comes back while the picture waits for it: there is none.
+    let (sock, _) = fake_comp_showing("only-looks-fades-back", "ok", vec![Some(with(Some(vault())))]);
+    let shared = acting(&sock);
+    shared.lock().await.config.told = Some(TOLD);
+    let gone = with(None);
+    {
+        let mut st = shared.lock().await;
+        update_wm_state(&mut st, with(Some(vault())));
+        update_wm_state(&mut st, gone.clone());
+    }
+    let (comp, arrivals, config) = {
+        let st = shared.lock().await;
+        (st.comp.clone(), st.arrivals.clone(), st.config.clone())
+    };
+    let refused = picture_of_now(&comp, &arrivals, &gone, &config, None, None).await;
+    assert!(refused.unwrap_err().contains("KeePassXC"));
+    AFTER_SHOT.set(None);
+    shut(&[]);
+}
+
 /// The name in the notice is of the one AI that answers.
 #[tokio::test]
 async fn it_does_not_come_on_for_another_ai() {
