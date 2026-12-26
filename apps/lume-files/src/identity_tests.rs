@@ -1012,6 +1012,83 @@ fn a_press_on_a_card_is_of_nothing_under_it() {
     }
 }
 
+/// What is heard of what is under `points` when each is pressed, with each of
+/// the buttons, and dragged from; all but what `is_its_own`, of what is over it.
+fn heard_under(sim: &mut Sim, points: &[Point], is_its_own: impl Fn(&Message) -> bool) -> Vec<String> {
+    let mut heard = Vec::new();
+    for &at in points {
+        for which in [mouse::Button::Left, mouse::Button::Right, mouse::Button::Middle] {
+            sim.point(at);
+            let mut said = sim.asked(Event::Mouse(mouse::Event::ButtonPressed(which)));
+            if which == mouse::Button::Left {
+                for by in [8.0, 40.0] {
+                    sim.at = Point::new(at.x - by, at.y - by);
+                    said.extend(sim.asked(moved(sim.at)));
+                }
+                sim.at = at;
+                said.extend(sim.asked(moved(at)));
+            }
+            said.extend(sim.asked(Event::Mouse(mouse::Event::ButtonReleased(which))));
+            let of_others = said.iter().filter(|m| !matches!(m, Message::None) && !is_its_own(m));
+            heard.extend(of_others.map(|m| format!("{which:?}: {}", format!("{m:?}").split(['(', ' ', '{']).next().unwrap())));
+            heard.extend(std::mem::take(&mut sim.board.0).iter().map(|names| format!("{which:?}: {} dragged", names.len())));
+        }
+    }
+    heard.sort();
+    heard.dedup();
+    heard
+}
+
+/// The pointer comes and goes: that is told of what is under it, and does nothing.
+fn is_of_the_pointer(m: &Message) -> bool {
+    let name = format!("{m:?}");
+    ["Hover", "Enter", "Exit", "PathPoint", "PointerMoved"].iter().any(|of| name.starts_with(of))
+}
+
+/// Where the words of the window are.
+#[derive(Default)]
+struct Said(Vec<(String, Rectangle)>);
+
+impl Operation for Said {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+        operate(self);
+    }
+
+    fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+        self.0.push((text.to_string(), bounds));
+    }
+}
+
+fn said_at(sim: &mut Sim, is_it: impl Fn(&str) -> bool) -> Rectangle {
+    let mut said = Said::default();
+    sim.ui(|ui, renderer, _| ui.operate(renderer, &mut said));
+    said.0.iter().find(|(text, _)| is_it(text)).unwrap_or_else(|| panic!("not in {:?}", said.0)).1
+}
+
+/// The paths offered lie over the folder: a press on them is of the path or of
+/// nothing, and on their edge of nothing.
+#[test]
+fn a_press_on_the_paths_offered_is_of_nothing_under_them() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, false);
+        let mut edit = pathbar::PathEdit::new(String::new());
+        let (request, dir) = edit.input("/srv/a".into(), Path::new("/srv")).expect("the folder is asked for");
+        let names: Vec<String> = ["alpha", "area", "atlas", "azure"].map(String::from).into();
+        edit.listed(request, dir, names, Path::new("/srv"));
+        sim.app.path_edit = Some(edit);
+        sim.frame();
+        let (first, last) = (said_at(&mut sim, |text| text == "alpha"), said_at(&mut sim, |text| text == "azure"));
+        // From the first line to just past the last one's words, at a line's
+        // middle, between two of them, and by the card's side.
+        let (from, to) = (first.center_y(), last.y + last.height + 8.0);
+        let rows: Vec<f32> = (0..=((to - from) / 3.0) as u16).map(|i| from + 3.0 * f32::from(i)).collect();
+        let points: Vec<_> = [first.x + 10.0, first.x + 200.0].iter().flat_map(|&x| rows.iter().map(move |&y| Point::new(x, y))).collect();
+        let heard = heard_under(&mut sim, &points, |m| is_of_the_pointer(m) || matches!(m, Message::PathPick(_)));
+        assert!(heard.is_empty(), "{view:?}: {heard:#?}");
+        assert!(sim.selected().is_empty(), "{view:?}");
+    }
+}
+
 /// A click the app hears late is of the file it was made on, not of the one
 /// the pointer is on by then: in the window, and in Open and Save.
 #[test]

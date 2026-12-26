@@ -278,7 +278,7 @@ impl PathEdit {
             let list = menu::menu(lines, look::palette()).tall().width(Length::Fill).lit(self.lit());
             let list = list.on_pointer(|line| Message::PathPoint(Some(line))).view();
             // The pointer goes away: nothing is lit for it.
-            return Some(widget::mouse_area(list).on_exit(Message::PathPoint(None)).into());
+            return Some(crate::float::holds(widget::mouse_area(list).on_exit(Message::PathPoint(None))));
         }
         let rows = self
             .suggestions
