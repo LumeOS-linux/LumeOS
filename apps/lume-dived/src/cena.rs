@@ -775,6 +775,8 @@ const PILL_WIDE: f64 = 524.0;
 /// The same with what hangs under it while a request goes on, how to stop it and what comes next in up to four lines, and with the shadows. It
 /// is the whole of that window as long as nothing longer is in it, see `panel.rs` of `lume-dive`.
 const PILL_HANGS: f64 = 184.0;
+/// And of the pill with its shadow alone.
+const PILL_SHADE: f64 = 112.0;
 
 /// Whether a pixel is one of the pill, see [`Photo::pill`].
 fn is_in((across, down): &(std::ops::Range<u32>, u32), x: i32, y: i32) -> bool {
@@ -1111,7 +1113,7 @@ impl Photo {
         let rect = Rect { x: x - 60.0, y: y - 12.0, w: 120.0, h: 24.0 };
         let (Some((cx, cy)), true) = (self.pixel((x, y)), self.scale == now.scale) else { return false };
         let (wide, high) = ((rect.w / 2.0 * self.scale) as i32, (rect.h / 2.0 * self.scale) as i32);
-        let pill = self.pill(now);
+        let pill = self.pill(now, Some((x, y)));
         // A point under it stands or falls by what is there.
         let is_beside = !is_in(&pill, cx, cy);
         let there = (-high..=high).flat_map(|dy| (-wide..=wide).map(move |dx| (cx + dx, cy + dy)));
@@ -1124,14 +1126,15 @@ impl Photo {
 
     /// Whether nothing changed in `rect` but a caret that blinks, and the pill of Dive, which says something else all the time. A caret that
     /// went on to another place is a change.
-    pub(crate) fn is_still(&self, now: &Self, rect: Rect) -> bool {
-        self.is_still_but(now, rect, &[])
+    /// `at` is what it is about.
+    pub(crate) fn is_still(&self, now: &Self, rect: Rect, at: Point) -> bool {
+        self.is_still_beside(now, rect, &[], &self.pill(now, Some(at)))
     }
 
     /// The places of `rect` that are other than in `now`, in cells of [`Self::CELL`] pixels, added to `cells`.
     pub(crate) fn moves(&self, now: &Self, rect: Rect, cells: &mut HashSet<(u32, u32)>) {
         let Some((across, down)) = self.pixels_of(rect).filter(|_| self.pixels.dimensions() == now.pixels.dimensions()) else { return };
-        let pill = self.pill(now);
+        let pill = self.pill(now, None);
         for (x, y) in down.flat_map(|y| across.clone().map(move |x| (x, y))).filter(|(x, y)| *y >= pill.1 || !pill.0.contains(x)) {
             if far(self.pixels.get_pixel(x, y).0, now.pixels.get_pixel(x, y).0) > Self::ABOUT {
                 cells.insert((x / Self::CELL, y / Self::CELL));
@@ -1167,7 +1170,8 @@ impl Photo {
 
     /// How far across and down the pill of Dive goes. Once it says something else than in `now` it is of another width, and so is its shadow,
     /// and what hangs under it may be another one too. As long as it says the same all that is beside it is of the window.
-    fn pill(&self, now: &Self) -> (std::ops::Range<u32>, u32) {
+    /// Where the act is for something `at` a place under it, only the shadow is left out.
+    fn pill(&self, now: &Self, at: Option<Point>) -> (std::ops::Range<u32>, u32) {
         let middle = self.x + f64::from(self.pixels.width()) / self.scale / 2.0;
         let down_to = |high: f64| self.pixels_of(Rect { x: middle - PILL_WIDE / 2.0, y: self.y, w: PILL_WIDE, h: high }).map_or((0..0, 0), |(across, down)| (across, down.end));
         const OTHER_WORDS: usize = 200;
@@ -1175,7 +1179,11 @@ impl Photo {
         let is_other = self.pixels.dimensions() == now.pixels.dimensions()
             // More than a caret: other words in the pill are some thousand points.
             && (0..pill.1).flat_map(|y| pill.0.clone().map(move |x| (x, y))).filter(|(x, y)| far(self.pixels.get_pixel(*x, *y).0, now.pixels.get_pixel(*x, *y).0) > Self::ABOUT).take(OTHER_WORDS + 1).count() > OTHER_WORDS;
-        if is_other { down_to(PILL_HANGS) } else { pill }
+        match at.and_then(|at| self.pixel(at)) {
+            _ if !is_other => pill,
+            Some((x, y)) if is_in(&down_to(PILL_HANGS), x, y) => down_to(PILL_SHADE),
+            _ => down_to(PILL_HANGS),
+        }
     }
 
     fn pixels_of(&self, rect: Rect) -> Option<(std::ops::Range<u32>, std::ops::Range<u32>)> {
@@ -1188,6 +1196,10 @@ impl Photo {
 
     /// The same, whatever happens in `boxes`.
     pub(crate) fn is_still_but(&self, now: &Self, rect: Rect, boxes: &[[u32; 4]]) -> bool {
+        self.is_still_beside(now, rect, boxes, &self.pill(now, None))
+    }
+
+    fn is_still_beside(&self, now: &Self, rect: Rect, boxes: &[[u32; 4]], pill: &(std::ops::Range<u32>, u32)) -> bool {
         const OTHER: f64 = 40.0;
         const CARET: (f64, f64) = (4.0, 30.0);
         const PACKED: (f64, f64) = (24.0, 56.0);
@@ -1195,7 +1207,6 @@ impl Photo {
             return false;
         }
         let Some((across, down)) = self.pixels_of(rect) else { return false };
-        let pill = self.pill(now);
         // Of what differs by more than that: how wide and how high it is.
         let mut found = [(OTHER, CARET, None::<[u32; 4]>), (Self::ABOUT, PACKED, None)];
         for (x, y) in down.flat_map(|y| across.clone().map(move |x| (x, y))) {
@@ -1230,7 +1241,7 @@ impl Photo {
             Some(all.iter().map(|pixel| pixel.iter().map(|part| f64::from(*part)).sum::<f64>() / 3.0).sum::<f64>() / all.len().max(1) as f64)
         };
         let (mut both, mut others) = (0, 0);
-        let pill = self.pill(now);
+        let pill = self.pill(now, None);
         // Also of a cell that it covers in part.
         let is_of_the_pill = |(column, row): (i32, i32)| {
             let at = |column: i32, row: i32| self.pixel((rect.x + f64::from(column) * CELL, rect.y + f64::from(row) * CELL));
@@ -1589,12 +1600,16 @@ pub(crate) mod tests {
             ("under-it", vec![waits, one, [840, 95, 20, 11]], false),
         ] {
             let (was, now) = (photo(&[waits, one]), photo(&now));
-            assert_eq!(was.is_still(&now, tabs), stands, "{name}");
+            assert_eq!(was.is_still(&now, tabs, (900.0, 92.0)), stands, "{name}");
             assert_eq!(was.is_alike_around(&now, (170.0, 90.0)), name != "a-tab-beside", "{name}: where nothing is listed");
         }
         let was = photo(&[waits, one]);
+        // A row down there, and its name in the middle: it is seen where the act is for that place, and not where it is for one beside it.
+        let (row, name) = (Rect { y: 128.0, ..tabs }, [560, 136, 60, 12]);
+        assert!(!was.is_still(&photo(&[clicks, one, name]), row, (600.0, 142.0)), "the target itself is another one");
+        assert!(was.is_still(&photo(&[clicks, one]), row, (600.0, 142.0)) && was.is_still(&photo(&[clicks, three]), row, (150.0, 142.0)), "only the Dive said something else");
         assert!(was.is_alike(&photo(&[clicks, three]), window) && !was.is_alike(&photo(&[clicks, one, [391, 200, 418, 40]]), window), "all of the window");
-        assert!(!was.is_still(&photo(&[clicks, one, [500, 210, 60, 12]]), Rect { y: 200.0, ..tabs }), "further down it is of the page");
+        assert!(!was.is_still(&photo(&[clicks, one, [500, 210, 60, 12]]), Rect { y: 200.0, ..tabs }, (600.0, 214.0)), "further down it is of the page");
     }
 
     fn photo_of(shapes: &[Shape]) -> Photo {

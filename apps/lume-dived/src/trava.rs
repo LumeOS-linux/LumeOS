@@ -570,7 +570,7 @@ async fn lands(shared: &Arc<Mutex<SharedState>>, at: (f64, f64), cena: &Option<A
                 // All of its line, as wide as the window.
                 let (high, middle) = (element.rect.h.max(24.0), element.rect.center().1);
                 let line = lume_dive_lines::scene::Rect { x: w.x.into(), y: middle - high / 2.0, w: w.width.into(), h: high };
-                parece(shared, foto.clone(), Mudou::Alvo, |was, now| was.is_still(now, line)).await
+                parece(shared, foto.clone(), Mudou::Alvo, |was, now| was.is_still(now, line, at)).await
             }
         };
     }

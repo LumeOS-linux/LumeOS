@@ -296,7 +296,7 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, was: &Arc<Tecla>, last: Optio
     );
     // What is no picture tells nothing. The model would not have got it either.
     let (before, now) = (Photo::of(was.foto.clone()).await?, Photo::of(foto).await?);
-    if !is_other && before.is_still(&now, rect) {
+    if !is_other && before.is_still_but(&now, rect, &[]) {
         told("nothing");
         return Some((Sinal::Nada(Arc::clone(was)), true));
     }
@@ -309,7 +309,7 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, was: &Arc<Tecla>, last: Optio
     // What it did stays, and a window that moves goes on. The model thought between the last picture and this one: where nothing changed in
     // that time one more look is enough, for what blinks.
     let last = last?;
-    let looks = if Photo::of((*last).clone()).await?.is_still(&now, rect) { 1 } else { LOOKS };
+    let looks = if Photo::of((*last).clone()).await?.is_still_but(&now, rect, &[]) { 1 } else { LOOKS };
     let (mut last, mut cells) = (now, HashSet::new());
     let mut looked = 0;
     while looked < looks || !cells.is_empty() && looked < LOOKS {
@@ -317,7 +317,7 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, was: &Arc<Tecla>, last: Optio
         let Some(now) = direto::photo_now(shared).await else { return unknown(false) };
         let now = Photo::of(now).await?;
         // The caret and the pill alone are nothing that moves.
-        if !last.is_still(&now, rect) {
+        if !last.is_still_but(&now, rect, &[]) {
             last.moves(&now, rect, &mut cells);
         }
         (last, looked) = (now, looked + 1);
