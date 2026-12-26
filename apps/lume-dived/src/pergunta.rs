@@ -71,6 +71,33 @@ pub(crate) fn nobody_can(why: &str) -> Option<&'static str> {
     [(NO_DOCS, "Ainda não sei escrever no Google Docs."), (NO_SHEETS, "Ainda não sei escrever nas Planilhas Google.")].into_iter().find(|(known, _)| why.contains(known)).map(|(_, says)| says)
 }
 
+/// What sends something was asked about, or an Enter that does something else, and the user did not say yes.
+const NOT_SENT: &str = ". The Dive did not send it, and the request ends here";
+const NO_ENTER: &str = ". The Dive did not press Enter, and the request ends here";
+
+/// `why` of the question about `vai`, with what did not go out. What the user typed meanwhile went to the window behind the question, and may
+/// have sent the same thing: a model that sees it there would say that it sent it.
+fn without_a_yes(vai: &Vai<'_>, kind: Kind, why: String) -> String {
+    let left = match vai {
+        _ if kind == Kind::Send => NOT_SENT,
+        Vai::Entrada { ops, .. } if crate::escrito::envia(ops) => NO_ENTER,
+        _ => return why,
+    };
+    if [confirm::SAID_NO, confirm::NO_ANSWER].contains(&&*why) { why + left } else { why }
+}
+
+/// What the user reads then. It tells only of what the Dive did.
+pub(crate) fn ends_without_a_yes(why: &str) -> Option<&'static str> {
+    let said_no = why.contains(confirm::SAID_NO);
+    match () {
+        () if why.contains(NOT_SENT) && said_no => Some("Parei: você disse «não», e eu não fiz este envio. Confira na tela se a mensagem foi enviada."),
+        () if why.contains(NOT_SENT) => Some("Parei: não tive a sua resposta a tempo, e eu não fiz este envio. Confira na tela se a mensagem foi enviada."),
+        () if why.contains(NO_ENTER) && said_no => Some("Parei: você disse «não», e eu não apertei Enter. Confira na tela como ficou."),
+        () if why.contains(NO_ENTER) => Some("Parei: não tive a sua resposta a tempo, e eu não apertei Enter. Confira na tela como ficou."),
+        () => None,
+    }
+}
+
 fn cannot_write_on(site: Site) -> Option<&'static str> {
     match site {
         Site::Docs => Some(NO_DOCS),
@@ -146,6 +173,7 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
     if vai.held().is_some_and(|held| !held.is_empty()) {
         return Err(HELD.into());
     }
+    let kind = first.kind;
     let first = &std::sync::Mutex::new(Some(first));
     confirm::until_done(shared, |yes: Option<Yes>| {
         let known = first.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -166,6 +194,7 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
         }
     })
     .await
+    .map_err(|why| without_a_yes(vai, kind, why))
 }
 
 /// Whether the page of the window `id` is the drawing site itself. It was read right before an act of a scene, and before the first one
@@ -2291,6 +2320,23 @@ pub(crate) mod tests {
         }
         for (bin, args) in [("firefox", &["https://exemplo.com/terminal"][..]), ("lume-calc", &[]), ("gtk-launch", &["firefox.desktop"]), ("gio", &["launch", "/usr/share/applications/firefox.desktop"]), ("xdg-open", &["mailto:ana@exemplo.com"]), ("code", &[])] {
             assert!(!is(bin, args), "{bin} {args:?}");
+        }
+    }
+
+    /// Only what sends and an Enter end the request where the user did not say yes, and what the user reads tells of the Dive alone.
+    #[test]
+    fn without_a_yes_what_sends_and_an_enter_end_the_request() {
+        let free = Presas::default();
+        let (enter, click) = (combo(&["Return"]), [DiveInputOp::PointerClick { x: Some(1.0), y: Some(1.0), button: DiveMouseButton::Left, count: 1 }]);
+        let of = |ops| Vai::Entrada { ops, presas: &free, janela: "1" };
+        let lines = Vai::Texto { tudo: "oi\ntudo bem?", presas: &free, janela: "1" };
+        for (vai, kind, tells) in [(of(&enter), Kind::Send, Some("este envio")), (of(&click), Kind::Send, Some("este envio")), (lines, Kind::Send, Some("este envio")), (of(&enter), Kind::Other, Some("apertei Enter")), (of(&click), Kind::Erase, None), (of(&click), Kind::Other, None)] {
+            for (why, begins) in [(confirm::SAID_NO, "Parei: você disse «não», e eu não "), (confirm::NO_ANSWER, "Parei: não tive a sua resposta a tempo, e eu não ")] {
+                let said = ends_without_a_yes(&format!("\"a line\" failed: {}", without_a_yes(&vai, kind, why.into())));
+                assert_eq!(said.is_some(), tells.is_some(), "{kind:?} {why}: {said:?}");
+                assert!(said.is_none_or(|said| said.starts_with(begins) && said.contains(tells.unwrap()) && said.contains("Confira na tela")), "{kind:?} {why}: {said:?}");
+            }
+            assert_eq!(without_a_yes(&vai, kind, CHANGED.into()), CHANGED, "there was a yes");
         }
     }
 

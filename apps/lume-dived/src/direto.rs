@@ -2211,7 +2211,7 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
         }
     };
     // Every other act there would come to the same.
-    this.cannot = went.as_ref().err().and_then(|why| crate::pergunta::nobody_can(why).or(crate::escrito::acaba(why)).or(direct::ends_with(why))).or(this.cannot);
+    this.cannot = went.as_ref().err().and_then(|why| crate::pergunta::nobody_can(why).or(crate::pergunta::ends_without_a_yes(why)).or(crate::escrito::acaba(why)).or(direct::ends_with(why))).or(this.cannot);
     {
         // One that did not go out is none, and the last one that did is still the one before.
         let mut st = shared.lock().await;
@@ -4333,6 +4333,63 @@ pub(crate) mod tests {
                 let missing = &"abcdefghi"[6..];
                 same!(wrong, heard.contains("A box came up while you wrote"), true, "{name}: {heard}");
                 same!(wrong, heard.contains(&format!("What is missing is \\\"{missing}\\\"")), typed.len() == 9, "{name}: {heard}");
+            }
+        }
+        assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// The user did not say yes to what sends, and typed in the window behind the question: the message may be gone, and by their hand. So the model,
+    /// which sees it there, is not asked any more.
+    #[tokio::test]
+    async fn without_a_yes_nobody_says_that_the_dive_sent_it() {
+        use crate::scene::tests::{ADDRESS, OLHAR, element, mostra};
+        const SITE: &str = "https://chat.com/c/1";
+        const DONE: &str = "done \"Enviei.\"\n";
+        let mut wrong = Vec::new();
+        for (name, reply) in [("enter", "type \"oi\"\npress enter\n"), ("click", "click 160 30\n")] {
+            for (answers, reads) in [
+                (true, "Parei: você disse «não», e eu não fiz este envio. Confira na tela se a mensagem foi enviada."),
+                (false, "Parei: não tive a sua resposta a tempo, e eu não fiz este envio. Confira na tela se a mensagem foi enviada."),
+            ] {
+                let name = format!("sem-sim-{name}-{answers}");
+                // A line that does nothing to the message, and then it says that it sent it.
+                let (cli, mind) = direct::tests::writes(&name, &[&[reply], &["scroll 100 150 0 200\n"], &[DONE], &[DONE], &[DONE]], false);
+                let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+                shared.lock().await.config.asks = lume_dive_core::config::Asks::Always;
+                let mut cards = crate::confirm::tests::cards(&*shared.lock().await);
+                let field = || crate::scene::Element { id: 1, role: "entry", states: 1 << crate::scene::STATE_EDITABLE | 1 << crate::scene::STATE_FOCUSED, page: Some(1.0), ..element("Mensagem", 100.0, 100.0, false) };
+                crate::actions::tests::describe_app(move || {
+                    let mut cena = Scene::empty(1, None, "");
+                    let button = crate::scene::Element { id: 2, page: Some(1.0), ..element("Enviar", 300.0, 50.0, false) };
+                    (cena.window_id, cena.app_id, cena.elements) = ("1".into(), "firefox".into(), vec![field(), button]);
+                    cena
+                });
+                ADDRESS.set(Some(SITE));
+                OLHAR.set(Some(Box::new(move |id| Some(mostra(id, Some(SITE), Some(&field()), &[])))));
+                let mut questions = 0;
+                let (_, ok, summary) = {
+                    let mut ended = std::pin::pin!(ends(&shared, task));
+                    loop {
+                        tokio::select! {
+                            ended = &mut ended => break ended,
+                            Some((_, answer)) = cards.recv() => {
+                                questions += 1;
+                                if answers {
+                                    tokio::time::sleep(crate::confirm::TOO_SOON + Duration::from_millis(20)).await;
+                                    answer.send(false).unwrap();
+                                }
+                            }
+                        }
+                    }
+                };
+                OLHAR.take();
+                ADDRESS.set(None);
+                crate::actions::tests::describe_screen(None);
+                let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+                let went = direct::tests::sent(&seen).iter().filter(|op| op["type"] == "pointer_click" || op["type"] == "key_combo").count();
+                let rounds = asked.lines().filter(|line| !line.is_empty()).count();
+                same!(wrong, (questions, went, rounds), (1, 0, 1), "{name}: {summary}: {asked}");
+                same!(wrong, (ok, summary.as_str()), (false, reads), "{name}: {asked}");
             }
         }
         assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
