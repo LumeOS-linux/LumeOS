@@ -935,6 +935,57 @@ fn button(down: bool) -> Event {
     Event::Mouse(if down { mouse::Event::ButtonPressed(left) } else { mouse::Event::ButtonReleased(left) })
 }
 
+/// Where the bar that says what is selected says it.
+#[derive(Default)]
+struct SaidSelected(Option<Rectangle>);
+
+impl Operation for SaidSelected {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+        operate(self);
+    }
+
+    fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+        if text.contains("” selected") {
+            self.0 = Some(bounds);
+        }
+    }
+}
+
+/// The bar that says what is selected lies over the last items: a press there
+/// is of none of them, nor does it change what is selected; the wheel turned
+/// there goes on scrolling them.
+#[test]
+fn a_press_on_what_says_the_selection_is_of_nothing_under_it() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, false);
+        let (name, at) = sim.middle();
+        sim.press(at);
+        sim.event(button(false));
+        assert_eq!(sim.selected(), [name.clone()]);
+        let mut said = SaidSelected::default();
+        sim.ui(|ui, renderer, _| ui.operate(renderer, &mut said));
+        let bar = said.0.expect("the bar");
+        // All along it: whatever of an item is there, its star too.
+        for i in 0..=20 {
+            let on_it = Point::new(bar.x + bar.width * i as f32 / 20.0, bar.center_y());
+            for which in [mouse::Button::Left, mouse::Button::Right, mouse::Button::Middle] {
+                sim.app.last_click = None;
+                sim.point(on_it);
+                let down = sim.asked(Event::Mouse(mouse::Event::ButtonPressed(which)));
+                let up = sim.asked(Event::Mouse(mouse::Event::ButtonReleased(which)));
+                let heard: Vec<_> = down.into_iter().chain(up).filter(|m| !matches!(m, Message::None)).collect();
+                assert!(heard.is_empty(), "{view:?}, {which:?} at {on_it:?}: {heard:?}");
+            }
+        }
+        assert_eq!((sim.selected(), sim.app.menu.is_some()), (vec![name], false), "{view:?}");
+        let on_it = Point::new(bar.center_x(), bar.center_y());
+        let was = sim.look().pane.expect("the listing").1.y;
+        let mut turned = Gliding::new(sim, on_it);
+        turned.frames(1000);
+        assert!(turned.y() > was + 10.0, "{view:?}: {} after {was}", turned.y());
+    }
+}
+
 /// A click the app hears late is of the file it was made on, not of the one
 /// the pointer is on by then: in the window, and in Open and Save.
 #[test]
