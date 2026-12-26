@@ -1906,9 +1906,10 @@ pub(crate) mod tests {
         }
         // With a key held nobody can answer, and then it does not go.
         assert!(antes(&shared, &Vai::Entrada { ops: &keys[1], presas: &held, janela: "s" }, None).await.is_err());
-        // The calculator adds up as ever.
+        // The calculator adds up as ever. As long as it tells nothing of itself its letters are asked about, as in any other app.
         let shared = shows("calc", "test:lume-calc", When::Always).await;
-        for vai in [Vai::Texto { tudo: "12+30", presas: &free, janela: "s" }, key(1), key(2)] {
+        assert!(weigh(&shared, &Vai::Texto { tudo: "12+30", presas: &free, janela: "s" }, None, false).await.unwrap().is_some());
+        for vai in [key(1), key(2)] {
             assert_eq!(antes(&shared, &vai, None).await, Ok(Resposta::Livre));
         }
     }

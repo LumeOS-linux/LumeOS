@@ -4822,8 +4822,8 @@ pub(crate) mod tests {
             ("tab", "firefox", vec!["press ctrl+t\n"], NEVER, false, 1, None),
             ("wheel", "firefox", vec!["scroll 100 50 0 200\n"], NEVER, false, 1, None),
             ("of-the-browser", "firefox", vec!["click 100 50\n"], NEVER, true, 1, None),
-            // Which page it would close nobody can tell.
-            ("closes", "firefox", vec!["press ctrl+w\n"], NEVER, false, 0, None),
+            // To close a tab is asked about as ever, and here nothing is.
+            ("closes", "firefox", vec!["press ctrl+w\n"], NEVER, false, 1, None),
             // It comes while the Dive waits, and then it is another page than in the picture. And one that was there all along.
             ("late", "firefox", vec!["type \"oi\"\n", "type \"oi\"\n"], 150, false, 1, None),
             ("there", "firefox", vec!["type \"oi\"\n"], 0, false, 1, None),

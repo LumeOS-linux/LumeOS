@@ -363,7 +363,8 @@ pub(crate) mod tests {
             ("late", vec![OPENS, "type \"bom q\"\n"], usize::MAX, "bom q", None),
             ("never", vec![OPENS, "type \"bom q\"\n"], usize::MAX, "", None),
         ] {
-            let name = format!("lancador-{name}");
+            // Of a lume-comp that has more than windows.
+            let name = format!("has-screen-lancador-{name}");
             let opens = replies[0] == OPENS;
             let next: Vec<[&str; 1]> = replies.into_iter().map(|one| [one]).collect();
             let replies: Vec<&[&str]> = next.iter().map(|one| &one[..]).chain([&[DONE][..], &[DONE], &[DONE]]).collect();
