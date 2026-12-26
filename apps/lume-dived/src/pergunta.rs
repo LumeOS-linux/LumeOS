@@ -9,6 +9,9 @@
 //! that commands agents, a box that runs a line, and a window whose program nobody can tell. Where a page does not say whether it has a
 //! terminal inside, the question says that it may.
 //!
+//! A drawing tells nothing of what is in it, and may be the screen of another computer: whatever goes there is asked about, by the pointer
+//! and by the keyboard. One place is let go: the drawing site itself, by its address, when the user asked for a drawing. See `desenho.rs`.
+//!
 //! What it cannot see: a box of that kind that is no window, a terminal in a page that says it is something else, a button that says one
 //! thing and does another, one drawn inside a drawing, and a page that acts by itself.
 
@@ -29,7 +32,8 @@ use crate::direct::SCREEN;
 use crate::lumeos_apps::{self, Closing, OWN_LOCK, Typed};
 use crate::porta::{Presas, Resposta, Vai};
 use crate::risk::{self, Around, Kind, Link, Press, Target, Verdict};
-use crate::scene::{Element, Scene, SceneClient, Terminal};
+use crate::scene::{Element, Scene, SceneClient, Spot, Terminal};
+use crate::trava;
 
 /// To read the window may not hold the act longer: what is not known by then is asked about.
 const READS_WITHIN: Duration = Duration::from_millis(300);
@@ -43,6 +47,7 @@ pub(crate) const LINE_UNSEEN: &str = "refused: Enter may run what is written the
 pub(crate) const RUNS_LATER: &str = "refused: that is a file that the system runs by itself or as a program. The direct Dive neither writes nor names one; the user does that";
 pub(crate) const PASTE_UNSEEN: &str = "refused: what is pasted in Settings may be a command, and the Dive cannot show it to the user. Nothing was pasted; write the text";
 const NOT_KNOWN: &str = "refused: the direct Dive does not do this to a window or to the desktop";
+const NO_BOARD: &str = "refused: a scene goes only to the page of the drawing site itself, and this is another one";
 const HAS_CONTROLS: &str = "refused: the text has signs that are keys and not letters. Nothing was typed";
 
 /// Whether what is written in a window may run: a terminal, or an app that commands one or an agent. The other programs that the old Dive
@@ -134,15 +139,29 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
     .await
 }
 
-/// Whether to let go of a drag at `ponto` would be asked about only because nobody tells what is there, as with a stroke on a board that
-/// this Dive does not know.
-pub(crate) async fn nao_se_sabe(shared: &Arc<Mutex<SharedState>>, ponto: (f64, f64), janela: &str) -> bool {
+/// Whether the page of the window `id` is the drawing site itself. It was read right before an act of a scene, and before the first one
+/// nobody did.
+pub(crate) async fn is_on_the_board(shared: &Arc<Mutex<SharedState>>, id: &str) -> bool {
+    let (client, wm, known) = {
+        let st = shared.lock().await;
+        (st.scene_client.clone(), st.wm_state.clone(), trava::page_of(&st, id))
+    };
+    match (known, wm.windows.iter().find(|w| w.id == id)) {
+        (Some(address), _) => crate::quadro::is_its_address(&address),
+        (None, Some(window)) => client.is_on_the_board(window, &wm).await,
+        (None, None) => false,
+    }
+}
+
+/// Whether to drag from the first of `pontos` to the other would be asked about only because nobody tells what is there, as with a stroke on
+/// a board that this Dive does not know.
+pub(crate) async fn nao_se_sabe(shared: &Arc<Mutex<SharedState>>, pontos: ((f64, f64), (f64, f64)), janela: &str) -> bool {
     let when = shared.lock().await.config.asks;
     if when == When::Never {
         return false;
     }
     let seen = Seen::of(shared, janela, None).await.kept_out(when == When::AlwaysNeverTerminal);
-    seen.may_reach().is_ok() && seen.drop_on(ponto).await.is_some_and(|name| name.trim().is_empty())
+    seen.may_reach().is_ok() && seen.drag(pontos.0, pontos.1).await.is_some_and(|name| name.trim().is_empty())
 }
 
 /// Before a drag that went out step by step lets go at `ponto`, where the button is still down and nobody can be asked: an `Err` says that
@@ -247,6 +266,26 @@ fn as_shortcuts(ops: &[DiveInputOp], held: &Presas) -> Vec<DiveInputOp> {
     out
 }
 
+/// Where a wheel turns with Ctrl, Shift or Alt down, `held` before `ops` or in them, and with which: then it does more than to scroll.
+fn turns_with_a_key(ops: &[DiveInputOp], held: &Presas) -> Option<(Option<(f64, f64)>, &'static str)> {
+    let (mut down, mut at) = (held.teclas.clone(), held.ponteiro);
+    for op in ops {
+        match op {
+            DiveInputOp::PointerMoveAbs { x, y } => at = Some((*x, *y)),
+            DiveInputOp::KeySym { keysym, pressed: true } => down.push(keysym.clone()),
+            DiveInputOp::KeySym { keysym, pressed: false } => down.retain(|key| keys::canonical(key) != keys::canonical(keysym)),
+            DiveInputOp::PointerScroll { .. } => {
+                let with = down.iter().filter_map(|key| keys::canonical(key)).find(|key| is_modifier(key) && !keys::is_super(key));
+                if let Some(key) = with {
+                    return Some((at, key));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// What `ops`, as [`as_shortcuts`] gives them, press and type, with the pointer `at`. To move, to scroll and to let go are no acts.
 fn acts_of(ops: &[DiveInputOp], mut at: Option<(f64, f64)>) -> Vec<Act> {
     let mut acts = Vec::new();
@@ -283,6 +322,10 @@ enum Focus {
     Unknown,
     /// The app describes nothing at all.
     Mute,
+    /// A drawing, a field that a page laid over one, or nobody can tell whether it is that.
+    Drawing,
+    /// The board of the drawing site, and the user asked for a drawing.
+    Board,
 }
 
 impl Focus {
@@ -324,11 +367,18 @@ fn weigh_keys(keys: &[&str], focus: Focus, all: bool) -> Weight {
     if held.iter().any(|key| keys::is_super(key)) {
         return Weight::Asks(Kind::Other);
     }
+    if focus == Focus::Drawing {
+        return Weight::Asks(match key {
+            "Return" | "KP_Enter" => Kind::Send,
+            "Delete" | "BackSpace" => Kind::Erase,
+            _ => Kind::Other,
+        });
+    }
     let moves = matches!(key, "Escape" | "Tab" | "Up" | "Down" | "Left" | "Right" | "Home" | "End" | "Page_Up" | "Page_Down");
     match (ctrl, alt, key) {
         (false, false, _) if moves => Weight::Goes,
         (_, _, "Return" | "KP_Enter") => match focus {
-            Focus::Search if held.is_empty() => Weight::Goes,
+            Focus::Search | Focus::Board if held.is_empty() => Weight::Goes,
             Focus::Control => Weight::Asks(Kind::Other),
             _ => Weight::Asks(Kind::Send),
         },
@@ -346,7 +396,7 @@ fn weigh_keys(keys: &[&str], focus: Focus, all: bool) -> Weight {
         (false, true, "Left" | "Right" | "Home") => Weight::Goes,
         (false, false, "F3" | "F5" | "F11") => Weight::Goes,
         // A letter, a digit, a sign or a space: in a field it is written, and anywhere else it may be a shortcut.
-        (false, false, key) if key == "space" || !key.starts_with('F') || key.len() == 1 => if focus.is_field() { Weight::Goes } else { Weight::Asks(Kind::Other) },
+        (false, false, key) if key == "space" || !key.starts_with('F') || key.len() == 1 => if focus.is_field() || focus == Focus::Board { Weight::Goes } else { Weight::Asks(Kind::Other) },
         _ if shift && focus.is_field() && !ctrl && !alt => Weight::Goes,
         _ => Weight::Asks(Kind::Other),
     }
@@ -561,7 +611,39 @@ impl Seen {
         scene.focused_field().or_else(|| scene.elements.iter().find(|e| e.states >> crate::scene::STATE_FOCUSED & 1 == 1 && !e.offscreen))
     }
 
+    /// What has the keyboard, with a drawing told from all the rest.
     async fn focus(&self) -> Focus {
+        let told = self.listed_focus().await;
+        let Some(window) = self.window.as_ref().filter(|w| !is_ours(w)) else { return told };
+        let element = self.focused();
+        if let Some(element) = element
+            && !self.client.in_page(element).await
+        {
+            // The bars of a browser, and the fields of an app that describes them.
+            return told;
+        }
+        match self.client.under_the_keyboard(self.scene.as_deref(), window, &self.wm, element).await {
+            Spot::Told => told,
+            Spot::Drawing { board: true } if self.may_draw() => Focus::Board,
+            Spot::Drawing { .. } | Spot::Untold => Focus::Drawing,
+        }
+    }
+
+    /// The user asked for a drawing, in their own words.
+    fn may_draw(&self) -> bool {
+        crate::direto::is_to_draw(&self.asked)
+    }
+
+    /// Whether what is under `at` may take a press without a question, for all that it is a drawing. `None`: it is none.
+    fn drawing(&self, spot: Spot, in_doubt: bool) -> Option<bool> {
+        match spot {
+            Spot::Told => None,
+            Spot::Drawing { board } => Some(board && self.may_draw()),
+            Spot::Untold => in_doubt.then_some(false),
+        }
+    }
+
+    async fn listed_focus(&self) -> Focus {
         let Some(scene) = self.scene.as_ref() else { return Focus::Unknown };
         let Some(element) = self.focused() else { return if scene.describes_itself() { Focus::Unknown } else { Focus::Mute } };
         if !element.is_editable() {
@@ -666,8 +748,9 @@ impl Seen {
     /// What is asked about a press at `at`. A key that is held does not count: with Ctrl or Shift a click takes one more, and what is asked
     /// about without it is with it too.
     async fn press(&self, at: Option<(f64, f64)>, button: DiveMouseButton, (ops, whole): (&[DiveInputOp], &[DiveInputOp])) -> Result<Option<Subject>, String> {
-        // It opens a menu, whose entries are judged when one is pressed.
-        if button == DiveMouseButton::Right {
+        // It opens a menu, whose entries are judged when one is pressed. Of what is on a drawing nobody knows that: there it may paste.
+        let right = button == DiveMouseButton::Right;
+        if right && self.window.as_ref().is_none_or(is_ours) {
             return Ok(None);
         }
         if let Some(window) = &self.window {
@@ -693,16 +776,18 @@ impl Seen {
             None if scene.menu_open() => return confirm::subject(&self.client, unknown).await.map(Some),
             None => match self.client.words_at(scene, &self.wm, point).await {
                 Some(words) => (words, true),
+                None if self.drawing(self.client.spot(scene, &self.wm, point, None).await, true) == Some(true) => return Ok(None),
                 None => return confirm::subject(&self.client, unknown).await.map(Some),
             },
         };
-        let (text, in_page, terminal, link, danger, draft) = tokio::join!(
+        let (text, in_page, terminal, link, danger, draft, spot) = tokio::join!(
             self.client.text_around(&element),
             self.client.in_page(&element),
             self.client.terminal(&element),
             async { if element.role == "link" { self.client.link_of(&element).await } else { None } },
             self.client.is_marked_dangerous(&element),
             actions::has_draft(&self.client, scene, &element),
+            self.client.spot(scene, &self.wm, point, Some(&element)),
         );
         let text = text.unwrap_or_default();
         if self.never && terminal == Terminal::Yes {
@@ -710,6 +795,12 @@ impl Seen {
         }
         if self.never && terminal == Terminal::Untold && in_page && button == DiveMouseButton::Middle {
             return self.in_a_doubt(None, (None, None), ops).await;
+        }
+        match self.drawing(spot, in_page) {
+            Some(true) => return Ok(None),
+            Some(false) => return confirm::subject(&self.client, unknown).await.map(Some),
+            None if right => return Ok(None),
+            None => {}
         }
         // To click where a terminal inside a page takes its keys runs nothing.
         let field = element.is_editable() || terminal == Terminal::Yes;
@@ -746,18 +837,52 @@ impl Seen {
         confirm::subject(&self.client, at).await.map(Some)
     }
 
+    /// What it means to drag from `from` to `to`, when that has to be asked: the name of what is there, if it has one.
+    async fn drag(&self, from: (f64, f64), to: (f64, f64)) -> Option<String> {
+        let ends = self.drop_on(to).await;
+        // What has a name says more to the user than what has none.
+        if ends.is_none() && self.window.as_ref().is_some_and(|w| !is_ours(w)) && self.takes_a_grip(from).await {
+            return Some(String::new());
+        }
+        ends
+    }
+
+    /// Whether to take hold of what is at `at` has to be asked about: that is a drawing, or nobody tells what it is.
+    async fn takes_a_grip(&self, at: (f64, f64)) -> bool {
+        let Some(scene) = &self.scene else { return true };
+        let element = match self.client.element_under(scene, &self.wm, at).await {
+            Some(element) => Some(element),
+            None => self.client.words_at(scene, &self.wm, at).await,
+        };
+        let in_doubt = match &element {
+            Some(element) => self.client.in_page(element).await,
+            None => true,
+        };
+        match self.drawing(self.client.spot(scene, &self.wm, at, element.as_ref()).await, in_doubt) {
+            Some(goes) => !goes,
+            None => element.is_none(),
+        }
+    }
+
     /// What it means to let go of a drag at `to`, when that has to be asked: the name of what is there, if it has one.
     async fn drop_on(&self, to: (f64, f64)) -> Option<String> {
         let Some(scene) = &self.scene else { return Some(String::new()) };
         let element = match self.client.element_under(scene, &self.wm, to).await {
             Some(element) => element,
             None => match self.client.words_at(scene, &self.wm, to).await {
-                // To let go over a text selects it.
-                Some(words) => return takes_what_is_dropped(&words.name).then_some(words.name),
-                None => return Some(String::new()),
+                Some(words) => match self.drawing(self.client.spot(scene, &self.wm, to, Some(&words)).await, true) {
+                    Some(goes) => return (!goes).then(String::new),
+                    // To let go over a text selects it.
+                    None => return takes_what_is_dropped(&words.name).then_some(words.name),
+                },
+                None => return (self.drawing(self.client.spot(scene, &self.wm, to, None).await, true) != Some(true)).then(String::new),
             },
         };
-        let harmless = matches!(element.role, "canvas" | "drawing" | "drawing area" | "slider" | "scrollbar") || element.is_editable();
+        let in_page = self.client.in_page(&element).await;
+        if let Some(goes) = self.drawing(self.client.spot(scene, &self.wm, to, Some(&element)).await, in_page) {
+            return (!goes).then(String::new);
+        }
+        let harmless = matches!(element.role, "slider" | "scrollbar") || element.is_editable();
         (!harmless && (element.name.trim().is_empty() || takes_what_is_dropped(&element.name))).then_some(element.name)
     }
 
@@ -799,6 +924,10 @@ impl Seen {
             return self.own(InApp::PressInEditor, Kind::Other, (self.title(), String::new(), None), &op, None).await.map(Some);
         }
         let editor = self.window.as_ref().is_some_and(lumeos_apps::is_editor);
+        if focus == Focus::Drawing {
+            // The user reads all of it: nobody sees where it goes.
+            return self.own(InApp::WriteBlind, Kind::Other, shows(all, FORM_MAX)?, &op, None).await.map(Some);
+        }
         if hands.all && (focus == Focus::Lines || editor) {
             return self.own(InApp::ChangeAll, Kind::Erase, (self.title(), String::new(), None), &op, None).await.map(Some);
         }
@@ -816,7 +945,7 @@ impl Seen {
 
 fn is_nameless(target: &Target, inside: &[&str]) -> bool {
     let says = |text: &str| text.chars().any(char::is_alphanumeric);
-    !says(target.name) && !inside.iter().any(|text| says(text)) && !["+", "-", "−", "–"].contains(&target.name.trim()) && !matches!(target.role, "canvas" | "drawing" | "drawing area" | "slider" | "checkbox" | "radio")
+    !says(target.name) && !inside.iter().any(|text| says(text)) && !["+", "-", "−", "–"].contains(&target.name.trim()) && !matches!(target.role, "slider" | "checkbox" | "radio")
 }
 
 /// Whether a place takes what is dropped on it away, by its name.
@@ -851,7 +980,8 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
         return Err(why.into());
     }
     match vai {
-        Vai::Brilho | Vai::Cena { .. } => Ok(None),
+        Vai::Brilho => Ok(None),
+        Vai::Cena { janela } => if is_on_the_board(shared, janela).await { Ok(None) } else { Err(NO_BOARD.into()) },
         Vai::Janela(WmAction::CloseWindow { id }) => {
             refresh_windows(shared).await;
             confirm::closing_always(&*shared.lock().await, id)
@@ -875,10 +1005,10 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
             seen.text(tudo, &hands, focus).await
         }
         Vai::Arrasto { pontos, janela, .. } => {
-            let Some(to) = pontos.last() else { return Ok(None) };
+            let Some((from, to)) = pontos.first().zip(pontos.last()) else { return Ok(None) };
             let seen = Seen::of(shared, janela, cena).await.kept_out(never);
             seen.may_reach()?;
-            let Some(name) = seen.drop_on(*to).await else { return Ok(None) };
+            let Some(name) = seen.drag(*from, *to).await else { return Ok(None) };
             // The points say where from and where to: another drag is another question.
             let ops: Vec<DiveInputOp> = pontos.iter().map(|&(x, y)| DiveInputOp::PointerMoveAbs { x, y }).collect();
             seen.own(InApp::DropOn, Kind::Other, (name, String::new(), None), &ops, None).await.map(Some)
@@ -886,6 +1016,11 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
         Vai::Entrada { ops, presas, janela } => {
             let whole = &as_shortcuts(ops, presas)[..];
             let acts = acts_of(whole, presas.ponteiro);
+            if let Some((at, key)) = turns_with_a_key(ops, presas)
+                && let Some(asks) = weigh_a_turn(shared, (janela, cena.clone()), (at, key), ops, never).await?
+            {
+                return if acts.is_empty() { Ok(Some(asks)) } else { Err(TOGETHER.into()) };
+            }
             // To move and to scroll are no acts, and there they are left out too. What goes up goes out always.
             if acts.is_empty() && (!never || ops.iter().all(lets_go)) {
                 return Ok(None);
@@ -895,7 +1030,8 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
             let in_doubt = acts.iter().any(|act| !matches!(act, Act::Press { .. })) && seen.may_type().await?;
             let mut hands = shared.lock().await.confirm.hands(janela);
             hands.opens = seen.opens_the_line();
-            let mut focus = seen.focus().await;
+            // A click does not depend on what has the keyboard.
+            let mut focus = if acts.iter().any(|act| !matches!(act, Act::Press { .. })) { seen.focus().await } else { Focus::Unknown };
             let mut asks = None;
             for act in acts {
                 let found = match &act {
@@ -921,6 +1057,28 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
             Ok(asks)
         }
     }
+}
+
+/// What is asked about a wheel that turns at `at` with `key` down, in the window `id`: over a drawing nobody knows what that does.
+async fn weigh_a_turn(shared: &Arc<Mutex<SharedState>>, (id, cena): (&str, Option<Arc<Scene>>), (at, key): (Option<(f64, f64)>, &str), ops: &[DiveInputOp], never: bool) -> Result<Option<Subject>, String> {
+    let seen = Seen::of(shared, id, cena).await.kept_out(never);
+    seen.may_reach()?;
+    if seen.window.as_ref().is_none_or(is_ours) {
+        return Ok(None);
+    }
+    let spot = match (&seen.scene, at) {
+        (Some(scene), Some(at)) => seen.client.spot(scene, &seen.wm, at, seen.client.element_under(scene, &seen.wm, at).await.as_ref()).await,
+        _ => Spot::Untold,
+    };
+    if seen.drawing(spot, true) != Some(false) {
+        return Ok(None);
+    }
+    seen.own(InApp::PressBlind, Kind::Other, (seen.title(), String::new(), None), ops, Some(format!("{} e giro a roda do mouse", spoken(&[key])))).await.map(Some)
+}
+
+/// An app of LumeOS, by the file that runs: it draws no screen of another computer, and has rules of its own.
+fn is_ours(w: &WmWindow) -> bool {
+    app_of_lumeos(w).is_some() || lumeos_apps::is_one(w)
 }
 
 /// [`takes_commands`], of the window `id` as it was last told. It is looked at again once the windows were read anew.
@@ -1297,10 +1455,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_button_without_words_is_nameless_and_a_drawing_is_not_a_button() {
+    fn a_button_without_words_is_nameless() {
         let named = |name, role| Target { name, role, ..Target::default() };
         assert!(is_nameless(&named("", "button"), &[]) && is_nameless(&named("\u{f1f8}", "button"), &[" "]));
-        assert!(!is_nameless(&named("", "button"), &["Fechar"]) && !is_nameless(&named("+", "button"), &[]) && !is_nameless(&named("", "canvas"), &[]));
+        assert!(!is_nameless(&named("", "button"), &["Fechar"]) && !is_nameless(&named("+", "button"), &[]));
         assert!(takes_what_is_dropped("Lixeira") && takes_what_is_dropped("Trash") && !takes_what_is_dropped("Fotos de 2025"));
     }
 
@@ -1317,6 +1475,11 @@ pub(crate) mod tests {
 
     fn terminal() -> WmWindow {
         WmWindow { id: "1".into(), app_id: "foot".into(), title: "ana@casa".into(), focused: true, width: 800, height: 600, ..WmWindow::default() }
+    }
+
+    /// The question about `vai`, as the user reads it, where the Dive keeps out of terminals.
+    pub(crate) async fn asked_about(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> Result<Option<String>, String> {
+        weigh(shared, vai, None, true).await.map(|asks| asks.map(|asks| line(&asks)))
     }
 
     /// What has the keyboard in the window `id`, read from its app.

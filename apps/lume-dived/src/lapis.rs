@@ -284,6 +284,10 @@ impl Lapis {
     async fn seen_by(shared: &Arc<Mutex<SharedState>>, scene: Arc<Scene>, eyes: Eyes) -> Option<Self> {
         let board = Board::of(&scene)?;
         let window = daemon::in_front(&shared.lock().await.wm_state).filter(|w| scene.window_id.is_empty() || w.id == scene.window_id)?.id.clone();
+        // By its address too: another page may have the title and the tools.
+        if !crate::pergunta::is_on_the_board(shared, &window).await {
+            return None;
+        }
         Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, told: false, drew: 0, by_corners: false, unclosed: false, queue: Queue::new(), stuck: false })
     }
 

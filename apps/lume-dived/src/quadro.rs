@@ -121,6 +121,13 @@ const EXCALIDRAW: Board = Board {
     sizes: [&["Medium", "Médio"], &["Large", "Grande"]],
 };
 
+/// Whether `address` is of the drawing site itself: its host and no other, by https and at its own port. What a title says does not count.
+pub(crate) fn is_its_address(address: &str) -> bool {
+    const HOST: &str = "excalidraw.com";
+    let Ok(url) = reqwest::Url::parse(address.trim()) else { return false };
+    url.scheme() == "https" && url.host_str() == Some(HOST) && url.port().is_none() && url.username().is_empty() && url.password().is_none()
+}
+
 impl Board {
     /// The one that the window shows. It has to have all of its tools at hand: a small window hides them.
     pub(crate) fn of(scene: &Scene) -> Option<&'static Self> {

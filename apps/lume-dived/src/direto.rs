@@ -882,7 +882,7 @@ fn asks_for_a_drawing(request: &str) -> bool {
 }
 
 /// Whether `request` is to make a drawing, and not only about one: «apaga o desenho» needs no room.
-fn is_to_draw(request: &str) -> bool {
+pub(crate) fn is_to_draw(request: &str) -> bool {
     const DRAWS: &[&str] = &["desenha", "desenhe", "desenhar", "desenhando", "ilustra", "ilustre", "ilustrar", "rabisca", "rabisque", "rabiscar", "draw", "sketch"];
     const MAKES: &[&str] = &["faz", "faca", "fazer", "cria", "crie", "criar", "monta", "monte", "montar", "make", "create"];
     let plain = normalize_pt(request);
@@ -1299,7 +1299,7 @@ impl Round {
             let known = wm.windows.iter().any(|w| w.id == window && crate::quadro::Board::is_titled(&w.title));
             (window, known)
         };
-        crate::pergunta::nao_se_sabe(shared, to, &window).await.then_some(known)
+        crate::pergunta::nao_se_sabe(shared, (from, to), &window).await.then_some(known)
     }
 
     /// The lines after this one are for what was opened since `at`, if anything was.
@@ -3288,8 +3288,8 @@ pub(crate) mod tests {
             ("nameless", cat, "Pintura", PATH, on("", "item"), false, Some(NO_BOARD), 1, false),
             // The page is still loading: the model looks at it once more, and then it is over.
             ("loads", cat, BOARD, PATH, blank(), false, Some(NOT_READY), 2, false),
-            // The first one ends over a field, where that takes nothing away, and the second where nobody tells.
-            ("second", cat, "Pintura", "path 60 55 90 80 60 105\npath 60 55 200 50", on("Nome", "entry"), false, Some(STAYS), 1, true),
+            // The first one begins and ends over a field, where that takes nothing away, and the second ends where nobody tells.
+            ("second", cat, "Pintura", "path 60 105 90 80 60 105\npath 60 105 200 50", on("Nome", "entry"), false, Some(STAYS), 1, true),
             ("named", cat, "Pintura", PATH, on("Lixeira", "item"), false, None, 0, false),
             ("no-drawing", "arrasta a foto", "Pintura", PATH, blank(), false, None, 0, false),
             ("asks-never", cat, "Pintura", PATH, blank(), true, None, 0, true),
