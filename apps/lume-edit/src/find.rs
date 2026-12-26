@@ -23,6 +23,7 @@ use cosmic_text::{Cursor, Edit, Selection, with_new_lines};
 use lume_ui::glass;
 use lume_ui::symbol::{Symbol, sym, symbol};
 use lume_ui::text::{self, Style};
+use lume_ui::told;
 use regex::Regex;
 
 use crate::chrome::{self, Slide};
@@ -377,8 +378,8 @@ impl Find {
             Some(p) => nevoa::steps(back, on, p),
             None => glass::group(
                 vec![
-                    chrome::icon_button(sym::CHEVRON_LEFT, false, back, &cap),
-                    chrome::icon_button(sym::CHEVRON_RIGHT, false, on, &cap),
+                    chrome::icon_button(sym::CHEVRON_LEFT, "Previous", false, back, &cap),
+                    chrome::icon_button(sym::CHEVRON_RIGHT, "Next", false, on, &cap),
                 ],
                 cap,
             )
@@ -665,9 +666,9 @@ fn letters<'a>(label: &'static str) -> Element<'a, Message> {
 /// An option at a field's right end: in the accent while it is on.
 fn option<'a>(content: Element<'a, Message>, tip: &'static str, on: bool, press: Message, look: &Look) -> Element<'a, Message> {
     if let Some(p) = &look.nevoa {
-        return nevoa::option(content, tip, on, press, p);
+        return told::ticked(on, nevoa::option(content, tip, on, press, p));
     }
-    let tip = text::body(tip);
+    let (name, tip) = (tip, text::body(tip));
     let look = *look;
     let style = move |plate: f32| {
         let mut s = widget::button::Style::new();
@@ -688,6 +689,7 @@ fn option<'a>(content: Element<'a, Message>, tip: &'static str, on: bool, press:
             pressed: Box::new(move |_, _| style(0.12)),
         })
         .on_press(press);
+    let button = told::ticked(on, told::called(name, button));
     widget::tooltip(button, tip, widget::tooltip::Position::Bottom).into()
 }
 

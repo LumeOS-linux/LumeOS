@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The window tells what is in it to who reads it (`lume_ui::TELLS_ITS_WINDOWS`).
+a11y = ["lume-ui/a11y", "cosmic-edit/a11y"]
+
 [dependencies]
 libcosmic.workspace = true
 cosmic-edit.workspace = true

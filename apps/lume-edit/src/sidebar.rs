@@ -395,7 +395,7 @@ fn row<'a>(
         s
     };
     let rest = if on { 0.10 } else { 0.0 };
-    widget::button::custom(content.height(Length::Fill))
+    let place = widget::button::custom(content.height(Length::Fill))
         .width(Length::Fill)
         .height(ROW_H)
         .padding(Padding { top: 0.0, right: ROW_PAD, bottom: 0.0, left })
@@ -405,8 +405,8 @@ fn row<'a>(
             hovered: Box::new(move |_, _| style(if on { rest } else { 0.05 })),
             pressed: Box::new(move |_, _| style(rest + 0.05)),
         })
-        .on_press(crate::Message::Sidebar(press))
-        .into()
+        .on_press(crate::Message::Sidebar(press));
+    lume_ui::told::chosen(on, place)
 }
 
 /// The top folder of the project `path` is in, or its own folder. The home

@@ -239,9 +239,9 @@ impl State {
         .width(Length::Fill);
 
         let card = lume_ui::popover_card(content).width(Length::Fixed(CARD_WIDTH));
-        let card = widget::mouse_area(card).on_press(crate::Message::Recent(Message::Swallow));
+        let card = widget::mouse_area(card).only_covers().on_press(crate::Message::Recent(Message::Swallow));
 
-        widget::mouse_area(
+        lume_ui::told::called("Close the list", widget::mouse_area(
             widget::container(card)
                 // Under the open button.
                 .padding([lume_ui::framed::STRIP_H - 2.0, crate::chrome::OPEN_X, 0.0, 0.0])
@@ -249,8 +249,7 @@ impl State {
                 .height(Length::Fill)
                 .align_x(Alignment::End),
         )
-        .on_press(crate::Message::Recent(Message::Close))
-        .into()
+        .on_press(crate::Message::Recent(Message::Close)))
     }
 
     fn filtered(&self) -> impl Iterator<Item = &Entry> {

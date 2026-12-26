@@ -172,7 +172,7 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
         let under = lifted(set, &p);
         let place = Lift::new(button, if raised { under } else { Relief { shadows: Default::default(), ..under } }, t.radius);
         // A place is as wide as the sidebar, which ends where it does.
-        let place = focus::ring(place, t.radius, &p).inside();
+        let place = crate::told::chosen(self.chosen, focus::ring(place, t.radius, &p).inside());
         let Some((name, message)) = self.closes else { return stop::chosen(place, self.chosen) };
         let close = container(super::tabs::close(set, &p, p.fg_subtle, name, message.clone()))
             .align_right(Length::Fill)
