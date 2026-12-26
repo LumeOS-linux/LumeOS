@@ -380,6 +380,10 @@ struct Shown<'a, 'b, M> {
 }
 
 impl<M> overlay::Overlay<M, cosmic::Theme, cosmic::Renderer> for Shown<'_, '_, M> {
+    fn is_tip(&self) -> bool {
+        true
+    }
+
     fn layout(&mut self, renderer: &cosmic::Renderer, bounds: Size) -> layout::Node {
         let mut tip = self.tip.as_widget_mut().layout(self.tree, renderer, &layout::Limits::new(Size::ZERO, Size::INFINITE));
         self.is_tall = false;

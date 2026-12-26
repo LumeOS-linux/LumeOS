@@ -90,6 +90,12 @@ where
         None
     }
 
+    /// lume: whether it is only words by the pointer, which take no click and
+    /// hide nothing that was about to be pressed.
+    fn is_tip(&self) -> bool {
+        false
+    }
+
     /// The index of the overlay.
     ///
     /// Overlays with a higher index will be rendered on top of overlays with

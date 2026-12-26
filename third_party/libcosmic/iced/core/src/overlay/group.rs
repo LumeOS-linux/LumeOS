@@ -152,6 +152,10 @@ where
         (!children.is_empty()).then(|| Group::with_children(children).overlay())
     }
 
+    fn is_tip(&self) -> bool {
+        self.children.iter().all(|child| child.as_overlay().is_tip())
+    }
+
     fn index(&self) -> f32 {
         self.children
             .first()

@@ -933,6 +933,24 @@ async fn run_instance<P>(
         };
     }
 
+    // lume: what is on the window at this moment, or nothing if a popup or an
+    // overlay covers some of it.
+    #[cfg(feature = "a11y")]
+    macro_rules! seen {
+        ($id:expr, $window:expr, $interface:expr) => {{
+            #[cfg(wayland_platform)]
+            let is_covered = platform_specific_handler.has_popup($id);
+            #[cfg(not(wayland_platform))]
+            let is_covered = false;
+            if is_covered {
+                None
+            } else {
+                let cursor = $window.state.cursor();
+                $interface.a11y_described(&$window.renderer, cursor)
+            }
+        }};
+    }
+
     // lume: the frame did not get through. The clock brings the next one, see
     // `Retry`.
     macro_rules! retry {
@@ -1398,15 +1416,7 @@ async fn run_instance<P>(
                 // lume: what was just drawn is what is told, if anybody asks.
                 #[cfg(feature = "a11y")]
                 if said.is_on() {
-                    #[cfg(wayland_platform)]
-                    let is_covered = platform_specific_handler.has_popup(id);
-                    #[cfg(not(wayland_platform))]
-                    let is_covered = false;
-                    let tree = (!is_covered)
-                        .then(|| {
-                            interface.a11y_described(&window.renderer, cursor)
-                        })
-                        .flatten();
+                    let tree = seen!(id, window, interface);
                     if let Some(update) = said.tell(
                         id,
                         &window.state.title,
@@ -1964,26 +1974,37 @@ async fn run_instance<P>(
             }
             #[cfg(feature = "a11y")]
             Event::Accessibility(id, action_request) => {
-                // lume: only of what is told of now. What was asked of
-                // something else goes nowhere, not to who has its number.
-                if !said.knows(id, action_request.target_node) {
+                // lume: only of what is there now, and still the same thing.
+                // What was asked of something else goes nowhere.
+                let Some(window) = window_manager.get_mut(id) else {
                     continue;
-                }
+                };
+                wake!(id, window);
+                let Some(interface) = user_interfaces.get_mut(&id) else {
+                    continue;
+                };
+                let tree = seen!(id, window, interface);
+                let Some(widget) = said.whose(
+                    id,
+                    &window.state.title,
+                    window.state.logical_size(),
+                    tree,
+                    action_request.target_node,
+                ) else {
+                    continue;
+                };
+                let mut action_request = action_request;
+                action_request.target_node = widget;
                 if matches!(
                     action_request.action,
                     iced_accessibility::accesskit::Action::Focus
-                ) && let Some(window) = window_manager.get_mut(id)
-                {
-                    wake!(id, window);
-                    if let Some(interface) = user_interfaces.get_mut(&id) {
-                        let mut give =
-                            a11y::GiveFocus::to(action_request.target_node);
+                ) {
+                    let mut give = a11y::GiveFocus::to(widget);
+                    interface.operate(&window.renderer, &mut give);
+                    if give.is_there() {
                         interface.operate(&window.renderer, &mut give);
-                        if give.is_there() {
-                            interface.operate(&window.renderer, &mut give);
-                            operated = true;
-                            window.raw.request_redraw();
-                        }
+                        operated = true;
+                        window.raw.request_redraw();
                     }
                 }
                 events.push((Some(id), conversion::a11y(action_request)));

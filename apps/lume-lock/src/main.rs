@@ -19,6 +19,9 @@
 //! CLI:
 //!   lume-lock [--ready-fd N] [--wallpaper PATH]
 
+// No program may press its buttons by the accessibility bus (B0, 25/12).
+const _: () = assert!(!lume_ui::TELLS_ITS_WINDOWS);
+
 #[path = "../../lume-greeter/src/pam.rs"]
 #[allow(dead_code)]
 mod pam;

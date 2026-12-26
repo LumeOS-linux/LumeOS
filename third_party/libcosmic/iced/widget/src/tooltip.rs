@@ -320,6 +320,19 @@ where
         );
     }
 
+    /// lume: what it is by; the tip itself is not on the window.
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        tree: &widget::Tree,
+        cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.content
+            .as_widget()
+            .a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
     fn overlay<'b>(
         &'b mut self,
         tree: &'b mut widget::Tree,
@@ -453,6 +466,10 @@ where
     Theme: container::Catalog,
     Renderer: text::Renderer,
 {
+    fn is_tip(&self) -> bool {
+        true
+    }
+
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
         let viewport = Rectangle::with_size(bounds);
 

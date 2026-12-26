@@ -84,7 +84,7 @@ impl A11yTree {
     }
 }
 
-fn number(id: &A11yId) -> NodeId {
+pub(crate) fn number(id: &A11yId) -> NodeId {
     id.clone().into()
 }
 

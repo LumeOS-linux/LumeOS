@@ -29,6 +29,11 @@ pub mod unified;
 pub mod virtual_list;
 pub mod window_state;
 
+/// Whether what is built with it tells its windows, to whoever reads the
+/// session's accessibility bus. What asks for a password or for his yes never
+/// does: any program of his could press its buttons.
+pub const TELLS_ITS_WINDOWS: bool = cfg!(feature = "a11y");
+
 pub use unified::{Toolbar, unified_toolbar};
 
 pub use tab_motion::TabMotion;

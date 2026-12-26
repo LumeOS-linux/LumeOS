@@ -136,3 +136,16 @@ fn under_a_dialog_the_window_tells_of_nothing() {
     assert_eq!(told(under(false), 100.0, |_, _| ()).unwrap().0.len(), 1);
     assert_eq!(told(under(true), 100.0, |_, _| ()), None);
 }
+
+/// Else a window would say nothing as soon as the pointer rests on a button.
+#[test]
+fn a_tip_by_the_pointer_hides_nothing() {
+    use cosmic::iced::widget::tooltip;
+    let view = || tooltip(block("save"), text("Saves it"), tooltip::Position::Bottom).into();
+    let over = |ui: &mut UserInterface<'_, _, _, _>, r: &mut cosmic::Renderer| {
+        let at = mouse::Cursor::Available(cosmic::iced::Point::new(20.0, 20.0));
+        let moved = Event::Mouse(mouse::Event::CursorMoved { position: cosmic::iced::Point::new(20.0, 20.0) });
+        let _ = ui.update(&[moved], at, r, &mut clipboard::Null, &mut Vec::new());
+    };
+    assert_eq!(told(view(), 100.0, over).unwrap().0.len(), 1);
+}

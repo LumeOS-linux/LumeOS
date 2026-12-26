@@ -14,6 +14,9 @@
 //!   exclusive keyboard).
 //! - Idle: no surface, no timer.
 
+// No program may press its buttons by the accessibility bus (B0, 25/12).
+const _: () = assert!(!lume_ui::TELLS_ITS_WINDOWS);
+
 mod agent;
 #[cfg(feature = "demo")]
 mod demo;

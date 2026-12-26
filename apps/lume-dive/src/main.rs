@@ -2,6 +2,9 @@
 //! `lume-dive`: Native LumeOS Skydive-style Floating Orb, Frosted Status Capsule,
 //! Black Speech Bubble, Click-Through GPU Guide Canvas, and Model/Voice Settings App Card.
 
+// No program may press its buttons by the accessibility bus (B0, 25/12).
+const _: () = assert!(!lume_ui::TELLS_ITS_WINDOWS);
+
 mod canvas;
 mod ipc;
 mod orb;

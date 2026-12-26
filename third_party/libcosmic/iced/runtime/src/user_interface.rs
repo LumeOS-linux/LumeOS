@@ -617,6 +617,7 @@ where
 
     /// lume: what is on the window, and who has the keyboard in it. `None`
     /// with an overlay open: it covers some of the rest, and does not say what.
+    /// A tip by the pointer is none.
     #[cfg(feature = "a11y")]
     pub fn a11y_described(
         &mut self,
@@ -634,7 +635,7 @@ where
                 &viewport,
                 Vector::ZERO,
             )
-            .is_some()
+            .is_some_and(|overlay| !overlay.as_overlay().is_tip())
         {
             return None;
         }

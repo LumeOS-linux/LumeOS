@@ -70,6 +70,10 @@ impl<A, B, Theme, Renderer> Overlay<B, Theme, Renderer>
 where
     Renderer: crate::Renderer,
 {
+    fn is_tip(&self) -> bool {
+        self.content.is_tip()
+    }
+
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
         self.content.layout(renderer, bounds)
     }

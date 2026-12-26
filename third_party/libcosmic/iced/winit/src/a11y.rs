@@ -7,7 +7,7 @@ use iced_accessibility::accesskit::{
 use iced_accessibility::accesskit_winit::Adapter;
 use iced_runtime::core;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// lume: what each window last said of itself, while somebody asks.
 ///
@@ -17,14 +17,22 @@ use std::collections::{HashMap, HashSet};
 pub(crate) struct Said {
     is_on: bool,
     windows: HashMap<core::window::Id, Window>,
+    /// The last number given to a thing: none is given twice.
+    next: u64,
 }
 
 struct Window {
     /// The node it was, is and will be.
     root: NodeId,
     last: Option<TreeUpdate>,
+    numbers: iced_accessibility::Numbers,
     is_wrong: bool,
 }
+
+/// What is on a window, and which widget has the keyboard. `None` when
+/// something covers it.
+pub(crate) type Seen =
+    Option<(iced_accessibility::A11yTree, Option<core::widget::Id>)>;
 
 impl Said {
     pub fn is_on(&self) -> bool {
@@ -46,6 +54,7 @@ impl Said {
             Window {
                 root: NodeId(root),
                 last: None,
+                numbers: iced_accessibility::Numbers::default(),
                 is_wrong: false,
             },
         );
@@ -62,28 +71,10 @@ impl Said {
         id: core::window::Id,
         title: &str,
         size: core::Size,
-        tree: Option<(iced_accessibility::A11yTree, Option<core::widget::Id>)>,
+        tree: Seen,
     ) -> Option<TreeUpdate> {
-        let window = self.windows.get_mut(&id).filter(|_| self.is_on)?;
-        let bare = || iced_accessibility::bare(window.root, title);
-        let update = match tree {
-            None => bare(),
-            Some((tree, focus)) => iced_accessibility::described(
-                window.root,
-                title,
-                (f64::from(size.width), f64::from(size.height)),
-                tree,
-                focus.as_ref(),
-            )
-            .unwrap_or_else(|wrong| {
-                if !std::mem::replace(&mut window.is_wrong, true) {
-                    log::warn!(
-                        "accessibility: nothing is told of a window: {wrong:?}"
-                    );
-                }
-                bare()
-            }),
-        };
+        let (update, _) = self.read(id, title, size, tree)?;
+        let window = self.windows.get_mut(&id)?;
         if window.last.as_ref() == Some(&update) {
             return None;
         }
@@ -91,14 +82,57 @@ impl Said {
         Some(update)
     }
 
-    /// Whether the node is one the window told of last.
-    pub fn knows(&self, id: core::window::Id, node: NodeId) -> bool {
-        self.is_on
-            && self
-                .windows
-                .get(&id)
-                .and_then(|window| window.last.as_ref())
-                .is_some_and(|last| last.nodes.iter().any(|(n, _)| *n == node))
+    /// The window as it is now, and whose widget each number in it is.
+    fn read(
+        &mut self,
+        id: core::window::Id,
+        title: &str,
+        size: core::Size,
+        tree: Seen,
+    ) -> Option<(TreeUpdate, HashMap<NodeId, NodeId>)> {
+        let window = self.windows.get_mut(&id).filter(|_| self.is_on)?;
+        let root = window.root;
+        let bare = || (iced_accessibility::bare(root, title), HashMap::new());
+        let Some((tree, focus)) = tree else {
+            return Some(bare());
+        };
+        let names = iced_accessibility::names(&tree);
+        Some(
+            match iced_accessibility::described(
+                root,
+                title,
+                (f64::from(size.width), f64::from(size.height)),
+                tree,
+                focus.as_ref(),
+            ) {
+                Ok(update) => {
+                    window.numbers.put(update, &names, &mut self.next)
+                }
+                Err(wrong) => {
+                    if !std::mem::replace(&mut window.is_wrong, true) {
+                        log::warn!(
+                            "accessibility: nothing is told of a window: \
+                             {wrong:?}"
+                        );
+                    }
+                    bare()
+                }
+            },
+        )
+    }
+
+    /// The widget that is now the thing `asked` for, if it is still there, as
+    /// it was told, and nothing covers it. `tree` is of this very moment: what
+    /// came since the last frame counts.
+    pub fn whose(
+        &mut self,
+        id: core::window::Id,
+        title: &str,
+        size: core::Size,
+        tree: Seen,
+        asked: NodeId,
+    ) -> Option<NodeId> {
+        self.read(id, title, size, tree)?.1.get(&asked).copied()
     }
 }
 
@@ -217,9 +251,7 @@ mod tests {
     const ROOT: u64 = 9_000_000_000;
     const SIZE: core::Size = core::Size::new(100.0, 100.0);
 
-    type Tree = Option<(A11yTree, Option<core::widget::Id>)>;
-
-    fn tree(ids: &[u64]) -> Tree {
+    fn tree(ids: &[u64]) -> Seen {
         let nodes = ids.iter().map(|id| {
             let mut node = Node::new(Role::Button);
             node.set_bounds(Rect::new(0.0, 0.0, 10.0, 10.0));
@@ -253,18 +285,50 @@ mod tests {
         assert_eq!(said.tell(id, "w", SIZE, tree(&[2])), Some(first));
     }
 
+    /// The rows of a list with no names: each its words and its button.
+    fn rows(files: &[&str]) -> Seen {
+        let nodes = files.iter().enumerate().flat_map(|(i, file)| {
+            let of = |role, words: &str, id| {
+                let mut node = Node::new(role);
+                node.set_bounds(Rect::new(0.0, 0.0, 10.0, 10.0));
+                node.set_label(words);
+                A11yNode::new(node, core::widget::Id::from(id))
+            };
+            let i = i as u64 * 2;
+            [of(Role::Label, file, i + 1), of(Role::Button, "Delete", i + 2)]
+        });
+        Some((A11yTree::new(nodes.collect(), Vec::new()), None))
+    }
+
     #[test]
-    fn only_what_is_told_of_now_can_be_asked() {
+    fn what_was_asked_of_a_row_is_not_done_to_the_one_in_its_place() {
         let (mut said, id) = open();
         said.turn(true);
-        let _ = said.tell(id, "w", SIZE, tree(&[2]));
-        assert!(said.knows(id, NodeId(2)) && !said.knows(id, NodeId(3)));
+        let first = said.tell(id, "w", SIZE, rows(&["a", "b"])).unwrap();
+        let delete_a = first.nodes.iter().find(|(_, n)| n.role() == Role::Button).unwrap().0;
+        assert_eq!(said.whose(id, "w", SIZE, rows(&["a", "b"]), delete_a), Some(NodeId(2)));
+        // Gone since it was told, with no frame in between.
+        assert_eq!(said.whose(id, "w", SIZE, rows(&["b"]), delete_a), None);
+        assert!(said.tell(id, "w", SIZE, rows(&["b"])).is_some());
+        assert_eq!(said.whose(id, "w", SIZE, rows(&["b"]), delete_a), None);
+    }
+
+    #[test]
+    fn nothing_is_asked_of_what_is_covered() {
+        let (mut said, id) = open();
+        said.turn(true);
+        let first = said.tell(id, "w", SIZE, tree(&[2])).unwrap();
+        let button = first.nodes[1].0;
+        assert_eq!(said.whose(id, "w", SIZE, tree(&[2]), button), Some(NodeId(2)));
         // Something over the window, then a tree that is none.
         for silent in [None, tree(&[2, 2])] {
+            assert_eq!(said.whose(id, "w", SIZE, silent.clone(), button), None);
             let update = said.tell(id, "w", SIZE, silent);
             assert!(update.is_none_or(|update| update.nodes.len() == 1));
-            assert!(!said.knows(id, NodeId(2)));
         }
+        said.turn(false);
+        assert_eq!(said.whose(id, "w", SIZE, tree(&[2]), button), None);
+        said.turn(true);
         said.keep(|_| false);
         assert_eq!(said.tell(id, "w", SIZE, tree(&[2])), None);
     }

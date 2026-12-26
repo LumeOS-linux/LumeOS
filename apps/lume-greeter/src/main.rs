@@ -16,6 +16,9 @@
 //!   lume-greeter --demo      in a window, with a mock authentication
 //!   lume-greeter --sync DIR  as the user: publish their wallpaper to DIR
 
+// No program may press its buttons by the accessibility bus (B0, 25/12).
+const _: () = assert!(!lume_ui::TELLS_ITS_WINDOWS);
+
 mod ask;
 mod assets;
 mod greetd;
