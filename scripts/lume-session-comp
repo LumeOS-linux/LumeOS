@@ -881,6 +881,14 @@ mv -f "$_inner_tmp" "$INNER"
 # app it starts would inherit it, and the script would refuse to run under another lume-comp among them.
 unset _LUME_COMP_PID
 SETPRIV="$(command -v setpriv 2>/dev/null || true)"
+# pam_systemd may give the session CAP_WAKE_ALARM. Nothing in it wakes the machine (timers that do are
+# of systemd --user, which keeps its own), and a process that holds it cannot be looked at by the ones
+# of the user's services, that do not: lumed would not know lume-comp and refuse it. Tried first: a
+# session without this is better than none.
+_drop=()
+if [[ -n "$SETPRIV" ]] && "$SETPRIV" --inh-caps=-all --ambient-caps=-all -- "$BASH" -c : 2>/dev/null; then
+    _drop=(--inh-caps=-all --ambient-caps=-all)
+fi
 # lume-comp is a child for the EXIT trap to see how it ended. Told to stop, this script tells it; gone
 # without a word, the kernel does. env gives it back INT and QUIT, which bash has a program in the
 # background ignore: every app would inherit that, and Ctrl+C be lost in them.
@@ -892,7 +900,7 @@ trap _stop TERM HUP INT
 (
     trap - EXIT TERM HUP INT
     run=("$COMP_BIN")
-    [[ -z "$SETPRIV" ]] || run=("$SETPRIV" --pdeathsig=TERM -- "$COMP_BIN" "$SETPRIV" --pdeathsig=TERM --)
+    [[ -z "$SETPRIV" ]] || run=("$SETPRIV" --pdeathsig=TERM "${_drop[@]}" -- "$COMP_BIN" "$SETPRIV" --pdeathsig=TERM --)
     exec /usr/bin/env --default-signal=INT,QUIT "${run[@]}" /usr/bin/env "_LUME_COMP_PID=$BASHPID" "$INNER"
 ) <&0 &
 _comp=$!

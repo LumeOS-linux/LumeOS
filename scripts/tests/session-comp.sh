@@ -1387,6 +1387,36 @@ wait
     stop_session(proc, pids, "idle_nowl")
     print("[OK] lume-idle: any exit brings it back, not without Wayland, TERM takes it down")
 
+    # 10d. The session does not keep the capability pam_systemd gives it: with it lumed could not tell
+    # what lume-comp is, and refused it. A setpriv that cannot drop it does not cost the session.
+    def caps_case(name: str, wrap, setpriv: str = ""):
+        home, run, fbin = work / name / "home", run_work / name, work / name / "bin"
+        for d in (home, run, fbin): d.mkdir(parents=True)
+        seen = work / name / "caps"
+        for prog, body in (("gsettings", "exit 0"), ("lume-comp", f'cat /proc/self/status > "{seen}"'), *([("setpriv", setpriv)] if setpriv else [])):
+            (fbin / prog).write_text(f"#!/usr/bin/env bash\n{body}\n"); (fbin / prog).chmod(0o755)
+        env = {"HOME": str(home), "XDG_RUNTIME_DIR": str(run), "PATH": f"{fbin}:{sys_bin}", "LUME_FIRSTBOOT_SETUP": ""}
+        subprocess.run([*wrap, str(script)], env=env, capture_output=True, text=True, check=True, timeout=20)
+        return {l.split()[0]: int(l.split()[1], 16) for l in seen.read_text().splitlines() if l.startswith("Cap")}
+    own = next(int(l.split()[1], 16) for l in Path("/proc/self/status").read_text().splitlines() if l.startswith("CapAmb:"))
+    WAKE = 1 << 35
+    unshare, real_setpriv = shutil.which("unshare"), shutil.which("setpriv")
+    wrap = [unshare, "-U", "--map-current-user", "--keep-caps", real_setpriv, "--inh-caps=-all,+wake_alarm", "--ambient-caps=-all,+wake_alarm", "--"]
+    if own:  # started with one already, as a container may need: any will do
+        WAKE, wrap, unshare = own, [], "-"
+    probe = subprocess.run([*wrap, shutil.which("cat"), "/proc/self/status"], capture_output=True, text=True) if unshare and os.getuid() else None  # root gets them back at every exec
+    if probe and probe.returncode == 0 and any(l.split()[0] == "CapAmb:" and int(l.split()[1], 16) & WAKE for l in probe.stdout.splitlines() if l):
+        got = caps_case("caps", wrap)
+        assert not any(got[k] & WAKE for k in ("CapInh:", "CapPrm:", "CapEff:", "CapAmb:")), got
+        got = caps_case("caps_stuck", wrap, f'case "$1" in --inh-caps=*) exit 1;; esac\nexec {real_setpriv} "$@"')
+        assert got["CapPrm:"] & WAKE, f"the control did not have the capability: {got}"
+        print("[OK] lume-comp starts without the session's capabilities, and starts all the same when they cannot be dropped")
+    else:
+        print("[SKIP] NOT TESTED: root, or no user namespace here to give the session a capability in")
+    got = caps_case("caps_none", [real_setpriv, "--inh-caps=-all", "--ambient-caps=-all", "--"])
+    assert got["CapPrm:"] == 0, got
+    print("[OK] a session that has none starts as before")
+
     # 11. Optional clean-install hooks:
     #     11a) lume-firstboot-setup runs once before lume-comp (after settings.json seed),
     #          logs to $XDG_RUNTIME_DIR/lume-session/firstboot.log, is non-fatal on rc!=0,
