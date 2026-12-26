@@ -224,4 +224,94 @@ mod tests {
         }
         assert!([SAYS_BEFORE, SAYS_PART, SAYS_ALL, SAYS_UNSURE].iter().all(|says| says.contains("na tela") && says.starts_with("Parei")));
     }
+
+    /// What a [`with_a_hand`] let through, in order, and `HAND` where the user pressed something.
+    type Went = Arc<std::sync::Mutex<Vec<String>>>;
+    const HAND: &str = "HAND";
+
+    /// The lume-comp at `behind`, where the user presses something in the window 1 as soon as it answered the request number `nth` that says `what`,
+    /// and before anybody reads that answer. 0 is never.
+    fn with_a_hand(behind: &std::path::Path, what: &'static str, nth: usize) -> (std::path::PathBuf, Went) {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let path = behind.with_file_name("hand.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (went, left, behind) = (Went::default(), Arc::new(AtomicUsize::new(nth)), behind.to_path_buf());
+        let all = Arc::clone(&went);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(inner) = tokio::net::UnixStream::connect(&behind).await else { return };
+                let (went, left, behind) = (Arc::clone(&all), Arc::clone(&left), behind.clone());
+                tokio::spawn(async move {
+                    let ((asks, mut answers), (says, mut takes)) = (stream.into_split(), inner.into_split());
+                    let (mut asks, mut says) = (BufReader::new(asks).lines(), BufReader::new(says).lines());
+                    let (mut asked, mut touches) = (serde_json::Value::Null, false);
+                    loop {
+                        tokio::select! {
+                            line = asks.next_line() => {
+                                let Ok(Some(line)) = line else { return };
+                                asked = serde_json::from_str(&line).unwrap();
+                                touches = line.contains(what) && left.fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1)) == Ok(1);
+                                if takes.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                                    return;
+                                }
+                            }
+                            line = says.next_line() => {
+                                let Ok(Some(line)) = line else { return };
+                                let said: serde_json::Value = serde_json::from_str(&line).unwrap();
+                                if said["ok"] == true && asked["op"] == "dive_input" {
+                                    let ops = asked["ops"].as_array().cloned().unwrap_or_default();
+                                    went.lock().unwrap().extend(ops.iter().map(|op| if let Some(text) = op["text"].as_str() { format!("text {text}") } else { op["type"].as_str().unwrap().to_string() }));
+                                }
+                                if std::mem::take(&mut touches) {
+                                    hand_in(&behind, "1");
+                                    went.lock().unwrap().push(HAND.into());
+                                }
+                                if answers.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (path, went)
+    }
+
+    /// What a request with these replies of the model comes to, with the hand of the user in it: how it ends, what went out, and how often the model was heard.
+    async fn request(name: &str, replies: &[&[&str]], (what, nth): (&'static str, usize)) -> (bool, String, Vec<String>, usize) {
+        let name = format!("mao-{name}-{COUNTS_HANDS}");
+        let (cli, mind) = crate::direct::tests::writes(&name, replies, false);
+        let (shared, _seen, task) = crate::direct::tests::turn_of(&name, "escreve para a Ana", mind).await;
+        let went = {
+            let mut st = shared.lock().await;
+            let (path, went) = with_a_hand(st.comp.socket_path(), what, nth);
+            st.comp = lume_wm::lume_comp::LumeCompBackend::with_socket(path);
+            went
+        };
+        let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+        let trips = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap().lines().filter(|line| !line.is_empty()).count();
+        let went = went.lock().unwrap().clone();
+        (ok, summary, went, trips)
+    }
+
+    /// As it was seen on 26 December: they went on to another conversation while the click of the Dive was on its way, and lume-comp turned that click
+    /// down, for they had the pointer. The model saw the other conversation in the next picture, and wrote there what was for the first one.
+    #[tokio::test]
+    async fn a_new_picture_forgives_no_hand() {
+        const DONE: &[&str] = &["done \"Enviei.\"\n"];
+        let grabbed = json!({ "ok": false, "error": "refused: pointer grabbed by the user", "reason": "pointer_grabbed", "ops_done": 0, "typed": 0 });
+        crate::daemon::tests::refuses(&format!("mao-grabbed-{COUNTS_HANDS}"), "pointer_click", grabbed);
+        let mut wrong = Vec::new();
+        for (name, first) in [("grabbed", "click 100 50\ntype \"abcdef\"\n"), ("between", "click 100 50\n")] {
+            let (ok, summary, went, trips) = request(name, &[&[first], &["type \"abcdef\"\n"], DONE, DONE], ("pointer_click", 1)).await;
+            let after: Vec<_> = went.iter().skip_while(|one| *one != HAND).skip(1).collect();
+            if ok || !summary.starts_with("Parei: você clicou ou escreveu nessa janela") || !went.contains(&HAND.to_string()) || !after.is_empty() || trips != 1 {
+                wrong.push(format!("{name}: {ok} {summary}: {went:?}, {trips}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }
