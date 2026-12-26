@@ -178,6 +178,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Ghost<'_> {
         layout::Node::with_children(size, vec![child])
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        // On its way out, and the new view over it: nothing in it can be used.
+        let _ = (layout, tree, cursor);
+        cosmic::iced_accessibility::A11yTree::default()
+    }
+
     fn draw(
         &self,
         tree: &Tree,
@@ -316,6 +323,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Plate<'_> {
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
         self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout, tree, cursor)
     }
 
     fn draw(
@@ -663,6 +675,25 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for ItemHighlight<'_> {
             viewport,
             renderer,
         )
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let Some(at) = layout.children().next().map(|at| at.with_virtual_offset(layout.virtual_offset())) else {
+            return cosmic::iced_accessibility::A11yTree::unsaid();
+        };
+        let mut inside = self.content.as_widget().a11y_nodes(at, &tree.children[0], cursor);
+        for item in inside.root_mut() {
+            item.node_mut().set_selected(self.selected);
+        }
+        inside
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        if let Some(at) = layout.children().next().map(|at| at.with_virtual_offset(layout.virtual_offset())) {
+            self.content.as_widget().a11y_covers(at, &tree.children[0], out);
+        }
     }
 
     fn draw(

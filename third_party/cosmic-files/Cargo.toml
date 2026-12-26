@@ -126,6 +126,8 @@ default = [
     "wayland",
     "wgpu",
 ]
+# lume: what is in its widgets is told to who asks for it.
+a11y = ["libcosmic/a11y"]
 dbus-config = ["libcosmic/dbus-config"]
 desktop = ["libcosmic/desktop", "dep:cosmic-mime-apps", "dep:xdg"]
 desktop-applet = []

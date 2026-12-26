@@ -1274,3 +1274,89 @@ fn a_double_click_on_the_way_opens_nothing() {
         }
     }
 }
+
+/// What the window says of itself to who asks: whoever acts on it does on
+/// what it says, where it says.
+#[cfg(feature = "a11y")]
+mod told {
+    use super::*;
+    use cosmic::iced_accessibility::accesskit::{Action, ActionRequest, Node, NodeId, TreeId, TreeUpdate};
+    use cosmic::iced_accessibility::{COMPLETE, described};
+
+    const ROOT: NodeId = NodeId(9_000_000_000);
+
+    fn read(ui: &mut UserInterface<'_, Message, cosmic::Theme, cosmic::Renderer>, renderer: &cosmic::Renderer, size: Size) -> TreeUpdate {
+        let (tree, focus) = ui.a11y_described(renderer, mouse::Cursor::Unavailable).expect("nothing over it");
+        described(ROOT, "Files", (f64::from(size.width), f64::from(size.height)), tree, focus.as_ref()).expect("a tree")
+    }
+
+    /// Every word in `id`, its own first.
+    fn words(update: &TreeUpdate, id: NodeId) -> Vec<String> {
+        let node = &update.nodes.iter().find(|(i, _)| *i == id).expect("a node").1;
+        let own = [node.label(), node.value()].into_iter().flatten().filter(|w| !w.trim().is_empty()).map(String::from);
+        own.chain(node.children().iter().flat_map(|c| words(update, *c))).collect()
+    }
+
+    fn clicked(update: &TreeUpdate) -> Vec<(NodeId, &Node)> {
+        update.nodes.iter().filter(|(_, n)| n.supports_action(Action::Click)).map(|(id, n)| (*id, n)).collect()
+    }
+
+    /// All of it is told, and what can be clicked by a name.
+    fn holds_all(update: &TreeUpdate, what: &str) {
+        let mute: Vec<_> =
+            clicked(update).into_iter().filter(|(id, _)| words(update, *id).is_empty()).map(|(_, n)| (n.role(), n.bounds())).collect();
+        assert!(mute.is_empty(), "{what}: {} with no name: {mute:#?}", mute.len());
+        assert_eq!(update.nodes[0].1.author_id(), Some(COMPLETE), "{what}: something in it is silent");
+    }
+
+    #[test]
+    fn all_there_is_in_the_window_is_told_and_by_name() {
+        for view in [View::List, View::Grid] {
+            let mut sim = Sim::new(view, false);
+            let update = sim.ui(|ui, renderer, _| read(ui, renderer, SIZE));
+            holds_all(&update, &format!("{view:?}"));
+        }
+    }
+
+    #[test]
+    fn a_file_is_told_where_it_is_and_a_click_on_it_chooses_it() {
+        for view in [View::List, View::Grid] {
+            let mut sim = Sim::new(view, false);
+            let (name, at) = sim.middle();
+            let file = |sim: &mut Sim| {
+                let update = sim.ui(|ui, renderer, _| read(ui, renderer, SIZE));
+                let all = clicked(&update).into_iter().filter(|(id, _)| words(&update, *id).contains(&name));
+                let all: Vec<_> = all.map(|(id, n)| (id, n.bounds().expect("a place"), n.is_selected())).collect();
+                assert_eq!(all.len(), 1, "{view:?}: {name} is told {} times", all.len());
+                all[0]
+            };
+            let (id, b, selected) = file(&mut sim);
+            assert_eq!(selected, Some(false));
+            let (x, y) = (f64::from(at.x), f64::from(at.y));
+            assert!(b.x0 < x && x < b.x1 && b.y0 < y && y < b.y1, "{view:?}: {name} at {at:?} is told at {b:?}");
+            let request = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: id, data: None };
+            sim.event(Event::A11y(Id::from(id.0), request));
+            assert_eq!(sim.selected(), [name.clone()], "{view:?}");
+            assert_eq!(file(&mut sim).2, Some(true));
+        }
+    }
+
+    #[test]
+    fn a_menu_is_told_whole_and_by_name() {
+        let mut sim = Sim::new(View::List, false);
+        let (name, at) = sim.middle();
+        for (what, message) in [
+            ("of a file", Message::ContextItem(sim.dir.join(&name).into(), Some(at))),
+            ("of the folder", Message::ContextEmpty(Some(at))),
+        ] {
+            sim.send(message);
+            let id = sim.app.menu_popup.expect("a menu");
+            let size = Size::new(400.0, 2000.0);
+            let mut ui = UserInterface::build(sim.app.view_window(id), size, Cache::default(), &mut sim.renderer);
+            let update = read(&mut ui, &sim.renderer, size);
+            drop(ui);
+            assert!(clicked(&update).len() > 5, "{what}: {}", clicked(&update).len());
+            holds_all(&update, &format!("the menu {what}"));
+        }
+    }
+}

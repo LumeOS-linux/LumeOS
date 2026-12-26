@@ -1056,6 +1056,18 @@ mod list_anim {
             )
         }
 
+        #[cfg(feature = "a11y")]
+        fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+            use cosmic::iced_accessibility::{A11yTree, accesskit::Rect};
+            let Some(at) = layout.children().next().map(|at| at.with_virtual_offset(layout.virtual_offset())) else {
+                return A11yTree::unsaid();
+            };
+            let b = layout.bounds();
+            let (x, y) = (f64::from(b.x), f64::from(b.y));
+            let shows = Rect::new(x, y, x + f64::from(b.width), y + f64::from(b.height));
+            self.content.as_widget().a11y_nodes(at, tree, cursor).seen_through((0.0, f64::from(-self.offset_y)), shows)
+        }
+
         fn draw(
             &self,
             tree: &Tree,

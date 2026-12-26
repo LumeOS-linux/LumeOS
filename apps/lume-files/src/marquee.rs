@@ -1183,6 +1183,24 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         )
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        // Its own click only lets the selection go, or begins a box of one.
+        let Some(at) = layout.children().next().map(|at| at.with_virtual_offset(layout.virtual_offset())) else {
+            return cosmic::iced_accessibility::A11yTree::unsaid();
+        };
+        self.content.as_widget().a11y_nodes(at, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        // It keeps every press that nothing in it took.
+        let _ = tree;
+        let b = layout.bounds();
+        let taken = cosmic::iced_accessibility::Cover::Taken;
+        out.push(cosmic::iced_accessibility::Over::new(b.x, b.y, b.width, b.height, taken));
+    }
+
     fn draw(
         &self,
         tree: &Tree,
