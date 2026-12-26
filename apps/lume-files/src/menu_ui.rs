@@ -288,7 +288,11 @@ pub fn card_capped<'a>(
                 if !accel.is_empty() {
                     line = line.push(text(accel, grey_c));
                 }
-                lit_row(line.into(), lit, false, message.map(chosen))
+                let row = lit_row(line.into(), lit, false, message.map(chosen));
+                match check {
+                    Some(it_is) => lume_ui::told::ticked(it_is, row),
+                    None => row,
+                }
             }
             Row::Sub { label, icon, sub, open } => {
                 // Only one solid accent row at a time: when a submenu is open
@@ -409,7 +413,10 @@ fn new_menu<'a>(rows: Vec<Row<'a>>, palette: lume_ui::palette::Palette, width: f
             }
             Row::Action { label, icon, accel, message, check } => {
                 let enabled = message.is_some();
-                let mut item = menu::item(label, message.map_or(Message::None, chosen)).enabled(enabled).checked(check == Some(true));
+                let mut item = menu::item(label, message.map_or(Message::None, chosen)).enabled(enabled);
+                if let Some(it_is) = check {
+                    item = item.checked(it_is);
+                }
                 if let Some(icon) = icon.filter(|_| check != Some(true)) {
                     item = item.icon(glyph(icon));
                 }

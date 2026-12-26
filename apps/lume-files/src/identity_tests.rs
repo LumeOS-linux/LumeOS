@@ -1280,13 +1280,22 @@ fn a_double_click_on_the_way_opens_nothing() {
 #[cfg(feature = "a11y")]
 mod told {
     use super::*;
-    use cosmic::iced_accessibility::accesskit::{Action, ActionRequest, Node, NodeId, TreeId, TreeUpdate};
+    use cosmic::iced_accessibility::accesskit::{Action, ActionRequest, Node, NodeId, Role, Toggled, TreeId, TreeUpdate};
     use cosmic::iced_accessibility::{COMPLETE, described};
 
     const ROOT: NodeId = NodeId(9_000_000_000);
 
     fn read(ui: &mut UserInterface<'_, Message, cosmic::Theme, cosmic::Renderer>, renderer: &cosmic::Renderer, size: Size) -> TreeUpdate {
-        let (tree, focus) = ui.a11y_described(renderer, mouse::Cursor::Unavailable).expect("nothing over it");
+        read_under(ui, renderer, size, mouse::Cursor::Unavailable)
+    }
+
+    fn read_under(
+        ui: &mut UserInterface<'_, Message, cosmic::Theme, cosmic::Renderer>,
+        renderer: &cosmic::Renderer,
+        size: Size,
+        cursor: mouse::Cursor,
+    ) -> TreeUpdate {
+        let (tree, focus) = ui.a11y_described(renderer, cursor).expect("nothing over it");
         described(ROOT, "Files", (f64::from(size.width), f64::from(size.height)), tree, focus.as_ref()).expect("a tree")
     }
 
@@ -1306,6 +1315,11 @@ mod told {
         let mute: Vec<_> =
             clicked(update).into_iter().filter(|(id, _)| words(update, *id).is_empty()).map(|(_, n)| (n.role(), n.bounds())).collect();
         assert!(mute.is_empty(), "{what}: {} with no name: {mute:#?}", mute.len());
+        for (_, field) in &update.nodes {
+            if matches!(field.role(), Role::TextInput | Role::PasswordInput) {
+                assert!(field.label().or(field.placeholder()).is_some(), "{what}: a field with no name: {field:#?}");
+            }
+        }
         assert_eq!(update.nodes[0].1.author_id(), Some(COMPLETE), "{what}: something in it is silent");
     }
 
@@ -1388,6 +1402,247 @@ mod told {
             drop(ui);
             assert!(clicked(&update).len() > 5, "{what}: {}", clicked(&update).len());
             holds_all(&update, &format!("the menu {what}"));
+        }
+    }
+
+    fn window(sim: &mut Sim, what: &str) -> TreeUpdate {
+        let update = sim.ui(|ui, renderer, _| read(ui, renderer, SIZE));
+        holds_all(&update, what);
+        update
+    }
+
+    /// The card of the dialog that is open.
+    fn card(sim: &mut Sim, what: &str) -> TreeUpdate {
+        let dialog = Application::dialog(&sim.app).unwrap_or_else(|| panic!("{what}: no dialog"));
+        let mut ui = UserInterface::build(dialog, SIZE, Cache::default(), &mut sim.renderer);
+        let update = read(&mut ui, &sim.renderer, SIZE);
+        drop(ui);
+        holds_all(&update, what);
+        update
+    }
+
+    /// What can be used and is called `name`, by itself or by the words in it
+    /// (not what is around others that can be used).
+    fn all_of<'u>(update: &'u TreeUpdate, name: &str) -> Vec<&'u Node> {
+        fn is_around_others(update: &TreeUpdate, node: &Node) -> bool {
+            node.children().iter().any(|c| {
+                let child = &update.nodes.iter().find(|(i, _)| i == c).expect("a node").1;
+                child.supports_action(Action::Click) || is_around_others(update, child)
+            })
+        }
+        let is_it = |id: NodeId, n: &Node| match n.label() {
+            Some(label) => label == name,
+            None => !is_around_others(update, n) && words(update, id).iter().any(|w| w == name),
+        };
+        clicked(update).into_iter().filter(|(id, n)| is_it(*id, n)).map(|(_, n)| n).collect()
+    }
+
+    fn buttons(update: &TreeUpdate, names: &[&str], what: &str) {
+        for name in names {
+            assert_eq!(all_of(update, name).len(), 1, "{what}: {name}");
+        }
+    }
+
+    #[test]
+    fn what_a_dialog_asks_is_told_and_each_answer_by_its_name() {
+        let _still = anim::still();
+        let asked: [(&str, fn(&mut Sim), &[&str]); 7] = [
+            ("a new folder", |sim| drop(sim.app.ops.open_new_folder(sim.dir.clone())), &["Cancel", "Create"]),
+            (
+                "deleted for good",
+                |sim| drop(sim.app.ops.open_permanently_delete(vec![sim.dir.join("Item 001")].into())),
+                &["Cancel", "Delete"],
+            ),
+            ("the trash emptied", |sim| drop(sim.app.ops.open_empty_trash()), &["Cancel", "Empty Trash"]),
+            ("closed while busy", |sim| sim.app.ops.open_close_while_busy(), &["Cancel", "Close When Finished"]),
+            ("properties", |sim| sim.app.ops.open_properties(properties::Properties::for_folder(sim.dir.clone()).0), &["Close"]),
+            (
+                "one over another",
+                |sim| {
+                    let item = |name: &str| {
+                        Box::new(tab::tests::fake_item(sim.dir.join(name).to_str().unwrap(), name, false, 1, "text/plain"))
+                    };
+                    let prompt = ops::ReplacePrompt {
+                        from: item("Item 001"),
+                        to: item("Item 002"),
+                        from_modified: String::new(),
+                        to_modified: String::new(),
+                        multiple: true,
+                        apply_to_all: true,
+                        conflict_count: 2,
+                        tx: tokio::sync::mpsc::channel(1).0,
+                    };
+                    drop(sim.app.ops.update(ops::Event::ReplacePrompt(prompt)));
+                },
+                &["Cancel", "Skip", "Keep Both", "Replace"],
+            ),
+            (
+                "who connects",
+                |sim| {
+                    let auth = cosmic_files::mounter::MounterAuth {
+                        message: "Password required\nfor the disc".into(),
+                        username_opt: Some("ana".into()),
+                        domain_opt: Some("HOME".into()),
+                        password_opt: Some("not to be told".into()),
+                        remember_opt: Some(false),
+                        anonymous_opt: Some(false),
+                    };
+                    drop(sim.app.ops.open_network_auth("smb://disc".into(), auth, tokio::sync::mpsc::channel(1).0));
+                },
+                &["Connect Anonymously", "Cancel", "Connect"],
+            ),
+        ];
+        for (what, ask, answers) in asked {
+            let mut sim = Sim::new(View::List, false);
+            ask(&mut sim);
+            sim.send(Message::None);
+            let update = card(&mut sim, what);
+            buttons(&update, answers, what);
+            assert!(!format!("{update:?}").contains("not to be told"), "{what}: what is written in it is told");
+            let ticked = |name: &str| all_of(&update, name).iter().map(|n| (n.role(), n.toggled())).collect::<Vec<_>>();
+            match what {
+                "one over another" => assert_eq!(ticked("Apply to all (2)"), [(Role::CheckBox, Some(Toggled::True))]),
+                "who connects" => {
+                    assert_eq!(ticked("Remember password"), [(Role::CheckBox, Some(Toggled::False))]);
+                    assert_eq!(update.nodes.iter().filter(|(_, n)| n.role() == Role::PasswordInput).count(), 1);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A click on a box asked for by its name ticks it, in the dialog too.
+    #[test]
+    fn the_columns_are_told_shown_or_not_and_a_click_changes_it() {
+        let _still = anim::still();
+        let mut sim = Sim::new(View::List, false);
+        sim.send(Message::ColumnsDialog(true));
+        let is_on = |sim: &mut Sim| {
+            let update = card(sim, "the columns");
+            buttons(&update, &["Done", "Move Size up", "Move Size down"], "the columns");
+            let mut size = clicked(&update).into_iter().filter(|(_, n)| n.role() == Role::CheckBox && n.label() == Some("Size"));
+            let (id, node) = size.next().expect("a box for the size");
+            assert!(size.next().is_none(), "two of the same name");
+            (id, node.toggled())
+        };
+        let shown = |sim: &Sim| sim.app.columns_dialog.as_ref().unwrap().cols.get(viewprefs::Column::Size);
+        for _ in 0..2 {
+            let was = shown(&sim);
+            let (id, told) = is_on(&mut sim);
+            assert_eq!(told, Some(was.into()));
+            let request = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: id, data: None };
+            let messages = {
+                let dialog = Application::dialog(&sim.app).expect("the dialog");
+                let mut ui = UserInterface::build(dialog, SIZE, Cache::default(), &mut sim.renderer);
+                let mut messages = Vec::new();
+                let event = Event::A11y(Id::from(id.0), request);
+                let _ = ui.update(&[event], mouse::Cursor::Unavailable, &mut sim.renderer, &mut sim.board, &mut messages);
+                messages
+            };
+            messages.into_iter().for_each(|m| sim.send(m));
+            assert_eq!(shown(&sim), !was);
+        }
+    }
+
+    #[test]
+    fn what_opens_in_the_window_is_told_whole_and_by_name() {
+        let _still = anim::still();
+        for view in [View::List, View::Grid] {
+            let mut sim = Sim::new(view, false);
+            let (name, at) = sim.middle();
+            sim.press(at);
+            sim.event(button(false));
+            assert_eq!(sim.selected(), [name.clone()]);
+
+            sim.send(Message::RenameStart);
+            sim.app.tab_mut().rename.as_mut().expect("the field").opened -= Duration::from_secs(1);
+            let update = window(&mut sim, &format!("{view:?}, a new name"));
+            assert!(update.nodes.iter().any(|(_, n)| n.label() == Some("New name")), "{view:?}");
+            sim.app.tab_mut().rename = None;
+
+            sim.send(Message::QuickLook);
+            let look = window(&mut sim, &format!("{view:?}, Quick Look"));
+            buttons(&look, &["Close"], "Quick Look");
+            sim.app.quick_look.as_mut().expect("the look").preview = quicklook::Preview::Text("read in it".into());
+            let look = window(&mut sim, &format!("{view:?}, Quick Look of a text"));
+            assert!(look.nodes.iter().any(|(_, n)| n.value() == Some("read in it")), "{view:?}");
+            sim.send(Message::QuickLook);
+
+            sim.send(Message::SearchOpen);
+            let update = window(&mut sim, &format!("{view:?}, a search"));
+            assert!(update.nodes.iter().any(|(_, n)| n.placeholder() == Some("Search")), "{view:?}");
+            sim.send(Message::SearchClose);
+
+            let mut edit = pathbar::PathEdit::new(String::new());
+            let (request, dir) = edit.input("/srv/a".into(), Path::new("/srv")).expect("the folder is asked for");
+            edit.listed(request, dir, vec!["alpha".into(), "area".into()], Path::new("/srv"));
+            sim.app.path_edit = Some(edit);
+            let update = window(&mut sim, &format!("{view:?}, a path"));
+            buttons(&update, &["alpha", "area"], "a path");
+            sim.app.path_edit = None;
+
+            sim.send(Message::TabNew);
+            let title = sim.app.tab().title.clone();
+            let update = window(&mut sim, &format!("{view:?}, two tabs"));
+            let tabs: Vec<_> = all_of(&update, &title).into_iter().filter(|n| n.is_selected().is_some()).collect();
+            let shown: Vec<_> = tabs.iter().map(|n| n.is_selected()).collect();
+            assert_eq!(shown, [Some(false), Some(true)], "{view:?}: the second is the one shown");
+            // Its cross is there for the pointer.
+            let b = tabs[1].bounds().expect("a place");
+            let on_it = mouse::Cursor::Available(Point::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
+            let update = sim.ui(|ui, renderer, _| read_under(ui, renderer, SIZE, on_it));
+            holds_all(&update, "two tabs under the pointer");
+            buttons(&update, &[&format!("Close {title}")], "two tabs");
+        }
+    }
+
+    #[test]
+    fn the_other_places_are_told_and_by_name() {
+        let _still = anim::still();
+        let mut sim = Sim::new(View::List, false);
+        sim.send(Message::GoOtherLocations);
+        let disc = other::ComputerEntry {
+            name: "The disc".into(),
+            subtitle: "/dev/disc".into(),
+            icon: widget::icon::from_name("drive-harddisk").handle(),
+            target: other::EntryTarget::Go(Location::Path("/".into())),
+            usage: None,
+            eject: None,
+        };
+        sim.app.other.computer = vec![disc];
+        let update = window(&mut sim, "the other places");
+        buttons(&update, &["The disc", "Connect"], "the other places");
+    }
+
+    #[test]
+    fn what_open_and_save_ask_is_told_and_by_name() {
+        let _still = anim::still();
+        for (kind, accept) in [("open_file", "Open"), ("save_file", "Save")] {
+            let mut sim = Sim::new(View::List, false);
+            let request = format!(
+                r#"{{"kind":"{kind}","accept_label":"{accept}","current_name":"mine.txt",
+                    "filters":[{{"name":"Pictures","rules":[]}},{{"name":"Texts","rules":[]}}],"current_filter":1,
+                    "choices":[{{"id":"a","label":"Read only","options":[],"selected":"true"}}]}}"#
+            );
+            let mut state = chooser::ChooserState::new(serde_json::from_str(&request).expect("a request"), None);
+            state.active_filter = Some(1);
+            sim.app.chooser = Some(state);
+            sim.frame();
+            let update = window(&mut sim, kind);
+            buttons(&update, &["Cancel", accept, "Read only"], kind);
+            assert_eq!(all_of(&update, "Read only")[0].toggled(), Some(Toggled::True), "{kind}");
+
+            sim.app.chooser.as_mut().unwrap().filter_menu_open = true;
+            let update = window(&mut sim, &format!("{kind}, the types"));
+            let ticked = |name: &str| {
+                let of_menu = all_of(&update, name).into_iter().filter(|n| n.role() == Role::CheckBox);
+                of_menu.map(|n| n.toggled()).collect::<Vec<_>>()
+            };
+            assert_eq!((ticked("Pictures"), ticked("Texts")), (vec![Some(Toggled::False)], vec![Some(Toggled::True)]), "{kind}");
+            sim.app.chooser.as_mut().unwrap().filter_menu_open = false;
+
+            sim.app.chooser.as_mut().unwrap().overwrite_confirm = Some(sim.dir.join("mine.txt"));
+            buttons(&card(&mut sim, "written over"), &["Cancel", "Replace"], "written over");
         }
     }
 }

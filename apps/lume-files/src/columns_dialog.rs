@@ -12,6 +12,7 @@ use cosmic::Element;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, mouse};
 use cosmic::widget;
+use lume_ui::told;
 
 use crate::Message;
 use crate::look::{self, Act};
@@ -204,7 +205,7 @@ impl ColumnsDialog {
 
         let header = widget::container(
             widget::row::with_children(vec![
-                widget::container(lume_ui::told::called("Close", close_dot)).width(24).align_x(Alignment::Start).into(),
+                widget::container(told::called("Close", close_dot)).width(24).align_x(Alignment::Start).into(),
                 widget::container(
                     lume_ui::text::emphasized("Visible Columns", lume_ui::text::Style::Body)
                         .class(cosmic::style::Text::Color(fg)),
@@ -284,6 +285,7 @@ impl ColumnsDialog {
             )
             .interaction(mouse::Interaction::Pointer)
             .on_press(ev(Event::OnlyThisFolder(!self.only_this_folder)));
+            let scope_row = if new { scope_row.into() } else { told::ticked(self.only_this_folder, scope_row) };
             body = body.push(scope_row).push(hairline());
         }
 
@@ -386,8 +388,8 @@ impl ColumnsDialog {
         let can_down = index + 1 < count;
 
         let reorder_alpha = if hovered { 0.72 } else { 0.28 };
-        let up_btn = lume_ui::told::called_by(|| format!("Move {} up", col.label()), reorder_button(UP_SVG, can_up, reorder_alpha, fg, ev(Event::MoveUp(col))));
-        let down_btn = lume_ui::told::called_by(|| format!("Move {} down", col.label()), reorder_button(DOWN_SVG, can_down, reorder_alpha, fg, ev(Event::MoveDown(col))));
+        let up_btn = told::called_by(|| format!("Move {} up", col.label()), reorder_button(UP_SVG, can_up, reorder_alpha, fg, ev(Event::MoveUp(col))));
+        let down_btn = told::called_by(|| format!("Move {} down", col.label()), reorder_button(DOWN_SVG, can_down, reorder_alpha, fg, ev(Event::MoveDown(col))));
 
         let row_line = widget::row::with_children(vec![
             if look::nevoa() { look::bare_tick(on, col.label(), move |on| Message::ColumnsDialogEvent(Event::Toggle(col, on))) } else { mac_checkbox(on, false, accent, dark) },
@@ -432,13 +434,14 @@ impl ColumnsDialog {
                 }
             })));
 
-        widget::mouse_area(styled)
+        let row = widget::mouse_area(styled)
             .interaction(mouse::Interaction::Pointer)
             .on_press(ev(Event::Press(col)))
             .on_enter(ev(Event::Over(col)))
             .on_exit(ev(Event::Hover(None)))
-            .on_release(ev(Event::Release(col)))
-            .into()
+            .on_release(ev(Event::Release(col)));
+        // The new look's box is one by itself; today's is a drawing.
+        if look::nevoa() { row.into() } else { told::ticked(on, told::called(col.label(), row)) }
     }
 }
 

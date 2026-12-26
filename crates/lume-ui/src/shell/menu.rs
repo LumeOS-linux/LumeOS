@@ -65,7 +65,8 @@ pub struct Item<'a, M> {
     message: M,
     icon: Option<Element<'a, M>>,
     key: Option<Cow<'a, str>>,
-    checked: bool,
+    /// Whether it is, of what can be.
+    checked: Option<bool>,
     sub: bool,
     closes: bool,
     danger: bool,
@@ -74,7 +75,7 @@ pub struct Item<'a, M> {
 }
 
 pub fn item<'a, M>(label: impl Into<Cow<'a, str>>, message: M) -> Item<'a, M> {
-    Item { label: label.into(), detail: None, message, icon: None, key: None, checked: false, sub: false, closes: false, danger: false, enabled: true, lit: false }
+    Item { label: label.into(), detail: None, message, icon: None, key: None, checked: None, sub: false, closes: false, danger: false, enabled: true, lit: false }
 }
 
 pub fn separator<'a, M>() -> Line<'a, M> {
@@ -128,7 +129,7 @@ impl<'a, M> Item<'a, M> {
 
     #[must_use]
     pub fn checked(mut self, checked: bool) -> Self {
-        self.checked = checked;
+        self.checked = Some(checked);
         self
     }
 
@@ -332,7 +333,7 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
         let (on_pointer, scroll_id, keys) = (self.on_pointer, self.scroll_id, self.keys);
         // Whose it is to say which line is lit: the program's or the pointer's.
         let told = on_pointer.is_some();
-        let icons = self.lines.iter().any(|l| matches!(l, Line::Item(i) if i.icon.is_some() || (left && i.checked)));
+        let icons = self.lines.iter().any(|l| matches!(l, Line::Item(i) if i.icon.is_some() || (left && i.checked == Some(true))));
         let lines = self.lines;
         let takes: Vec<bool> = lines.iter().map(Line::takes).collect();
         sheet::sheet(self.palette, |p| {
@@ -435,7 +436,7 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
     let ink = shown(red.unwrap_or(p.fg));
     let mut row_of = widget::row::with_capacity(6).spacing(t.icon_gap).align_y(Alignment::Center);
     if icons {
-        let mark = (left && item.checked).then(|| row::check_of(t.check, shown(mark(tokens::now(), &p))).into());
+        let mark = (left && item.checked == Some(true)).then(|| row::check_of(t.check, shown(mark(tokens::now(), &p))).into());
         let icon = item.icon.or(mark).unwrap_or_else(|| widget::Space::new().into());
         row_of = row_of.push(container(icon).center_x(t.icon_col));
     }
@@ -449,7 +450,7 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
         }
         None => row_of.push(name),
     };
-    if item.checked && !left {
+    if item.checked == Some(true) && !left {
         row_of = row_of.push(row::check_of(t.check, shown(mark(tokens::now(), &p))));
     }
     if let Some(key) = item.key {
@@ -460,7 +461,11 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
         row_of = row_of.push(faint(crate::symbol::symbol(crate::symbol::sym::CHEVRON_RIGHT, t.sub, Style::Row.weight())));
     }
     let message = item.enabled.then_some(item.message);
-    pressed_row(row_of.into(), message, p, height, on, told, item.closes || item.danger, ink)
+    let row = pressed_row(row_of.into(), message, p, height, on, told, item.closes || item.danger, ink);
+    match item.checked {
+        Some(it_is) => crate::told::ticked(it_is, row),
+        None => row,
+    }
 }
 
 /// What is pressed of a menu, `content` on its plate.

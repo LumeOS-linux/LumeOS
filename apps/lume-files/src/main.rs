@@ -4912,8 +4912,8 @@ impl App {
         let view_menu_open = matches!(self.menu, Some(menu::ContextMenu { kind: menu::Kind::View, .. }));
         let views = glass::group(
             vec![
-                told::called("View as a list", glass::toggle_button(sym("list.bullet"), tab.view == View::List, Some(Message::SetView(View::List)), look)),
-                told::called("View as icons", glass::toggle_button(sym("square.grid.2x2"), tab.view == View::Grid, Some(Message::SetView(View::Grid)), look)),
+                told::chosen(tab.view == View::List, told::called("View as a list", glass::toggle_button(sym("list.bullet"), tab.view == View::List, Some(Message::SetView(View::List)), look))),
+                told::chosen(tab.view == View::Grid, told::called("View as icons", glass::toggle_button(sym("square.grid.2x2"), tab.view == View::Grid, Some(Message::SetView(View::Grid)), look))),
                 told::called("View options", glass::toggle_button(
                     lume_ui::symbol::symbol(
                         symbol_or_dot("chevron.down"),
@@ -5058,8 +5058,8 @@ impl App {
         let fit = self.bar_fit();
         let views = fit.views.then(|| widget::row::with_capacity(2)
             .push(look::choices(vec![
-                told::called("View as a list", look::choice(named("list.bullet", 16.0), tab.view == View::List, Message::SetView(View::List))),
-                told::called("View as icons", look::choice(named("square.grid.2x2", 15.0), tab.view == View::Grid, Message::SetView(View::Grid))),
+                told::chosen(tab.view == View::List, told::called("View as a list", look::choice(named("list.bullet", 16.0), tab.view == View::List, Message::SetView(View::List)))),
+                told::chosen(tab.view == View::Grid, told::called("View as icons", look::choice(named("square.grid.2x2", 15.0), tab.view == View::Grid, Message::SetView(View::Grid)))),
             ]))
             .push(told::called("View options", look::bar_button(
                 glyph(sym::CHEVRON_DOWN, 12.0),
