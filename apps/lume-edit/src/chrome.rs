@@ -19,6 +19,7 @@ use lume_ui::glass;
 use lume_ui::relief::{Lens, Relief, relief};
 use lume_ui::symbol::{Symbol, sym, symbol};
 use lume_ui::text::{self, Style};
+use lume_ui::told;
 use lume_ui::tokens::{TAB_H, TAB_INSET, unified};
 
 use crate::view::Look;
@@ -97,6 +98,16 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Ringed<'_, M> {
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
         self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.content.as_widget().a11y_covers(layout, &tree.children[0], out);
     }
 
     fn update(
@@ -210,14 +221,14 @@ fn notice_with<'a, M: Clone + 'a>(
     widget::container(plate).padding([0.0, SIDE, 6.0, SIDE]).into()
 }
 
-/// A capsule's icon control.
-pub fn icon_button<'a, M: Clone + 'a>(icon: Symbol, on: bool, press: Option<M>, look: &glass::Look) -> Element<'a, M> {
+/// A capsule's icon control, called `name`.
+pub fn icon_button<'a, M: Clone + 'a>(icon: Symbol, name: &'static str, on: bool, press: Option<M>, look: &glass::Look) -> Element<'a, M> {
     let mut glyph = symbol(icon, ICON, Weight::Medium);
     if press.is_none() {
         glyph = glyph.class(cosmic::style::Text::Color(Color { a: 0.35, ..look.fg }));
     }
     let glyph = widget::container(glyph).center_x(ITEM_W - 2.0 * lume_ui::tokens::glass::ITEM_PAD_X);
-    glass::toggle_button(glyph, on, press, *look)
+    told::called(name, glass::toggle_button(glyph, on, press, *look))
 }
 
 /// A text control of a group, sharing its width with the others.
@@ -262,6 +273,7 @@ impl App {
             glass::capsule(
                 icon_button(
                     sym::SIDEBAR_LEFT,
+                    "Sidebar",
                     false,
                     Some(Message::Sidebar(crate::sidebar::Message::Toggle)),
                     &cap,
@@ -272,24 +284,25 @@ impl App {
             heading.into(),
             glass::group(
                 vec![
-                    icon_button(sym::PLUS, false, Some(Message::NewTab), &cap),
+                    icon_button(sym::PLUS, "New Tab", false, Some(Message::NewTab), &cap),
                     icon_button(
                         sym::FOLDER,
+                        "Open",
                         self.recent.is_open(),
                         Some(Message::Recent(crate::recent::Message::Toggle)),
                         &cap,
                     ),
-                    icon_button(sym::SQUARE_AND_ARROW_DOWN, false, Some(Message::Save), &cap),
+                    icon_button(sym::SQUARE_AND_ARROW_DOWN, "Save", false, Some(Message::Save), &cap),
                 ],
                 cap,
             )
             .into(),
             glass::capsule(
-                icon_button(sym::MAGNIFYINGGLASS, self.find.is_open(), Some(Message::FindToggle), &cap),
+                icon_button(sym::MAGNIFYINGGLASS, "Find", self.find.is_open(), Some(Message::FindToggle), &cap),
                 cap,
             )
             .into(),
-            glass::capsule(icon_button(sym::ELLIPSIS, menu, Some(Message::MenuToggle), &cap), cap).into(),
+            glass::capsule(icon_button(sym::ELLIPSIS, "More", menu, Some(Message::MenuToggle), &cap), cap).into(),
             lume_ui::lights::window_menu_button(look.dark, Message::WindowMenu),
         ])
         .spacing(unified::SPACING)
@@ -424,6 +437,7 @@ fn tab<'a>(i: usize, doc: &'a crate::doc::Doc, active: bool, glow: f32, line: bo
             pressed: Box::new(move |_, _| plate(hover * 2.0)),
         })
         .on_press(Message::TabActivate(i));
+    let pill = told::chosen(active, pill);
     // Over the dot, on the plate the pointer is on: opaque, so it hides it.
     let under = if active {
         let cap = capsule_look(look);
@@ -451,7 +465,8 @@ fn tab<'a>(i: usize, doc: &'a crate::doc::Doc, active: bool, glow: f32, line: bo
         pressed: Box::new(move |_, _| close_style(0.2)),
     })
     .on_press(Message::TabClose(i));
-    let over = widget::row::with_children(vec![slot(close.into())]).padding([0, 2]).height(h);
+    let close: Element<'a, Message> = told::called_by(|| format!("Close {}", doc.title), close);
+    let over = widget::row::with_children(vec![slot(close)]).padding([0, 2]).height(h);
     let body = iced::widget::hover(pill, over);
     let hairline = widget::container(widget::Space::new().width(1).height(h - 12.0)).class(cosmic::style::Container::Custom(
         Box::new(move |_| iced::widget::container::Style {
@@ -485,6 +500,13 @@ struct Position<'a> {
     color: Color,
 }
 
+impl Position<'_> {
+    fn said(&self) -> String {
+        let (line, column) = self.doc.position();
+        format!("Ln {line}, Col {column}")
+    }
+}
+
 impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Position<'_> {
     fn size(&self) -> Size<Length> {
         Size::new(Length::Fill, Length::Fill)
@@ -493,6 +515,20 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Position<'_> {
     fn layout(&mut self, _tree: &mut Tree, _renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
         layout::Node::new(limits.resolve(Length::Fill, Length::Fill, Size::ZERO))
     }
+
+    /// Words, as any other of the footer's.
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, _: &Tree, _: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        use cosmic::iced_accessibility::accesskit::{Node, Rect, Role};
+        let b = layout.bounds();
+        let mut node = Node::new(Role::Label);
+        node.set_value(self.said());
+        node.set_bounds(Rect::new(f64::from(b.x), f64::from(b.y), f64::from(b.x + b.width), f64::from(b.y + b.height)));
+        cosmic::iced_accessibility::A11yTree::leaf(node, widget::Id::new("the caret's place"))
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, _: Layout<'_>, _: &Tree, _: &mut Vec<cosmic::iced_accessibility::Over>) {}
 
     fn draw(
         &self,
@@ -507,10 +543,9 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Position<'_> {
         use iced::advanced::text::{self as core, Renderer as _};
         let bounds = layout.bounds();
         let Some(seen) = bounds.intersection(viewport) else { return };
-        let (line, column) = self.doc.position();
         renderer.fill_text(
             core::Text {
-                content: format!("Ln {line}, Col {column}"),
+                content: self.said(),
                 // On one line however narrow it is: what is past its room is cut.
                 bounds: Size::new(bounds.width.max(1000.0), bounds.height),
                 size: iced::Pixels(Style::Subheadline.size()),

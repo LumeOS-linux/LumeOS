@@ -62,6 +62,8 @@ dbus-config = ["libcosmic/dbus-config"]
 gvfs = ["cosmic-files/gvfs"]
 wgpu = ["libcosmic/wgpu", "cosmic-files/wgpu"]
 wayland = ["libcosmic/wayland", "cosmic-files/wayland"]
+# lume: the window tells what is in it (never on by itself).
+a11y = ["libcosmic/a11y"]
 
 [profile.release-with-debug]
 inherits = "release"
