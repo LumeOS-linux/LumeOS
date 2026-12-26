@@ -54,6 +54,13 @@ struct Mostrou {
     is_whole: bool,
 }
 
+impl Mostrado {
+    /// What `field` held when the user was asked.
+    pub(crate) fn says_of(&self, field: &ObjRef) -> Option<String> {
+        self.fields.iter().find(|one| one.obj == *field).map(|one| one.says.clone())
+    }
+}
+
 async fn holds(client: &SceneClient, field: &ObjRef, way: Option<bool>) -> Option<(String, bool)> {
     tokio::time::timeout(COMES_IN, client.what_it_holds(field, way)).await.ok().flatten()
 }
@@ -159,9 +166,10 @@ pub(crate) async fn mudou(shared: &Arc<Mutex<SharedState>>) -> Result<(), String
     }
 }
 
-/// [`signs`], without the empty line that an editor puts at the end. A space there may be a picture that the user chose, which has no letters.
+/// [`signs`], with one space for whatever stands between two words, for the same text may be read with other breaks the next time. A picture has a sign
+/// of its own.
 fn at_its_end(text: &str) -> Vec<char> {
-    signs(text.trim_end_matches(['\n', '\u{200b}', '\u{feff}']))
+    signs(text).into_iter().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ").chars().collect()
 }
 
 /// What the Dive wrote in the field that has the keyboard, since it held `before`.
@@ -613,6 +621,8 @@ mod tests {
         /// The field and the button go away with the yes, and the model does something else and says that it sent it.
         static LEAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static HAS_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Only the model does so then.
+        static STAYS_THERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[test]
@@ -901,7 +911,7 @@ mod tests {
                         lines.push(question.line());
                         tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
                         yes.set(true);
-                        HAS_LEFT.set(LEAVES.get());
+                        HAS_LEFT.set(LEAVES.get() && !STAYS_THERE.get());
                         if TOUCHES.get() > 0 {
                             TOUCHES.set(TOUCHES.get() - 1);
                             crate::daemon::tests::hand_in(&touched, "1");
@@ -924,21 +934,24 @@ mod tests {
     /// It is compared with itself, for an editor makes something else of what was written, and what only comes late is no change.
     #[tokio::test]
     async fn a_yes_is_for_the_text_that_stood_there_when_it_was_asked_for() {
-        const CHANGES: [(&str, Holds); 7] = [
+        const CHANGES: [(&str, Holds); 8] = [
             ("begins", |typed, yes| Some(if yes { format!("nao{typed}") } else { typed.into() })),
             ("amid", |typed, yes| Some(if yes { typed.replace("def", "dnaoef") } else { typed.into() })),
             ("ends", |typed, yes| Some(if yes { format!("{typed}nao") } else { typed.into() })),
             // A picture has no letters, and stands beside the text.
-            ("picture", |typed, yes| Some(if yes { format!("{typed} ") } else { typed.into() })),
+            ("picture", |typed, yes| Some(if yes { format!("{typed} \u{fffc}") } else { typed.into() })),
+            ("comma", |typed, yes| Some(if yes { typed.replace("def", "d,ef") } else { typed.into() })),
             ("sent", |typed, yes| Some(if yes { String::new() } else { typed.into() })),
             ("another", |typed, yes| Some(if yes { "bom dia, Bia".into() } else { typed.into() })),
             ("untold-now", |typed, yes| (!yes).then(|| typed.into())),
         ];
-        const STAYS: [(&str, Holds); 5] = [
+        const STAYS: [(&str, Holds); 6] = [
             ("same", |typed, _| Some(typed.into())),
             ("late", |typed, yes| Some(if yes { typed.into() } else { typed.chars().take(5).collect() })),
             ("a-line", |typed, yes| Some(if yes { format!("{typed}\n") } else { typed.into() })),
             ("otherwise", |typed, _| Some(format!("Ana, {}\u{a0}!", typed.to_uppercase()))),
+            // The same text, read in other lines and with other spaces.
+            ("read-otherwise", |typed, yes| Some(if yes { format!("Ana,\n{typed}\n\n tchau") } else { format!("Ana, {typed} tchau") })),
             ("never-told", |_, _| None),
         ];
         let mut wrong = Vec::new();
@@ -958,6 +971,10 @@ mod tests {
                 let says_so = lines.first().is_some_and(|line| line.starts_with("Não consigo ler o texto desta janela. Confira antes: "));
                 if (lines.len(), acts, says_so) != (1, 1, is_unseen) || is_unseen && summary.contains("Enviei") {
                     wrong.push(format!("{by:?} {name}: {lines:?}, {acts}: {summary}"));
+                }
+                // They see what they send, also of a field that tells it by its parts alone.
+                if name == "same" && by == By::Click("Enviar") && !lines.first().is_some_and(|line| line.contains("«abcdefghi»")) {
+                    wrong.push(format!("{by:?} {name} does not show it: {lines:?}"));
                 }
             }
             // One that tells its text as a whole is asked about once more, for what stands there now.
@@ -991,7 +1008,16 @@ mod tests {
                 wrong.push(format!("{by:?}: {lines:?}, {acts}: {summary}"));
             }
         }
+        // All is as it was, and only lume-comp turns the click down.
+        LEAVES.set(true);
+        STAYS_THERE.set(true);
+        let name = format!("gone-{}", crate::daemon::tests::TURNS_DOWN_CLICKS);
+        let (lines, _, _, summary) = asked_of(&name, By::Click("Enviar"), SAME, false).await;
+        if lines.len() != 1 || !summary.starts_with("Parei: a tela mudou enquanto eu esperava a sua resposta, e eu não fiz este envio") {
+            wrong.push(format!("turned down: {lines:?}: {summary}"));
+        }
         LEAVES.set(false);
+        STAYS_THERE.set(false);
         HAS_LEFT.set(false);
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }

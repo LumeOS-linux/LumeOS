@@ -1871,6 +1871,9 @@ pub(crate) mod tests {
             assert_eq!(asked.get(), 1 + usize::from(name.contains("title") && !writes), "{name}, a text: {writes}, on a drawing: {is_drawn}: {first:?}");
             assert_eq!(first.is_ok(), goes, "{name}, a text: {writes}, on a drawing: {is_drawn}: {first:?}");
             assert!(goes || first.as_ref().is_err_and(|why| why.contains(confirm::CHANGED)), "{name}: {first:?}");
+            // An Enter may send, and then the request ends with it, also where that is seen only once the window is back.
+            let ends = first.as_ref().err().and_then(|why| crate::pergunta::ends_without_a_yes(why));
+            assert!(goes || writes || ends.is_some_and(|says| says.starts_with("Parei: a tela mudou")), "{name}, on a drawing: {is_drawn}: {first:?}");
         }
     }
 }

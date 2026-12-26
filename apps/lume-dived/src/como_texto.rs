@@ -84,6 +84,23 @@ pub(crate) const ENTER_STAYS_OUT: &str = NO_ENTER;
 /// Editor they go on keys, as its letters do, and there no key presses anything.
 const TAKES_LINES: [&str; 1] = ["lume-edit"];
 
+/// The browsers whose pages take one, by all of the name that the window goes by, in small letters. lume-comp has the same list, and
+/// has to change along with it.
+const BROWSERS: [&str; 26] = [
+    "firefox", "org.mozilla.firefox", "firefox-esr", "firefox-developer-edition", "firefox-nightly", "librewolf", "io.gitlab.librewolf-community", "zen", "zen-browser", "app.zen_browser.zen",
+    "google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable", "com.google.chrome", "chromium", "chromium-browser", "org.chromium.chromium",
+    "brave-browser", "com.brave.browser", "vivaldi", "vivaldi-stable", "com.vivaldi.vivaldi", "microsoft-edge", "microsoft-edge-stable", "com.microsoft.edge",
+];
+/// How the windows of a site that is installed as an app begin. Its own name comes next, and then the profile: "chrome-hnpfjngllnobngcgfapefoaidbinmjnm-Default",
+/// "chrome-web.whatsapp.com__-Profile_1".
+const BROWSER_APPS: [&str; 4] = ["chrome-", "brave-", "msedge-", "vivaldi-"];
+
+fn has_pages(app_id: &str) -> bool {
+    let name = app_id.to_lowercase();
+    let of_a_site = |rest: &str| rest.rsplit_once('-').is_some_and(|(site, profile)| !site.is_empty() && (profile == "default" || profile.starts_with("profile")));
+    BROWSERS.contains(&name.as_str()) || BROWSER_APPS.iter().filter_map(|begins| name.strip_prefix(begins)).any(of_a_site)
+}
+
 /// How a line break inside of a text goes to a window. The one that ends a text is an Enter anywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Breaks {
@@ -98,7 +115,7 @@ pub(crate) fn breaks(wm: &WmState, id: &str) -> Breaks {
     match wm.windows.iter().find(|w| w.id == id) {
         Some(window) if crate::espaco::lumeos(window).is_some_and(|name| TAKES_LINES.contains(&name)) => Breaks::ByEnter,
         // In no terminal, where each line may run.
-        Some(window) if pages_take_breaks() && crate::actions::is_browser(&window.app_id) && !crate::pergunta::runs_commands(window) => Breaks::InTheText,
+        Some(window) if pages_take_breaks() && has_pages(&window.app_id) && !crate::pergunta::runs_commands(window) => Breaks::InTheText,
         _ => Breaks::Nowhere,
     }
 }
@@ -522,7 +539,7 @@ pub(crate) mod tests {
         let (went, ways) = writes("program", "org.gnome.Notes", "", "bom dia", Does::Takes, None).await;
         assert_eq!((went, ways.join("|")), (Ok(()), "prepare|bom dia".into()));
         // The programs that were measured are in a list, and no other one gets a letter or an Enter of it.
-        for app in ["org.gnome.Notes", "teams-for-linux", "nobody.knows.it", "foot", "test:lume-files", "test:lume-settings", "lume-edit"] {
+        for app in ["org.gnome.Notes", "teams-for-linux", "nobody.knows.it", "org.knowledge.App", "foot", "org.lumeos.Term", "test:lume-files", "test:lume-settings", "lume-edit"] {
             let (went, ways) = writes(&format!("lines-{app}"), app, "", "bom dia\ntudo bem?", Does::Takes, None).await;
             assert_eq!(ways, [""; 0], "{app}: {went:?}");
             assert!(went.is_err(), "{app}");
@@ -576,6 +593,23 @@ pub(crate) mod tests {
             assert!(may_break(&shell, "1", Some(&area), "ls\nrm -r fotos").is_err(), "{on}");
         }
         PAGES_TAKE_BREAKS.set(false);
+    }
+
+    /// By all of its name, and never by a part of it.
+    #[test]
+    fn only_a_browser_by_its_whole_name_has_pages() {
+        for name in [
+            "firefox", "org.mozilla.firefox", "Google-chrome", "google-chrome-beta", "chromium", "org.chromium.Chromium", "brave-browser", "microsoft-edge", "vivaldi-stable", "zen",
+            "chrome-hnpfjngllnobngcgfapefoaidbinmjnm-Default", "chrome-web.whatsapp.com__-Profile_1", "msedge-cifhbcnohmdccbgoicgdjpfamggdegmo-Default", "brave-abc-Default",
+        ] {
+            assert!(has_pages(name), "{name}");
+        }
+        for name in [
+            "", "org.lumeos.Term", "lume-term", "org.knowledge.App", "zenity", "operator", "chrome-remote-desktop", "chrome-", "chrome--Default", "chrome-terminal", "chromium-bsu", "my-firefox",
+            "firefox-terminal", "foot", "kitty", "code", "org.lumeos.Edit", "Chrome",
+        ] {
+            assert!(!has_pages(name), "{name}");
+        }
     }
 
     #[test]

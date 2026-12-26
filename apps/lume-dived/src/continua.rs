@@ -76,10 +76,13 @@ enum Vez {
     Solta(String),
     /// Something else is in the field.
     Alheio,
+    /// The beginning of it is there, and a line break or a tab is missing: such a key may do something by itself.
+    Linhas,
 }
 
 /// What the user reads. Then it is forgotten, so that the next request writes as ever.
 pub(crate) const OTHER_THERE: &str = "Parei: o texto anterior ficou a meio, e o campo tem agora outra coisa. Não escrevi nada. Confira o campo e peça de novo.";
+pub(crate) const HAS_LINES: &str = "Parei: o começo do texto já está no campo, e o que falta tem outra linha, que não sei juntar aí. Não escrevi nada. Confira o campo e acabe você, ou apague o texto e peça de novo.";
 pub(crate) const NOT_TOLD: &str = "Parei: o texto anterior ficou a meio, e não consigo ver o que está no campo. Não escrevi nada. Confira o campo e peça de novo.";
 pub(crate) const NO_END: &str = "Parei: o começo do texto já está no campo, mas não consigo pôr o cursor no fim dele. Não escrevi nada. Clique no fim do texto e peça de novo, ou apague-o.";
 pub(crate) const MIXED: &str = "Parei antes de enviar: no campo está também o começo de outro texto meu. Confira o campo, apague o que está a mais e envie.";
@@ -171,6 +174,7 @@ pub(crate) async fn olha(shared: &Arc<Mutex<SharedState>>, text: &str, selected:
         Vez::La => "there",
         Vez::Outra(_) => "again",
         Vez::Solta(_) => "apart",
+        Vez::Linhas => "lines",
         Vez::Alheio => "other",
     };
     trace::emit("direct.goes_on_with", json!({ "is": name }));
@@ -206,6 +210,10 @@ pub(crate) async fn olha(shared: &Arc<Mutex<SharedState>>, text: &str, selected:
                 None,
             )
         }
+        Vez::Linhas => {
+            st.meio = None;
+            Segue::Nada("não foi feito: the beginning of that text is in the field, and what is missing of it has another line".into(), Some(HAS_LINES))
+        }
         Vez::Outra(_) | Vez::Alheio => {
             st.meio = None;
             Segue::Nada("não foi feito: something else is in the field".into(), Some(OTHER_THERE))
@@ -239,7 +247,7 @@ pub(crate) async fn is_half(shared: &Arc<Mutex<SharedState>>) -> Option<bool> {
         (st.scene_client.clone(), broke.field.clone(), broke.before.clone(), broke.went)
     };
     let says = tokio::time::timeout(SAYS_IN, client.text_at(&field)).await.ok().flatten();
-    Some(says.is_none_or(|says| matches!(vez_de(&before, &text, went, &text, &says), Vez::So(_))))
+    Some(says.is_none_or(|says| matches!(vez_de(&before, &text, went, &text, &says), Vez::So(_) | Vez::Linhas)))
 }
 
 const NO_ENTER: &str = "não foi feito: the field has a part of another text too, and no Enter goes to it";
@@ -324,7 +332,7 @@ fn vez_de(before: &[Vec<char>; 2], whole: &str, went: usize, text: &str, says: &
         () if rest.is_empty() && is_of(text, whole, went) => Vez::La,
         () if rest.is_empty() => Vez::Solta(there.iter().collect()),
         // Such a key may send what is there, or go to the next field.
-        () if (rest.contains(&'\n') || rest.contains(&'\t')) && is_of(text, whole, went) => Vez::Alheio,
+        () if (rest.contains(&'\n') || rest.contains(&'\t')) && is_of(text, whole, went) => Vez::Linhas,
         () if wants == all || wants == rest => Vez::So(as_text()),
         () if wants.starts_with(there) || all.ends_with(&wants) => Vez::Outra(as_text()),
         () => Vez::Solta(there.iter().collect()),
@@ -377,7 +385,7 @@ mod tests {
             ("a-letter-more", "", "chego às seis", 7, "chego às seis", "chego àx", Vez::Alheio),
             ("completed", "", "chego às seis", 7, "chego às seis", "chego às seis e meia", Vez::Alheio),
             ("else-and-another-text", "", "chego às seis", 7, "bom dia", "não vou", Vez::Toda),
-            ("a-line-is-missing", "", "oi\nchego", 1, "oi\nchego", "o", Vez::Alheio),
+            ("a-line-is-missing", "", "oi\nchego", 1, "oi\nchego", "o", Vez::Linhas),
         ] {
             assert_eq!(vez_de(&[signs(before), Vec::new()], whole, went, text, says), is, "{name}");
         }

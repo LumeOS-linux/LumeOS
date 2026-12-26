@@ -678,7 +678,7 @@ async fn a_field_is_read_by_its_parts_unless_it_says_more_itself() {
         // What is deeper in stays where it stands.
         ("parts", "\u{fffc}", vec![part("/a", PARAGRAPH, "oi"), part("/b", PART, "\u{fffc}"), part("/b/c", PARAGRAPH, "tudo"), part("/d", PARAGRAPH, "bem")], Some("oi\ntudo\nbem")),
         ("the-same-twice", "oi tudo bem", vec![part("/a", PARAGRAPH, "oi tudo"), part("/b", PARAGRAPH, "bem")], Some("oi tudo\nbem")),
-        ("a-picture", "\u{fffc}", vec![part("/a", PARAGRAPH, "chego já"), part("/b", IMAGE, "sorriso")], Some("chego já ")),
+        ("a-picture", "\u{fffc}", vec![part("/a", PARAGRAPH, "chego já"), part("/b", IMAGE, "sorriso")], Some("chego já \u{fffc}")),
         ("more-itself", "oi \u{fffc} tudo bem", vec![part("/a", LINK, "Ana")], None),
     ] {
         let mut all = vec![page("/page", "https://conversa.com/a", WHOLE), focused(thing("/page/campo", ENTRY, whole, (100, 100, 400, 40)))];

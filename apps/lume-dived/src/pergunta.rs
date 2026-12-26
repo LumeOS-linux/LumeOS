@@ -257,7 +257,10 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
                             return Err(crate::escrito::NOT_WHOLE.to_string());
                         }
                         Box::pin(crate::mao::pergunta(shared, janela)).await?;
-                        now.unread = crate::escrito::mostra(shared, janela).await;
+                        now.unread = Box::pin(crate::escrito::mostra(shared, janela)).await;
+                        let st = shared.lock().await;
+                        now.shows(|field| st.mostrado.as_ref().and_then(|shown| shown.says_of(field)));
+                        drop(st);
                     } else {
                         shared.lock().await.mostrado = None;
                     }

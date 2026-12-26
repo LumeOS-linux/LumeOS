@@ -119,13 +119,16 @@ const PICTURE_ROLES: &[u32] = &[26, 27];
 /// What stands in lines of its own: a list and its points, a cell, a panel, a table, a paragraph, a heading, a section, a row, a quote, an article.
 const LINE_ROLES: &[u32] = &[31, 32, 39, 55, 56, 73, 83, 85, 90, 105, 109];
 
+/// What stands for a picture among the parts of a text.
+const PICTURE: &str = "\u{fffc}";
+
 /// The parts of a text, each with whether it stands in lines of its own.
 fn in_lines(parts: Vec<(String, bool)>) -> String {
     let mut all = String::new();
     let mut before = None;
     for (part, is_a_line) in parts {
-        // A picture has no letters, and is told from an empty line.
-        let is_a_picture = part.is_empty() && !is_a_line;
+        // A picture stands in the line that it is in.
+        let is_a_picture = part == PICTURE && !is_a_line;
         if let Some(was_a_line) = before.replace(is_a_line) {
             all.push(if (was_a_line || is_a_line) && !is_a_picture { '\n' } else { ' ' });
         }
@@ -3123,12 +3126,19 @@ async fn terminal_at(conn: &zbus::Connection, obj: &ObjRef) -> Terminal {
         at = up;
     }
     let Some(about) = about else { return Terminal::Untold };
-    // A box for many lines where nobody can see one only catches keys.
-    let many = about.get("tag").is_some_and(|tag| tag.eq_ignore_ascii_case("textarea"));
-    match many && area.is_none_or(|(_, _, w, _)| w < UNSEEN) {
-        true => Terminal::Yes,
-        false if told => Terminal::No,
-        false => Terminal::Untold,
+    match only_catches_keys(about.get("tag").map(String::as_str), area.map(|(_, _, w, _)| w < UNSEEN)) {
+        Some(true) => Terminal::Yes,
+        Some(false) if told => Terminal::No,
+        _ => Terminal::Untold,
+    }
+}
+
+/// Whether a box is one for many lines where nobody can see one, which only catches keys. A browser may keep the `tag` to itself, and then a box that
+/// small counts as one. `None` where neither is told.
+fn only_catches_keys(tag: Option<&str>, is_small: Option<bool>) -> Option<bool> {
+    match (tag, is_small) {
+        (Some(tag), is_small) => Some(tag.eq_ignore_ascii_case("textarea") && is_small.unwrap_or(true)),
+        (None, is_small) => is_small,
     }
 }
 
@@ -3211,7 +3221,7 @@ fn text_of<'a>(conn: &'a zbus::Connection, obj: ObjRef, left: &'a std::sync::ato
         if kids.is_empty() {
             return match own {
                 Some(own) => Some(own),
-                None => PICTURE_ROLES.contains(&read_role(conn, &obj).await?).then(String::new),
+                None => PICTURE_ROLES.contains(&read_role(conn, &obj).await?).then(|| PICTURE.into()),
             };
         }
         let is_one = kids.len() == 1;
@@ -4015,13 +4025,24 @@ pub(crate) mod tests {
         assert_eq!(asks(&[2, 4], true).await.0, 0, "one that is late still comes");
     }
 
+    /// The hidden box of a terminal in a page, also in a browser that does not tell what kind of box it is.
+    #[test]
+    fn a_box_that_nobody_can_see_only_catches_keys() {
+        for (tag, is_small, is) in [
+            (Some("textarea"), Some(true), Some(true)), (Some("TEXTAREA"), None, Some(true)), (Some("textarea"), Some(false), Some(false)), (Some("div"), Some(true), Some(false)),
+            (None, Some(true), Some(true)), (None, Some(false), Some(false)), (None, None, None),
+        ] {
+            assert_eq!(only_catches_keys(tag, is_small), is, "{tag:?} {is_small:?}");
+        }
+    }
+
     #[test]
     fn the_parts_of_a_text_are_in_lines_where_they_stand_so() {
         let of = |parts: &[(&str, bool)]| in_lines(parts.iter().map(|(says, is)| (says.to_string(), *is)).collect());
         assert_eq!(of(&[("um", true), ("dois", true)]), "um\ndois");
         assert_eq!(of(&[("um", false), ("dois", false), ("três", true)]), "um dois\ntrês");
         assert_eq!((of(&[("um", true)]), of(&[])), ("um".into(), String::new()));
-        assert_eq!((of(&[("um", true), ("", false)]), of(&[("um", true), ("", true)])), ("um ".into(), "um\n".into()));
+        assert_eq!((of(&[("um", true), (PICTURE, false)]), of(&[("um", true), ("", true)])), ("um \u{fffc}".into(), "um\n".into()));
     }
 
     #[test]

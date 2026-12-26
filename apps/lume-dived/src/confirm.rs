@@ -121,6 +121,8 @@ pub struct Subject {
     pub text: Text,
     /// A field that may go out as well did not say what it holds, so nobody will see that it changed. Known only right before it is asked.
     pub unread: bool,
+    /// The fields that do not tell their text as one, see [`Subject::shows`].
+    pub parts: Parts,
     /// `name` is what the model calls it: nothing on the screen says what it is.
     pub guess: bool,
     /// It is an entry of an open menu.
@@ -189,6 +191,7 @@ impl Subject {
             again: false,
             text: Text::None,
             unread: false,
+            parts: Parts::default(),
             guess: false,
             in_menu: false,
             already: false,
@@ -248,14 +251,42 @@ impl Subject {
         within(&self.name, FILE_NAME_MAX) && within(&self.about, FILE_NAME_MAX)
     }
 
+    /// To call with what `says` tells of each field that was read right before the question.
+    pub(crate) fn shows(&mut self, says: impl Fn(&ObjRef) -> Option<String>) {
+        self.parts.fields.iter_mut().for_each(|part| part.says = says(&part.obj));
+    }
+
+    /// The text of the question: with what the parts of a field say, and with that something was not read wherever that is so.
+    fn shown_text(&self) -> Text {
+        /// Where a picture stands among the words.
+        const PICTURE: &str = " (figura) ";
+        let is_all_there = self.parts.fields.iter().all(|part| part.says.is_some());
+        let said = self.parts.fields.iter().filter_map(|part| Some(Field { name: part.name.clone(), text: part.says.as_ref()?.replace('\u{fffc}', PICTURE), code: part.code }));
+        let mut fields = if let Text::Read { fields, .. } = &self.text { fields.clone() } else { Vec::new() };
+        let had = fields.len();
+        fields.extend(said.filter(|field| !field.text.trim().is_empty()));
+        // What the parts did not say was unread before, and nothing else was if they are all there.
+        let was_unread = match &self.text {
+            Text::Read { unread, .. } => *unread && (self.parts.fields.is_empty() || !is_all_there || self.parts.has_more),
+            _ => !is_all_there || self.parts.has_more,
+        };
+        match &self.text {
+            Text::Read { .. } => Text::Read { fields, unread: was_unread || self.unread },
+            _ if fields.len() > had => Text::Read { fields, unread: was_unread || self.unread },
+            // Each of them said that it is empty.
+            Text::Unread | Text::Unseen if !self.parts.fields.is_empty() && is_all_there && !self.parts.has_more => Text::None,
+            text => text.clone(),
+        }
+    }
+
     /// Whether this sends what nobody could read, and the user has to look at it.
     pub fn is_unseen(&self) -> bool {
-        self.kind == Kind::Send && (self.text == Text::Unseen || self.tells_of_nothing())
+        self.kind == Kind::Send && (self.shown_text() == Text::Unseen || self.tells_of_nothing())
     }
 
     /// Whether some of it was not read and the text that the question shows does not say so.
     fn tells_of_nothing(&self) -> bool {
-        self.unread && !matches!(self.text, Text::Read { .. })
+        self.unread && !matches!(self.shown_text(), Text::Read { .. })
     }
 
     /// Whether this is the thing `asked` was about, whatever else about it changed.
@@ -363,10 +394,11 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
         },
         _ => Page::None,
     };
+    let mut parts = Parts::default();
     let text = match (at.kind, at.element) {
-        (Kind::Send, Some(field)) if field.is_editable() => text_of(client, field, &at.window.title).await,
+        (Kind::Send, Some(field)) if field.is_editable() => text_of(client, field, &at.window.title, &mut parts).await,
         // An amount or a name in a form is what it pays, and one that changes takes the yes back.
-        (Kind::Send | Kind::Pay, Some(_)) => text_of_form(client, at.scene, &at.window.title).await,
+        (Kind::Send | Kind::Pay, Some(_)) => text_of_form(client, at.scene, &at.window.title, &mut parts).await,
         // A key goes to a field, and the window does not tell of one.
         (Kind::Send, None) if at.keys.is_some() => Text::Unseen,
         _ => Text::None,
@@ -413,6 +445,7 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
         alike: at.alike,
         text,
         unread: false,
+        parts,
         guess: at.element.is_none() && at.guess.is_some(),
         in_menu: at.in_menu,
         already: at.already,
@@ -432,11 +465,14 @@ async fn is_code(client: &SceneClient, field: &Element, title: &str) -> bool {
 }
 
 /// `field` is no password: those are refused before anything is asked.
-async fn text_of(client: &SceneClient, field: &Element, title: &str) -> Text {
+async fn text_of(client: &SceneClient, field: &Element, title: &str, parts: &mut Parts) -> Text {
     let (text, code) = tokio::join!(client.read_text(field), is_code(client, field, title));
     match text {
         Some(text) => Text::Read { fields: vec![Field { name: String::new(), text, code }], unread: false },
-        None => by_parts(client, &[field]).await,
+        None => {
+            parts.fields.push(Part { obj: field.obj.clone(), name: String::new(), code, says: None });
+            by_parts(client, &[field]).await
+        }
     }
 }
 
@@ -449,7 +485,7 @@ async fn by_parts(client: &SceneClient, fields: &[&Element]) -> Text {
 
 /// What stands in the fields that a "Send" button may send: nobody says which ones it takes. A password or the
 /// number of a card is not even read.
-async fn text_of_form(client: &SceneClient, scene: &Scene, title: &str) -> Text {
+async fn text_of_form(client: &SceneClient, scene: &Scene, title: &str, parts: &mut Parts) -> Text {
     const MOST: usize = 12;
     // The address bar is a field of the browser, not of the page.
     let paged = scene.elements.iter().any(|e| e.page.is_some());
@@ -461,12 +497,16 @@ async fn text_of_form(client: &SceneClient, scene: &Scene, title: &str) -> Text 
         .collect();
     let read = join_all(fields.iter().take(MOST).map(|field| async { tokio::join!(client.read_text(field), is_code(client, field, title)) })).await;
     let mut unread = fields.len() > MOST;
+    parts.has_more = unread;
     let mut found = Vec::new();
     for (field, (text, code)) in fields.iter().zip(read) {
         match text {
             Some(text) if text.trim().is_empty() => {}
             Some(text) => found.push(Field { name: field.name.clone(), text, code }),
-            None => unread = true,
+            None => {
+                parts.fields.push(Part { obj: field.obj.clone(), name: field.name.clone(), code, says: None });
+                unread = true;
+            }
         }
     }
     match (found.is_empty(), unread) {
@@ -529,6 +569,30 @@ pub struct Field {
     pub text: String,
     /// It is compared like the others and never shown.
     pub code: bool,
+}
+
+/// The fields that may go out and do not tell their text as one, as in an editor made of paragraphs. `escrito.rs` reads them by their parts, to compare
+/// them after the yes, and that is what the question shows. Nothing is read a second time for it, and none of this decides what a yes is good for.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Parts {
+    fields: Vec<Part>,
+    /// There are more fields than were looked at.
+    has_more: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Part {
+    obj: ObjRef,
+    name: String,
+    code: bool,
+    says: Option<String>,
+}
+
+/// The words are the user's.
+impl std::fmt::Debug for Parts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Parts({}, {})", self.fields.len(), self.has_more)
+    }
 }
 
 impl Field {
@@ -921,7 +985,7 @@ pub struct Yes(Subject);
 impl Yes {
     pub fn covers(&self, now: &Subject) -> bool {
         // Whether another one has the same name, or it was asked before, only decides what is shown.
-        let mut asked = Subject { alike: now.alike, again: now.again, unread: now.unread, title: now.title.clone(), ..self.0.clone() };
+        let mut asked = Subject { alike: now.alike, again: now.again, unread: now.unread, parts: now.parts.clone(), title: now.title.clone(), ..self.0.clone() };
         // A slow window tells of the parts one time and not the other. What stands in them is compared in `escrito.rs`.
         if [&asked.text, &now.text].into_iter().all(|text| matches!(text, Text::Unread | Text::Unseen)) {
             asked.text = now.text.clone();
@@ -1305,7 +1369,7 @@ fn bare(id: u64, subject: &Subject) -> Question {
         dialog: false,
         keys: subject.keys.clone(),
         text: subject.text.shown(),
-        code: subject.text.has_code(),
+        code: subject.shown_text().has_code(),
         deal: Deal::default(),
         gains: Vec::new(),
         unread: false,
@@ -1342,10 +1406,7 @@ fn question(id: u64, subject: &Subject) -> Question {
             Kind::Send => Does::Send,
             _ => Does::Press,
         },
-        text: match &subject.text {
-            Text::Read { fields, .. } if subject.unread => Text::Read { fields: fields.clone(), unread: true }.shown(),
-            text => text.shown(),
-        },
+        text: subject.shown_text().shown(),
         unread: subject.tells_of_nothing(),
         guess: subject.guess,
         in_menu: subject.in_menu,
@@ -1448,6 +1509,7 @@ pub(crate) mod tests {
             page: Page::from_addresses(&["https://loja.exemplo.com/fotos".into()]),
             text: Text::None,
             unread: false,
+            parts: Parts::default(),
             keys: None,
             near: Vec::new(),
             heads: Vec::new(),
@@ -1752,6 +1814,39 @@ pub(crate) mod tests {
         assert!(!Yes(erase(&["a", "b"])).covers(&erase(&["a", "b", "c"])));
         let twin = |near: &[&str]| Subject { alike: true, ..chat(near, &[]) };
         assert!(!Yes(twin(&["a", "b"])).covers(&twin(&["a", "b", "c"])), "they tell it from the other one");
+    }
+
+    /// What the parts of a field say stands in the question as the text of a plain field does, and nothing that was not read passes for read.
+    #[test]
+    fn the_text_of_an_editor_made_of_parts_is_in_the_question() {
+        let part = |name: &str, says: Option<&str>, code: bool| Part { obj: ObjRef::for_test("a", name), name: name.into(), code, says: says.map(String::from) };
+        let long = "bom dia pessoal ".repeat(40);
+        let line = |text: Text, fields: Vec<Part>, has_more: bool, unread: bool| {
+            let asks = Subject { kind: Kind::Send, name: "Enviar".into(), text, unread, parts: Parts { fields, has_more }, ..delete_album() };
+            question(1, &asks).line()
+        };
+        for (name, text, fields, has_more, unread, has, has_not) in [
+            ("one-paragraph", Text::Unread, vec![part("", Some("bom dia"), false)], false, false, "envio «bom dia»", "não"),
+            ("paragraphs", Text::Unread, vec![part("", Some("bom dia\n\ntudo bem?"), false)], false, false, "envio «bom dia tudo bem?»", "não"),
+            ("twice", Text::Unread, vec![part("", Some("bom diabom dia pessoal"), false)], false, false, "envio «bom diabom dia pessoal»", "não"),
+            ("picture", Text::Unread, vec![part("", Some("bom dia \u{fffc}"), false)], false, false, "envio «bom dia (figura)»", "não"),
+            ("with-a-subject", Text::Read { fields: vec![Field { name: "Assunto".into(), text: "Reunião".into(), code: false }], unread: true }, vec![part("Mensagem", Some("às 14:30"), false)], false, false, "envio «Assunto: Reunião · Mensagem: às 14:30»", "não"),
+            ("long", Text::Unread, vec![part("", Some(&long), false)], false, false, " letras)»", "não"),
+            ("one-is-not-read", Text::Unread, vec![part("Assunto", None, false), part("Mensagem", Some("bom dia"), false)], false, false, "envio «(há campos que o Dive não leu) Mensagem: bom dia»", "não consegui"),
+            ("more-fields", Text::Unread, vec![part("", Some("bom dia"), false)], true, false, "(há campos que o Dive não leu) bom dia", "não consegui"),
+            ("another-of-the-page", Text::Unread, vec![part("", Some("bom dia"), false)], false, true, "(há campos que o Dive não leu) bom dia", "não consegui"),
+            ("not-read", Text::Unread, vec![part("", None, false)], false, false, "um texto que não consegui ler", "«»"),
+            ("not-told", Text::Unseen, vec![part("", None, false)], false, false, "Não consigo ler o texto", "«»"),
+            ("empty", Text::Unread, vec![part("", Some("\n"), false)], false, false, "Clico em «Enviar»", "envio"),
+        ] {
+            let says = line(text, fields, has_more, unread);
+            assert!(says.contains(has) && !says.contains(has_not), "{name}: {says}");
+        }
+        let code = line(Text::Unread, vec![part("Código", Some("482913"), true)], false, false);
+        assert!(code.contains("um código") && !code.contains("482913"), "{code}");
+        // The yes is for what `escrito.rs` compares, however the parts were read.
+        let asks = |says: &str| Subject { kind: Kind::Send, name: "Enviar".into(), text: Text::Unread, parts: Parts { fields: vec![part("", Some(says), false)], has_more: false }, ..delete_album() };
+        assert!(Yes(asks("bom dia\ntudo bem?")).covers(&asks("bom dia  tudo bem?")));
     }
 
     #[test]
