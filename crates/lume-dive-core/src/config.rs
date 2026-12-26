@@ -197,6 +197,10 @@ pub struct DiveConfig {
     /// The file is there and could not be read whole: the Dive stays off, and nothing is written over it.
     #[serde(skip)]
     pub unreadable: bool,
+    /// No setting, and nobody sends it: a picture for a Dive that acts, which shows the private windows as well. The user reads of that
+    /// before they let it act.
+    #[serde(skip)]
+    pub shows_all: bool,
     /// It was on in another safety version, and the user has not decided again yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off_since_update: bool,
@@ -289,6 +293,7 @@ impl Default for DiveConfig {
             enabled_for: None,
             told: None,
             unreadable: false,
+            shows_all: false,
             off_since_update: false,
         }
     }

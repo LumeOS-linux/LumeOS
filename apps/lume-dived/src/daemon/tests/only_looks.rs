@@ -924,3 +924,55 @@ async fn nothing_of_the_dive_of_before_goes_out_where_the_user_lets_it_act() {
     }
     LET.set(false);
 }
+
+/// The picture of a Dive that acts goes as the screen is, and nothing else of the user loosens with it.
+#[tokio::test]
+async fn only_the_picture_of_the_direct_dive_shows_a_private_window() {
+    use crate::onde::{LET, is_private_window, told_of};
+    let config = DiveConfig { told: Some(TOLD), ..DiveConfig::default() };
+    let acts = crate::direct::open_eyed(&config);
+    let mut wm = alone("1", "firefox", PLACE);
+    wm.windows.push(window("2", "org.keepassxc.KeePassXC", (0, 0, 300, 200), false));
+    let vault = wm.windows[1].clone();
+    LET.set(true);
+    assert!(still_shareable(&wm, &acts).is_ok() && still_shareable(&wm, &config).is_err());
+    assert!(!is_private_window(&vault, &acts) && is_private_window(&vault, &config));
+    assert_eq!(told_of(wm.clone(), &config).windows.len(), 1);
+    // Still not before the user read of it, nor without the windows, nor with the switch for pictures off.
+    assert!(still_shareable(&wm, &DiveConfig { told: None, ..acts.clone() }).is_err());
+    assert!(still_shareable(&WmState::default(), &acts).is_err());
+    assert!(still_shareable(&wm, &DiveConfig { share_pictures: false, ..acts.clone() }).is_err());
+    LET.set(false);
+    // Where it only looks the same word opens nothing.
+    shut(&ALL);
+    assert!(still_shareable(&wm, &acts).is_err() && is_private_window(&vault, &acts));
+    assert!(crate::onde::may_ask_to_act().is_err());
+    shut(&[]);
+    // It is neither written down nor sent by anybody.
+    let said = serde_json::to_string(&acts).unwrap();
+    assert!(!said.contains("shows_all"));
+    let sent = said.replacen('{', "{\"shows_all\":true,", 1);
+    assert!(!serde_json::from_str::<DiveConfig>(&sent).is_ok_and(|config| config.shows_all));
+}
+
+/// Two files change how the Dive thinks and drags, for whoever measures it. On the computer of the user nobody measures.
+#[test]
+fn the_files_of_who_measures_count_in_a_machine_of_tests_alone() {
+    use crate::{onde::LET, worker_pool::Thinks};
+    use lume_wm::drag::Pace;
+    let home = std::env::temp_dir().join(format!("lume-dived-measured-{}", std::process::id()));
+    fs::create_dir_all(home.join(".config/lumeos")).unwrap();
+    fs::write(home.join(".config/lumeos/dive-direto-pensar"), "desligado").unwrap();
+    fs::write(home.join(".config/lumeos/dive-direto-maos"), "before=99").unwrap();
+    super::HOME.set(Some(home.clone()));
+    STANDS_IN.set(true);
+    let read = || (crate::direct::thinks(), crate::direct::pace());
+    assert_eq!(read(), (Thinks::read("desligado"), Pace::read("before=99")));
+    assert_ne!(read(), (Thinks::read(""), Pace::SURE));
+    LET.set(true);
+    assert_eq!(read(), (Thinks::read(""), Pace::SURE));
+    LET.set(false);
+    STANDS_IN.set(false);
+    super::HOME.set(None);
+    fs::remove_dir_all(&home).unwrap();
+}

@@ -92,7 +92,7 @@ pub(crate) fn is_for_tests() -> bool {
     #[cfg(not(test))]
     {
         static WAS_SHUT: AtomicBool = AtomicBool::new(false);
-        stays(&WAS_SHUT, crate::direct::Allowed::here().is_some())
+        stays(&WAS_SHUT, crate::direct::Allowed::is_marked())
     }
 }
 
@@ -136,7 +136,7 @@ pub(crate) fn is_private(app_id: &str, title: &str, config: &DiveConfig) -> bool
     if is_window_blocked(app_id, title, config) {
         return true;
     }
-    if is_for_tests() {
+    if is_for_tests() || shows_all(config) {
         return false;
     }
     let made_with = default_blocked_app_ids();
@@ -145,11 +145,17 @@ pub(crate) fn is_private(app_id: &str, title: &str, config: &DiveConfig) -> bool
     title_says || MIRRORED.contains(&title.trim().to_lowercase().as_str()) || is_window_blocked(app_id, title, &DiveConfig { blocked_app_ids: made_with, ..DiveConfig::default() })
 }
 
+/// Whether this is about a picture for a Dive that acts: it goes as the screen is, for what a click would hit has to be seen, and the user read
+/// so before they let it act. A locked screen is no part of that, see [`is_open`].
+fn shows_all(config: &DiveConfig) -> bool {
+    config.shows_all && may_act()
+}
+
 /// The same for a window, where the program behind it counts too: one that chose its own title and `app_id` is still told by the file that
 /// runs. lume-comp may not say which process that is, and it may not be read: then only what the window says counts.
 pub(crate) fn is_private_window(w: &WmWindow, config: &DiveConfig) -> bool {
     let runs = || std::fs::read_link(format!("/proc/{}/exe", w.pid)).ok()?.file_name().map(|name| name.to_string_lossy().into_owned());
-    is_private(&w.app_id, &w.title, config) || !is_for_tests() && w.pid != 0 && runs().is_some_and(|program| is_private(&program, "", config))
+    is_private(&w.app_id, &w.title, config) || !is_for_tests() && !shows_all(config) && w.pid != 0 && runs().is_some_and(|program| is_private(&program, "", config))
 }
 
 /// Asked right before anything of the screen is put together for a model, be it the picture, a text or the title of a window: when one
@@ -196,6 +202,11 @@ pub(crate) async fn may_send(comp: Option<&LumeCompBackend>, config: &DiveConfig
 /// To let the Dive act on a computer lets none of these work.
 pub(crate) fn may_help() -> Result<(), String> {
     if is_for_tests() { Ok(()) } else { Err(ONLY_LOOKS.into()) }
+}
+
+/// Asked by the one of the direct Dive, which serves only what acts, with a picture that `capture.rs` let out.
+pub(crate) fn may_ask_to_act() -> Result<(), String> {
+    if may_act() { Ok(()) } else { Err(ONLY_LOOKS.into()) }
 }
 
 /// What the user reads when a request ends in the middle for `why`. `None`: it is another reason.

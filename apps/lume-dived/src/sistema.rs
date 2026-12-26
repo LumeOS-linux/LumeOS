@@ -165,7 +165,7 @@ fn is_of_the_system(part: &str, wm: &WmState, apps: &[App]) -> bool {
 
 async fn act(shared: &Arc<Mutex<SharedState>>, epoch: u64, ato: &Ato) -> Result<String, String> {
     if !(cfg!(test) || Allowed::here().is_some()) {
-        return Err("os atos de sistema só rodam numa máquina virtual liberada para o Dive direto".into());
+        return Err("os atos de sistema só rodam onde o Dive pode agir".into());
     }
     let by = Hands { shared, epoch };
     match normalize_pt(&ato.nome).replace(' ', "").as_str() {

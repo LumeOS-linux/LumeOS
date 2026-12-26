@@ -65,50 +65,57 @@ const REMEMBERS: usize = 30;
 
 const MARK: &str = ".config/lumeos/dive-direto-em-vm";
 
-/// The word that this is a virtual machine marked for the direct Dive. There is no other way to have one.
+/// The word that the direct Dive may act on this machine. There is no other way to have one.
 pub(crate) struct Allowed(());
 
 impl Allowed {
-    /// All three together, read anew each time. What cannot be read is a no.
+    /// Asked anew each time.
     pub(crate) fn here() -> Option<Self> {
         #[cfg(test)]
-        if !tests::STANDS_IN.get() {
-            return None;
-        }
-        #[cfg(test)]
-        return Some(Self(()));
+        let may = tests::STANDS_IN.get();
         #[cfg(not(test))]
-        {
-            let read = |path: &str| std::fs::read_to_string(path).ok();
-            let marked = std::fs::symlink_metadata(daemon::home().join(MARK)).is_ok_and(|mark| mark.is_file());
-            Self::told(read("/proc/cpuinfo").as_deref(), read("/etc/hostname").as_deref(), read("/proc/sys/kernel/hostname").as_deref(), marked)
-        }
+        let may = crate::onde::may_act();
+        may.then_some(Self(()))
+    }
+
+    /// Whether this is a virtual machine marked for the direct Dive: all three together, read anew each time. What cannot be read is a no.
+    #[cfg(not(test))]
+    pub(crate) fn is_marked() -> bool {
+        let read = |path: &str| std::fs::read_to_string(path).ok();
+        let marked = std::fs::symlink_metadata(daemon::home().join(MARK)).is_ok_and(|mark| mark.is_file());
+        Self::told(read("/proc/cpuinfo").as_deref(), read("/etc/hostname").as_deref(), read("/proc/sys/kernel/hostname").as_deref(), marked)
     }
 
     /// `running` is the name that the kernel has now: the machine of the user is refused by either of the two.
-    fn told(cpu: Option<&str>, name: Option<&str>, running: Option<&str>, marked: bool) -> Option<Self> {
-        let virtual_machine = cpu?.lines().filter(|line| line.starts_with("flags")).any(|line| line.split_whitespace().any(|flag| flag == "hypervisor"));
-        let (name, running) = (name?.trim(), running?.trim());
+    fn told(cpu: Option<&str>, name: Option<&str>, running: Option<&str>, marked: bool) -> bool {
+        let (Some(cpu), Some(name), Some(running)) = (cpu, name, running) else { return false };
+        let virtual_machine = cpu.lines().filter(|line| line.starts_with("flags")).any(|line| line.split_whitespace().any(|flag| flag == "hypervisor"));
+        let (name, running) = (name.trim(), running.trim());
         let users = [name, running].iter().any(|name| name.to_lowercase().contains("gr08"));
         let known = name == "dive-brincar" || name.strip_prefix("lumeos-").is_some_and(|rest| !rest.is_empty());
-        (virtual_machine && known && !users && marked).then_some(Self(()))
+        virtual_machine && known && !users && marked
     }
 }
 
 /// How much the model may think, by one word in a file: "ligado" (as without the file), "limitado" or "desligado". It counts for the
-/// processes that start from then on, and only where the direct Dive runs.
+/// processes that start from then on, and only in a machine of tests: on the one of the user no file but the settings has a say.
 const THINKS: &str = ".config/lumeos/dive-direto-pensar";
 
 pub(crate) fn thinks() -> crate::worker_pool::Thinks {
-    let word = Allowed::here().and_then(|_| std::fs::read_to_string(daemon::home().join(THINKS)).ok());
+    let word = measured(THINKS);
     crate::worker_pool::Thinks::read(word.as_deref().unwrap_or_default())
 }
 
-/// How the hands drag, by the words of a file (see [`Pace::read`]), to measure it where the direct Dive runs. Without it, as always.
+/// What the file `named` says to whoever measures the Dive.
+fn measured(named: &str) -> Option<String> {
+    Allowed::here().filter(|_| crate::onde::is_for_tests()).and_then(|_| std::fs::read_to_string(daemon::home().join(named)).ok())
+}
+
+/// How the hands drag, by the words of a file (see [`Pace::read`]), to measure it in a machine of tests. Without it, as always.
 const HANDS: &str = ".config/lumeos/dive-direto-maos";
 
 pub(crate) fn pace() -> Pace {
-    Allowed::here().and_then(|_| std::fs::read_to_string(daemon::home().join(HANDS)).ok()).map_or(Pace::SURE, |words| Pace::read(&words))
+    measured(HANDS).map_or(Pace::SURE, |words| Pace::read(&words))
 }
 
 // ---- what the model may ask for ----
@@ -538,9 +545,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
     unreachable!("the rounds have no last one")
 }
 
-/// The user's switch for pictures stands. The list of private windows does not count here.
+/// The user's switch for pictures stands. The list of private windows does not count here, and neither do the ones that are always private.
 pub(crate) fn open_eyed(config: &DiveConfig) -> DiveConfig {
-    DiveConfig { blocked_app_ids: Vec::new(), jpeg_quality: 75, ..config.clone() }
+    DiveConfig { blocked_app_ids: Vec::new(), shows_all: true, jpeg_quality: 75, ..config.clone() }
 }
 
 
@@ -1120,7 +1127,7 @@ pub(crate) mod tests {
     fn it_runs_only_in_a_marked_virtual_machine() {
         const VM: &str = "processor\t: 0\nflags\t\t: fpu vme hypervisor lahf_lm\n";
         const REAL: &str = "processor\t: 0\nmodel name\t: hypervisor\nflags\t\t: fpu vme lahf_lm\n";
-        let runs = |cpu, name, running, marked| Allowed::told(cpu, name, running, marked).is_some();
+        let runs = |cpu, name, running, marked| Allowed::told(cpu, name, running, marked);
         assert!(runs(Some(VM), Some("lumeos-vm6\n"), Some("lumeos-vm6\n"), true));
         assert!(runs(Some(VM), Some("dive-brincar\n"), Some("dive-brincar"), true));
         assert!(!runs(Some(REAL), Some("lumeos-vm6"), Some("lumeos-vm6"), true), "a real machine");
