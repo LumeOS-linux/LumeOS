@@ -2735,7 +2735,8 @@ async fn line_of(conn: &zbus::Connection, of: &Element) -> Option<String> {
         if has_a_twin(conn, &up, of, own).await? {
             return None;
         }
-        let (texts, _) = texts_below(conn, children(conn, &up).await, element).await;
+        // A tab holds its page. What is said in there changes by itself, and is no line of a button beside it.
+        let (texts, _) = texts_of(conn, children(conn, &up).await, element, of.page.is_some()).await;
         if !texts.is_empty() {
             // The sign for what is no text, and what is said twice, as by a box and by the text in it.
             let mut line: Vec<String> = Vec::new();
@@ -2804,7 +2805,12 @@ async fn holds_input_as(conn: &zbus::Connection, obj: &ObjRef) -> (bool, Option<
 
 /// Names and texts of `level` and of what is below, without `but`, and those of headings again. Of a field only
 /// the name.
-async fn texts_below(conn: &zbus::Connection, mut level: Vec<ObjRef>, but: &ObjRef) -> (Vec<String>, Vec<String>) {
+async fn texts_below(conn: &zbus::Connection, level: Vec<ObjRef>, but: &ObjRef) -> (Vec<String>, Vec<String>) {
+    texts_of(conn, level, but, true).await
+}
+
+/// The same, and those of a page only `in_pages`.
+async fn texts_of(conn: &zbus::Connection, mut level: Vec<ObjRef>, but: &ObjRef, in_pages: bool) -> (Vec<String>, Vec<String>) {
     let (mut out, mut heads) = (Vec::new(), Vec::new());
     let mut read = 0;
     let mut seen = HashSet::from([but.clone()]);
@@ -2815,6 +2821,9 @@ async fn texts_below(conn: &zbus::Connection, mut level: Vec<ObjRef>, but: &ObjR
         let found: Vec<_> = stream::iter(level)
             .map(|obj| async move {
                 let (input, role) = holds_input_as(conn, &obj).await;
+                if !in_pages && role.is_some_and(|role| DOCUMENT_ROLES.contains(&role)) {
+                    return (None, None, Vec::new(), false);
+                }
                 if input {
                     return (property(conn, &obj, "Name").await, None, Vec::new(), false);
                 }

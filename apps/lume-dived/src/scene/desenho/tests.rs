@@ -584,6 +584,28 @@ async fn the_lists_do_not_tell_lines_that_the_page_does_not() {
     }
 }
 
+/// The button that closes a tab and the one of the window are called the same, and the page is below the first. What the page says is no line of
+/// that button, and it still is of a button in the page.
+#[tokio::test]
+async fn a_page_that_changes_is_no_other_line_for_a_button_beside_it() {
+    let of = async |clock: &str, name: &str| {
+        let mut all = vec![thing("/janela", 39, "", (0, 80, 800, 60)), thing("/janela/fecha", BUTTON, "Close", (700, 90, 40, 40)), thing("/tudo", 39, "", WHOLE), thing("/tudo/abas", 39, "", (0, 80, 600, 60)),
+            thing("/tudo/abas/fecha", BUTTON, "Close", (400, 90, 40, 40)), thing("/tudo/diz", PARAGRAPH, "Barra", (500, 90, 60, 40)), page("/tudo/page", "https://padaria.test/", (0, 200, 800, 400)), thing("/tudo/page/hora", PARAGRAPH, clock, (0, 200, 300, 40))];
+        for (i, name) in [name, "Bia"].iter().enumerate() {
+            let (up, y) = (format!("/tudo/page/l{i}"), 300 + 50 * i as i32);
+            all.extend([thing(&up, 32, "", (0, y, 800, 40)), thing(&format!("{up}/nome"), PARAGRAPH, name, (0, y, 300, 40)), thing(&format!("{up}/b"), BUTTON, "Excluir", (400, y, 100, 40))]);
+        }
+        let shared = browser("", "Padaria", all).await;
+        let wm = shared.lock().await.wm_state.clone();
+        crate::alvo::Lista::le(&shared, &wm).await.expect("it is read")
+    };
+    use crate::alvo::Viu;
+    let (tab, row) = ((420.0, 110.0), (450.0, 320.0));
+    let (before, later, other) = (of("10 décimos", "Ana").await, of("11 décimos", "Ana").await, of("10 décimos", "Caio").await);
+    assert_eq!((later.viu_at(&before, tab), later.viu_at(&before, row)), (Viu::Mesmo, Viu::Mesmo));
+    assert_eq!((other.viu_at(&before, tab), other.viu_at(&before, row)), (Viu::Mesmo, Viu::Outro));
+}
+
 /// What the browser lists below its address bar is a page beside the page. Another site may take its name, and is a second page all the same.
 #[tokio::test]
 async fn the_list_of_the_address_bar_hides_no_page() {
