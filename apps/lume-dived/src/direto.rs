@@ -1124,7 +1124,7 @@ impl Opened {
         let was = |w: &WmWindow| self.before.windows.iter().any(|was| was.id == w.id);
         let is_new = !was(w);
         let is_alone = !now.windows.iter().any(|other| other.id != w.id && self.app.is_its(other) && !(is_new && was(other)));
-        is_alone && if is_new { terminals::began_within(w.pid, self.at.elapsed()) == Some(true) } else { w.pid != 0 }
+        is_alone && if is_new { terminals::began_since(w.pid, self.at) == Some(true) } else { w.pid != 0 }
     }
 
     /// To open an app only starts it, and what the model writes next is for its window. So that waits until the app is in front, in a new
