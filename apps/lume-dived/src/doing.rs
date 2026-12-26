@@ -21,6 +21,8 @@ pub(crate) const NEXT: &str = "next";
 pub(crate) const FOR_THE_MODEL: &str = "Esperando a IA";
 pub(crate) const FOR_THE_PAGE: &str = "Esperando a página";
 pub(crate) const LOOKS: &str = "Olhando a tela";
+/// Said also when nobody knows whether there was one, as right after the Dive comes on.
+pub(crate) const FOR_THE_PRIVATE: &str = "Esperando janelas privadas saírem da tela";
 
 const MOST_WORDS: usize = 8;
 const MOST_LETTERS: usize = 60;

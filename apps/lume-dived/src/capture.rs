@@ -116,10 +116,12 @@ impl Arrivals {
         }
     }
 
+    /// A private window may have been in what was missed too, and gone away just now.
     pub fn lost(&self) {
         let mut all = self.inner();
         all.news += 1;
         all.lost = all.news;
+        all.went = Some(Instant::now());
     }
 
     /// Whether lume-comp says that a private window is in sight now.
@@ -131,13 +133,14 @@ impl Arrivals {
         all.is_private = is_in_sight;
     }
 
-    /// Ends when the private window that went away last is not drawn any more.
-    async fn is_gone(&self) {
-        loop {
-            let left = self.inner().went.and_then(|went| FADES_FOR.checked_sub(went.elapsed())).unwrap_or_default();
-            if left.is_zero() {
-                return;
-            }
+    /// How long the private window that went away last may still be drawn.
+    pub(crate) fn fades(&self) -> Option<Duration> {
+        self.inner().went.and_then(|went| FADES_FOR.checked_sub(went.elapsed())).filter(|left| !left.is_zero())
+    }
+
+    /// Ends when it is not drawn any more.
+    pub(crate) async fn is_gone(&self) {
+        while let Some(left) = self.fades() {
             trace::emit("picture.waits", json!({ "ms": left.as_millis() as u64 }));
             tokio::time::sleep(left).await;
         }

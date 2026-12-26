@@ -1719,6 +1719,9 @@ async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: DiveHearer) {
         if ask.is_some() {
             st.deaf = true;
         } else if known {
+            if st.deaf {
+                st.arrivals.lost();
+            }
             st.deaf = false;
         }
         if known && !was_known {
@@ -3498,6 +3501,9 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 // A frame from the cache is checked again against now (R2-B6b).
                 Some(frame) => still_shareable(&wm_state, &config).map(|()| frame),
                 None => {
+                    if arrivals.fades().is_some() {
+                        crate::doing::waits(shared, crate::doing::FOR_THE_PRIVATE).await;
+                    }
                     let res = picture_of_now(&comp, &arrivals, &wm_state, &config, window_id.as_deref(), max_dim).await;
                     if let Ok(ref frame) = res
                         && window_id.is_none()
@@ -7897,6 +7903,16 @@ async fn run_claude_skydive_loop(
                 None
             };
             refresh_windows(&shared).await;
+            if arrivals.fades().is_some() {
+                crate::doing::waits(&shared, crate::doing::FOR_THE_PRIVATE).await;
+                unless_stopped(arrivals.is_gone(), cancel_rx.clone()).await;
+                if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
+                    stopped = true;
+                    break;
+                }
+                crate::doing::now(&shared, crate::doing::LOOKS.into()).await;
+                refresh_windows(&shared).await;
+            }
             let wm_now = shared.lock().await.wm_state.clone();
             let fr = match cached.filter(|f| f.shows(&wm_now, &arrivals)) {
                 Some(f) => still_shareable(&wm_now, config).map(|()| f),
