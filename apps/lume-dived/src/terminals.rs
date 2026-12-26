@@ -50,10 +50,15 @@ pub(crate) async fn has_one(pid: u32) -> Option<bool> {
 
 /// Whether the process began less than `ago` before now. One that nobody can tell of may have.
 pub(crate) fn is_younger(pid: u32, ago: Duration) -> bool {
+    began_within(pid, ago).unwrap_or(true)
+}
+
+/// The same, and `None` where nobody can tell.
+pub(crate) fn began_within(pid: u32, ago: Duration) -> Option<bool> {
     // What the kernel counts in for everybody else, whatever it runs with.
     const TICKS: f64 = 100.0;
     let up = fs::read_to_string("/proc/uptime").ok().and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok());
-    up.zip(started(pid)).is_none_or(|(up, start)| up - start as f64 / TICKS <= ago.as_secs_f64())
+    up.zip(started(pid)).map(|(up, start)| up - start as f64 / TICKS <= ago.as_secs_f64())
 }
 
 /// Why the Dive neither clicks nor types in one of `programs`, after what was seen of them.

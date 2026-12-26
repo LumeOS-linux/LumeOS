@@ -1073,7 +1073,7 @@ struct Opened {
     at: Instant,
     /// The window and the address that a text of this reply went to.
     took: Option<(String, String)>,
-    /// What it showed right before the first letter.
+    /// What it showed right before the first letter, or the window of the app did.
     page: Option<trava::Antes>,
 }
 
@@ -1104,6 +1104,9 @@ const FIELD_IN: Duration = Duration::from_millis(1000);
 /// What the model is to do when the page that took a text is not in front any more. What is there now may be a talk with somebody else.
 const ELSEWHERE: &str = "The text before it went to a page that is not this one. Write nothing and erase nothing here. See in the new picture where you are, and go back to the right page first";
 
+/// The same while nothing was written yet.
+const FIRST_LOOK: &str = "Look at the new picture, click the field that the text is for, and write then, without opening it again";
+
 /// What the model is to do about a text that nobody read back.
 const IN_PART: &str = "The text before it was sent, but it may have come in incomplete. In the new picture look first whether the window and the page that took it are still in front: if not, write nothing and go back there. Then compare it with what you wanted to write. If all of it is there, do not write it again, and go on with what did not go out. If something is missing, erase it and write it again. Do not open it again";
 
@@ -1112,6 +1115,16 @@ impl Opened {
     /// Enter. So it is another window than that one, whatever its title says: a terminal changes it by itself.
     fn is_in(&self, w: &WmWindow) -> bool {
         self.app.is_its(w) && daemon::in_front(&self.before).is_none_or(|front| front.id != w.id)
+    }
+
+    /// Whether that window came of this opening, and is not another one of the same name. A new one is of a process that began since, or of one that
+    /// had a window already, as where a program hands over to the one that runs; and it is the only new one. One that was there is the only one of
+    /// the app.
+    fn brought(&self, w: &WmWindow, now: &WmState) -> bool {
+        let was = |w: &WmWindow| self.before.windows.iter().any(|was| was.id == w.id);
+        let is_new = !was(w);
+        let is_alone = !now.windows.iter().any(|other| other.id != w.id && self.app.is_its(other) && !(is_new && was(other)));
+        is_alone && (terminals::began_within(w.pid, self.at.elapsed()) == Some(true) || self.before.windows.iter().any(|was| was.pid == w.pid && w.pid != 0))
     }
 
     /// To open an app only starts it, and what the model writes next is for its window. So that waits until the app is in front, in a new
@@ -1123,12 +1136,19 @@ impl Opened {
         let was_there = daemon::in_front(&self.before).is_some_and(|w| self.app.is_its(w));
         let (most, why) = if was_there { (COMES_AGAIN, "was in front already and nothing new came of it") } else { (COMES, "is not in front yet") };
         loop {
-            let is_in_front = daemon::in_front(&windows_now(shared).await).is_some_and(|w| self.is_in(w));
+            let now = windows_now(shared).await;
+            let front = daemon::in_front(&now).filter(|w| self.is_in(w));
+            let (is_in_front, is_sure) = (front.is_some(), front.is_some_and(|w| self.brought(w, &now)));
             // And one of its fields has the keyboard.
-            let is_there = is_in_front && trava::abriu(shared).await;
+            self.page = if is_sure && trava::abriu(shared).await { trava::aberto(shared, &front.expect("it is there").id).await } else { None };
+            let is_there = self.page.is_some();
             if is_there || self.at.elapsed() >= most {
                 trace::emit("direct.opened", json!({ "came": is_there, "ms": self.at.elapsed().as_millis() as u64 }));
-                let why = if is_in_front { "is in front, but does not tell that one of its fields has the keyboard" } else { why };
+                let why = match (is_in_front, is_sure) {
+                    (true, true) => "is in front, but does not tell that one of its fields has the keyboard",
+                    (true, false) => "may be in another window than the one in front, which has its name",
+                    _ => why,
+                };
                 return if is_there { Ok(()) } else { Err(format!("não foi feito: the app that you opened {why}, so nothing went out. Look at the new picture, and write without opening it again")) };
             }
             tokio::time::sleep(COMES_NEXT).await;
@@ -1172,7 +1192,7 @@ impl Opened {
         let id = came.map_err(|not| {
             let why = not.says(arrival::host(url).as_deref(), there.as_deref().and_then(arrival::host).as_deref());
             let then = match &self.took {
-                None => "Look at the new picture, click the field that the text is for, and write then, without opening it again",
+                None => FIRST_LOOK,
                 Some(_) if not.is_bare() => IN_PART,
                 Some(_) => ELSEWHERE,
             };
@@ -1188,7 +1208,7 @@ impl Opened {
         if self.took.is_none() {
             self.page = trava::aberta(shared, &id, &there).await;
             if self.page.is_none() {
-                return Err(format!("não foi feito: the page that you opened {}, so this did not go out. {ELSEWHERE}", Not::Moved.says(None, None)));
+                return Err(format!("não foi feito: the page that you opened {}, so this did not go out. {FIRST_LOOK}", Not::Moved.says(None, None)));
             }
         }
         self.took = Some((id, there));
@@ -1346,7 +1366,7 @@ struct Round {
     keyed: bool,
     /// A text was the last of all that did, whole or in part.
     wrote_last: bool,
-    /// The page that this reply opened by its address, and that its texts are for.
+    /// The page that this reply opened by its address, or the window of the app that it opened, and that its texts are for.
     page: Option<trava::Antes>,
     /// What was opened last, when the Dive knows that it is no terminal.
     known: Option<daemon::Opening>,
@@ -2657,6 +2677,146 @@ pub(crate) mod tests {
         }
     }
 
+    /// The same for an app that comes to the front, with a browser there before. Which window is its own is told by when its process began, and by what
+    /// was there when it was opened: one that only has its name gets nothing before the model has seen it. What opens a terminal is turned down as ever.
+    #[tokio::test]
+    async fn a_text_for_the_app_that_the_dive_opened_is_followed_by_its_enter() {
+        use crate::scene::tests::{OLHAR, campo, mostra};
+        const FIRST: &str = "type \"abcdefghi\"\npress enter\n";
+        const ENTER: &str = "press enter\n";
+        const ALL: usize = 5;
+        /// Whose the window of the app is.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Of {
+            /// The program that the Dive started.
+            Its,
+            /// One that had a window already.
+            Before,
+            /// One that began since.
+            Since,
+            /// Another, that ran before and had none.
+            Another,
+            /// The same as the third, and after the text it opens a terminal.
+            Opens,
+        }
+        type Windows = &'static [(&'static str, &'static str)];
+        const BROWSER: (&str, &str) = ("1", "firefox");
+        const APP: (&str, &str) = ("2", "prova");
+        const MORE: (&str, &str) = ("3", "prova");
+        const NOTICE: (&str, &str) = ("9", "estranho");
+        const OLD: Windows = &[BROWSER];
+        const CAME: Windows = &[APP, BROWSER];
+        // What is there before and once it was opened, whose window it is, how many letters go out in twos before the model looks again, what is there
+        // from then on (`None`: the app is silent, and an empty one: a box in the same window), what the model writes next, what goes out in all, and
+        // what the user reads.
+        for (name, before, came, of, first, then, next, (letters, enters), reads) in [
+            ("its", OLD, CAME, Of::Its, ALL, Some(CAME), ENTER, (ALL, 1), "Enviei."),
+            ("hands-over", OLD, CAME, Of::Before, ALL, Some(CAME), ENTER, (ALL, 1), "Enviei."),
+            ("began-since", OLD, CAME, Of::Since, ALL, Some(CAME), ENTER, (ALL, 1), "Enviei."),
+            ("raised", &[BROWSER, APP][..], CAME, Of::Before, ALL, Some(CAME), ENTER, (ALL, 1), "Enviei."),
+            // Another of its name, two that came, and one of two that were there.
+            ("another", OLD, CAME, Of::Another, 0, Some(CAME), FIRST, (ALL, 1), "Enviei."),
+            ("two", OLD, &[APP, MORE, BROWSER][..], Of::Its, 0, Some(&[APP, MORE, BROWSER][..]), FIRST, (ALL, 1), "Enviei."),
+            ("one-of-two", &[BROWSER, APP, MORE][..], &[APP, BROWSER, MORE][..], Of::Before, 0, Some(&[APP, BROWSER, MORE][..]), FIRST, (ALL, 1), "Enviei."),
+            // The user goes elsewhere, a window comes up, the app closes, opens a box or says nothing any more: under the text, and before the Enter.
+            ("goes", OLD, CAME, Of::Its, 3, Some(&[BROWSER, APP][..]), ENTER, (3, 0), BOX_CAME),
+            ("goes-at-enter", OLD, CAME, Of::Its, ALL, Some(&[BROWSER, APP][..]), ENTER, (ALL, 0), BOX_CAME),
+            ("goes-to-one-more", OLD, CAME, Of::Its, ALL, Some(&[MORE, APP, BROWSER][..]), ENTER, (ALL, 0), BOX_CAME),
+            ("window", OLD, CAME, Of::Its, 3, Some(&[NOTICE, APP, BROWSER][..]), ENTER, (3, 0), BOX_CAME),
+            ("window-at-enter", OLD, CAME, Of::Its, ALL, Some(&[NOTICE, APP, BROWSER][..]), ENTER, (ALL, 0), BOX_CAME),
+            ("closes", OLD, CAME, Of::Its, 3, Some(OLD), ENTER, (3, 0), BOX_CAME),
+            ("closes-at-enter", OLD, CAME, Of::Its, ALL, Some(OLD), ENTER, (ALL, 0), BOX_CAME),
+            ("box", OLD, CAME, Of::Its, 3, Some(&[][..]), ENTER, (3, 0), BOX_CAME),
+            ("box-at-enter", OLD, CAME, Of::Its, ALL, Some(&[][..]), ENTER, (ALL, 0), BOX_CAME),
+            ("silent-at-enter", OLD, CAME, Of::Its, ALL, None, ENTER, (ALL, 0), BOX_CAME),
+            // The user reads that it was turned down, or what the model says of it.
+            ("opens-a-terminal", OLD, CAME, Of::Opens, ALL, Some(CAME), ENTER, (ALL, 0), ""),
+        ] {
+            let name = format!("app-{name}");
+            let dir = std::env::temp_dir().join(format!("lume-dived-opens-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (bin, ran, opens) = (dir.join("prova"), dir.join("ran"), dir.join("opens"));
+            crate::model_cli::tests::script_at(&bin, &format!("#!/bin/sh\necho $$ > {0}.new\nmv {0}.new {0}\nexec sleep 20\n", ran.display()));
+            let done: &[&str] = &["done \"Enviei.\"\n"];
+            let (cli, mind) = direct::tests::writes(&name, &[&["sys abrir \"prova\"\n", FIRST], &[next], done, done], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "prova".into(), command: bin.to_string_lossy().into_owned() }];
+            let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
+            let shows = move |all: Windows, pid: u32| {
+                let window = |(i, &(id, app)): (usize, &(&str, &str))| {
+                    let it = daemon::tests::window(id, app, (0, 0, 800, 600), i == 0);
+                    if id == "2" { WmWindow { pid, ..it } } else { it }
+                };
+                let windows: Vec<_> = all.iter().enumerate().map(window).collect();
+                WmState { focused_window: windows.first().map(|w| w.id.clone()), windows, ..WmState::default() }
+            };
+            daemon::tests::after_inputs(&sock, 0, shows(before, daemon::tests::installed_app()));
+            let (at, waits, st) = (sock.clone(), opens.clone(), Arc::clone(&shared));
+            let sends = Arc::clone(&seen);
+            let runs = tokio::spawn(async move {
+                let began = loop {
+                    if let Ok(pid) = std::fs::read_to_string(&ran) {
+                        break pid.trim().parse::<u32>().unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                };
+                let script = format!("while ! [ -e {} ]; do sleep 0.02; done; exec cat /dev/ptmx", waits.display());
+                let own = matches!(of, Of::Since | Of::Opens).then(|| daemon::tests::start(std::path::Path::new("/bin/sh"), &[std::path::Path::new("-c"), std::path::Path::new(&script)]));
+                let pid = match of {
+                    Of::Its => began,
+                    Of::Before => daemon::tests::installed_app(),
+                    Of::Another => std::process::id(),
+                    Of::Since | Of::Opens => own.as_ref().unwrap().id(),
+                };
+                if let Some(then) = then.filter(|then| !then.is_empty() && first > 0) {
+                    daemon::tests::after_inputs(&at, first, shows(then, pid));
+                }
+                daemon::tests::after_inputs(&at, 0, shows(came, pid));
+                if let Some(then) = then.filter(|then| !then.is_empty() && first > 0) {
+                    daemon::tests::after_inputs(&at, first, shows(then, pid));
+                }
+                if of == Of::Opens {
+                    while daemon::tests::inputs(&sends) < first {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    st.lock().await.config.asks = lume_dive_core::config::Asks::AlwaysNeverTerminal;
+                    std::fs::write(&waits, "").unwrap();
+                    while terminals::has_one(pid).await != Some(true) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                own
+            });
+            let sent = Arc::clone(&seen);
+            OLHAR.set(Some(Box::new(move |id| {
+                let is_then = first > 0 && daemon::tests::inputs(&sent) >= first;
+                let is_box = is_then && then.is_some_and(<[_]>::is_empty);
+                (!is_then || then.is_some()).then(|| mostra(id, (id == "1").then_some(NEWS), Some(&campo()), if is_box { &["/caixa"] } else { &[] }))
+            })));
+            let (_, ok, summary) = ends(&shared, task).await;
+            OLHAR.take();
+            if let Ok(Some(mut own)) = runs.await {
+                let _ = own.kill();
+                let _ = own.wait();
+            }
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            let to: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap_or_default().into()).collect();
+            assert!(to.iter().all(|to| to == "2"), "{name}: {to:?}");
+            let typed: String = direct::tests::sent(&seen).iter().filter_map(direct::tests::typed).collect();
+            assert_eq!(typed, "abcdefghi"[..(2 * letters).min(9)], "{name}, once: {summary}: {asked}");
+            assert_eq!(to.len(), letters + enters, "{name}: {summary}: {asked}");
+            if of == Of::Opens {
+                assert!(asked.lines().nth(2).is_some_and(|heard| heard.contains("press enter")), "{name}: it was turned down: {asked}");
+            } else {
+                assert_eq!((ok, summary.as_str()), (enters == 1, reads), "{name}: {asked}");
+            }
+            // How much of it ran is what the model hears, and nothing of it went out before it looked, or all.
+            if let Some(heard) = asked.lines().nth(1) {
+                assert_eq!(heard.contains("may be in another window than the one in front"), first == 0, "{name}: {heard}");
+            }
+        }
+    }
+
     /// Right after the page was found to be the one that was opened, another one is there: nothing is written into it.
     #[tokio::test]
     async fn a_page_that_comes_right_before_the_first_letter_gets_none() {
@@ -2679,6 +2839,7 @@ pub(crate) mod tests {
             OLHAR.take();
             assert_eq!(daemon::tests::inputs(&seen), goes, "{name}: {:?}", this.broken);
             assert_eq!((this.broken.is_none(), this.page.is_some(), this.in_doubt), (goes == 1, goes == 1, false), "{name}: {:?}", this.broken);
+            assert!(this.broken.iter().all(|broken| broken.contains("click the field that the text is for") && !broken.contains("The text before it")), "{name}: {:?}", this.broken);
         }
     }
 

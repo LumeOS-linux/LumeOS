@@ -281,6 +281,13 @@ pub(crate) async fn aberta(shared: &Arc<Mutex<SharedState>>, id: &str, address: 
     Some(Antes { janela: visto.janela.clone(), olhar: Some(olhar) })
 }
 
+/// The same for the window `id` of an app that the Dive opened.
+pub(crate) async fn aberto(shared: &Arc<Mutex<SharedState>>, id: &str) -> Option<Antes> {
+    let st = shared.lock().await;
+    let visto = st.visto.as_ref().filter(|visto| visto.turn == st.turns && visto.janela.as_deref() == Some(id))?;
+    Some(Antes { janela: visto.janela.clone(), olhar: Some(visto.olhar.clone()?) })
+}
+
 /// A drawing is for the board of the picture. What the same reply clicked or pressed before it may have put another one there.
 pub(crate) async fn espera_a_foto(shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
     if esta_preso(&*shared.lock().await) { Err(Mudou::Ato.says()) } else { Ok(()) }
