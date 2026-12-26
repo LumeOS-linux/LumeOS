@@ -389,6 +389,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Capsule<'_, M> {
         self.content.as_widget().mouse_interaction(&tree.children[0], child, cursor, viewport, renderer)
     }
     #[allow(clippy::needless_update)]
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout.children().next().unwrap(), &tree.children[0], cursor)
+    }
+
     fn draw(
         &self,
         tree: &Tree,
@@ -459,6 +464,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Hairline {
     fn layout(&mut self, _tree: &mut Tree, _renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
         layout::Node::new(limits.resolve(1.0 + 2.0 * GROUP_GAP, DIVIDER_H, Size::new(1.0 + 2.0 * GROUP_GAP, DIVIDER_H)))
     }
+    /// A line: nothing to tell, and that is all of it.
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, _: Layout<'_>, _: &Tree, _: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        cosmic::iced_accessibility::A11yTree::default()
+    }
+
     fn draw(
         &self,
         _tree: &Tree,

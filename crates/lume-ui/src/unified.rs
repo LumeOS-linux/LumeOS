@@ -314,6 +314,11 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Strip<'_, M> {
     ) -> mouse::Interaction {
         self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
     }
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
     fn draw(
         &self,
         tree: &Tree,

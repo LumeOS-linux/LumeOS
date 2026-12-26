@@ -1327,6 +1327,26 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
         }
     }
 
+    /// What shows of it, where it is scrolled to.
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let bounds = layout.bounds();
+        let content = layout.children().next().unwrap();
+        let max_offset = (content.bounds().height - bounds.height).max(0.0);
+        let offset = crate::scroll::snap_offset(tree.state.downcast_ref::<State>().current_offset(max_offset));
+        let translation = Vector::new(0.0, offset);
+        let within = cosmic::iced_accessibility::accesskit::Rect::new(
+            f64::from(bounds.x),
+            f64::from(bounds.y),
+            f64::from(bounds.x + bounds.width),
+            f64::from(bounds.y + bounds.height),
+        );
+        self.content
+            .as_widget()
+            .a11y_nodes(content.with_virtual_offset(translation + layout.virtual_offset()), &tree.children[0], cursor)
+            .seen_through((0.0, f64::from(offset)), within)
+    }
+
     fn draw(
         &self,
         tree: &Tree,

@@ -638,6 +638,17 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for VirtualList<'_, M> {
         mouse::Interaction::None
     }
 
+    /// The rows there are: those out of sight are not made.
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let vo = layout.virtual_offset();
+        let rows = self.slots.iter().zip(&tree.children).zip(layout.children());
+        cosmic::iced_accessibility::A11yTree::join(
+            rows.filter(|((slot, _), _)| slot.row.is_some())
+                .map(|((slot, tree), layout)| slot.element.as_widget().a11y_nodes(layout.with_virtual_offset(vo), tree, cursor)),
+        )
+    }
+
     fn draw(
         &self,
         tree: &Tree,

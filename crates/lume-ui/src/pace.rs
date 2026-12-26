@@ -295,6 +295,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Paced<'_, M> {
         self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
     fn draw(
         &self,
         tree: &Tree,

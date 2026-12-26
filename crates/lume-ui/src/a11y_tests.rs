@@ -209,3 +209,51 @@ fn a_switch_tells_whether_it_is_on_and_a_click_turns_it() {
     let off = nodes(widget::toggler(true).into());
     assert!(off[0].is_disabled() && !off[0].supports_action(Action::Click));
 }
+
+/// LumeOS's own that hold others: what is in them is told as it would be alone.
+#[test]
+fn what_holds_others_hides_nothing_of_them() {
+    let p = crate::palette::Palette::current();
+    let paced = |e: Element<'static, &'static str>| crate::pace::paced(e, false, |_| "frame");
+    // Two groups in a capsule, with the line there is between them.
+    let look = crate::glass::Look::new(false, crate::glass::Material::Opaque);
+    let group = crate::glass::group(vec![block("back"), block("on")], look);
+    let all = nodes(paced(group.into()));
+    assert_eq!(all.iter().filter(|n| n.role() == Role::Button).count(), 2, "{all:#?}");
+    let level = nodes(crate::shell::level::level(0.25, crate::shell::level::Kind::Good, p));
+    assert_eq!((level[0].role(), level[0].numeric_value()), (Role::ProgressIndicator, Some(0.25)));
+}
+
+#[test]
+fn our_switch_tells_whether_it_is_on_and_a_click_turns_it() {
+    use cosmic::iced_accessibility::accesskit::Toggled;
+    let p = crate::palette::Palette::current();
+    let switch = |on: bool| crate::shell::switch::switch(on, |to| if to { "on" } else { "off" }, p);
+    for (on, is, says) in [(true, Toggled::True, "off"), (false, Toggled::False, "on")] {
+        let all = nodes(switch(on).into());
+        assert_eq!((all[0].role(), all[0].toggled()), (Role::Switch, Some(is)));
+        let row = widget::row::with_children(vec![switch(on).into(), named("save").on_press("save").into()]);
+        assert_eq!(asked(row.into(), 2, 0, Action::Click), [says]);
+    }
+    let off = nodes(switch(true).disabled().into());
+    assert!(off[0].is_disabled() && !off[0].supports_action(Action::Click));
+}
+
+/// Of a long list only what is in sight, and where it is seen.
+#[test]
+fn a_list_with_its_own_wheel_tells_what_shows() {
+    let view = |then: Option<f32>| {
+        let rows = widget::column::with_children(vec![block("one"), block("two"), block("three"), block("four")]);
+        let list = crate::shell::fast_wheel::fast_wheel(rows).id(Id::new("list")).height(100.0);
+        let down = move |ui: &mut UserInterface<'_, _, _, _>, r: &mut cosmic::Renderer| {
+            use cosmic::iced::advanced::widget::operation::scrollable::{AbsoluteOffset, scroll_to};
+            if let Some(y) = then {
+                ui.operate(r, &mut scroll_to::<()>(Id::new("list"), AbsoluteOffset { x: Some(0.0), y: Some(y) }));
+            }
+        };
+        told(list.into(), 100.0, down).unwrap().0
+    };
+    let row = |name: &str, top: f64, foot: f64| (name.to_string(), top, foot);
+    assert_eq!(view(None), [row("one", 0.0, 40.0), row("two", 40.0, 80.0), row("three", 80.0, 100.0)]);
+    assert_eq!(view(Some(50.0)), [row("two", 0.0, 30.0), row("three", 30.0, 70.0), row("four", 70.0, 100.0)]);
+}

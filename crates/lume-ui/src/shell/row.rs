@@ -411,6 +411,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for HoverGate<'_, M> {
         })
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let said = tree.children.first().map(|tree| self.content.as_widget().a11y_nodes(layout, tree, cursor));
+        said.unwrap_or_else(cosmic::iced_accessibility::A11yTree::unsaid)
+    }
+
     fn draw(
         &self,
         tree: &Tree,

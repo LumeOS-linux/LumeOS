@@ -29,7 +29,7 @@ pub fn switch<'a, M: Clone + 'static>(
     on_toggle: impl Fn(bool) -> M + 'a,
     palette: Palette,
 ) -> Switch<'a, M> {
-    Switch { value, on_toggle: Some(Box::new(on_toggle)), palette, animated: true, mini: false }
+    Switch { value, on_toggle: Some(Box::new(on_toggle)), palette, animated: true, mini: false, #[cfg(feature = "a11y")] id: cosmic::widget::Id::unique() }
 }
 
 /// Custom widget implementing `SettingsSwitch.qml` with on-demand frame redraws.
@@ -40,6 +40,9 @@ pub struct Switch<'a, M> {
     palette: Palette,
     animated: bool,
     mini: bool,
+    /// what whoever reads the window knows it by.
+    #[cfg(feature = "a11y")]
+    id: cosmic::widget::Id,
 }
 
 impl<'a, M: Clone + 'static> Switch<'a, M> {
@@ -257,6 +260,18 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Switch<'
                     shell.capture_event();
                 }
             }
+            #[cfg(feature = "a11y")]
+            Event::A11y(id, asked) if cosmic::iced_accessibility::IdEq::eq(&self.id, id) => {
+                if matches!(asked.action, cosmic::iced_accessibility::accesskit::Action::Click)
+                    && let Some(on_toggle) = self.on_toggle.as_ref()
+                {
+                    let next = !self.value;
+                    shell.publish(on_toggle(next));
+                    state.animate_to(next, Instant::now(), self.animated);
+                    shell.request_redraw();
+                }
+                shell.capture_event();
+            }
             _ => {}
         }
     }
@@ -274,6 +289,31 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Switch<'
         } else {
             mouse::Interaction::default()
         }
+    }
+
+    #[cfg(feature = "a11y")]
+    fn id(&self) -> Option<cosmic::widget::Id> {
+        Some(self.id.clone())
+    }
+
+    #[cfg(feature = "a11y")]
+    fn set_id(&mut self, id: cosmic::widget::Id) {
+        self.id = id;
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, _: &Tree, _: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        use cosmic::iced_accessibility::accesskit::{Action, Node, Rect, Role, Toggled};
+        let b = layout.bounds();
+        let mut node = Node::new(Role::Switch);
+        node.set_bounds(Rect::new(f64::from(b.x), f64::from(b.y), f64::from(b.x + b.width), f64::from(b.y + b.height)));
+        node.set_toggled(Toggled::from(self.value));
+        if self.on_toggle.is_some() {
+            node.add_action(Action::Click);
+        } else {
+            node.set_disabled();
+        }
+        cosmic::iced_accessibility::A11yTree::leaf(node, self.id.clone())
     }
 
     fn draw(
