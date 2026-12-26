@@ -394,7 +394,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Capsule<'_, M> {
         self.content.as_widget().a11y_nodes(layout.children().next().unwrap(), &tree.children[0], cursor)
     }
 
-    /// lume: its plate, and what is in it.
+    /// lume: all of it: no press goes through.
     #[cfg(feature = "a11y")]
     fn a11y_covers(
         &self,
@@ -408,7 +408,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Capsule<'_, M> {
             b.y,
             b.width,
             b.height,
-            cosmic::iced_accessibility::Cover::Drawn,
+            cosmic::iced_accessibility::Cover::Taken,
         ));
         self.content.as_widget().a11y_covers(layout.children().next().unwrap(), &state.children[0], out);
     }

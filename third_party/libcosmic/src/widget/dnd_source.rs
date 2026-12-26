@@ -391,7 +391,7 @@ impl<Message: Clone + 'static, D: iced::clipboard::mime::AsMimeTypes + std::mark
         self.container.as_widget().a11y_nodes(layout, c_state, p)
     }
 
-    /// lume: what is in it covers, and it does not.
+    /// lume: all of it: a press on it begins a drag.
     #[cfg(feature = "a11y")]
     fn a11y_covers(
         &self,
@@ -399,6 +399,8 @@ impl<Message: Clone + 'static, D: iced::clipboard::mime::AsMimeTypes + std::mark
         state: &Tree,
         out: &mut Vec<iced_accessibility::Over>,
     ) {
+        let b = layout.bounds();
+        out.push(iced_accessibility::Over::new(b.x, b.y, b.width, b.height, iced_accessibility::Cover::Taken));
         let c_state = &state.children[0];
         self.container.as_widget().a11y_covers(layout, c_state, out)
     }

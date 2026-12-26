@@ -39,6 +39,24 @@ pub struct MouseArea<
 }
 
 impl<'a, Message, Theme, Renderer> MouseArea<'a, Message, Theme, Renderer> {
+    /// lume: of whichever button.
+    #[cfg(feature = "a11y")]
+    fn hears_a_click(&self) -> bool {
+        [
+            &self.on_drag,
+            &self.on_press,
+            &self.on_double_press,
+            &self.on_release,
+            &self.on_double_click,
+            &self.on_right_press,
+            &self.on_right_release,
+            &self.on_middle_press,
+            &self.on_middle_release,
+        ]
+        .into_iter()
+        .any(Option::is_some)
+    }
+
     /// The message to emit when a drag is initiated.
     #[must_use]
     pub fn on_drag(mut self, message: Message) -> Self {
@@ -375,7 +393,8 @@ where
             c_state.unwrap_or(&Tree::empty()),
             cursor,
         );
-        return ret;
+        // lume: it does not say yet that it can be clicked.
+        ret.in_part(self.hears_a_click())
     }
 
     /// lume: all of it, where it hears a click; else what is in it.
@@ -387,20 +406,7 @@ where
         out: &mut Vec<iced_accessibility::Over>,
     ) {
         // Whichever button it hears, it is a click that is not of who is under.
-        if [
-            &self.on_drag,
-            &self.on_press,
-            &self.on_double_press,
-            &self.on_release,
-            &self.on_double_click,
-            &self.on_right_press,
-            &self.on_right_release,
-            &self.on_middle_press,
-            &self.on_middle_release,
-        ]
-        .into_iter()
-        .any(Option::is_some)
-        {
+        if self.hears_a_click() {
             let b = layout.bounds();
             out.push(iced_accessibility::Over::new(
                 b.x,

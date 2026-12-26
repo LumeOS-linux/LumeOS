@@ -310,7 +310,8 @@ fn away() -> Element<'static, &'static str> {
 #[test]
 fn behind_what_shuts_a_menu_there_is_nothing() {
     let (all, is_whole) = clicked(|| on_one_another(vec![four(), away()]), 0.0);
-    assert!(all.is_empty() && is_whole, "{all:?}");
+    // It does not say of itself that it can be clicked (26/12).
+    assert!(all.is_empty() && !is_whole, "{all:?}");
 }
 
 #[test]
@@ -360,10 +361,77 @@ fn with_a_menu_open_every_button_told_is_the_one_that_answers() {
         widget::container(menu).padding([90, 0, 0, 150]).into()
     };
     let (all, is_whole) = clicked(|| on_one_another(vec![four(), away(), menu()]), 0.0);
-    assert_eq!((names(&all), is_whole), (vec!["copy", "paste"], true));
+    assert_eq!((names(&all), is_whole), (vec!["copy", "paste"], false));
     // Without what shuts it, those beside it too.
     let (all, _) = clicked(|| on_one_another(vec![four(), menu()]), 0.0);
     assert_eq!(all.len(), 6, "{all:?}");
+}
+
+/// What a click in the middle of the first of four gets, through what is over it.
+fn through(over: Element<'static, &'static str>) -> Vec<&'static str> {
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+    let mut ui = UserInterface::build(on_one_another(vec![four(), over]), Size::new(300.0, 200.0), Cache::default(), &mut renderer);
+    let position = cosmic::iced::Point::new(50.0, 20.0);
+    let mut said = Vec::new();
+    for event in [mouse::Event::CursorMoved { position }, mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
+        let _ = ui.update(&[Event::Mouse(event)], mouse::Cursor::Available(position), &mut renderer, &mut clipboard::Null, &mut said);
+    }
+    said
+}
+
+#[derive(Debug)]
+struct Dragged;
+
+impl cosmic::iced::clipboard::mime::AsMimeTypes for Dragged {
+    fn available(&self) -> std::borrow::Cow<'static, [String]> {
+        std::borrow::Cow::Owned(Vec::new())
+    }
+
+    fn as_bytes(&self, _: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
+        None
+    }
+}
+
+/// Nothing is drawn, and no click gets through: what is under is not told.
+#[test]
+fn under_what_keeps_the_press_nothing_is_said() {
+    use cosmic::iced::Length::Fill;
+    let room = || widget::Space::new().width(Fill).height(Fill);
+    assert_eq!(through(widget::Space::new().into()), ["one"]);
+    let strip = move || crate::unified::strip(room(), "drag", "double");
+    let source = move || Element::from(widget::dnd_source::DndSource::<&'static str, Dragged>::new(room()));
+    for over in [&strip as &dyn Fn() -> Element<'static, &'static str>, &source] {
+        assert!(!through(over()).contains(&"one"));
+        let (all, is_whole) = clicked(|| on_one_another(vec![four(), over()]), 0.0);
+        assert!(all.is_empty() && is_whole, "{all:?}");
+    }
+}
+
+#[test]
+fn a_capsule_that_leaves_keeps_its_clicks_until_it_is_gone() {
+    let look = crate::glass::Look::new(false, crate::glass::Material::Opaque);
+    let capsule = move || {
+        let capsule = crate::glass::capsule(widget::Space::new().width(100).height(10), look);
+        widget::motion(capsule).opacity(0.2).leaving(true).into()
+    };
+    assert!(through(capsule()).is_empty());
+    let (all, is_whole) = clicked(|| on_one_another(vec![four(), capsule()]), 0.0);
+    assert_eq!((names(&all), is_whole), (vec!["two", "three", "four"], true));
+}
+
+/// Asked past the window, which with this open tells of nothing anyway.
+#[test]
+fn what_a_modal_popup_shuts_off_is_not_told() {
+    let buttons = |modal: bool| {
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+        let view: Element<'static, &'static str> = widget::popover(block("save")).modal(modal).popup(block("sure?")).into();
+        let ui = UserInterface::build(view, Size::new(300.0, 200.0), Cache::default(), &mut renderer);
+        let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        tree.root().iter().chain(tree.children()).filter(|n| n.node().role() == Role::Button).count()
+    };
+    assert_eq!([buttons(false), buttons(true)], [1, 0]);
 }
 
 #[test]

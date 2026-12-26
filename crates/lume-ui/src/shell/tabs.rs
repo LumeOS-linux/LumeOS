@@ -1043,9 +1043,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Trail<'_, M> {
         cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
     }
 
-    /// lume: what is in it covers, and it does not.
+    /// lume: its track, and the tabs in it.
     #[cfg(feature = "a11y")]
     fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let b = layout.bounds();
+        out.push(cosmic::iced_accessibility::Over::new(b.x, b.y, b.width, b.height, cosmic::iced_accessibility::Cover::Drawn));
         let of = self.children.iter().zip(layout.children()).zip(&tree.children);
         of.map(|((part, at), tree)| part.as_widget().a11y_covers(at, tree, out))
         .for_each(drop);

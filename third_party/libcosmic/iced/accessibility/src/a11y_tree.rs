@@ -39,7 +39,9 @@ impl A11yTree {
         self.is_partial
     }
 
-    pub(crate) fn in_part(mut self, is_partial: bool) -> Self {
+    /// lume: the same, and told in part if `is_partial`.
+    #[must_use]
+    pub fn in_part(mut self, is_partial: bool) -> Self {
         self.is_partial |= is_partial;
         self
     }

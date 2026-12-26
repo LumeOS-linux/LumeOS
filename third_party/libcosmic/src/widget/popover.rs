@@ -310,6 +310,10 @@ where
         state: &Tree,
         p: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
+        // lume: no click gets to it.
+        if self.modal && self.popup.is_some() {
+            return iced_accessibility::A11yTree::default();
+        }
         self.content
             .as_widget()
             .a11y_nodes(layout, content_tree(state), p)
