@@ -812,6 +812,10 @@ async fn no_input_of_any_kind_goes_to_a_window_that_is_not_of_the_request() {
     let shared = acting(&sock);
     shared.lock().await.config.claude_bin = Some(FakeCli::mute("each-input-elsewhere").bin);
     turn_that_waits(&shared).await;
+    // The controls may be there before the request has read the window that it began in.
+    while shared.lock().await.looks < 2 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     let epoch = shared.lock().await.turn_gen;
     after_inputs(&sock, 0, showing(&["2"], Some("2")));
     {
