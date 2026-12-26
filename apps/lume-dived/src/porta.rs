@@ -121,7 +121,7 @@ impl Passe {
 }
 
 /// Whether all of `ops` only lets go. That goes out always: nothing may stay down.
-fn solta(ops: &[DiveInputOp]) -> bool {
+pub(crate) fn solta(ops: &[DiveInputOp]) -> bool {
     !ops.is_empty() && ops.iter().all(|op| matches!(op, DiveInputOp::KeySym { pressed: false, .. } | DiveInputOp::PointerButton { pressed: false, .. }))
 }
 

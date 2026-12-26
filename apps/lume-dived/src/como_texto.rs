@@ -25,8 +25,8 @@ pub(crate) const TRIES: usize = 3;
 const SHOWS_IN: Duration = Duration::from_millis(800);
 /// How long it may take to say what it holds.
 const SAYS_IN: Duration = Duration::from_millis(200);
-/// So many of the last letters are looked for before the caret.
-const LAST: usize = 8;
+/// So many letters before the caret are read: all that may go in at once, and what an editor made of it.
+const BEHIND: i32 = 2 * MOST as i32;
 
 const TAKES_NONE: &str = "não foi feito: this program takes no text but on keys, and there a text may press a button, so none goes there. Nothing of this was typed. \
      If the same service has a page, open that in the browser with open. If not, tell the user so with say, and stop";
@@ -55,11 +55,18 @@ const NO_ENTER: &str = "não foi feito: in a page the Dive presses Enter only in
      To send, click the button that sends: the user is asked about it. A text goes in without a line break at its end. If there is no such button, tell the user with say that the text is written and that they send it, and stop";
 const SAYS_NO_ENTER: &str = "Não apertei Enter: numa página ele podia aceitar um aviso que abrisse nessa hora. Se o texto já está no campo, confira e envie você.";
 
-/// Whether a line break may go into a field of a page as a part of its text. This is all there is to change once it is measured that browsers and
-/// the editors in them take one so, and lume-comp lets it through.
+const SENDS_AT_ITS_END: &str = "não foi feito: the Enter at the end of this text sends it, and the user is asked about that only once the text stands in its field. Nothing of this was typed. \
+     Write the text without the line break at its end, look at the new picture, and then click what sends it or press enter";
+const SAYS_SENDS_AT_ITS_END: &str = "Não escrevi: primeiro ponho o texto no campo, e só depois pergunto se envio. Peça de novo.";
+
+/// Why a text that would send itself does not go out: the yes to it would be for a text that is not there yet.
+pub(crate) const FIRST_THE_TEXT: &str = SENDS_AT_ITS_END;
+
+/// Whether a line break may go into a field of a page as a part of its text. Browsers and the editors in them take one so where all of the text goes in
+/// at once: a break by itself is lost, and the lines around it stand as one.
 #[cfg(not(test))]
 fn pages_take_breaks() -> bool {
-    false
+    true
 }
 
 #[cfg(test)]
@@ -78,17 +85,17 @@ pub(crate) const ENTER_STAYS_OUT: &str = NO_ENTER;
 pub(crate) enum Breaks {
     /// Along with the lines around it.
     InTheText,
-    /// By the key, as before: only outside of a browser.
+    /// By the key, as before: only where the letters are keys too.
     ByEnter,
     Nowhere,
 }
 
 pub(crate) fn breaks(wm: &WmState, id: &str) -> Breaks {
     match wm.windows.iter().find(|w| w.id == id) {
-        // There each line may run.
-        Some(window) if crate::pergunta::runs_commands(window) => Breaks::Nowhere,
-        Some(window) if !crate::actions::is_browser(&window.app_id) => Breaks::ByEnter,
-        _ if pages_take_breaks() => Breaks::InTheText,
+        // What is written there goes on keys, and no key of it presses anything.
+        Some(window) if crate::espaco::takes(window) => Breaks::ByEnter,
+        // In no terminal, where each line may run, and in no program that was not measured: so far none was.
+        Some(window) if pages_take_breaks() && crate::actions::is_browser(&window.app_id) && !crate::pergunta::runs_commands(window) => Breaks::InTheText,
         _ => Breaks::Nowhere,
     }
 }
@@ -108,6 +115,16 @@ pub(crate) fn may_break(wm: &WmState, id: &str, olhar: Option<&Olhar>, all: &str
 /// Whether [`may_break`] let the breaks of `all` through along with its lines, and the field has to be known to be of no terminal first.
 pub(crate) fn go_along(wm: &WmState, id: &str, all: &str) -> bool {
     all.strip_suffix('\n').unwrap_or(all).contains('\n') && breaks(wm, id) == Breaks::InTheText
+}
+
+/// Whether a line break in `all` can only be a part of the text, in a page that takes one so.
+pub(crate) fn has_only_inner_breaks(all: &str) -> bool {
+    is_on() && pages_take_breaks() && !all.ends_with('\n') && !all.contains(['\t', '\r'])
+}
+
+/// Whether `all` ends in an Enter that goes to a program which is no browser. For a page [`ENTER_STAYS_OUT`] is said.
+pub(crate) fn sends_at_its_end(wm: &WmState, id: &str, all: &str) -> bool {
+    is_on() && all.ends_with('\n') && !takes_keys(wm, id) && !wm.windows.iter().any(|w| w.id == id && crate::actions::is_browser(&w.app_id))
 }
 
 /// Whether the first one of `letters`, which are all that is left of a text, goes on a key.
@@ -180,13 +197,14 @@ pub(crate) fn why(err: &std::io::Error) -> Option<&'static str> {
         DiveReason::NoTextInput => Some(TAKES_NONE),
         DiveReason::InputMethodInUse => Some(IS_TAKEN),
         DiveReason::FieldChanged => Some(NOT_STILL),
+        DiveReason::LinesInTerminal => Some(HAS_BREAKS),
         _ => None,
     }
 }
 
 /// What the user reads when the model insists on what was turned down for `why`.
 pub(crate) fn says(why: &str) -> Option<&'static str> {
-    [(TAKES_NONE, SAYS_TAKES_NONE), (TOO_OLD, SAYS_TOO_OLD), (IS_TAKEN, SAYS_IS_TAKEN), (HAS_BREAKS, SAYS_HAS_BREAKS), (NO_ENTER, SAYS_NO_ENTER), (NOT_STILL, SAYS_NOT_STILL)].into_iter().find(|(known, _)| why.contains(known)).map(|(_, says)| says)
+    [(TAKES_NONE, SAYS_TAKES_NONE), (TOO_OLD, SAYS_TOO_OLD), (IS_TAKEN, SAYS_IS_TAKEN), (HAS_BREAKS, SAYS_HAS_BREAKS), (NO_ENTER, SAYS_NO_ENTER), (SENDS_AT_ITS_END, SAYS_SENDS_AT_ITS_END), (NOT_STILL, SAYS_NOT_STILL)].into_iter().find(|(known, _)| why.contains(known)).map(|(_, says)| says)
 }
 
 /// What the user reads when `why` ends the task.
@@ -216,7 +234,7 @@ pub(crate) async fn before(shared: &Arc<Mutex<SharedState>>, id: &str) -> Before
     let olhar = look(&client, &wm, id).await;
     let (says, carets) = match &olhar {
         Some(olhar) => {
-            let (says, carets) = tokio::join!(tokio::time::timeout(SAYS_IN, client.text_at(olhar)), tokio::time::timeout(SAYS_IN, client.before_the_caret(olhar)));
+            let (says, carets) = tokio::join!(tokio::time::timeout(SAYS_IN, client.text_at(olhar)), tokio::time::timeout(SAYS_IN, client.so_many_before_the_caret(olhar, BEHIND)));
             (says.ok().flatten(), carets.unwrap_or_default())
         }
         None => (None, Vec::new()),
@@ -227,25 +245,23 @@ pub(crate) async fn before(shared: &Arc<Mutex<SharedState>>, id: &str) -> Before
 /// Whether the caret stands behind the end of `text` now, and did not before, with room for all of it. One part of the field is enough: an editor
 /// made of paragraphs tells nothing of the whole, and the paragraph may still tell of the time before while the words in it are right.
 fn stands_behind(was: &[Caret], now: &[Caret], text: &str) -> bool {
-    let all = signs(text);
-    let last: String = all[all.len().saturating_sub(LAST)..].iter().collect();
     // An editor puts accents and makes signs of its own.
-    let (words, long) = (escrito::letters(&last), escrito::letters(text).len());
-    let ends = |says: &str| if words.is_empty() { signs(says).ends_with(&signs(&last)) } else { escrito::letters(says).ends_with(&words) };
+    let words = escrito::letters(text);
+    let long = words.len();
+    let ends = |says: &str| if words.is_empty() { signs(says).ends_with(&signs(text)) } else { escrito::letters(says).ends_with(&words) };
     now.iter().any(|one| !was.contains(one) && usize::try_from(one.caret).is_ok_and(|caret| caret >= long) && ends(&one.says))
 }
 
 /// Whether a field that said `was` holds `text` as well by now.
 fn has_come(was: Option<&str>, now: Option<&str>, text: &str) -> bool {
     let Some(now) = now else { return false };
+    let is_new = || escrito::times_in_lines(text, now) > was.map_or(0, |was| escrito::times_in_lines(text, was));
     if text.contains('\n') {
-        // An editor makes a paragraph or a point of a list of each line. The letters of all of them have to be there, and one time more than before.
-        let times = |says: &str| escrito::letters(says).windows(escrito::letters(text).len().max(1)).filter(|part| *part == escrito::letters(text)).count();
-        return was.is_some_and(|was| if escrito::letters(text).is_empty() { signs(was) != signs(now) } else { times(now) > times(was) });
+        return if escrito::letters(text).is_empty() { was.is_some_and(|was| signs(was) != signs(now)) } else { is_new() };
     }
     // A game takes each word out of its field with the space behind it.
     let is_taken = text == " " && now.trim().is_empty() && was.is_some_and(|was| !was.trim().is_empty());
-    is_taken || was.is_some_and(|was| was != now && escrito::holds_it_too(was, text, now))
+    is_taken || was.is_some_and(|was| was != now && escrito::holds_it_too(was, text, now)) && (escrito::letters(text).is_empty() || is_new())
 }
 
 impl Before {
@@ -274,9 +290,11 @@ impl Before {
     async fn reads(&self, shared: &Arc<Mutex<SharedState>>, text: &str, began: Instant) -> Result<(), String> {
         let Some(field) = &self.olhar else { return Err(LOST.into()) };
         loop {
-            let (says, carets) = tokio::join!(tokio::time::timeout(SAYS_IN, self.client.text_at(field)), tokio::time::timeout(SAYS_IN, self.client.before_the_caret(field)));
+            let (says, carets) = tokio::join!(tokio::time::timeout(SAYS_IN, self.client.text_at(field)), tokio::time::timeout(SAYS_IN, self.client.so_many_before_the_caret(field, BEHIND)));
             let (says, carets) = (says.ok().flatten(), carets.unwrap_or_default());
-            if has_come(self.says.as_deref(), says.as_deref(), text) || !text.contains('\n') && stands_behind(&self.carets, &carets, text) {
+            // One that tells all that it holds is believed, and the caret is only for one that does not.
+            let is_there = if says.is_some() && self.says.is_some() || text.contains('\n') { has_come(self.says.as_deref(), says.as_deref(), text) } else { stands_behind(&self.carets, &carets, text) };
+            if is_there {
                 return Ok(());
             }
             if began.elapsed() >= SHOWS_IN {
@@ -287,7 +305,7 @@ impl Before {
         // Where it is then may be told by the field that has the keyboard now.
         let wm = shared.lock().await.wm_state.clone();
         let Some(now) = look(&self.client, &wm, &self.id).await.filter(|now| now.campo().is_some() && !field.same_place(now)) else { return Err(LOST.into()) };
-        let carets = tokio::time::timeout(SAYS_IN, self.client.before_the_caret(&now)).await.unwrap_or_default();
+        let carets = tokio::time::timeout(SAYS_IN, self.client.so_many_before_the_caret(&now, BEHIND)).await.unwrap_or_default();
         Err(if stands_behind(&[], &carets, text) { ELSEWHERE.into() } else { LOST.into() })
     }
 }
@@ -306,7 +324,7 @@ pub(crate) mod tests {
 
     thread_local! {
         pub(crate) static IS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        pub(crate) static PAGES_TAKE_BREAKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static PAGES_TAKE_BREAKS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     }
 
     const SITE: Option<&str> = Some("https://chat.com/c/1");
@@ -319,6 +337,13 @@ pub(crate) mod tests {
         Loses,
         /// Of each line only the beginning.
         Cuts,
+        /// A word amid it is another one of the same length, also where the field does not tell its text as a whole.
+        Swaps,
+        SwapsInParagraphs,
+        /// Its beginning is not there.
+        Eats,
+        /// The breaks of the lines are not there.
+        Glues,
         /// The page went on to another field.
         GoesOn,
         /// The field is another one so many times by the time that the text comes.
@@ -331,6 +356,10 @@ pub(crate) mod tests {
         Moves,
         /// A box comes up once the field was asked.
         Opens,
+        /// The user clicks in the window once the field was asked, or once it got the text and before it says so, or in another window.
+        Clicked,
+        ClickedLate,
+        ClickedElsewhere,
     }
 
     #[derive(Default)]
@@ -358,7 +387,17 @@ pub(crate) mod tests {
         let (shared, _tela, sock, seen) = vista_de(app, &format!("como-texto-{name}"), Some(mostra("1", site, Some(&area()), &[]))).await;
         let page = Arc::new(std::sync::Mutex::new(Page { holds: had.into(), ..Page::default() }));
         let at = Arc::clone(&page);
+        let there = sock.clone();
         daemon::tests::puts_text(&sock, move |op| {
+            let clicks = match does {
+                Does::Clicked => (op["type"] == "prepare_text").then_some("1"),
+                Does::ClickedLate => (op["type"] == "insert_text").then_some("1"),
+                Does::ClickedElsewhere => Some("2"),
+                _ => None,
+            };
+            if let Some(id) = clicks {
+                daemon::tests::hand_in(&there, id);
+            }
             let mut page = at.lock().unwrap();
             let refuses = |reason: &str| json!({ "ok": false, "error": "refused: no", "reason": reason, "ops_done": 0, "typed": 0 });
             if op["type"] == "prepare_text" {
@@ -384,6 +423,10 @@ pub(crate) mod tests {
                     page.is_in_the_other = true;
                 }
                 Does::InParagraphs => page.holds = text.into(),
+                Does::Swaps => page.holds.push_str(&text.replace("dia", "tio")),
+                Does::SwapsInParagraphs => page.holds = text.replace("dia", "tio"),
+                Does::Eats => page.holds.extend(text.chars().skip(4)),
+                Does::Glues => page.holds.push_str(&text.replace('\n', "")),
                 _ => page.holds.push_str(text),
             }
             json!({ "ok": true, "inserted": text.chars().count(), "ops_done": 1, "typed": 0 })
@@ -398,10 +441,10 @@ pub(crate) mod tests {
             let page = at.lock().unwrap();
             let says = if field == "Outro" { &page.other } else { &page.holds };
             let all: Vec<char> = says.chars().collect();
-            Some((all.len() as i32, all[all.len().saturating_sub(16)..].iter().collect()))
+            Some((all.len() as i32, all.iter().collect()))
         })));
         let at = Arc::clone(&page);
-        SAYS.set(Some(Box::new(move || (does != Does::InParagraphs).then(|| at.lock().unwrap().holds.clone()))));
+        SAYS.set(Some(Box::new(move || (!matches!(does, Does::InParagraphs | Does::SwapsInParagraphs)).then(|| at.lock().unwrap().holds.clone()))));
         IS_ON.set(true);
         let went = daemon::as_task(&shared, crate::direct::write(&shared, text, wpm, false)).await;
         IS_ON.set(false);
@@ -447,6 +490,7 @@ pub(crate) mod tests {
             ("the-same-again", "bom dia", "bom diabom dia", "bom dia", true),
             ("lost", "olá", "olá", "bom dia", false),
             ("cut", "", "bom", "bom dia", false),
+            ("a-word-of-another", "olá, ", "olá, bom tio Ana", "bom dia Ana", false),
             ("a-long-one-cut", "", "bom dia a todos vo", "bom dia a todos vocês", false),
             ("only-signs", "", ":)", ":)", true),
             ("taken-by-a-game", "casa", "", " ", true),
@@ -462,9 +506,16 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn each_line_goes_in_as_a_text_and_only_the_breaks_are_keys() {
-        let (went, ways) = writes("lines", "org.gnome.Notes", "olá, ", "bom dia\ntudo bem?", Does::Takes, None).await;
-        assert_eq!((went, ways.join("|")), (Ok(()), "prepare|bom dia|Return|prepare|tudo bem?".into()));
+    async fn all_of_a_text_goes_in_at_once() {
+        TERMINAL.set(Some(crate::scene::Terminal::No));
+        let (went, ways) = writes("lines", "google-chrome", "olá, ", "bom dia\ntudo bem?", Does::Takes, Some(600)).await;
+        TERMINAL.set(None);
+        assert_eq!((went, ways.join("|")), (Ok(()), "prepare|bom dia\ntudo bem?".into()), "with a break in it, whatever its pace: a break by itself is lost");
+        let (went, ways) = writes("program", "org.gnome.Notes", "", "bom dia", Does::Takes, None).await;
+        assert_eq!((went, ways.join("|")), (Ok(()), "prepare|bom dia".into()));
+        // No program was measured.
+        let (went, ways) = writes("lines-program", "org.gnome.Notes", "", "bom dia\ntudo bem?", Does::Takes, None).await;
+        assert_eq!((crate::espaco::says(&went.unwrap_err()).as_deref(), ways.len()), (Some(SAYS_HAS_BREAKS), 0));
         let (went, ways) = writes("paragraphs", "google-chrome", "", "bom dia", Does::InParagraphs, None).await;
         assert_eq!((went, ways.join("|")), (Ok(()), "prepare|bom dia".into()), "an editor that tells nothing of the whole");
         let (went, ways) = writes("pace", "google-chrome", "", "a b", Does::Takes, Some(600)).await;
@@ -476,6 +527,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn no_text_for_a_page_has_an_enter_in_it() {
         for app in ["google-chrome", "firefox"] {
+            PAGES_TAKE_BREAKS.set(false);
             for text in ["bom dia\ntudo bem?", "bom dia\n\n", "\nbom dia", "- um\n- dois\n"] {
                 let (went, ways) = writes(&format!("breaks-none-{app}-{}", text.len()), app, "", text, Does::Takes, None).await;
                 assert_eq!(ways, [""; 0], "{app} {text:?}: {went:?}");
@@ -495,11 +547,9 @@ pub(crate) mod tests {
             let (went, ways) = writes(&format!("breaks-cut-{app}"), app, "", "bom\ntudo bem?\n", Does::Cuts, None).await;
             assert_eq!(ways, ["prepare", "bom\ntudo bem?"], "{app}: {went:?}");
             assert_eq!(crate::direct::ends_with(&went.unwrap_err()), Some(SAYS_LOST), "{app}");
-            PAGES_TAKE_BREAKS.set(false);
             TERMINAL.set(None);
         }
         let wm = WmState { windows: vec![crate::daemon::tests::window("1", "firefox", (0, 0, 800, 600), true)], ..WmState::default() };
-        PAGES_TAKE_BREAKS.set(true);
         let one_line = Element { states: 1 << crate::scene::STATE_EDITABLE, ..campo() };
         assert!(may_break(&wm, "1", Some(&mostra("1", SITE, Some(&one_line), &[])), "a\nb").is_err(), "a field of one line has no room for two");
         assert!(may_break(&wm, "1", None, "a\nb").is_err() && may_break(&wm, "1", None, "a b\n").is_ok());
@@ -526,6 +576,18 @@ pub(crate) mod tests {
         ] {
             assert_eq!(has_come(Some(was), Some(now), "um\ndois"), is, "{name}");
         }
+        for (name, text, now, is) in [
+            // CKEditor makes one new paragraph of it.
+            ("empty-line-left-out", "um\n\ndois três", "um dois três", true),
+            ("line-missing", "um\n\ndois três", "um", false),
+            ("word-missing", "um\n\ndois três", "um dois", false),
+            ("word-missing-amid", "um dois\n\ntrês", "um três", false),
+            ("break-lost", "um\ndois", "umdois", false),
+            ("a-list", "1. um\n2. dois", "um dois", true),
+            ("words-glued", "um grande\ndois", "umgrande dois", false),
+        ] {
+            assert_eq!(has_come(Some(""), Some(now), text), is, "{name}");
+        }
     }
 
     /// The program lost it, or cut it off, or it stands in another field: the Enter behind it does not go out, and nothing goes out again.
@@ -535,6 +597,19 @@ pub(crate) mod tests {
             let (went, ways) = writes(name, "google-chrome", "", "bom dia\n", does, None).await;
             assert_eq!(ways, ["prepare", "bom dia"], "{name}: {went:?}");
             assert_eq!(crate::direct::ends_with(&went.unwrap_err()), Some(reads), "{name}");
+        }
+        // Whatever of it is right, and also in a field that held something before.
+        for (name, had, text, does) in [
+            ("swapped", "olá, ", "bom dia a todos os colegas", Does::Swaps),
+            ("swapped-in-a-paragraph", "", "bom dia a todos os colegas", Does::SwapsInParagraphs),
+            ("eaten", "olá, ", "bom dia a todos os colegas", Does::Eats),
+            ("glued", "olá, ", "bom dia\ntudo bem?", Does::Glues),
+            ("eaten-lines", "", "bom dia\ntudo bem?", Does::Eats),
+        ] {
+            TERMINAL.set(Some(crate::scene::Terminal::No));
+            let (went, _) = writes(name, "google-chrome", had, text, does, None).await;
+            TERMINAL.set(None);
+            assert_eq!(went.err().as_deref().and_then(crate::direct::ends_with), Some(SAYS_LOST), "{name}");
         }
     }
 
@@ -564,6 +639,23 @@ pub(crate) mod tests {
         let (went, ways) = writes("box", "google-chrome", "", "bom dia", Does::Opens, None).await;
         assert!(went.is_err());
         assert_eq!(ways, ["prepare"]);
+    }
+
+    /// The hand of the user in that window ends it, and in another one it does not. What went out before the field showed it may be anywhere.
+    #[tokio::test]
+    async fn a_click_of_the_user_in_the_window_ends_the_text() {
+        for (name, does, ways, reads) in [
+            ("before", Does::Clicked, "prepare|bom dia", Some("não fiz lá o que ia fazer")),
+            ("late", Does::ClickedLate, "prepare|bom dia", Some("pode ter caído noutro sítio")),
+            ("elsewhere", Does::ClickedElsewhere, "prepare|bom dia", None),
+        ] {
+            let (went, went_out) = writes(&format!("hand-{name}"), "google-chrome", "", "bom dia", does, None).await;
+            assert_eq!(went_out.join("|"), ways, "{name}");
+            let says = went.err().map(|why| crate::direct::ends_with(&why).unwrap_or("nothing"));
+            assert!(says.is_some() == reads.is_some() && says.unwrap_or_default().contains(reads.unwrap_or_default()), "{name}: {says:?}");
+        }
+        let (went, ways) = writes("hand-pace", "google-chrome", "", "a b", Does::ClickedLate, Some(600)).await;
+        assert!(went.is_err() && ways.len() == 2, "nothing goes on by itself: {ways:?}");
     }
 
     /// Nothing but the launcher and the Editor gets a letter by keys, whatever a window calls itself, and also where no text can go.

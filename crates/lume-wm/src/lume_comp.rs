@@ -130,7 +130,7 @@ pub fn lease_survives(err: &io::Error) -> bool {
     use DiveReason as R;
     if let Some(reason) = InputRefused::reason_of(err) {
         return match reason {
-            R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::WindowDragged | R::BatchRunning | R::KeyHeld | R::NotConfirmed | R::NoTextInput | R::FieldChanged | R::InputMethodInUse => true,
+            R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::WindowDragged | R::BatchRunning | R::KeyHeld | R::NotConfirmed | R::NoTextInput | R::FieldChanged | R::InputMethodInUse | R::UserInWindow | R::LinesInTerminal => true,
             R::TargetNotPinned | R::LeaseLost | R::SessionLocked => false,
             R::Unknown => InputRefused::of(err).is_some_and(|refused| !refused.error.to_ascii_lowercase().contains("lease")),
         };
@@ -855,7 +855,10 @@ pub struct DiveLeaseClient {
     one_escape: bool,
     asks_who_scrolls: bool,
     puts_text: bool,
+    counts_hands: bool,
     settled: Option<bool>,
+    /// For the next batch alone, see [`DiveLeaseClient::only_after`].
+    hand: Option<u64>,
 }
 
 /// A batch with what is no key and no pointer, see [`DiveLeaseClient::prepare_text`]. It is none of [`DiveInputOp`], so nothing else can send it.
@@ -866,6 +869,8 @@ struct TextBatch<'a> {
     ops: [TextOp<'a>; 1],
     target_window_id: &'a str,
     target_pinned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hand: Option<u64>,
 }
 
 #[derive(serde::Serialize)]
@@ -895,7 +900,7 @@ impl DiveLeaseClient {
             // The connection closes here, and the lease goes with it before anything was sent.
             return Err(io::Error::new(io::ErrorKind::Unsupported, "this lume-comp is too old for Dive"));
         }
-        Ok(Self { reader, writer, lease_id, mode, one_escape: names(&answer, "one_escape"), asks_who_scrolls: names(&answer, "pointer_settled"), puts_text: names(&answer, "insert_text"), settled: None })
+        Ok(Self { reader, writer, lease_id, mode, one_escape: names(&answer, "one_escape"), asks_who_scrolls: names(&answer, "pointer_settled"), puts_text: names(&answer, "insert_text"), counts_hands: names(&answer, "hand"), settled: None, hand: None })
     }
 
     /// Asks for a lease and gives back the line that answers it, and its connection.
@@ -997,6 +1002,27 @@ impl DiveLeaseClient {
         self.puts_text
     }
 
+    /// Whether this `lume-comp` knows how often the hand of the user was in a window.
+    pub const fn counts_hands(&self) -> bool {
+        self.counts_hands
+    }
+
+    /// How often the hand of the user was in the window: a button or a key that they pressed there. To move the mouse is none, and neither is what
+    /// `lume-comp` keeps for itself or what a lease sent.
+    pub async fn hand_in(&mut self, target_window_id: &str) -> io::Result<u64> {
+        let req = WmRequest::DiveHand { lease_id: self.lease_id, target_window_id: target_window_id.into() };
+        let resp = roundtrip_persistent(&mut self.reader, &mut self.writer, &req).await?;
+        match resp.hand.filter(|_| resp.ok) {
+            Some(hand) => Ok(hand),
+            None => Err(io::Error::other(resp.error.unwrap_or_else(|| "lume-comp dive_hand failed".into()))),
+        }
+    }
+
+    /// The next batch goes out only if the hand of the user was in its window just so often: looked at as it goes out, so none comes in between.
+    pub fn only_after(&mut self, hand: Option<u64>) {
+        self.hand = hand;
+    }
+
     /// Has the window say which of its fields takes a text, and gives back the number of that one. It is another one once the field, what it
     /// says of itself or the text around its caret is, so whoever asks looks at the window next, and then the text goes in.
     pub async fn prepare_text(&mut self, target_window_id: &str) -> io::Result<u64> {
@@ -1017,7 +1043,7 @@ impl DiveLeaseClient {
 
     async fn send_text_op(&mut self, op: TextOp<'_>, target_window_id: &str) -> io::Result<WmResponse> {
         self.settled = None;
-        let req = TextBatch { op: "dive_input", lease_id: self.lease_id, ops: [op], target_window_id, target_pinned: true };
+        let req = TextBatch { op: "dive_input", lease_id: self.lease_id, ops: [op], target_window_id, target_pinned: true, hand: self.hand.take() };
         let resp = read_response(&exchange(IO_TIMEOUT, &mut self.reader, &mut self.writer, &req).await?)?;
         if resp.ok {
             return Ok(resp);
@@ -1044,7 +1070,7 @@ impl DiveLeaseClient {
         let letters = letters_in(&ops);
         self.settled = None;
         let target_window_id = Some(target_window_id.to_string());
-        let req = WmRequest::DiveInput { lease_id: self.lease_id, ops, target_window_id, target_pinned: true };
+        let req = WmRequest::DiveInput { lease_id: self.lease_id, ops, target_window_id, target_pinned: true, hand: self.hand.take() };
         let resp = roundtrip_within(limit, &mut self.reader, &mut self.writer, &req).await?;
         if resp.ok {
             self.settled = resp.settled;
@@ -1444,17 +1470,55 @@ mod tests {
     /// Word for word what lume-comp reads, for nothing else of this crate says it.
     #[test]
     fn a_text_for_a_field_is_a_batch_of_its_own() {
-        let line = |op| serde_json::to_string(&TextBatch { op: "dive_input", lease_id: 7, ops: [op], target_window_id: "3", target_pinned: true }).unwrap();
+        let line = |op| serde_json::to_string(&TextBatch { op: "dive_input", lease_id: 7, ops: [op], target_window_id: "3", target_pinned: true, hand: None }).unwrap();
         assert_eq!(line(TextOp::PrepareText), r#"{"op":"dive_input","lease_id":7,"ops":[{"type":"prepare_text"}],"target_window_id":"3","target_pinned":true}"#);
         let insert = line(TextOp::InsertText { text: "ação", field: 4 });
         assert_eq!(insert, r#"{"op":"dive_input","lease_id":7,"ops":[{"type":"insert_text","text":"ação","field":4}],"target_window_id":"3","target_pinned":true}"#);
         let answer = read_response(r#"{"ok":true,"ops_done":1,"typed":0,"inserted":4,"field":9}"#).unwrap();
         assert_eq!((answer.inserted, answer.field), (Some(4), Some(9)));
-        for reason in ["no_text_input", "field_changed", "input_method_in_use"] {
+        for reason in ["no_text_input", "field_changed", "input_method_in_use", "user_in_window", "lines_in_terminal"] {
             let refused = read_response(&format!(r#"{{"ok":false,"error":"refused","reason":"{reason}","ops_done":0,"typed":0}}"#)).unwrap().reason.unwrap();
             assert_ne!(refused, DiveReason::Unknown, "{reason}");
             assert!(lease_survives(&io::Error::other(InputRefused { reason: Some(refused), error: "refused".into(), ops_done: 0, typed: 0, counted: true })), "{reason}");
         }
+    }
+
+    /// Word for word as well: what goes out for a count of the hand of the user, and what asks for one.
+    #[tokio::test]
+    async fn a_batch_goes_out_for_the_hand_that_it_was_meant_for() {
+        let sock = temp_sock("dive_hand");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = std::sync::Arc::clone(&told);
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let asks = line.contains("dive_acquire");
+                heard.lock().unwrap().push(line);
+                let features: Vec<&str> = NEEDED.into_iter().chain(["insert_text", "hand"]).collect();
+                let answer = if asks { serde_json::json!({ "ok": true, "lease_id": 7, "features": features }) } else { serde_json::json!({ "ok": true, "hand": 5, "field": 2, "inserted": 2, "ops_done": 1, "typed": 0 }) };
+                w.write_all(format!("{answer}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let mut client = DiveLeaseClient::acquire_at(&sock, DiveMode::Act, "test").await.unwrap();
+        assert!(client.counts_hands());
+        assert_eq!(client.hand_in("3").await.unwrap(), 5);
+        client.only_after(Some(5));
+        client.insert_text("oi", 2, "3").await.unwrap();
+        client.only_after(Some(5));
+        client.send_input_to(Vec::new(), "3").await.unwrap();
+        client.send_input_to(Vec::new(), "3").await.unwrap();
+        drop(client);
+        srv.await.unwrap();
+        let told = told.lock().unwrap();
+        assert_eq!(told[1], r#"{"op":"dive_hand","lease_id":7,"target_window_id":"3"}"#);
+        assert_eq!(told[2], r#"{"op":"dive_input","lease_id":7,"ops":[{"type":"insert_text","text":"oi","field":2}],"target_window_id":"3","target_pinned":true,"hand":5}"#);
+        assert_eq!(told[3], r#"{"op":"dive_input","lease_id":7,"ops":[],"target_window_id":"3","target_pinned":true,"hand":5}"#);
+        assert!(!told[4].contains("hand"), "it is for one batch alone");
+        let _ = std::fs::remove_file(&sock);
     }
 
     #[test]
@@ -1469,7 +1533,7 @@ mod tests {
 
     #[test]
     fn a_batch_names_its_window_and_a_lock_is_a_user_stop() {
-        let req = WmRequest::DiveInput { lease_id: 3, ops: vec![], target_window_id: Some("42".into()), target_pinned: true };
+        let req = WmRequest::DiveInput { lease_id: 3, ops: vec![], target_window_id: Some("42".into()), target_pinned: true, hand: None };
         let line = serde_json::to_value(&req).unwrap();
         assert_eq!((&line["target_window_id"], &line["target_pinned"]), (&"42".into(), &true.into()));
         let ev: WmEvent = serde_json::from_str(r#"{"event":"dive_aborted","lease_id":3,"reason":"session_locked"}"#).unwrap();
@@ -1654,6 +1718,7 @@ mod tests {
                         | WmRequest::DiveLastPress { .. }
                         | WmRequest::DiveRelease { .. }
                         | WmRequest::DiveInput { .. }
+                        | WmRequest::DiveHand { .. }
                         | WmRequest::LayerGeometry { .. }
                         | WmRequest::PopupTones => {
                             WmResponse { ok: false, error: Some("unexpected".into()), ..WmResponse::default() }
@@ -1925,6 +1990,7 @@ mod tests {
                         | WmRequest::DiveLastPress { .. }
                         | WmRequest::DiveRelease { .. }
                         | WmRequest::DiveInput { .. }
+                        | WmRequest::DiveHand { .. }
                         | WmRequest::LayerGeometry { .. }
                         | WmRequest::PopupTones => {}
                     }
@@ -2055,7 +2121,7 @@ mod tests {
                         expected_lease = 7;
                         WmResponse { ok: true, lease_id: Some(7), ..WmResponse::default() }
                     }
-                    WmRequest::DiveInput { lease_id, ops, target_window_id, target_pinned } => {
+                    WmRequest::DiveInput { lease_id, ops, target_window_id, target_pinned, .. } => {
                         assert_eq!((target_window_id.as_deref(), target_pinned), (Some("42"), true));
                         assert_eq!(lease_id, expected_lease);
                         received_ops += ops.len();

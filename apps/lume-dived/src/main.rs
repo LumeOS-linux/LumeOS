@@ -33,6 +33,7 @@ mod ficou;
 mod glide;
 mod keyper;
 mod lapis;
+mod mao;
 mod letting;
 mod look;
 mod lumeos_apps;

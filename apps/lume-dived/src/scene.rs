@@ -1851,8 +1851,12 @@ impl SceneClient {
     /// The caret in that field, with the few letters before it, in each part that it is in: a paragraph, and what holds that. Where something is
     /// selected, as what a bar adds to what is typed, it is where that begins. Nothing of a password, and nothing where the field does not tell.
     pub(crate) async fn before_the_caret(&self, olhar: &Olhar) -> Vec<Caret> {
+        self.so_many_before_the_caret(olhar, 16).await
+    }
+
+    /// The same with so many `letters`, or as many as there are.
+    pub(crate) async fn so_many_before_the_caret(&self, olhar: &Olhar, letters: i32) -> Vec<Caret> {
         const MOST: usize = 1000;
-        const LETTERS: i32 = 16;
         let Some((field, _name)) = olhar.campo().filter(|_| olhar.foco.iter().all(|has| has.role != ROLE_PASSWORD)) else { return Vec::new() };
         #[cfg(test)]
         if let Some(says) = tests::CURSOR.with_borrow(|says| says.as_ref().map(|says| says(&_name))) {
@@ -1869,7 +1873,7 @@ impl SceneClient {
                 let caret = caret.filter(|caret| *caret >= 0);
                 let at = caret.map(|caret| selected.filter(|(from, to)| *from >= 0 && from < to).map_or(caret, |(from, _)| from));
                 let says = match at {
-                    Some(at @ 1..) => call(conn, &obj, TEXT, "GetText", &((at - LETTERS).max(0), at)).await.and_then(|says| says.body().deserialize::<String>().ok()),
+                    Some(at @ 1..) => call(conn, &obj, TEXT, "GetText", &((at - letters).max(0), at)).await.and_then(|says| says.body().deserialize::<String>().ok()),
                     Some(_) => Some(String::new()),
                     None => None,
                 };

@@ -55,7 +55,7 @@ use crate::eleven_realtime::{
 use crate::lumeos_apps;
 use crate::named::Reads;
 use crate::glide::Halt;
-use crate::{como_texto, porta, trava};
+use crate::{como_texto, escrito, mao, porta, trava};
 use crate::look::{self, Marks};
 use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt};
 use crate::scene::{About, Element, Rect, Scene, SceneClient};
@@ -278,6 +278,10 @@ pub(crate) struct SharedState {
     pub(crate) escrito: Option<crate::escrito::Escrito>,
     /// What the user is asked about, or said yes to last: the field, and what it held then.
     pub(crate) mostrado: Option<crate::escrito::Mostrado>,
+    /// The windows where the hand of the user ends what the Dive does.
+    pub(crate) maos: Vec<crate::mao::Mao>,
+    /// The window in front when the last picture was taken, with the count of then: turn, window, count.
+    pub(crate) mao_na_foto: Option<(u64, String, u64)>,
     /// The act that they were asked about sends a text that nobody could read: what they read when it went out.
     pub(crate) sem_ver: Option<String>,
     /// The text that has to be whole in its field before an Enter goes there.
@@ -539,6 +543,8 @@ impl SharedState {
             vazio: None,
             escrito: None,
             mostrado: None,
+            maos: Vec::new(),
+            mao_na_foto: None,
             sem_ver: None,
             primeiro: None,
             meio: None,
@@ -5285,6 +5291,13 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, mut ops: Vec<D
         return_lease(shared, Some(lease)).await;
         return (Err(why), false);
     }
+    let hand = match mao::antes(shared, &mut lease, &ops, id, de).await {
+        Ok(hand) => hand,
+        Err(why) => {
+            return_lease(shared, Some(lease)).await;
+            return (Err(why), false);
+        }
+    };
     let sent_at = Instant::now();
     let told = ops.clone();
     if waits.is_some() {
@@ -5299,11 +5312,14 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, mut ops: Vec<D
         crate::tecla::sai(&mut st);
     }
     let out_at = Instant::now();
+    lease.only_after(hand);
     let sent = lease.send(ops, &Pinned::anywhere(id)).await;
     trava::saiu_a_tecla(shared, &told, out_at).await;
     // The click went out, and what is turned down is the wait for the app. It may be that the click closed the window.
     let refused = sent.as_ref().err().and_then(InputRefused::of).filter(|refused| waits.is_some() && refused.counted && refused.ops_done >= told.len() as u64);
-    let by_hand = refused.is_some_and(|refused| refused.error == HAND_IN_BETWEEN);
+    let by_hand = refused.is_some_and(|refused| refused.error == HAND_IN_BETWEEN || refused.reason == Some(DiveReason::UserInWindow));
+    // Of a click that went out before that nobody says that it did not.
+    let by_the_user = refused.is_none() && sent.as_ref().is_err_and(is_by_the_user);
     let closed = refused.is_some() && !by_hand && refresh_windows(shared).await && !shared.lock().await.wm_state.windows.iter().any(|w| w.id == id);
     let unsure = refused.filter(|_| !closed).map(|_| if by_hand { TAKEN_UNCONFIRMED } else { UNANSWERED });
     if let (Some(UNANSWERED), Some(before)) = (unsure, waits) {
@@ -5322,6 +5338,13 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, mut ops: Vec<D
     }
     let elsewhere = sent.as_ref().err().is_some_and(|err| is_elsewhere(err, id));
     settle_lease(shared, lease, &sent).await;
+    if sent.is_ok() {
+        mao::foi(&mut *shared.lock().await, id, de);
+    }
+    if by_the_user {
+        let in_part = sent.as_ref().err().and_then(InputRefused::of).is_some_and(|refused| refused.ops_done > 0 || refused.typed > 0);
+        return (Err(mao::parou(shared, id, in_part).await), false);
+    }
     match unsure {
         _ if closed => (Ok(()), false),
         // For no other window: it would be a second click.
@@ -5330,21 +5353,35 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, mut ops: Vec<D
     }
 }
 
+/// Whether nothing more went out as the hand of the user was in the window.
+fn is_by_the_user(err: &io::Error) -> bool {
+    InputRefused::reason_of(err) == Some(DiveReason::UserInWindow)
+}
+
 /// Puts `text`, which is all of `ops`, in the field of `id` that has the keyboard, and reads there whether it came. Nothing of it goes on keys.
 async fn deliver(shared: &Arc<Mutex<SharedState>>, mut lease: HeldLease, ops: &[DiveInputOp], text: &str, id: &str, de: porta::De<'_>) -> (Result<(), String>, bool) {
-    if !lease.client().puts_text() {
+    if !lease.client().puts_text() || !lease.client().counts_hands() {
         return_lease(shared, Some(lease)).await;
         return (Err(como_texto::COMP_TOO_OLD.into()), false);
     }
+    let hand = match mao::antes(shared, &mut lease, ops, id, de).await {
+        Ok(hand) => hand,
+        Err(why) => {
+            return_lease(shared, Some(lease)).await;
+            return (Err(why), false);
+        }
+    };
     let to = Pinned::anywhere(id);
     let mut tries = 0;
     let mut at_first = None;
     loop {
         tries += 1;
+        trace::emit("direct.text_asked", json!({ "try": tries }));
+        lease.only_after(hand);
         let field = match lease.prepare_text(&to).await {
             Ok(field) => field,
             Err(err) => {
-                let why = como_texto::why(&err).map_or_else(|| err.to_string(), String::from);
+                let why = if is_by_the_user(&err) { mao::parou(shared, id, false).await } else { como_texto::why(&err).map_or_else(|| err.to_string(), String::from) };
                 settle_lease(shared, lease, &Err(err)).await;
                 return (Err(why), false);
             }
@@ -5370,7 +5407,9 @@ async fn deliver(shared: &Arc<Mutex<SharedState>>, mut lease: HeldLease, ops: &[
             st.went_out();
             crate::tecla::sai(&mut st);
         }
+        lease.only_after(hand);
         let sent = lease.insert_text(text, field, &to).await;
+        trace::emit("direct.text_out", json!({ "letters": text.chars().count(), "ok": sent.is_ok(), "sent_ago_us": sent_at.elapsed().as_micros() as u64 }));
         let is_out = !sent.as_ref().is_err_and(|err| InputRefused::of(err).is_some_and(|refused| refused.counted && refused.ops_done == 0 && refused.typed == 0));
         if !is_out && tries < como_texto::TRIES && sent.as_ref().is_err_and(como_texto::is_another_field) {
             lands(shared, de, half).await;
@@ -5380,12 +5419,21 @@ async fn deliver(shared: &Arc<Mutex<SharedState>>, mut lease: HeldLease, ops: &[
         if sent.is_ok() {
             times::mine(shared).await.acted(sent_at);
         }
-        settle_lease(shared, lease, &sent).await;
-        let went = match sent {
-            Ok(()) => before.holds(shared, text).await,
-            Err(err) => Err(como_texto::why(&err).map_or_else(|| err.to_string(), String::from)),
+        let went = match &sent {
+            Ok(()) => {
+                mao::foi(&mut *shared.lock().await, id, de);
+                let there = before.holds(shared, text).await;
+                // The page may have gone on to another conversation by their hand before it showed this, and the field would say the same.
+                if lease.hand_in(id).await.is_ok_and(|now| Some(now) != hand) { Err(mao::no_meio()) } else { there }
+            }
+            Err(err) if is_by_the_user(err) => Err(mao::parou(shared, id, false).await),
+            Err(err) => Err(como_texto::why(err).map_or_else(|| err.to_string(), String::from)),
         };
+        settle_lease(shared, lease, &sent).await;
         lands(shared, de, half || is_out && went.is_err()).await;
+        if went.is_ok() {
+            escrito::esta_la(&mut *shared.lock().await);
+        }
         return (went, false);
     }
 }
@@ -10060,6 +10108,26 @@ pub(crate) mod tests {
         PUTS_TEXT.lock().unwrap().iter_mut().find(|(at, _)| at == socket).map(|(_, answers)| answers(op))
     }
 
+    /// The part of the name of a fake that counts the hand of the user.
+    pub(crate) const COUNTS_HANDS: &str = "counts-hands";
+
+    /// The windows of the fakes where the user pressed something, once for each time.
+    static HANDS: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(crate) fn hand_in(socket: &Path, id: &str) {
+        HANDS.lock().unwrap().push((socket.to_path_buf(), id.into()));
+    }
+
+    /// As lume-comp answers about it, and what it says to a batch that was meant for another count.
+    fn answer_to_a_hand(socket: &Path, req: &Value) -> Option<Value> {
+        let hand = HANDS.lock().unwrap().iter().filter(|(at, id)| at == socket && req["target_window_id"] == **id).count() as u64;
+        match req["op"].as_str() {
+            Some("dive_hand") => Some(json!({ "ok": true, "hand": hand })),
+            Some("dive_input") if req["hand"].as_u64().is_some_and(|meant| meant != hand) => Some(json!({ "ok": false, "error": "refused: the user is in the window", "reason": "user_in_window", "ops_done": 0, "typed": 0 })),
+            _ => None,
+        }
+    }
+
     pub(crate) fn after_inputs(socket: &Path, count: usize, state: WmState) {
         TURNS.lock().unwrap().push((socket.to_path_buf(), count, state));
     }
@@ -10162,12 +10230,14 @@ pub(crate) mod tests {
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }
                         let off = req["op"].as_str().filter(|op| ["dive_acquire", "dive_turn", "dive_turn_check", "dive_input"].contains(op)).and_then(|_| off_by_file(&socket));
-                        let text = answer_to_a_text(&socket, &req);
+                        let by_hand = answer_to_a_hand(&socket, &req);
+                        let text = if by_hand.is_some() { None } else { answer_to_a_text(&socket, &req) };
                         let reply = match req["op"].as_str() {
                             _ if off.is_some() => off.unwrap(),
+                            _ if by_hand.is_some() => by_hand.unwrap(),
                             _ if text.is_some() => text.unwrap(),
                             Some("dive_acquire") if PUTS_TEXT.lock().unwrap().iter().any(|(at, _)| *at == socket) => {
-                                json!({ "ok": true, "lease_id": id, "features": lume_wm::lume_comp::NEEDED.into_iter().chain(["insert_text"]).collect::<Vec<_>>() })
+                                json!({ "ok": true, "lease_id": id, "features": lume_wm::lume_comp::NEEDED.into_iter().chain(["insert_text", "hand"]).collect::<Vec<_>>() })
                             }
                             Some("snapshot") => match screen {
                                 Some(state) => json!({ "ok": true, "state": state }),
@@ -10216,6 +10286,9 @@ pub(crate) mod tests {
                             Some("dive_acquire") if socket.to_string_lossy().contains(KEEPS_THE_POINTER) => {
                                 let features: Vec<&str> = lume_wm::lume_comp::NEEDED.into_iter().chain(["pointer_settled"]).collect();
                                 json!({ "ok": true, "lease_id": id, "features": features })
+                            }
+                            Some("dive_acquire") if socket.to_string_lossy().contains(COUNTS_HANDS) => {
+                                json!({ "ok": true, "lease_id": id, "features": lume_wm::lume_comp::NEEDED.into_iter().chain(["hand"]).collect::<Vec<_>>() })
                             }
                             Some("dive_acquire") => json!({ "ok": true, "lease_id": id, "features": lume_wm::lume_comp::NEEDED }),
                             // as lume-comp 26 does

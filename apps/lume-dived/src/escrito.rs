@@ -172,6 +172,8 @@ pub(crate) struct Escrito {
     text: String,
     /// Another act may have changed it since, and then nobody knows what has to be there.
     is_known: bool,
+    /// The field showed all of it when it came.
+    was_there: bool,
 }
 
 impl Escrito {
@@ -335,7 +337,7 @@ pub(crate) async fn comeca(shared: &Arc<Mutex<SharedState>>) {
         (st.scene_client.clone(), olhar, turn)
     };
     let before = tokio::time::timeout(BEFORE_IN, client.text_at(&olhar)).await.ok().flatten();
-    shared.lock().await.escrito = Some(Escrito { turn, olhar, before, text: String::new(), is_known: true });
+    shared.lock().await.escrito = Some(Escrito { turn, olhar, before, text: String::new(), is_known: true, was_there: seen_at_once() });
 }
 
 /// These went out.
@@ -344,6 +346,59 @@ pub(crate) async fn foram(shared: &Arc<Mutex<SharedState>>, letters: &[char]) {
         one.text.extend(letters);
     }
 }
+
+/// In a test that writes on keys: as if the field had shown it.
+#[cfg(test)]
+fn seen_at_once() -> bool {
+    tests::SEEN.get()
+}
+
+#[cfg(not(test))]
+const fn seen_at_once() -> bool {
+    false
+}
+
+/// The part that went out was seen in the field.
+pub(crate) fn esta_la(st: &mut SharedState) {
+    let turn = st.turns;
+    if let Some(one) = st.escrito.as_mut().filter(|one| one.turn == turn) {
+        one.was_there = true;
+    }
+}
+
+/// What the user reads at the end instead of what the model says.
+pub(crate) const NOT_THERE_ANY_MORE: &str = "Escrevi o texto, mas o campo já não o tem inteiro: pode ter sido enviado, apagado ou mudado. Não o escrevi outra vez nem o enviei. Confira na tela.";
+
+/// Whether the text that the Dive wrote last, and saw in its field, is not whole there any more. Nothing of the Dive that may have changed it came
+/// after it. A field that tells nothing proves nothing.
+pub(crate) async fn falta(shared: &Arc<Mutex<SharedState>>) -> bool {
+    let began = Instant::now();
+    let (client, field, text) = {
+        let st = shared.lock().await;
+        let Some(one) = st.escrito.as_ref().filter(|one| one.turn == st.turns && one.is_known && one.was_there && !letters(&one.text).is_empty()) else { return false };
+        let Some(field) = one.olhar.readable() else { return false };
+        (st.scene_client.clone(), field, one.text.clone())
+    };
+    loop {
+        let Some((says, _)) = holds(&client, &field, None).await else { return false };
+        if times_in_lines(&text, &says) > 0 {
+            return false;
+        }
+        if began.elapsed() >= COMES_IN {
+            trace::emit("direct.text_gone", json!({ "ms": began.elapsed().as_millis() as u64 }));
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Whether `why` of [`mudou`] says that a field holds something else now, and not that it does not tell.
+pub(crate) fn is_another_text(why: &str) -> bool {
+    why.contains(TEXT_CHANGED)
+}
+
+/// For the model, when what is to be sent is not whole in its field.
+pub(crate) const NOT_WHOLE: &str = OTHER_TEXT;
 
 /// Something else may have changed the field.
 pub(crate) fn mexeu(st: &mut SharedState) {
@@ -460,6 +515,24 @@ fn without_numbers(text: &str) -> String {
     text.lines().map(line).collect::<Vec<_>>().join("\n")
 }
 
+/// How often all words of `text` stand in `says`, one behind the other and apart as in the text, and so do its lines. An editor makes a paragraph or a
+/// point of a list of each line, and leaves an empty one out. The numbers that begin them may be its own by then. Signs do not count.
+pub(crate) fn times_in_lines(text: &str, says: &str) -> usize {
+    // Each letter, and whether something else stands before it.
+    let marked = |text: &str| {
+        let mut is_apart = false;
+        crate::risk::plain(text).chars().filter_map(|c| if c.is_alphanumeric() { Some((c, std::mem::take(&mut is_apart))) } else { is_apart = true; None }).collect::<Vec<_>>()
+    };
+    let says = marked(says);
+    let times = |text: &str| {
+        // Only where a word begins it has to be so.
+        let wants: Vec<(char, bool)> = text.split_whitespace().flat_map(|word| letters(word).into_iter().enumerate().map(|(at, c)| (c, at == 0))).collect();
+        let stands = |part: &[(char, bool)]| part.iter().zip(&wants).enumerate().all(|(at, ((is, apart), (want, begins)))| is == want && (at == 0 || !begins || *apart));
+        if wants.is_empty() { 0 } else { says.windows(wants.len()).filter(|part| stands(part)).count() }
+    };
+    times(text).max(times(&without_numbers(text)))
+}
+
 /// Whether a field that held `before` holds `text` as well `now`, whatever an editor made of it.
 pub(crate) fn holds_it_too(before: &str, text: &str, now: &str) -> bool {
     is_just(before, text, now) || tem(before, text, now) == Tem::Igual
@@ -492,6 +565,12 @@ fn tem(before: &str, text: &str, now: &str) -> Tem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// So many of the questions that the user presses something in the window behind.
+        static TOUCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     #[test]
     fn only_all_of_a_text_once_and_in_its_order_is_a_proof() {
@@ -543,6 +622,33 @@ mod tests {
             ("the-last-line-lost-its-end", "", "oi\no pagamento sai na sexta", "o pagamento sai", Tem::Parte),
         ] {
             assert_eq!(tem(before, text, now), is, "{name}");
+        }
+    }
+
+    /// A text that was seen in its field, and what the field holds once the model says that all is done or wants it sent.
+    #[tokio::test]
+    async fn a_text_that_is_not_in_its_field_any_more_is_told() {
+        const TEXT: &str = "o pagamento sai\nna sexta";
+        let (sock, _seen) = crate::daemon::tests::fake_comp("escrito-falta", "ok");
+        let shared = crate::daemon::tests::acting(&sock);
+        for (name, was_there, is_known, says, gone) in [
+            ("whole", true, true, Some("o pagamento sai\nna sexta"), false),
+            ("more-around", true, true, Some("Ana, o pagamento sai na sexta. Abraço"), false),
+            ("cut", true, true, Some("o pagamento sai"), true),
+            ("sent-or-erased", true, true, Some(""), true),
+            ("another-word", true, true, Some("o pagamento cai na sexta"), true),
+            ("untold", true, true, None, false),
+            ("never-seen", false, true, Some(""), false),
+            ("another-act-since", true, false, Some(""), false),
+        ] {
+            {
+                let mut st = shared.lock().await;
+                let olhar = mostra("1", Some("https://chat.com/c/1"), Some(&crate::scene::tests::campo()), &[]);
+                st.escrito = Some(Escrito { turn: st.turns, olhar, before: Some(String::new()), text: TEXT.into(), is_known, was_there });
+            }
+            SAYS.set(Some(Box::new(move || says.map(String::from))));
+            assert_eq!(falta(&shared).await, gone, "{name}");
+            SAYS.take();
         }
     }
 
@@ -622,8 +728,8 @@ mod tests {
         for (name, reply, says, enters) in cases {
             let (summary, sent) = sends(name, reply, None, says).await;
             assert_eq!(sent, enters, "{name}: {summary}");
-            assert_eq!(summary == NOT_SENT, name == "lost-at-once", "{name}: {summary}");
-            assert_eq!(summary == SAYS_CHANGED, enters == 0 && name != "lost-at-once", "{name}: {summary}");
+            // Asked once more about what stands there now, they say yes again, and that is not what the Dive wrote.
+            assert_eq!(summary == NOT_SENT, enters == 0, "{name}: {summary}");
         }
     }
 
@@ -715,6 +821,7 @@ mod tests {
             crate::scene::tests::FIELD.set(Some(Box::new(says(&seen))));
         }
         let mut lines = Vec::new();
+        let touched = shared.lock().await.comp.socket_path().to_path_buf();
         let summary = {
             let mut ended = std::pin::pin!(direto::tests::ends(&shared, task));
             loop {
@@ -724,6 +831,10 @@ mod tests {
                         lines.push(question.line());
                         tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
                         yes.set(true);
+                        if TOUCHES.get() > 0 {
+                            TOUCHES.set(TOUCHES.get() - 1);
+                            crate::daemon::tests::hand_in(&touched, "1");
+                        }
                         answer.send(lines.len() == 1).unwrap();
                     }
                 }
@@ -763,8 +874,9 @@ mod tests {
         for by in [By::Enter, By::Click("Enviar"), By::Click("")] {
             for (name, holds) in CHANGES {
                 let (lines, acts, typed, summary) = asked_of(&format!("{by:?}-{name}").replace(['(', ')', '"'], "-"), by, holds, false).await;
-                let reads = if name == "untold-now" { SAYS_LOST } else { SAYS_CHANGED };
-                if (lines.len(), acts, typed.as_str(), summary.as_str()) != (1, 0, "abcdefghi", reads) {
+                // They are asked once more about what stands there now, and say no to that. Where it does not tell any more there is nothing to ask about.
+                let (asked, reads) = if name == "untold-now" { (1, SAYS_LOST) } else { (2, "você disse «não»") };
+                if (lines.len(), acts, typed.as_str(), summary.contains(reads)) != (asked, 0, "abcdefghi", true) {
                     wrong.push(format!("{by:?} {name}: {lines:?}, {acts}, {typed:?}: {summary}"));
                 }
             }
@@ -789,11 +901,45 @@ mod tests {
         const BEFORE_IT: [(&str, Holds, bool); 2] = [("before-it", |_, yes| Some(if yes { "nao".into() } else { String::new() }), false), ("nothing-before", |typed, _| Some(typed.into()), true)];
         for (name, holds, goes) in BEFORE_IT {
             let (lines, _, typed, summary) = asked_of(name, By::Text, holds, false).await;
-            if (lines.len(), typed.starts_with("abcdefghi"), summary == SAYS_CHANGED) != (1, goes, !goes) {
+            if (lines.len(), typed.starts_with("abcdefghi"), summary.contains("você disse «não»")) != (if goes { 1 } else { 2 }, goes, !goes) {
                 wrong.push(format!("{name}: {lines:?}, {typed:?}: {summary}"));
             }
         }
         assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// They press something in the window while they are asked, and all looks the same: the yes is for nothing any more, and they are asked once more.
+    /// What they press with nobody watching, as the mouse that only moves, is no change.
+    #[tokio::test]
+    async fn a_yes_is_for_nothing_once_the_user_was_in_the_window() {
+        const SAME: Holds = |typed, _| Some(typed.into());
+        for by in [By::Enter, By::Click("Enviar"), By::Click("")] {
+            for touches in [0, 1] {
+                TOUCHES.set(touches);
+                let name = format!("{by:?}-{}-{touches}", crate::daemon::tests::COUNTS_HANDS).replace(['(', ')', '"'], "-");
+                let (lines, acts, _, summary) = asked_of(&name, by, SAME, false).await;
+                assert_eq!((lines.len(), acts), (1 + touches, 1 - touches), "{by:?} {touches}: {summary}");
+            }
+        }
+        TOUCHES.set(0);
+    }
+
+    /// The question comes only once the text stands in its field, and nobody says that all is done without it.
+    #[tokio::test]
+    async fn nothing_is_asked_or_done_about_a_text_that_is_not_all_there() {
+        const CUT: Holds = |typed, _| Some(typed.chars().take(4).collect());
+        SEEN.set(true);
+        for by in [By::Enter, By::Click("Enviar")] {
+            let (lines, acts, _, summary) = asked_of(&format!("{by:?}-not-there").replace(['(', ')', '"'], "-"), by, CUT, false).await;
+            let ends = if by == By::Enter { NOT_SENT } else { NOT_THERE_ANY_MORE };
+            assert_eq!((lines.len(), acts), (0, 0), "{by:?}: {summary}");
+            assert!([NOT_SENT, ends].contains(&summary.as_str()), "{by:?}: {summary}");
+        }
+        let (summary, _) = sends("done-without-it", "type \"o pagamento sai na sexta\"\n", None, |typed, _| Some(typed.chars().take(4).collect())).await;
+        assert_eq!(summary, NOT_THERE_ANY_MORE);
+        let (summary, _) = sends("done-with-it", "type \"o pagamento sai na sexta\"\n", None, |typed, _| Some(typed.into())).await;
+        assert_ne!(summary, NOT_THERE_ANY_MORE);
+        SEEN.set(false);
     }
 
     /// Which fields go out nobody tells, so none of the page may be another one after the yes: also where the Dive wrote in another one or in none,
@@ -808,11 +954,11 @@ mod tests {
         const BY: [By; 4] = [By::Enter, By::CtrlEnter, By::Click("Enviar"), By::Click("")];
         let mut wrong = Vec::new();
         for (name, holds, fields, wrote, ends) in [
-            ("other-field", BEGINS, 1, true, Some(SAYS_CHANGED)),
-            ("far-down", BEGINS, 30, true, Some(SAYS_CHANGED)),
+            ("other-field", BEGINS, 1, true, Some("você disse «não»")),
+            ("far-down", BEGINS, 30, true, Some("você disse «não»")),
             ("lost", LOST, 1, true, Some(SAYS_LOST)),
             ("other-stays", SAME, 1, true, None),
-            ("users-own", BEGINS, 1, false, Some(SAYS_CHANGED)),
+            ("users-own", BEGINS, 1, false, Some("você disse «não»")),
             ("users-own-lost", LOST, 1, false, Some(SAYS_LOST)),
             ("users-own-stays", SAME, 1, false, None),
             // The editor put it there, and not the user.
@@ -821,8 +967,9 @@ mod tests {
             for by in BY.into_iter().filter(|by| wrote || matches!(by, By::Click(_))) {
                 let beside = Beside { holds, fields, is_all: true, wrote };
                 let (lines, acts, _, summary) = asked_beside(&format!("{by:?}-{name}").replace(['(', ')', '"'], "-"), by, SAME, false, Some(beside)).await;
-                let is_so = ends.map_or(acts == 1, |says| acts == 0 && summary == says);
-                if lines.len() != 1 || !is_so {
+                let is_so = ends.map_or(acts == 1, |says| acts == 0 && summary.contains(says));
+                let asked = if ends.is_some_and(|says| says != SAYS_LOST) { 2 } else { 1 };
+                if lines.len() != asked || !is_so {
                     wrong.push(format!("{by:?} {name}: {lines:?}, {acts}: {summary}"));
                 }
             }

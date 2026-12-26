@@ -67,6 +67,15 @@ pub enum WmRequest {
         /// not the one that has the focus as the batch goes out. `lume-comp` refuses a batch without it.
         #[serde(default)]
         target_pinned: bool,
+        /// How often the hand of the user was in that window as it is meant to be, see [`crate::lume_comp::DiveLeaseClient::hand_in`]:
+        /// `lume-comp` refuses the whole batch when it was there since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hand: Option<u64>,
+    },
+    /// How often the hand of the user was in a window: what they press there with the mouse or on the keyboard.
+    DiveHand {
+        lease_id: u64,
+        target_window_id: String,
     },
 }
 
@@ -100,6 +109,10 @@ pub enum DiveReason {
     FieldChanged,
     /// An input method of the user has the fields.
     InputMethodInUse,
+    /// The user clicked or typed in the window since the batch was meant for it. Nothing of it went out.
+    UserInWindow,
+    /// A text with a line break in it, and the field says that it is of a terminal. Nothing went in.
+    LinesInTerminal,
     /// One that this version does not know.
     #[serde(other)]
     Unknown,
@@ -128,6 +141,9 @@ pub struct WmResponse {
     pub inserted: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field: Option<u64>,
+    /// How often the hand of the user was in the window that was asked about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand: Option<u64>,
     /// Whether the program confirmed that it read all that a `dive_input` pressed and scrolled. Only a scroll is
     /// asked about: after a click it is false, and that says nothing. None if nothing was pressed or scrolled, or
     /// from a `lume-comp` that does not say it (`pointer_settled`).

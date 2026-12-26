@@ -199,6 +199,7 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
         return Err(HELD.into());
     }
     let kind = first.kind;
+    let left = &std::sync::atomic::AtomicUsize::new(ASKS_ANEW);
     let first = &std::sync::Mutex::new(Some(first));
     let said: Result<Resposta, String> = confirm::until_done(shared, |yes: Option<Yes>| {
         let known = first.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -210,11 +211,20 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
                     weigh(shared, vai, None, never).await?
                 }
             };
+            let covered = now.as_ref().zip(yes.as_ref()).filter(|(now, yes)| yes.covers(now)).map(|(now, _)| now.kind);
+            let stands = match covered {
+                Some(kind) => still_stands(shared, vai, kind, left).await?,
+                None => false,
+            };
             match (now, yes) {
-                (Some(now), Some(yes)) if yes.covers(&now) => Ok(Try::Done(Resposta::Sim)),
+                (Some(_), Some(_)) if stands => Ok(Try::Done(Resposta::Sim)),
                 (Some(mut now), _) => {
                     if may_send(vai, now.kind) {
                         let (Vai::Entrada { janela, .. } | Vai::Texto { janela, .. }) = vai else { return Ok(Try::Asks(now)) };
+                        if !matches!(vai, Vai::Texto { .. }) && crate::escrito::falta(shared).await {
+                            return Err(crate::escrito::NOT_WHOLE.to_string());
+                        }
+                        crate::mao::pergunta(shared, janela).await?;
                         now.unread = crate::escrito::mostra(shared, janela).await;
                     } else {
                         shared.lock().await.mostrado = None;
@@ -232,6 +242,34 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
         shared.lock().await.mostrado = None;
     }
     said.map_err(|why| without_a_yes(vai, kind, why))
+}
+
+/// So often the user is asked once more about the same thing, as what stood there changed. A field that changes by itself would never end.
+const ASKS_ANEW: usize = 2;
+
+/// Whether the yes to `vai` is still for what the user was asked about: their hand was not in that window since, and the fields there hold the same. If
+/// not, they are asked anew, for what is there now.
+async fn still_stands(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, kind: Kind, left: &std::sync::atomic::AtomicUsize) -> Result<bool, String> {
+    let (Vai::Entrada { janela, .. } | Vai::Texto { janela, .. }) = vai else { return Ok(true) };
+    if !may_send(vai, kind) {
+        return Ok(true);
+    }
+    let is_so = if crate::mao::mexeu(shared, janela).await? {
+        Err(CHANGED.to_string())
+    } else {
+        crate::escrito::mudou(shared).await
+    };
+    match is_so {
+        Ok(()) => Ok(true),
+        Err(why) if why == CHANGED || crate::escrito::is_another_text(&why) => {
+            if left.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |left| left.checked_sub(1)).is_err() {
+                return Err(why);
+            }
+            crate::trace::emit("direct.asks_anew", serde_json::json!({ "by_hand": why == CHANGED }));
+            Ok(false)
+        }
+        Err(why) => Err(why),
+    }
 }
 
 /// Whether the page of the window `id` is the drawing site itself. It was read right before an act of a scene, and before the first one
@@ -1124,6 +1162,10 @@ impl Seen {
         }
         if has_lines(all) && !editor {
             let count = all.lines().filter(|line| !line.trim().is_empty()).count().max(1);
+            // There they are a part of the text, and no key that may send it.
+            if self.is_of_the_web() && focus == Focus::Lines && como_texto::has_only_inner_breaks(all) {
+                return self.own(InApp::WriteInLines, Kind::Other, (self.title(), count.to_string(), Some(all.into())), &op, None).await.map(Some);
+            }
             return self.own(InApp::WriteLines, Kind::Send, (self.title(), count.to_string(), Some(all.into())), &op, None).await.map(Some);
         }
         // Without a field each letter may be a shortcut, of the page or of an app that tells nothing of itself.
@@ -1207,7 +1249,11 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
                 return seen.in_a_doubt(Some(tudo), (None, None), &[DiveInputOp::TypeText { text: tudo.to_string() }]).await;
             }
             let focus = seen.focus().await;
-            seen.text(tudo, &hands, focus).await
+            let asks = seen.text(tudo, &hands, focus).await?;
+            if como_texto::sends_at_its_end(&shared.lock().await.wm_state, janela, tudo) && asks.as_ref().is_some_and(|asks| asks.kind == Kind::Send) {
+                return Err(como_texto::FIRST_THE_TEXT.into());
+            }
+            Ok(asks)
         }
         Vai::Arrasto { pontos, janela, .. } => {
             let Some((from, to)) = pontos.first().zip(pontos.last()) else { return Ok(None) };
@@ -1810,6 +1856,10 @@ pub(crate) mod tests {
         assert!(asked("abc", &fresh, Focus::Control).await.is_some());
         assert!(asked("abc", &fresh, Focus::Mute).await.unwrap().contains("atalho"), "an app that never tells");
         assert!(asked("e", &fresh, Focus::Mute).await.is_some());
+        como_texto::tests::IS_ON.set(true);
+        assert_eq!(asked("Bom dia\n\nAté logo", &fresh, Focus::Lines).await.unwrap(), "Escrevo 2 linhas em «Correio»? O texto: «Bom dia Até logo».", "there a line break sends nothing");
+        assert!(asked("Bom dia\n\nAté logo", &fresh, Focus::Line).await.unwrap().contains("pode enviar"));
+        como_texto::tests::IS_ON.set(false);
         let all = Hands { all: true, ..fresh };
         assert!(asked("novo", &all, Focus::Lines).await.unwrap().contains("apague ou troque o texto todo"));
         assert_eq!(asked("receita", &all, Focus::Search).await, None);

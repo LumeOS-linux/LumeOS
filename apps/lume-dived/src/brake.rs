@@ -996,6 +996,25 @@ impl HeldLease {
         }
     }
 
+    /// How often the hand of the user was in the window `id`: see [`DiveLeaseClient::hand_in`].
+    pub(crate) async fn hand_in(&mut self, id: &str) -> std::io::Result<u64> {
+        let stopped = || std::io::Error::other(STOPPED);
+        self.brake.check().map_err(|_| stopped())?;
+        let client = self.client.as_mut().ok_or_else(stopped)?;
+        tokio::select! {
+            biased;
+            hand = client.hand_in(id) => hand,
+            () = self.brake.pulled() => Err(stopped()),
+        }
+    }
+
+    /// The next batch goes out only for that count of it.
+    pub(crate) fn only_after(&mut self, hand: Option<u64>) {
+        if let Some(client) = &mut self.client {
+            client.only_after(hand);
+        }
+    }
+
     /// Has the window of `to` say which of its fields takes a text: see [`DiveLeaseClient::prepare_text`].
     pub(crate) async fn prepare_text(&mut self, to: &Pinned) -> std::io::Result<u64> {
         let stopped = || std::io::Error::other(STOPPED);

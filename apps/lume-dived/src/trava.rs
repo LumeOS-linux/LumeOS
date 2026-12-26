@@ -1420,7 +1420,9 @@ pub(crate) mod tests {
             Settles,
             Mute,
         }
-        for (key, text) in [("Return", "ab\ncd"), ("Tab", "ab\tcd"), ("Return", "ab\n"), ("none", "abcd")] {
+        // In a field of one line an Enter ends what may go there, and so does a Tab in any.
+        let campo = || crate::scene::Element { states: campo().states | 1 << crate::scene::STATE_MULTI_LINE, ..campo() };
+        for (key, text) in [("Return", "ab\ncd"), ("Tab", "ab\t"), ("Return", "ab\n"), ("none", "abcd")] {
             for then in [Then::Same, Then::Opens, Then::Settles, Then::Mute] {
                 let name = format!("last-look-{key}-{}-{}", text.len(), then as u8);
                 let (shared, tela, _sock, seen) = vista_de("google-chrome", &name, Some(mostra("1", SITE, Some(&campo()), &[]))).await;

@@ -794,6 +794,7 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
         refresh_when_nothing_fades(shared).await;
         shows_nothing_private(shared).await?;
         let antes = trava::Antes::le(shared).await;
+        crate::mao::olha(shared).await;
         let (frame, wm) = picture(shared).await?;
         // What lume-comp has not told yet is asked.
         refresh_windows(shared).await;
@@ -2001,6 +2002,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             (None, Some(said)) if this.ran.is_empty() && this.broken.is_none() && failed.is_none() && !said.trim().is_empty() => Some((said, false)),
             _ => None,
         };
+        if ends_with.is_some() && crate::escrito::falta(shared).await {
+            return ended(false, crate::escrito::NOT_THERE_ANY_MORE);
+        }
         if let Some((said, is_done)) = ends_with {
             let bare = is_bare(said);
             if is_left && let Some(so) = crate::ficou::of_before(request, said, is_done, bare, acted, wrote) {

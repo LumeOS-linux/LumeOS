@@ -698,6 +698,8 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
     // Whether it goes to a field as a text and not on keys. The window that it goes to says so.
     let mut as_text = false;
     let mut breaks = como_texto::Breaks::ByEnter;
+    // A break that goes in by itself is lost there, so a text with one in it has no pace.
+    let one_by_one = |breaks: como_texto::Breaks| wpm.is_some() && !(breaks == como_texto::Breaks::InTheText && text.strip_suffix('\n').unwrap_or(text).contains('\n'));
     // What closed may have opened something, and what is in front then has none of these letters.
     let broke_off = |at: usize, window: Option<&str>, why: &str| {
         let place = if window == Some(SCREEN) { TO_THE_LAUNCHER } else { "" };
@@ -732,7 +734,7 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
         let is_a_key = como_texto::is_a_key(&letters[at..], breaks);
         let (mut ops, mut count) = match () {
             () if is_space => (vec![space(true)], 1),
-            () if as_text && !is_a_key => como_texto::piece(&letters[at..], wpm.is_some(), breaks),
+            () if as_text && !is_a_key => como_texto::piece(&letters[at..], one_by_one(breaks), breaks),
             () => piece(&letters[at..], together),
         };
         if !is_of_a_scene && at > 0 && is_a_key {
@@ -774,7 +776,7 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
                 to.truncate(1);
                 breaks = como_texto::breaks(&shared.lock().await.wm_state, &to[0]);
                 if !como_texto::is_a_key(&letters[at..], breaks) {
-                    (ops, count) = como_texto::piece(&letters[at..], wpm.is_some(), breaks);
+                    (ops, count) = como_texto::piece(&letters[at..], one_by_one(breaks), breaks);
                 }
                 Ok(to)
             }
@@ -999,7 +1001,7 @@ const SPACE_KEPT: &str = ", which kept the keyboard";
 
 /// What the user reads when `why` ends the task.
 pub(crate) fn ends_with(why: &str) -> Option<&'static str> {
-    if let Some(says) = como_texto::ends_with(why) {
+    if let Some(says) = crate::mao::ends_with(why).or_else(|| como_texto::ends_with(why)) {
         return Some(says);
     }
     why.contains(SPACE_AWAY).then_some(if why.contains(NOT_SEEN) {
