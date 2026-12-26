@@ -45,6 +45,8 @@ pub(crate) struct Visto {
     olhar: Option<Olhar>,
     foto: Option<Arc<CapturedFrame>>,
     preso: Option<Preso>,
+    /// What goes out now is for the browser itself and for no page of it, see `muda.rs`: that the page tells no address is nothing to it.
+    beside: bool,
     /// Something went out since the picture: from then on its list tells nothing of what the next act meets.
     saiu: bool,
     /// What the window said when the last act was compared.
@@ -254,6 +256,10 @@ impl Antes {
 }
 
 impl Visto {
+    pub(crate) fn is_beside(&mut self, beside: bool) {
+        self.beside = beside;
+    }
+
     pub(crate) fn turn(&self) -> u64 {
         self.turn
     }
@@ -273,7 +279,7 @@ impl Visto {
     /// The picture that the model gets, what the window said right before it, and the list that was read with it.
     pub(crate) async fn de(shared: &Arc<Mutex<SharedState>>, antes: Antes, cena: Option<Arc<Scene>>, foto: Option<CapturedFrame>) {
         let mut st = shared.lock().await;
-        st.visto = Some(Self { turn: st.turns, janela: antes.janela, cena, olhar: antes.olhar, foto: foto.map(Arc::new), preso: None, saiu: false, lido: None, listas: (None, None) });
+        st.visto = Some(Self { turn: st.turns, janela: antes.janela, cena, olhar: antes.olhar, foto: foto.map(Arc::new), preso: None, beside: false, saiu: false, lido: None, listas: (None, None) });
     }
 
     /// And the lists around it.
@@ -560,13 +566,13 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) ->
         // By their name, and not by what is on the screen. The one that is only called the one in front is asked about where that is found out.
         Vai::Janela(_) | Vai::Programa { .. } | Vai::Mata { .. } | Vai::Brilho => return Ok(()),
     };
-    let (janela, cena, olhar, foto, preso) = {
+    let (janela, cena, olhar, foto, preso, beside) = {
         let st = shared.lock().await;
         let Some(visto) = st.visto.as_ref().filter(|visto| visto.turn == st.turns) else {
             // What the Dive itself puts in order before the first picture. And the acts that a test tries by themselves.
             return if is_scene || cfg!(test) { Ok(()) } else { Err(Mudou::NuncaVisto) };
         };
-        (visto.janela.clone(), visto.cena.clone(), visto.olhar.clone(), visto.foto.clone(), visto.preso.clone())
+        (visto.janela.clone(), visto.cena.clone(), visto.olhar.clone(), visto.foto.clone(), visto.preso.clone(), visto.beside)
     };
     if is_scene && preso.is_some() {
         return Err(Mudou::Ato);
@@ -585,7 +591,7 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) ->
     };
     keeps(&mut *shared.lock().await, &now);
     if let (Some(was), Some(now), false) = (&olhar, &now, is_proved) {
-        was.compara(now, is_scene, takes)?;
+        was.compara(now, is_scene, takes, beside)?;
         if at.is_none() && !is_scene && !was.same_keyboard(now) {
             return Err(Mudou::Foco);
         }
@@ -730,7 +736,7 @@ async fn prova(shared: &Arc<Mutex<SharedState>>, janela: &Option<String>, was: O
     loop {
         let (now, wm, client) = agora(shared, janela, Some(was)).await?;
         let now = now.ok_or(Mudou::Calado)?;
-        was.compara(&now, false, takes)?;
+        was.compara(&now, false, takes, false)?;
         if now.is_only_in(&campo.0, &campo.1) {
             let mut st = shared.lock().await;
             if let Some(visto) = &mut st.visto {

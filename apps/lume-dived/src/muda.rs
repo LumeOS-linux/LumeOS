@@ -33,16 +33,27 @@ pub(crate) const SAYS_MUTE: &str = "Parei: o navegador não mostra ao Dive o que
 
 /// To call before anything else is asked about `vai`. It waits for a page that is still coming, and nothing goes out meanwhile.
 pub(crate) async fn confere(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> Result<(), String> {
-    let (Vai::Entrada { janela, .. } | Vai::Arrasto { janela, .. } | Vai::Texto { janela, .. }) = vai else { return Ok(()) };
+    let beside = is_beside(shared, vai).await?;
+    let st = &mut *shared.lock().await;
+    if let Some(visto) = &mut st.visto {
+        visto.is_beside(beside);
+    }
+    Ok(())
+}
+
+/// Whether `vai` is for the browser itself, where its page tells nothing.
+async fn is_beside(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> Result<bool, String> {
+    let (Vai::Entrada { janela, .. } | Vai::Arrasto { janela, .. } | Vai::Texto { janela, .. }) = vai else { return Ok(false) };
     if !is_for_a_page(vai) {
-        return Ok(());
+        // Which page a tab is closed on nobody could tell.
+        return Ok(!closes(vai));
     }
     let (client, wm, window, was_mute) = {
         let st = shared.lock().await;
-        let Some(window) = st.wm_state.windows.iter().find(|w| w.id == *janela && actions::is_browser(&w.app_id)).cloned() else { return Ok(()) };
+        let Some(window) = st.wm_state.windows.iter().find(|w| w.id == *janela && actions::is_browser(&w.app_id)).cloned() else { return Ok(false) };
         // What the model wrote this for told of its page. If it is another one now that is found out where the two are compared.
         if st.visto.as_ref().filter(|visto| visto.turn() == st.turns).and_then(|visto| visto.cena()).is_some_and(|cena| cena.window_id == window.id && cena.has_page) {
-            return Ok(());
+            return Ok(false);
         }
         let was_mute = st.mudas.contains(&key(&window));
         (st.scene_client.clone(), st.wm_state.clone(), window, was_mute)
@@ -53,7 +64,7 @@ pub(crate) async fn confere(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> 
             break true;
         }
         if is_of_the_browser(shared, &client, vai, &window, &wm).await {
-            return Ok(());
+            return Ok(true);
         }
         // Once for each page: the next order does not wait again.
         if was_mute || began.elapsed() >= TELLS_IN {
@@ -67,7 +78,7 @@ pub(crate) async fn confere(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> 
     let mudas = &mut shared.lock().await.mudas;
     if tells {
         mudas.remove(&key(&window));
-        return Ok(());
+        return Ok(false);
     }
     mudas.insert(key(&window));
     Err(MUTE.into())
@@ -85,6 +96,12 @@ fn is_for_a_page(vai: &Vai<'_>) -> bool {
         Vai::Entrada { ops, presas, .. } => !turns_with_a_key(ops, presas).is_empty() || acts_of(&as_shortcuts(ops, presas), presas.ponteiro).iter().any(|act| !matches!(act, Act::Keys(names) if is_a_way(names))),
         _ => false,
     }
+}
+
+/// Whether a shortcut in `vai` closes a tab.
+fn closes(vai: &Vai<'_>) -> bool {
+    let Vai::Entrada { ops, presas, .. } = vai else { return false };
+    acts_of(&as_shortcuts(ops, presas), presas.ponteiro).iter().any(|act| matches!(act, Act::Keys(names) if names.iter().any(|name| ["w", "F4"].contains(name))))
 }
 
 /// Whether the browser takes this shortcut for itself: the bar for the address, its tabs, back and forward.

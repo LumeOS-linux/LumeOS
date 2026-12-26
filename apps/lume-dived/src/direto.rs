@@ -4291,6 +4291,7 @@ pub(crate) mod tests {
         use crate::scene::tests::{BESIDE, OLHAR, TELLS, campo, element, mostra, of_a_browser};
         const DONE: &str = "done \"Feito.\"\n";
         const NEVER: u64 = u64::MAX;
+        let mut wrong = Vec::new();
         // What the model writes in each reply; when the page tells of itself; whether the keyboard and the things of the list are of the browser; how
         // many inputs go out, and what the user reads: nothing of it for one that just ends.
         for (name, app, replies, tells, beside, inputs, reads) in [
@@ -4304,12 +4305,15 @@ pub(crate) mod tests {
             ("gives-up", "firefox", vec!["type \"oi\"\n"], NEVER, false, 0, None),
             // Something was done in between.
             ("in-between", "firefox", vec!["press enter\n", "press ctrl+t\n", "press enter\n"], NEVER, false, 1, None),
-            ("bar", "firefox", vec!["type \"bom dia\"\n"], NEVER, true, 5, None),
+            // Two letters are one input, and a space is two: down and up.
+            ("bar", "firefox", vec!["type \"bom dia\"\n"], NEVER, true, 6, None),
             ("tab", "firefox", vec!["press ctrl+t\n"], NEVER, false, 1, None),
             ("wheel", "firefox", vec!["scroll 100 50 0 200\n"], NEVER, false, 1, None),
             ("of-the-browser", "firefox", vec!["click 100 50\n"], NEVER, true, 1, None),
-            // It comes while the Dive waits, and was there all along.
-            ("late", "firefox", vec!["type \"oi\"\n"], 150, false, 1, None),
+            // Which page it would close nobody can tell.
+            ("closes", "firefox", vec!["press ctrl+w\n"], NEVER, false, 0, None),
+            // It comes while the Dive waits, and then it is another page than in the picture. And one that was there all along.
+            ("late", "firefox", vec!["type \"oi\"\n", "type \"oi\"\n"], 150, false, 1, None),
             ("there", "firefox", vec!["type \"oi\"\n"], 0, false, 1, None),
             // An app that is no browser is as it was.
             ("another-app", "org.app", vec!["type \"oi\"\n"], NEVER, false, 1, None),
@@ -4326,25 +4330,38 @@ pub(crate) mod tests {
             (there.window_id, there.app_id, there.elements) = ("1".into(), app.into(), vec![element("Guia", 200.0, 100.0, false)]);
             crate::actions::tests::describe_screen(Some(there));
             BESIDE.set(beside);
-            let asked_first = std::cell::Cell::new(None::<Instant>);
+            let asked_first = std::rc::Rc::new(std::cell::Cell::new(None::<Instant>));
+            let first = std::rc::Rc::clone(&asked_first);
             TELLS.set(Some(Box::new(move || {
-                let first = asked_first.get().unwrap_or_else(Instant::now);
-                asked_first.set(Some(first));
-                tells != NEVER && first.elapsed() >= Duration::from_millis(tells)
+                let at = first.get().unwrap_or_else(Instant::now);
+                first.set(Some(at));
+                tells != NEVER && at.elapsed() >= Duration::from_millis(tells)
             })));
+            // A page that says nothing says neither its address nor which field of it has the keyboard.
             let field = crate::scene::Element { page: (!beside).then_some(1.0), ..campo() };
-            OLHAR.set(Some(Box::new(move |id| Some(of_a_browser(mostra(id, None, Some(&field), &[]))))));
+            OLHAR.set(Some(Box::new(move |id| {
+                let is_told = tells == 0 || tells != NEVER && asked_first.get().is_some_and(|at| at.elapsed() >= Duration::from_millis(tells));
+                let there = mostra(id, is_told.then_some("https://chat.com/c/1"), (is_told || beside || app != "firefox").then_some(&field), &[]);
+                Some(if app == "firefox" { of_a_browser(there) } else { there })
+            })));
             let (_, ok, summary) = ends(&shared, task).await;
             (OLHAR.take(), TELLS.take());
             BESIDE.set(false);
             crate::actions::tests::describe_screen(None);
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
-            assert_eq!(daemon::tests::inputs(&seen), inputs, "{name}: {summary}: {asked}");
-            assert!(cards.try_recv().is_err(), "{name}: nobody is asked");
-            assert_eq!(!ok && summary == SAYS_MUTE, insists, "{name}: {summary}");
+            let is_asked = tokio::time::timeout(Duration::from_millis(1), cards.recv()).await.is_ok();
+            let is = (daemon::tests::inputs(&seen), is_asked, !ok && summary == SAYS_MUTE);
             let hears = asked.lines().skip(1).any(|heard| heard.contains("does not tell the Dive what is on this page"));
-            assert_eq!(hears, tells == NEVER && !beside && app == "firefox" && !["muda-tab", "muda-wheel"].contains(&&*name), "{name}: {asked}");
+            let should_hear = tells == NEVER && !beside && app == "firefox" && !["muda-tab", "muda-wheel", "muda-closes"].contains(&&*name);
+            // All of it is in the bar, and the space did not send the keyboard elsewhere.
+            let ops = direct::tests::sent(&seen);
+            let letters: String = ops.iter().filter_map(direct::tests::typed).collect();
+            let is_whole = name != "muda-bar" || letters == "bom dia" && !ops.iter().any(|op| op["keys"][0] == "Tab" || op["keysym"] == "Tab");
+            if (is, hears) != ((inputs, false, insists), should_hear) || !is_whole {
+                wrong.push(format!("{name}: {is:?}, {hears}, {letters:?}: {summary}: {asked}"));
+            }
         }
+        assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     /// The paper of a document of Google takes nothing from the Dive: the first act there ends the request, and the model is not asked again.
