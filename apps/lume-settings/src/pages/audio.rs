@@ -663,28 +663,7 @@ impl Page {
                         .into(),
                 };
 
-                let pct = if muted { "Muted".to_string() } else { format!("{}%", (vol * 100.0).round() as i32) };
-                let mut header = widget::row::with_capacity(6)
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .push(icon_el);
-
-                if g.indices.len() > 1 {
-                    header = header
-                        .push(text::<Msg>(g.name, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None))
-                        .push(
-                            widget::container(label(format!("{} streams", g.indices.len()), crate::widgets::FONT_SUB, look.fg_subtle))
-                                .width(Length::Fill)
-                                .clip(true),
-                        );
-                } else {
-                    header = header.push(
-                        widget::container(name(g.name, |s| text::<Msg>(s, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW), look))
-                            .width(Length::Fill)
-                            .clip(true),
-                    );
-                }
-
+                let streams = g.indices.len();
                 let mute_msg = Msg::ToggleAppMute(g.key.clone(), g.indices.clone(), !muted);
                 let key = g.key;
                 let indices = g.indices;
@@ -696,8 +675,31 @@ impl Page {
                     Some(Msg::AppVolumeRelease),
                     look,
                 );
+                let bar = lume_ui::told::of(|| g.name.clone(), sound_slider_bar(s, muted, Some(mute_msg), look));
+                let pct = if muted { "Muted".to_string() } else { format!("{}%", (vol * 100.0).round() as i32) };
+                let mut header = widget::row::with_capacity(6)
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(icon_el);
+
+                if streams > 1 {
+                    header = header
+                        .push(text::<Msg>(g.name, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None))
+                        .push(
+                            widget::container(label(format!("{} streams", streams), crate::widgets::FONT_SUB, look.fg_subtle))
+                                .width(Length::Fill)
+                                .clip(true),
+                        );
+                } else {
+                    header = header.push(
+                        widget::container(name(g.name, |s| text::<Msg>(s, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW), look))
+                            .width(Length::Fill)
+                            .clip(true),
+                    );
+                }
+
                 header = header
-                    .push(lume_ui::told::of(|| g.name.to_string(), sound_slider_bar(s, muted, Some(mute_msg), look)))
+                    .push(bar)
                     .push(pct_label(pct, 40.0, look));
                 header.width(Length::Fill).into()
             })
