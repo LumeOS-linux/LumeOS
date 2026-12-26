@@ -16,6 +16,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use lume_dive_core::clock::now_ms;
 use lume_dive_core::protocol::DaemonEvent;
 use lume_dive_core::question::{Already, Deal, Does, FILE_NAME_MAX, FORM_MAX, InApp, NAME_MAX, Place, Question, TEXT_MAX, TITLE_MAX, Which, pt, quoted};
 use lume_dive_core::safety::is_window_blocked;
@@ -585,6 +586,8 @@ pub fn fingerprint(text: &str) -> u64 {
 struct Open {
     id: u64,
     since: Instant,
+    /// The first moment that a click may be a yes to it, by the clock that `lume-comp` has too.
+    from_ms: u64,
     /// Gone once an answer was taken.
     answer: Option<oneshot::Sender<Said>>,
 }
@@ -716,8 +719,18 @@ impl Desk {
         !self.inner().huds.is_empty()
     }
 
+    /// From when on a click of process `pid` may be the yes to question `id`, which is still open and not answered yet.
+    pub fn since(&self, pid: Option<i32>, id: u64) -> Result<u64, &'static str> {
+        let inner = self.inner();
+        if !pid.is_some_and(|pid| inner.huds.contains(&pid)) {
+            return Err(crate::peer::ONLY_THE_USER);
+        }
+        let open = inner.open.as_ref().filter(|open| open.id == id && open.answer.is_some());
+        open.map(|open| open.from_ms).ok_or("that question is over")
+    }
+
     /// The answer of process `pid`, which `peer.rs` already took for the HUD. It must also be the one that
-    /// shows the question: the same program started by someone else is not.
+    /// shows the question: the same program started by someone else is not. Whether a yes is a click of the user was asked before, see `pressed.rs`.
     pub fn answer(&self, pid: Option<i32>, id: u64, go: bool) -> Result<(), &'static str> {
         let mut inner = self.inner();
         if !pid.is_some_and(|pid| inner.huds.contains(&pid)) {
@@ -1228,7 +1241,7 @@ async fn open(
             return Err(ASKING.into());
         }
         inner.last_id += 1;
-        inner.open = Some(Open { id: inner.last_id, since: Instant::now(), answer: Some(answer) });
+        inner.open = Some(Open { id: inner.last_id, since: Instant::now(), from_ms: now_ms() + TOO_SOON.as_millis() as u64, answer: Some(answer) });
         let before = inner.shown.filter(|shown| shown.task == epoch && (in_turn || shown.since.elapsed() < NO_LASTS));
         let acts = before.map_or(0, |shown| shown.acts) + usize::from(!again);
         inner.shown = Some(Shown { task: epoch, since: Instant::now(), acts, again: again || before.is_some_and(|shown| shown.again) });

@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use lume_dive_core::protocol::{Beside, ClientRequest, DaemonReply, DivePhase, DiveStatus};
+use lume_dive_core::question::NOT_COUNTED;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
@@ -30,18 +31,32 @@ pub(crate) async fn tell(sock: &Path, req: &ClientRequest) -> Result<(), String>
     write(sock, req, Beside::default()).await.map(drop)
 }
 
-/// Sends a prompt, says through `written` that it is on its way, and waits for the answer. The daemon answers once the turn
-/// began, which may take seconds while the Dive wakes up. Returns the turn, if it runs by then.
-pub(crate) async fn ask(sock: &Path, req: &ClientRequest, beside: Beside, written: watch::Sender<bool>) -> Result<Option<u64>, String> {
-    let stream = write(sock, req, beside).await?;
-    written.send_replace(true);
+/// How long a yes waits to be told whether it counts. The daemon asks `lume-comp`, which has two seconds for it.
+const COUNTED_WITHIN: Duration = Duration::from_secs(4);
+
+/// Sends a yes, and waits until it is known whether it counts.
+pub(crate) async fn says_yes(sock: &Path, req: &ClientRequest) -> Result<(), String> {
+    tokio::time::timeout(COUNTED_WITHIN, answered(write(sock, req, Beside::default()).await?)).await.map_err(|_| NOT_COUNTED.to_string())??;
+    Ok(())
+}
+
+async fn answered(stream: UnixStream) -> Result<DaemonReply, String> {
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).await.map_err(|e| e.to_string())?;
     if line.trim().is_empty() {
         return Err("lume-dived went away before it answered".into());
     }
     let reply: DaemonReply = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
-    if reply.ok { Ok(reply.turn.filter(|_| reply.status.as_ref().is_some_and(busy))) } else { Err(reply.error.unwrap_or_else(|| "lume-dived turned it down".into())) }
+    if reply.ok { Ok(reply) } else { Err(reply.error.unwrap_or_else(|| "lume-dived turned it down".into())) }
+}
+
+/// Sends a prompt, says through `written` that it is on its way, and waits for the answer. The daemon answers once the turn
+/// began, which may take seconds while the Dive wakes up. Returns the turn, if it runs by then.
+pub(crate) async fn ask(sock: &Path, req: &ClientRequest, beside: Beside, written: watch::Sender<bool>) -> Result<Option<u64>, String> {
+    let stream = write(sock, req, beside).await?;
+    written.send_replace(true);
+    let reply = answered(stream).await?;
+    Ok(reply.turn.filter(|_| reply.status.as_ref().is_some_and(busy)))
 }
 
 /// Sends what ends a prompt, one after the other, and only once that prompt was written or will not be: each goes by a
@@ -64,6 +79,26 @@ mod tests {
 
     fn a_prompt() -> ClientRequest {
         ClientRequest::Prompt { text: "rola".into(), mode: None, engine: None }
+    }
+
+    /// A daemon that says nothing, or goes away, took no yes.
+    #[tokio::test]
+    async fn a_yes_waits_to_be_told_whether_it_counts() {
+        let sock = std::env::temp_dir().join(format!("lume-dive-yes-{}.sock", std::process::id()));
+        let yes = ClientRequest::Answer { id: 1, go: true, at: None };
+        for (answer, said) in [("{\"ok\":true}\n", Ok(())), ("{\"ok\":false,\"error\":\"not counted: program\"}\n", Err("not counted: program")), ("", Err("lume-dived went away before it answered"))] {
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let daemon = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                BufReader::new(read).lines().next_line().await.unwrap().unwrap();
+                write.write_all(answer.as_bytes()).await.unwrap();
+            };
+            let (got, ()) = tokio::join!(says_yes(&sock, &yes), daemon);
+            assert_eq!(got, said.map_err(String::from));
+        }
+        let _ = std::fs::remove_file(&sock);
     }
 
     #[tokio::test]

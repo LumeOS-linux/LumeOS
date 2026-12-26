@@ -6,7 +6,7 @@ use super::*;
 
 #[allow(dead_code)]
 #[path = "../../../../lume-dive/src/wire.rs"]
-mod wire;
+pub(super) mod wire;
 
 #[tokio::test]
 async fn the_stop_button_ends_a_prompt_that_waits_for_the_dive_to_wake_up() {
