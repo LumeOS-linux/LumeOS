@@ -188,7 +188,7 @@ pub(crate) async fn olha(shared: &Arc<Mutex<SharedState>>, text: &str, selected:
             Segue::La("não foi feito: all of that text is in its field already. Do not write it again. If it is to be sent, press enter by itself".into(), now, field)
         }
         Vez::Outra(rest) if !std::mem::replace(&mut meio.told, true) => Segue::Nada(
-            format!("não foi feito: the beginning of the text of the last request is in this field. Write only what is missing of it, {rest:?}, or select all of the field with ctrl+a first and write all of yours"),
+            format!("não foi feito: the beginning of the text of the last request is in this field. Write only what is missing of it, {rest:?}. If it is to be another text now, stop and say so to the user, who may have written there too: erase nothing"),
             None,
         ),
         Vez::Solta(there) if meio.apart.as_ref() == Some(&bare(text)) => {
@@ -202,7 +202,7 @@ pub(crate) async fn olha(shared: &Arc<Mutex<SharedState>>, text: &str, selected:
         Vez::Solta(there) => {
             meio.apart = Some(bare(text));
             Segue::Nada(
-                format!("não foi feito: this field still has {there:?}, which is of the text of the last request. If yours takes the place of it, press ctrl+a first and write it again. If it is to go behind that, write it once more as it is"),
+                format!("não foi feito: this field still has {there:?}, which is of the text of the last request. If yours is to go behind that, write it once more as it is. If it is to take the place of it, stop and say so to the user, who may have written there too: erase nothing"),
                 None,
             )
         }
@@ -283,6 +283,12 @@ pub(crate) async fn acaba(shared: &Arc<Mutex<SharedState>>) {
     let st = &mut *shared.lock().await;
     let turn = st.turns;
     st.meio = st.meio.take().filter(|meio| meio.mixed.is_some()).map(|meio| Meio { turn, text: String::new(), ..meio });
+}
+
+/// What broke off was for the launcher, and no field has any of it.
+pub(crate) async fn esquece(shared: &Arc<Mutex<SharedState>>) {
+    let st = &mut *shared.lock().await;
+    (st.meio, st.escrito) = (None, None);
 }
 
 /// `text` without the line break at its end, which is an Enter of its own.

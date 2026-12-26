@@ -58,8 +58,8 @@ pub(crate) const MAYBE: &str = "O texto parou a meio enquanto eu escrevia, e nã
 pub(crate) const LEFT: &str = "O texto do pedido anterior ficou a meio. Agora não escrevi nada nem o enviei. Confira na tela.";
 pub(crate) const LEFT_CLICKED: &str = "O texto do pedido anterior ficou a meio, e não o acabei. Confira na tela se a mensagem foi enviada.";
 
-/// What the model reads instead of an Enter that would send what may be a part of it.
-const HELD_BACK: &str = "não foi feito: a text of yours broke off in this field, and nothing proves that all of it is there now, so no Enter goes to it. Select all of the field with ctrl+a first, then write the whole text once more with no line break in it, and then press enter";
+/// Why no Enter went out. With it the request ends: the user may have written in that field too, so nothing in it is erased to begin anew.
+pub(crate) const HELD_BACK: &str = "não foi feito: a text broke off in this field, and nothing proves that all of it is there now";
 
 impl Ficou {
     /// After `text` broke off for `why`. `None`: not a letter of it went out, or nobody counted them.
@@ -95,9 +95,9 @@ impl Ficou {
         self.clicked = true;
     }
 
-    /// Everything in a field was selected, and is gone or written anew.
-    pub(crate) async fn anew(&mut self, shared: &Arc<Mutex<SharedState>>) {
-        if self.tem != Tem::Nada && self.is_here(shared).await {
+    /// Everything in the field that [`Self::looks`] saw was selected, and is gone or written anew.
+    pub(crate) fn anew(&mut self) {
+        if self.is_its {
             *self = Self::default();
         }
     }
@@ -114,9 +114,14 @@ impl Ficou {
         }
     }
 
-    /// To ask before an Enter goes out, by itself or in a text.
-    pub(crate) async fn lets_an_enter(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+    /// To ask before a text goes out, or a key that sends: whether that is for the field of this one.
+    pub(crate) async fn looks(&mut self, shared: &Arc<Mutex<SharedState>>) {
         self.is_its = self.tem != Tem::Nada && self.is_here(shared).await;
+    }
+
+    /// The same for an Enter, by itself or in a text. Where one would send what may be a part, what the user reads.
+    pub(crate) async fn lets_an_enter(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), &'static str> {
+        self.looks(shared).await;
         if !matches!(self.tem, Tem::Parte | Tem::Talvez) || !self.is_its {
             return Ok(());
         }
@@ -124,8 +129,12 @@ impl Ficou {
             self.tem = Tem::Inteiro;
             return Ok(());
         }
-        self.enter = true;
-        Err(HELD_BACK.into())
+        Err(match (self.tem, self.clicked) {
+            (Tem::Parte, false) => HALF,
+            (Tem::Parte, true) => HALF_CLICKED,
+            (_, false) => NO_ENTER_MAYBE,
+            (_, true) => CLICKED_MAYBE,
+        })
     }
 
     /// An Enter went out. One for something else is not the one that sends this text.
@@ -193,7 +202,7 @@ fn quotes(said: &str, bare: bool) -> String {
 /// How much of `text` is there, from what `direct::write` says of it.
 fn has(text: &str, why: &str) -> Option<Tem> {
     let (went, why) = why.strip_prefix("only the first ")?.split_once(" of ")?;
-    let (all, _) = why.split_once(" characters were typed")?;
+    let (all, _) = why.split_once(" characters were typed, and then: ")?;
     let (went, all): (usize, usize) = (went.parse().ok()?, all.parse().ok()?);
     Some(if went + usize::from(text.ends_with('\n')) < all { Tem::Parte } else { Tem::Talvez })
 }
@@ -256,6 +265,8 @@ mod tests {
             ("abcdef\n", "only the first 6 of 7 characters were typed, and then: x", Some(Tem::Talvez)),
             ("abcdef\n", "only the first 5 of 7 characters were typed, and then: x", Some(Tem::Parte)),
             ("abcdef", "não foi feito: x", None),
+            // No field of a window has a part of that one.
+            ("abcdef", "only the first 3 of 6 characters were typed in the launcher, and then: x", None),
         ] {
             assert_eq!(has(text, why), is, "{text:?} {why}");
         }
@@ -283,7 +294,9 @@ mod tests {
             let has_it = if same { campo() } else { other };
             OLHAR.set(Some(Box::new(move |_| Some(there(&has_it, told)))));
             let mut ficou = Ficou { tem, janela: Some(window.into()), field: Some(its), enter: true, ..Ficou::default() };
-            let went = ficou.lets_an_enter(&shared).await.is_ok();
+            let went = ficou.lets_an_enter(&shared).await;
+            assert!(went.is_ok() || went == Err(reads), "{name}: {went:?}");
+            let went = went.is_ok();
             if went {
                 ficou.entered();
             }
@@ -294,5 +307,26 @@ mod tests {
             OLHAR.take();
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// An Enter for this field that did not go out, and then all of another field written anew with an Enter in it: that is another text.
+    #[tokio::test]
+    async fn what_is_written_anew_in_another_field_makes_no_text_whole() {
+        use crate::scene::tests::{OLHAR, campo, element, mostra};
+        let (sock, _seen) = crate::daemon::tests::fake_comp("ficou-anew", "ok");
+        let shared = crate::daemon::tests::acting(&sock);
+        let there = |field: &crate::scene::Element| mostra("1", Some("https://chat.com/c/1"), Some(field), &[]);
+        for (same, reads) in [(false, CLICKED), (true, "")] {
+            let mut ficou = Ficou { tem: Tem::Inteiro, janela: Some("1".into()), field: Some(there(&campo())), enter: true, ..Ficou::default() };
+            OLHAR.set(Some(Box::new(move |_| Some(there(&campo())))));
+            assert!(ficou.lets_an_enter(&shared).await.is_ok());
+            let next = if same { campo() } else { crate::scene::Element { states: campo().states, ..element("Procurar", 10.0, 10.0, false) } };
+            OLHAR.set(Some(Box::new(move |_| Some(there(&next)))));
+            ficou.looks(&shared).await;
+            ficou.anew();
+            ficou.entered();
+            assert_eq!(ficou.ends("Pronto.", true, true).map_or(String::new(), |(_, so)| so), reads, "{same}");
+        }
+        OLHAR.take();
     }
 }
