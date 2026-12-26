@@ -266,6 +266,8 @@ pub enum PopupEventVariant {
         Arc<Mutex<Common>>,
         WlDisplay,
         bool,
+        /// lume: the rectangle of the parent it opened from.
+        iced_runtime::core::Rectangle<i32>,
     ),
     /// <https://wayland.app/protocols/xdg-shell#xdg_popup:event:popup_done>
     Done {
@@ -278,6 +280,8 @@ pub enum PopupEventVariant {
     RepositionionedPopup { token: u32 },
     /// size
     Size(u32, u32),
+    /// lume: it hangs from another rectangle of its parent now.
+    Anchored(iced_runtime::core::Rectangle<i32>),
     /// Scale Factor
     ScaleFactorChanged(f64, Option<WpViewport>),
 }
@@ -1022,6 +1026,7 @@ impl SctkEvent {
                         common,
                         display,
                         _,
+                        _,
                     ) => {
                         let wl_surface = surface.wl_surface();
                         let wrapper = SurfaceIdWrapper::Popup(surface_id);
@@ -1204,6 +1209,7 @@ impl SctkEvent {
                     } // TODO
                     PopupEventVariant::RepositionionedPopup { token: _ } => {}
                     PopupEventVariant::Size(_, _) => {}
+                    PopupEventVariant::Anchored(_) => {}
                     PopupEventVariant::ScaleFactorChanged(..) => {}
                 }
             }

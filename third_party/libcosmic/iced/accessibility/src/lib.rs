@@ -1,6 +1,7 @@
 mod a11y_tree;
 mod described;
 mod called;
+mod menus;
 mod over;
 pub mod id;
 mod node;
@@ -11,6 +12,7 @@ pub use accesskit;
 pub use called::*;
 pub use described::*;
 pub use id::*;
+pub use menus::*;
 pub use node::*;
 pub use over::*;
 pub use traits::*;

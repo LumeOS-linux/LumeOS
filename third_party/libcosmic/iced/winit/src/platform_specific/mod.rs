@@ -84,6 +84,37 @@ impl PlatformSpecific {
         self.wayland.has_popup(toplevel)
     }
 
+    /// lume: the popups there are. One that left (opacity 0) and holds nothing
+    /// is not there for anybody.
+    #[cfg(all(wayland_platform, feature = "a11y"))]
+    pub(crate) fn popups(
+        &self,
+        toplevel: window::Id,
+    ) -> Vec<wayland::popups::Popup> {
+        let motions = &self.wayland.motions;
+        let is_gone = |id| motions.get(&id).is_some_and(|m| m.was_gone());
+        let of = self.wayland.popups.of(toplevel);
+        of.filter(|p| p.holds || !is_gone(p.id)).copied().collect()
+    }
+
+    /// lume: whether it is a popup that is told in the window it is of.
+    #[cfg(all(wayland_platform, feature = "a11y"))]
+    pub(crate) fn is_menu(&self, id: window::Id) -> bool {
+        self.wayland.popups.get(id).is_some_and(|p| p.holds)
+    }
+
+    /// lume: the window drew itself.
+    #[cfg(all(wayland_platform, feature = "a11y"))]
+    pub(crate) fn drew(&mut self, id: window::Id) {
+        self.wayland.popups.drew(id);
+    }
+
+    /// lume: the windows with a popup that opened, closed, moved or was drawn.
+    #[cfg(wayland_platform)]
+    pub(crate) fn popups_changed(&mut self) -> Vec<window::Id> {
+        self.wayland.popups.take_changed()
+    }
+
     pub(crate) fn retain_subsurfaces<F: Fn(window::Id) -> bool>(
         &mut self,
         keep: F,

@@ -50,6 +50,12 @@ impl Over {
         self.how == Cover::Taken
     }
 
+    pub(crate) fn scaled(mut self, by: f64) -> Self {
+        let at = self.at;
+        self.at = Rect::new(at.x0 * by, at.y0 * by, at.x1 * by, at.y1 * by);
+        self
+    }
+
     /// What is left of it `within`, scrolled `by`.
     #[must_use]
     pub fn seen_through(mut self, by: (f64, f64), within: Rect) -> Option<Self> {

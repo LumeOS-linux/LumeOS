@@ -6,6 +6,7 @@ pub(crate) mod handlers;
 pub mod keyboard_layout;
 pub mod keymap;
 pub(crate) mod motion;
+pub(crate) mod popups;
 pub mod sctk_event;
 pub mod subsurface_widget;
 pub mod winit_window;
@@ -112,7 +113,7 @@ pub(crate) struct WaylandSpecific {
     surface_ids: HashMap<ObjectId, SurfaceIdWrapper>,
     subsurface_state: Option<SubsurfaceState>,
     surface_subsurfaces: HashMap<window::Id, Vec<SubsurfaceInstance>>,
-    popup_toplevels: HashMap<ObjectId, (window::Id, bool)>,
+    pub(super) popups: popups::Popups<ObjectId>,
     pub(super) motions: HashMap<window::Id, motion::Motions>,
     /// Two windows whose lenses go one for the other.
     pub(super) trade: motion::Trade,
@@ -192,9 +193,7 @@ impl WaylandSpecific {
     /// keyboard focus from the toplevel, so clearing modifiers on key release
     /// must not be suppressed for them.
     pub(crate) fn has_popup(&self, toplevel: window::Id) -> bool {
-        self.popup_toplevels
-            .values()
-            .any(|(id, grab)| *id == toplevel && *grab)
+        self.popups.is_held(toplevel)
     }
 
     pub(crate) async fn handle_event<'a, 'b, P>(
@@ -225,7 +224,7 @@ impl WaylandSpecific {
             modifiers,
             subsurface_state,
             surface_subsurfaces,
-            popup_toplevels,
+            popups,
             motions,
             trade,
             panes: _,
@@ -255,18 +254,28 @@ impl WaylandSpecific {
         } = &e
         {
             match variant {
-                PopupEventVariant::Created(.., grab) => {
-                    // A nested popup's parent is itself a popup so inherit its toplevel
-                    let (toplevel, parent_grab) = popup_toplevels
-                        .get(&parent_id.id())
-                        .copied()
-                        .unwrap_or((*parent_window, false));
-                    _ = popup_toplevels
-                        .insert(id.id(), (toplevel, *grab || parent_grab));
+                PopupEventVariant::Created(
+                    _,
+                    _,
+                    surface_id,
+                    _,
+                    _,
+                    grab,
+                    anchor,
+                ) => popups.opened(
+                    id.id(),
+                    *surface_id,
+                    (&parent_id.id(), *parent_window),
+                    *grab,
+                    *anchor,
+                ),
+                PopupEventVariant::Configure(configure, ..) => {
+                    popups.put(&id.id(), configure.position);
                 }
-                PopupEventVariant::Done { .. } => {
-                    _ = popup_toplevels.remove(&id.id());
+                PopupEventVariant::Anchored(anchor) => {
+                    popups.anchored(&id.id(), *anchor);
                 }
+                PopupEventVariant::Done { .. } => popups.closed(&id.id()),
                 _ => {}
             }
         }

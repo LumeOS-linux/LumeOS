@@ -47,6 +47,108 @@ pub(crate) struct Frame<'a> {
 pub(crate) type Seen =
     Option<(iced_accessibility::A11yTree, Option<core::widget::Id>)>;
 
+/// lume: a popup of the window, and what is in it.
+pub(crate) struct Popup {
+    pub id: core::window::Id,
+    /// The popup it was opened from, if it was from one.
+    pub of: Option<core::window::Id>,
+    /// It has the pointer and the keyboard: what is not in it is out of reach.
+    pub holds: bool,
+    /// Its corner from its parent's, and the middle of what it hangs from
+    /// there, in the points of the surface.
+    pub at: Option<(f64, f64)>,
+    pub opener: (f64, f64),
+    /// What was drawn of it, where it was put. `None` until then.
+    pub drawn: Option<Drawn>,
+}
+
+pub(crate) struct Drawn {
+    pub size: core::Size,
+    /// As in [`Frame`].
+    pub scale: f64,
+    pub seen: Seen,
+    pub covers: Vec<iced_accessibility::Over>,
+}
+
+pub(crate) fn is_held(popups: &[Popup]) -> bool {
+    popups.iter().any(|p| p.holds)
+}
+
+/// The popup each widget told is in, while one holds the window.
+pub(crate) fn owners(
+    popups: &[Popup],
+) -> HashMap<NodeId, core::window::Id> {
+    let held = popups.iter().filter(|p| p.holds);
+    let trees = held.filter_map(|p| {
+        let (tree, _) = p.drawn.as_ref()?.seen.as_ref()?;
+        Some(tree.root().iter().chain(tree.children()).map(move |n| {
+            (NodeId::from(n.id().clone()), p.id)
+        }))
+    });
+    trees.flatten().collect()
+}
+
+/// What there is to tell of a window with `popups` that hold it, for one drawn
+/// at `scale`: them alone. Nothing until each one is drawn where the
+/// compositor put it.
+pub(crate) fn of_menus(popups: Vec<Popup>, scale: f64) -> Seen {
+    let held: Vec<_> = popups.into_iter().filter(|p| p.holds).collect();
+    let ids: Vec<_> = held.iter().map(|p| p.id).collect();
+    let (mut menus, mut focus) = (Vec::with_capacity(held.len()), None);
+    for popup in held {
+        let drawn = popup.drawn?;
+        let (tree, has_keyboard) = drawn.seen?;
+        // The last to open has it, if more than one says so.
+        focus = has_keyboard.or(focus);
+        let points = |length: f32| f64::from(length) * drawn.scale;
+        menus.push(iced_accessibility::Menu {
+            of: popup.of.and_then(|of| ids.iter().position(|id| *id == of)),
+            at: popup.at?,
+            size: (points(drawn.size.width), points(drawn.size.height)),
+            opener: popup.opener,
+            tree: tree.scaled(drawn.scale),
+            covers: iced_accessibility::scaled_overs(drawn.covers, drawn.scale),
+        });
+    }
+    Some((iced_accessibility::menus(menus).scaled(1.0 / scale), focus))
+}
+
+/// What is on a window with `popups` that hold nothing: they cover what is
+/// under them, and say themselves what is in them.
+pub(crate) fn under(seen: Seen, popups: Vec<Popup>, scale: f64) -> Seen {
+    let (mut tree, focus) = seen?;
+    let mut at: HashMap<core::window::Id, (f64, f64)> = HashMap::new();
+    for popup in popups {
+        let from = popup.of.map_or(Some((0.0, 0.0)), |of| at.get(&of).copied());
+        // Put nowhere yet, it covers nothing.
+        let (Some(from), Some(to)) = (from, popup.at) else {
+            continue;
+        };
+        let (x, y) = (from.0 + to.0, from.1 + to.1);
+        let _ = at.insert(popup.id, (x, y));
+        // On its way to somewhere: it is said again once it is drawn there.
+        let Some(drawn) = popup.drawn else { continue };
+        let by = drawn.scale;
+        let place = Rect::new(
+            x,
+            y,
+            x + f64::from(drawn.size.width) * by,
+            y + f64::from(drawn.size.height) * by,
+        );
+        let covers = iced_accessibility::scaled_overs(drawn.covers, by)
+            .into_iter()
+            .filter_map(|o| o.seen_through((-x, -y), place))
+            .collect();
+        let covers = iced_accessibility::scaled_overs(covers, 1.0 / scale);
+        // What can be used in it is told, but not in this window.
+        let is_partial = drawn
+            .seen
+            .is_none_or(|(tree, _)| tree.is_partial() || tree.has_use());
+        tree = tree.under(covers).in_part(is_partial);
+    }
+    Some((tree, focus))
+}
+
 impl Said {
     pub fn is_on(&self) -> bool {
         self.is_on
@@ -420,6 +522,158 @@ mod tests {
         };
         assert_eq!(said.whose(id, &W, under(), button), None);
         assert_eq!(said.tell(id, &W, under()).unwrap().nodes.len(), 1);
+    }
+
+    /// A popup with these buttons, a row of 20 points each.
+    fn popup(at: (f64, f64), scale: f64, ids: &[u64]) -> Popup {
+        let nodes = ids.iter().enumerate().map(|(i, id)| {
+            let mut node = Node::new(Role::Button);
+            let y = i as f64 * 20.0;
+            node.set_bounds(Rect::new(0.0, y, 80.0, y + 20.0));
+            node.set_label(format!("item {id}"));
+            node.add_action(iced_accessibility::accesskit::Action::Click);
+            A11yNode::new(node, core::widget::Id::from(*id))
+        });
+        let tree = A11yTree::new(nodes.collect(), Vec::new());
+        let size = core::Size::new(80.0, ids.len() as f32 * 20.0);
+        let covers = vec![iced_accessibility::Over::new(
+            0.0,
+            0.0,
+            size.width,
+            size.height,
+            iced_accessibility::Cover::Taken,
+        )];
+        Popup {
+            id: core::window::Id::unique(),
+            of: None,
+            holds: true,
+            at: Some(at),
+            opener: (10.0, 10.0),
+            drawn: Some(Drawn { size, scale, seen: Some((tree, None)), covers }),
+        }
+    }
+
+    /// Both windows drawn larger: the middle of each item is where it is seen.
+    #[test]
+    fn a_menu_is_told_in_its_window_in_the_points_of_the_surface() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let (mut said, id) = open();
+            said.turn(true);
+            let larger = Frame { scale, ..W };
+            let mut sub = popup((80.0 * scale, 20.0 * scale), scale, &[7]);
+            let menu = popup((90.0, -30.0), scale, &[2, 3]);
+            sub.of = Some(menu.id);
+            sub.opener = (40.0 * scale, 30.0 * scale);
+            let popups = vec![menu, sub];
+            assert!(is_held(&popups));
+            let update = said
+                .tell(id, &larger, of_menus(popups, scale))
+                .expect("told");
+            let window = &update.nodes[0].1;
+            assert_eq!(
+                window.bounds(),
+                Some(Rect::new(0.0, 0.0, 100.0 * scale, 100.0 * scale))
+            );
+            assert!(window.author_id().is_some());
+            let middle = |label: &str| {
+                let of_it = |n: &&(NodeId, Node)| n.1.label() == Some(label);
+                let b = update.nodes.iter().find(of_it).unwrap().1.bounds();
+                let b = b.unwrap();
+                ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0)
+            };
+            let is_at = |label, x: f64, y: f64| {
+                let at = middle(label);
+                assert!(
+                    (at.0 - x).abs() < 1e-6 && (at.1 - y).abs() < 1e-6,
+                    "{label} at {at:?} and not {x}, {y}, by {scale}"
+                );
+            };
+            is_at("item 3", 90.0 + 40.0 * scale, -30.0 + 30.0 * scale);
+            is_at("item 7", 90.0 + 120.0 * scale, -30.0 + 30.0 * scale);
+        }
+    }
+
+    #[test]
+    fn a_menu_not_drawn_where_it_was_put_leaves_the_window_bare() {
+        let (mut said, id) = open();
+        said.turn(true);
+        let bare = said.tell(id, &W, None).unwrap();
+        let mut late = popup((0.0, 0.0), 1.0, &[7]);
+        late.drawn = None;
+        let ready = popup((0.0, 0.0), 1.0, &[2]);
+        for popups in [vec![late], {
+            let mut nowhere = popup((0.0, 0.0), 1.0, &[7]);
+            nowhere.at = None;
+            vec![ready, nowhere]
+        }] {
+            assert!(is_held(&popups));
+            assert_eq!(said.tell(id, &W, of_menus(popups, 1.0)), None);
+        }
+        assert_eq!(bare.nodes.len(), 1);
+        assert_eq!(bare.nodes[0].1.author_id(), None);
+    }
+
+    /// What was told while it was open, and asked for after it closed.
+    #[test]
+    fn what_is_asked_of_an_item_of_a_closed_menu_is_of_nobody() {
+        let (mut said, id) = open();
+        said.turn(true);
+        let first = popup((0.0, 0.0), 1.0, &[2, 3]);
+        let popup_id = first.id;
+        let popups = vec![first];
+        let owners = owners(&popups);
+        let update = said.tell(id, &W, of_menus(popups, 1.0)).unwrap();
+        let item = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("item 3"))
+            .unwrap()
+            .0;
+        let again = || {
+            let mut again = popup((0.0, 0.0), 1.0, &[2, 3]);
+            again.id = popup_id;
+            of_menus(vec![again], 1.0)
+        };
+        let widget = said.whose(id, &W, again(), item).unwrap();
+        assert_eq!(widget, NodeId(3));
+        assert_eq!(owners.get(&widget), Some(&popup_id));
+        // The menu itself is no widget of anybody.
+        let menu = update.nodes[0].1.children()[0];
+        let menu = said.whose(id, &W, again(), menu).unwrap();
+        assert_eq!(owners.get(&menu), None);
+        assert_eq!(said.whose(id, &W, tree(&[5]), item), None);
+        assert!(said.tell(id, &W, tree(&[5])).is_some());
+        assert_eq!(said.whose(id, &W, again(), item), None, "another one opened");
+    }
+
+    #[test]
+    fn a_popup_that_holds_nothing_only_covers() {
+        let (mut said, id) = open();
+        said.turn(true);
+        let mut tip = popup((0.0, 0.0), 1.0, &[]);
+        tip.holds = false;
+        let drawn = tip.drawn.as_mut().unwrap();
+        drawn.size = core::Size::new(80.0, 20.0);
+        drawn.covers = vec![iced_accessibility::Over::new(
+            0.0,
+            0.0,
+            80.0,
+            20.0,
+            iced_accessibility::Cover::Taken,
+        )];
+        assert!(!is_held(std::slice::from_ref(&tip)));
+        let window = || popup((0.0, 0.0), 1.0, &[2, 3]).drawn.unwrap().seen;
+        let update = said.tell(id, &W, under(window(), vec![tip], 1.0)).unwrap();
+        let labels: Vec<_> =
+            update.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+        assert_eq!(labels, ["w", "item 3"]);
+        assert!(update.nodes[0].1.author_id().is_some());
+        // With something to use in it, that is not told here.
+        let mut panel = popup((0.0, 0.0), 1.0, &[8]);
+        panel.holds = false;
+        let update =
+            said.tell(id, &W, under(window(), vec![panel], 1.0)).unwrap();
+        assert_eq!(update.nodes[0].1.author_id(), None);
     }
 
     #[test]

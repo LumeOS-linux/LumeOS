@@ -841,6 +841,10 @@ async fn run_instance<P>(
 
     #[cfg(feature = "a11y")]
     let mut said = a11y::Said::default();
+    // lume: the windows that drew something, or have a popup that did, since
+    // they were told.
+    #[cfg(feature = "a11y")]
+    let mut untold: Vec<window::Id> = Vec::new();
 
     #[cfg(all(feature = "linux-theme-detection", target_os = "linux"))]
     let mut system_theme = {
@@ -933,38 +937,93 @@ async fn run_instance<P>(
         };
     }
 
-    // lume: what is on the window at this moment, or nothing if a popup or an
-    // overlay covers some of it.
+    // lume: what is on the window `$id` by itself, at this moment.
+    #[cfg(feature = "a11y")]
+    macro_rules! look {
+        ($id:expr) => {
+            window_manager.get_mut($id).and_then(|window| {
+                wake!($id, window);
+                let interface = user_interfaces.get_mut(&$id)?;
+                let cursor = window.state.cursor();
+                Some(a11y::Drawn {
+                    size: window.state.logical_size(),
+                    scale: window.state.scale_factor()
+                        / window.raw.scale_factor(),
+                    seen: interface.a11y_described(&window.renderer, cursor),
+                    covers: interface.a11y_covers(),
+                })
+            })
+        };
+    }
+
+    // lume: all there is to tell of the window, with its popups, and in which
+    // of them each widget is.
     #[cfg(feature = "a11y")]
     macro_rules! seen {
-        ($id:expr, $window:expr, $interface:expr) => {{
+        ($id:expr, $scale:expr) => {{
+            #[allow(unused_mut)]
+            let mut popups: Vec<a11y::Popup> = Vec::new();
             #[cfg(wayland_platform)]
-            let is_covered = platform_specific_handler.has_popup($id);
-            #[cfg(not(wayland_platform))]
-            let is_covered = false;
-            if is_covered {
-                None
-            } else {
-                let cursor = $window.state.cursor();
-                $interface.a11y_described(&$window.renderer, cursor)
+            for popup in platform_specific_handler.popups($id) {
+                // Put somewhere: it is told once it is drawn there.
+                if popup.at.is_some()
+                    && !popup.is_drawn
+                    && let Some(window) = window_manager.get(popup.id)
+                {
+                    window.raw.request_redraw();
+                }
+                let point = |at: (i32, i32)| (f64::from(at.0), f64::from(at.1));
+                let from = point((popup.anchor.x, popup.anchor.y));
+                let size = point((popup.anchor.width, popup.anchor.height));
+                popups.push(a11y::Popup {
+                    id: popup.id,
+                    of: popup.of,
+                    holds: popup.holds,
+                    at: popup.at.map(point),
+                    opener: (from.0 + size.0 / 2.0, from.1 + size.1 / 2.0),
+                    drawn: if popup.is_drawn { look!(popup.id) } else { None },
+                });
             }
+            #[cfg(wayland_platform)]
+            let is_menu = platform_specific_handler.is_menu($id);
+            #[cfg(not(wayland_platform))]
+            let is_menu = false;
+
+            let owners = a11y::owners(&popups);
+            let is_held = a11y::is_held(&popups);
+            let seen = if is_menu {
+                // It is told in the window it is of.
+                None
+            } else if is_held {
+                a11y::of_menus(popups, $scale)
+            } else {
+                let seen = look!($id).and_then(|drawn| drawn.seen);
+                a11y::under(seen, popups, $scale)
+            };
+            (seen, is_held.then_some(owners))
         }};
     }
 
     // lume: tells what is on the window now, if it is not what was told last.
     #[cfg(feature = "a11y")]
     macro_rules! tell {
-        ($id:expr, $window:expr, $interface:expr) => {
-            let tree = seen!($id, $window, $interface);
-            let frame = a11y::Frame {
-                title: &$window.state.title,
-                size: $window.state.logical_size(),
-                scale: $window.state.scale_factor()
-                    / $window.raw.scale_factor(),
-            };
-            if let Some(update) = said.tell($id, &frame, tree) {
-                _ = control_sender
-                    .start_send(Control::A11yTree($id, Box::new(update)));
+        ($id:expr) => {
+            if let Some(scale) = window_manager.get($id).map(|window| {
+                window.state.scale_factor() / window.raw.scale_factor()
+            }) {
+                let (seen, _) = seen!($id, scale);
+                let told = window_manager.get($id).and_then(|window| {
+                    let frame = a11y::Frame {
+                        title: &window.state.title,
+                        size: window.state.logical_size(),
+                        scale,
+                    };
+                    said.tell($id, &frame, seen)
+                });
+                if let Some(update) = told {
+                    _ = control_sender
+                        .start_send(Control::A11yTree($id, Box::new(update)));
+                }
             }
         };
     }
@@ -992,6 +1051,22 @@ async fn run_instance<P>(
     }
 
     'next_event: loop {
+        // lume: what was drawn is told once the frame is on its way.
+        #[cfg(wayland_platform)]
+        let _changed = platform_specific_handler.popups_changed();
+        #[cfg(feature = "a11y")]
+        if said.is_on() {
+            #[cfg(wayland_platform)]
+            untold.extend(_changed);
+            untold.sort_unstable();
+            untold.dedup();
+            for id in std::mem::take(&mut untold) {
+                tell!(id);
+            }
+        } else {
+            untold.clear();
+        }
+
         // Empty the queue if possible
         let event = if let Ok(event) = event_receiver.try_recv() {
             Some(event)
@@ -1433,8 +1508,12 @@ async fn run_instance<P>(
                 draw_span.finish();
                 // lume: what was just drawn is what is told, if anybody asks.
                 #[cfg(feature = "a11y")]
-                if said.is_on() {
-                    tell!(id, window, interface);
+                {
+                    #[cfg(wayland_platform)]
+                    platform_specific_handler.drew(id);
+                    if said.is_on() {
+                        untold.push(id);
+                    }
                 }
                 let frame_drawn = Instant::now();
                 let frame_size = (physical_size.width, physical_size.height);
@@ -1985,25 +2064,35 @@ async fn run_instance<P>(
             Event::Accessibility(id, action_request) => {
                 // lume: only of what is there now, and still the same thing.
                 // What was asked of something else goes nowhere.
+                let Some(scale) = window_manager.get(id).map(|window| {
+                    window.state.scale_factor() / window.raw.scale_factor()
+                }) else {
+                    continue;
+                };
+                let (tree, owners) = seen!(id, scale);
+                let Some(widget) = window_manager.get(id).and_then(|window| {
+                    let frame = a11y::Frame {
+                        title: &window.state.title,
+                        size: window.state.logical_size(),
+                        scale,
+                    };
+                    said.whose(id, &frame, tree, action_request.target_node)
+                }) else {
+                    continue;
+                };
+                // While a menu is open, it is of the one it is in.
+                let owner = match owners {
+                    Some(owners) => owners.get(&widget).copied(),
+                    None => Some(id),
+                };
+                let Some(id) = owner else {
+                    continue;
+                };
                 let Some(window) = window_manager.get_mut(id) else {
                     continue;
                 };
                 wake!(id, window);
                 let Some(interface) = user_interfaces.get_mut(&id) else {
-                    continue;
-                };
-                let tree = seen!(id, window, interface);
-                let Some(widget) = said.whose(
-                    id,
-                    &a11y::Frame {
-                        title: &window.state.title,
-                        size: window.state.logical_size(),
-                        scale: window.state.scale_factor()
-                            / window.raw.scale_factor(),
-                    },
-                    tree,
-                    action_request.target_node,
-                ) else {
                     continue;
                 };
                 let mut action_request = action_request;
@@ -2029,12 +2118,7 @@ async fn run_instance<P>(
                 // At once, not with the next frame: a window at rest, or one
                 // that is not seen, may have none for a long time.
                 if enabled {
-                    for (id, window) in window_manager.iter_mut() {
-                        wake!(id, window);
-                        if let Some(interface) = user_interfaces.get_mut(&id) {
-                            tell!(id, window, interface);
-                        }
-                    }
+                    untold.extend(window_manager.ids());
                 }
             }
             Event::PlatformSpecific(e) => {
@@ -2290,11 +2374,8 @@ async fn run_instance<P>(
                 if let Some(window) = window_manager.get_mut(window_id) {
                     window.state.set_a11y_ready(true);
                 }
-                // A popup covers some of the window it is of.
                 if said.is_on() {
-                    for (_, window) in window_manager.iter_mut() {
-                        window.raw.request_redraw();
-                    }
+                    untold.push(window_id);
                 }
             }
             _ => {}

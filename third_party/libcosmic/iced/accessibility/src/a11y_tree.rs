@@ -11,6 +11,8 @@ pub struct A11yTree {
     is_partial: bool,
     /// lume: what lies over something in it.
     pub(crate) overs: Vec<Over>,
+    /// lume: it was cut to what shows of it: what is past the window shows too.
+    pub(crate) is_cut: bool,
 }
 
 impl A11yTree {
@@ -22,6 +24,7 @@ impl A11yTree {
             children,
             is_partial: false,
             overs: vec![],
+            is_cut: false,
         }
     }
 
@@ -46,12 +49,20 @@ impl A11yTree {
         self
     }
 
+    /// lume: the same, all of it seen where it says, in the window or not.
+    #[must_use]
+    pub(crate) fn cut(mut self) -> Self {
+        self.is_cut = true;
+        self
+    }
+
     pub fn leaf<T: Into<A11yId>>(node: accesskit::Node, id: T) -> Self {
         Self {
             root: vec![A11yNode::new(node, id)],
             children: vec![],
             is_partial: false,
             overs: vec![],
+            is_cut: false,
         }
     }
 
@@ -66,6 +77,7 @@ impl A11yTree {
             root: vec![root],
             is_partial: child_tree.is_partial,
             overs: child_tree.overs,
+            is_cut: false,
             children: child_tree
                 .children
                 .into_iter()
@@ -76,7 +88,7 @@ impl A11yTree {
 
     /// Joins multiple trees into a single tree
     pub fn join<T: Iterator<Item = Self>>(trees: T) -> Self {
-        trees.fold(Self::default(), |mut acc, A11yTree { root, children, is_partial, overs }| {
+        trees.fold(Self::default(), |mut acc, A11yTree { root, children, is_partial, overs, .. }| {
             acc.is_partial |= is_partial;
             acc.root.extend(root);
             acc.children.extend(children);

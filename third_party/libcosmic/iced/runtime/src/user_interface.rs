@@ -615,6 +615,18 @@ where
         )
     }
 
+    /// lume: the places where what is on the window covers what is under it.
+    #[cfg(feature = "a11y")]
+    pub fn a11y_covers(&self) -> Vec<iced_accessibility::Over> {
+        let mut covers = Vec::new();
+        self.root.as_widget().a11y_covers(
+            Layout::new(&self.base),
+            &self.state,
+            &mut covers,
+        );
+        covers
+    }
+
     /// lume: what is on the window, and who has the keyboard in it. `None`
     /// with an overlay open: it covers some of the rest, and does not say what.
     /// A tip by the pointer is none.

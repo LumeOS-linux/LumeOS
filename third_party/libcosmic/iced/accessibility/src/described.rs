@@ -117,9 +117,12 @@ pub fn described(
     tree: A11yTree,
     focus: Option<&Id>,
 ) -> Result<TreeUpdate, Wrong> {
-    let tree = tree
-        .seen_through((0.0, 0.0), Rect::new(0.0, 0.0, size.0, size.1))
-        .uncovered();
+    let tree = if tree.is_cut {
+        tree
+    } else {
+        tree.seen_through((0.0, 0.0), Rect::new(0.0, 0.0, size.0, size.1))
+            .uncovered()
+    };
     let is_complete = !tree.is_partial();
     let tops: Vec<NodeId> = tree.root().iter().map(|n| number(n.id())).collect();
     let nodes: Vec<(NodeId, Node)> = tree.into();
