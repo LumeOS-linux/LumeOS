@@ -38,6 +38,7 @@ use cosmic::{Application, Element, executor};
 use lume_dive_core::config::{DiveConfig, DiveEngine, TOLD};
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::protocol::{Accessibility, Beside, ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus};
+use lume_dive_core::question::{NOT_COUNTED, pt};
 use lume_ui::palette::Palette;
 use lume_wm::DiveMode;
 use tokio::sync::watch;
@@ -362,6 +363,8 @@ enum Msg {
     OpenAnswer,
     RequestResult(Result<(), String>),
     Question(question::Touch),
+    /// Whether the yes to the question of this number counts.
+    YesTaken(u64, Result<(), String>),
     /// What the daemon answered to the prompt of this number, which it does once the turn began: which one, if it runs.
     PromptTaken(u64, Result<Option<u64>, String>),
 }
@@ -420,6 +423,8 @@ struct DiveApp {
     going: Going,
     /// What Dive asks before it acts. It takes the place of the answer.
     question: Option<question::Asked>,
+    /// The one that the user said yes to, until the daemon knows whether that counts. It is not shown: it may be over what is clicked.
+    unsure: Option<question::Asked>,
     sent: Option<Sent>,
     prompts: u64,
     /// The last turn that the daemon said runs or ended.
@@ -1276,7 +1281,12 @@ impl DiveApp {
     fn answer(&mut self, go: bool) -> Task<Msg> {
         let Some(asked) = self.question.take() else { return Task::none() };
         let id = asked.id();
-        let answer = cosmic::task::future(async move { Msg::RequestResult(send_request(ClientRequest::Answer { id, go }).await) });
+        let at = go.then(|| asked.yes(panel::WIDTH, panel::TOP + PILL_H + 8.0));
+        let answer = cosmic::task::future(async move {
+            let said = ClientRequest::Answer { id, go, at };
+            if go { Msg::YesTaken(id, ipc::says_yes(said).await) } else { Msg::RequestResult(send_request(said).await) }
+        });
+        self.unsure = Some(asked).filter(|_| go);
         Task::batch([self.sync_panel(), answer])
     }
 
@@ -1561,6 +1571,7 @@ impl Application for DiveApp {
             active_task: None,
             going: Going::default(),
             question: None,
+            unsure: None,
             sent: None,
             prompts: 0,
             told_turn: 0,
@@ -1616,7 +1627,7 @@ impl Application for DiveApp {
                 if [COMING_ON, COMING_ON_TO_LOOK].contains(&self.bubble_text.as_str()) {
                     self.bubble_text.clear();
                 }
-                self.question = None;
+                (self.question, self.unsure) = (None, None);
                 // Another daemon counts anew. What was answered already is not waited for, for nobody may tell of it now; the
                 // answer to the rest comes by itself.
                 self.told_turn = 0;
@@ -1714,6 +1725,7 @@ impl Application for DiveApp {
                 }
                 DaemonEvent::Asked { question } => {
                     self.question = Some(question::Asked::new(question));
+                    self.unsure = None;
                     self.settings_open = false;
                     self.drag = None;
                     if let Some(asked) = &self.question {
@@ -1732,6 +1744,7 @@ impl Application for DiveApp {
                 }
                 DaemonEvent::AskedNoMore { id } => {
                     self.question.take_if(|asked| asked.id() == id);
+                    self.unsure.take_if(|asked| asked.id() == id);
                     return self.sync_panel();
                 }
                 DaemonEvent::VoicePartial { text } => {
@@ -1996,7 +2009,7 @@ impl Application for DiveApp {
                 self.notice_waits = false;
                 self.stays_out = false;
                 self.hud_visible = false;
-                self.question = None;
+                (self.question, self.unsure) = (None, None);
                 self.settings_open = false;
                 self.drag = None;
                 let voice = self.status.voice_listening.then_some(ClientRequest::VoiceStop);
@@ -2135,8 +2148,24 @@ impl Application for DiveApp {
                     self.question = None;
                     return self.submit(words);
                 }
+                // It may have more to say than before.
+                None if self.question.is_some() => return self.sync_panel(),
                 None => {}
             },
+            Msg::YesTaken(id, said) => {
+                let Some(mut asked) = self.unsure.take_if(|asked| asked.id() == id) else { return Task::none() };
+                match said {
+                    Ok(()) => {}
+                    Err(why) if why.starts_with(NOT_COUNTED) => {
+                        // It is open there still, and waits for a click that counts.
+                        asked.stays(pt::not_counted(why.trim_start_matches(NOT_COUNTED)));
+                        self.question = Some(asked);
+                        self.settings_open = false;
+                        return Task::batch([self.sync_panel(), text_input::focus(question::Asked::field())]);
+                    }
+                    Err(why) => return self.update(Msg::RequestResult(Err(why))),
+                }
+            }
             Msg::PromptTaken(number, said) => {
                 if self.stopped.take_if(|stopped| *stopped == number).is_some() {
                     // The daemon reads each connection by itself, and may have read the stop first.
@@ -2297,7 +2326,7 @@ impl DiveApp {
 
     /// Ends what runs or is on its way, and the microphone.
     fn stop(&mut self) -> Task<Msg> {
-        self.question = None;
+        (self.question, self.unsure) = (None, None);
         let stops = self.what_stops();
         let written = self.lets_go();
         Task::batch([self.sync_panel(), self.ends(written, stops, None)])
@@ -2861,8 +2890,8 @@ mod tests {
         let _ = hud.update(asked(5));
         let _ = hud.on_escape();
         assert!(hud.question.is_none());
-        // the word on the keyboard ends it, and other words are a new request
-        for (words, task) in [("sim", None), ("abre o firefox", Some("abre o firefox"))] {
+        // a no on the keyboard ends it, and other words are a new request
+        for (words, task) in [("não", None), ("abre o firefox", Some("abre o firefox"))] {
             hud.active_task = None;
             let _ = hud.update(asked(6));
             hud.question.as_mut().unwrap().arm();
@@ -2871,6 +2900,67 @@ mod tests {
             assert!(hud.question.is_none() && !hud.takes_keyboard());
             assert_eq!(hud.active_task.as_deref(), task);
         }
+    }
+
+    /// The window gets the same click from a mouse and from a program: whether it was a yes is known only once the daemon says so. Until
+    /// then nothing is over what is clicked next, and no yes fails without a word.
+    #[test]
+    fn a_yes_that_does_not_count_brings_the_question_back_and_says_why() {
+        let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let asks = |hud: &mut DiveApp, id| {
+            let _ = hud.update(event(DaemonEvent::Asked { question: question::tests::question(id) }));
+            hud.question.as_mut().unwrap().arm();
+        };
+        let clicks_yes = |hud: &mut DiveApp| {
+            let _ = hud.update(Msg::Question(question::Touch::Press(true)));
+            let _ = hud.update(Msg::Question(question::Touch::Release(true)));
+            assert!(hud.question.is_none() && !hud.takes_keyboard() && hud.unsure.is_some());
+        };
+        asks(&mut hud, 3);
+        let before = hud.question.as_ref().unwrap().height();
+        for why in ["bluetooth", "program", "of_the_future", ""] {
+            clicks_yes(&mut hud);
+            let _ = hud.update(Msg::YesTaken(3, Err(format!("{NOT_COUNTED}{why}"))));
+            let again = hud.question.as_ref().expect("it is open there still");
+            assert!(again.height() > before && again.says() == Some(pt::not_counted(why)), "{why}");
+            let card = hud.interactive_rects()[1];
+            assert!(card.y + card.height <= panel::size(false, hud.bubble_height()).height);
+        }
+        // One that counts, one to a question that is over, and what is told of another one.
+        clicks_yes(&mut hud);
+        let _ = hud.update(Msg::YesTaken(3, Ok(())));
+        assert!(hud.question.is_none() && hud.unsure.is_none());
+        asks(&mut hud, 4);
+        clicks_yes(&mut hud);
+        let _ = hud.update(event(DaemonEvent::AskedNoMore { id: 4 }));
+        let _ = hud.update(Msg::YesTaken(4, Err(format!("{NOT_COUNTED}program"))));
+        assert!(hud.question.is_none(), "nobody asks that any more");
+        asks(&mut hud, 5);
+        let _ = hud.update(Msg::YesTaken(4, Err(format!("{NOT_COUNTED}program"))));
+        assert!(hud.question.as_ref().is_some_and(|asked| asked.says().is_none()));
+        // The user stopped it meanwhile.
+        clicks_yes(&mut hud);
+        let _ = hud.update(Msg::Stop);
+        let _ = hud.update(Msg::YesTaken(5, Err(format!("{NOT_COUNTED}program"))));
+        assert!(hud.question.is_none());
+        // The word is no yes, by whatever it was written.
+        asks(&mut hud, 6);
+        let _ = hud.update(Msg::Question(question::Touch::Typed("sim".into())));
+        let _ = hud.update(Msg::Question(question::Touch::Enter));
+        assert!(hud.unsure.is_none() && hud.question.as_ref().is_some_and(|asked| asked.says() == Some(pt::ONLY_BY_A_CLICK)));
+    }
+
+    /// The place that the daemon compares the click with is the one that the button is drawn at.
+    #[test]
+    fn the_place_of_the_yes_is_in_the_card_and_left_of_the_no() {
+        let asked = question::Asked::new(question::tests::question(1));
+        let top = panel::TOP + PILL_H + 8.0;
+        let yes = asked.yes(panel::WIDTH, top);
+        let [(x, y), (no, _)] = asked.buttons().map(|(dx, dy)| (f64::from(panel::WIDTH * 0.5 + dx), f64::from(top + dy)));
+        assert!(yes.has((x, y)) && !yes.has((no, y)));
+        assert!(yes.y >= f64::from(top) && yes.y + yes.height <= f64::from(top + asked.height()));
+        assert!(!yes.has((x, yes.y - 1.0)) && !yes.has((yes.x + yes.width, y)));
     }
 
     #[test]

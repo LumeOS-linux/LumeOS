@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The short question under the pill, with yes and no.
 //!
-//! The mouse answers with a press and a release on the same button, the keyboard with the word itself and
-//! Enter. Both only some time after the question came up: a click or a key that was on its way is no yes.
+//! A yes is a press and a release on its button, some time after the question came up: a click that was on its way is none. Whether it
+//! was the user is for the daemon to say, which asks `lume-comp`; if it was not, the question is there again and says why. The keyboard
+//! never says yes, as any program can type. It says no, and other words are a new request.
 
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use cosmic::iced::widget::{column, container, row, text};
 use cosmic::iced::advanced::text::{Ellipsize, LineHeight, Paragraph, Renderer, Shaping, Text, Wrapping};
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Size, Vector, alignment, mouse};
 use cosmic::widget::{Id, mouse_area, text_input};
+use lume_dive_core::protocol::Spot;
 use lume_dive_core::question::{Question, pt, typed_answer};
 
 /// Nobody but the user presses "Sim". With `a11y` of libcosmic the buttons of the HUD would be on the accessibility bus,
@@ -62,12 +64,15 @@ pub struct Asked {
     since: Instant,
     pressed: Option<bool>,
     typed: String,
+    /// Why the last yes was none.
+    note: Option<&'static str>,
+    note_h: f32,
 }
 
 impl Asked {
     pub fn new(question: Question) -> Self {
         let line_h = drawn(&question.line()).height;
-        Self { question, line_h, since: Instant::now(), pressed: None, typed: String::new() }
+        Self { question, line_h, since: Instant::now(), pressed: None, typed: String::new(), note: None, note_h: 0.0 }
     }
 
     pub fn id(&self) -> u64 {
@@ -76,6 +81,12 @@ impl Asked {
 
     pub fn field() -> Id {
         Id::new("dive-answer")
+    }
+
+    /// It stays open, and the user reads why.
+    pub fn stays(&mut self, why: &'static str) {
+        (self.pressed, self.note) = (None, Some(why));
+        self.note_h = GAP + drawn(why).height;
     }
 
     fn armed(&self) -> bool {
@@ -97,14 +108,18 @@ impl Asked {
                 if words.is_empty() || !self.armed() {
                     return None;
                 }
-                return Some(typed_answer(words).map_or_else(|| Said::Request(words.to_string()), Said::Answer));
+                match typed_answer(words) {
+                    Some(true) => self.stays(pt::ONLY_BY_A_CLICK),
+                    Some(false) => return Some(Said::Answer(false)),
+                    None => return Some(Said::Request(words.to_string())),
+                }
             }
         }
         None
     }
 
     pub fn height(&self) -> f32 {
-        2.0 * PAD + self.line_h + GAP + FOOT_H
+        2.0 * PAD + self.line_h + self.note_h + GAP + FOOT_H
     }
 
     /// Centres of "Sim" and "Não", from the top centre of the card.
@@ -114,15 +129,26 @@ impl Asked {
         [(no - BUTTON_W - GAP, y), (no, y)]
     }
 
+    /// Where "Sim" is, on a surface that is `width` wide and has the card in the middle, from `top` on.
+    pub fn yes(&self, width: f32, top: f32) -> Spot {
+        let [(dx, dy), _] = self.buttons();
+        let (x, y) = (width * 0.5 + dx - BUTTON_W * 0.5, top + dy - FOOT_H * 0.5);
+        Spot { x: x.into(), y: y.into(), width: BUTTON_W.into(), height: FOOT_H.into() }
+    }
+
     pub fn view<Msg: Clone + 'static>(&self, on: impl Fn(Touch) -> Msg + Copy + 'static) -> Element<'_, Msg> {
-        let line = text(self.question.line())
-            .size(LINE_SIZE)
-            .font(cosmic::font::default())
-            .shaping(Shaping::Advanced)
-            .line_height(LineHeight::Absolute(LINE_H.into()))
-            .wrapping(Wrapping::WordOrGlyph)
-            .width(Length::Fill)
-            .class(cosmic::theme::Text::Color(Color::from_rgb(0.95, 0.97, 1.0)));
+        let said = |words: String, color: Color| {
+            text(words)
+                .size(LINE_SIZE)
+                .font(cosmic::font::default())
+                .shaping(Shaping::Advanced)
+                .line_height(LineHeight::Absolute(LINE_H.into()))
+                .wrapping(Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .class(cosmic::theme::Text::Color(color))
+        };
+        let line = said(self.question.line(), Color::from_rgb(0.95, 0.97, 1.0));
+        let note = self.note.map(|why| said(why.into(), Color::from_rgb(1.0, 0.80, 0.52)));
         let field = text_input(pt::FIELD, &self.typed)
             .id(Self::field())
             .on_input(move |words| on(Touch::Typed(words)))
@@ -140,7 +166,8 @@ impl Asked {
         .spacing(GAP)
         .height(Length::Fixed(FOOT_H))
         .align_y(Alignment::Center);
-        container(column![line, cosmic::iced::widget::space::vertical(), foot])
+        let words = column![line].push_maybe(note).spacing(GAP);
+        container(column![words, cosmic::iced::widget::space::vertical(), foot])
             .width(Length::Fixed(WIDTH))
             .height(Length::Fixed(self.height()))
             .padding(Padding::new(PAD))
@@ -222,6 +249,10 @@ pub(crate) mod tests {
     }
 
     impl Asked {
+        pub(crate) fn says(&self) -> Option<&'static str> {
+            self.note
+        }
+
         pub(crate) fn arm(&mut self) {
             self.since -= ARMS_AFTER;
         }
@@ -253,15 +284,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_keyboard_answers_with_the_word_and_never_with_enter_alone() {
+    fn the_keyboard_says_no_and_never_yes() {
         let mut asked = Asked::new(question(7));
         // the user was typing in another app
         asked.touch(Touch::Typed("sim".into()));
         assert_eq!(asked.touch(Touch::Enter), None);
         asked.arm();
         assert_eq!(asked.touch(Touch::Enter), None);
+        let before = asked.height();
+        for words in ["sim", "Yes!", "ok", "pode"] {
+            asked.touch(Touch::Typed(words.into()));
+            assert_eq!((asked.touch(Touch::Enter), asked.note), (None, Some(pt::ONLY_BY_A_CLICK)), "{words}");
+        }
+        assert!(asked.height() >= before + LINE_H && asked.buttons()[0].1 > before - PAD - FOOT_H, "the note has its own room");
         for (words, said) in [
-            ("sim", Said::Answer(true)),
             ("Não", Said::Answer(false)),
             (" abre o firefox ", Said::Request("abre o firefox".into())),
         ] {

@@ -583,6 +583,11 @@ fn publish_if_changed(tx: &watch::Sender<WmState>, state: WmState) {
 }
 
 async fn send_request_at(path: &Path, req: &WmRequest) -> io::Result<WmResponse> {
+    ask_at(path, req).await
+}
+
+/// Asks `lume-comp` for one thing, on a connection of its own.
+async fn ask_at<T: serde::de::DeserializeOwned>(path: &Path, req: &WmRequest) -> io::Result<T> {
     let mut payload = serde_json::to_string(req).map_err(io::Error::other)?;
     payload.push('\n');
 
@@ -600,11 +605,41 @@ async fn send_request_at(path: &Path, req: &WmRequest) -> io::Result<WmResponse>
                 "lume-comp closed socket before responding",
             ));
         }
-        serde_json::from_str::<WmResponse>(line.trim())
+        serde_json::from_str::<T>(line.trim())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid lume-comp response: {e}")))
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp IPC request timed out"))?
+}
+
+/// What `lume-comp` says of the last press on the window of the Dive.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct LastPress {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    /// A device of this computer pressed it and let it go, the same one, with nothing else in between.
+    #[serde(default)]
+    pub counts: bool,
+    /// Why it does not, in a word of `who_pressed.rs` of `lume-comp`.
+    #[serde(default)]
+    pub why: Option<String>,
+    /// When, as CLOCK_MONOTONIC in ms, and where on the surface.
+    #[serde(default)]
+    pub pressed: Option<(u64, f64, f64)>,
+    #[serde(default)]
+    pub released: Option<(u64, f64, f64)>,
+}
+
+/// What pressed the window of the process `pid` last. To ask spends it. A `lume-comp` that cannot tell is an error of the kind
+/// `Unsupported`.
+pub async fn last_press_at(path: &Path, pid: u32) -> io::Result<LastPress> {
+    let said: LastPress = ask_at(path, &WmRequest::DiveLastPress { pid }).await?;
+    match said.error {
+        _ if said.ok => Ok(said),
+        Some(why) if why.contains("unknown variant `dive_last_press`") => Err(io::Error::new(io::ErrorKind::Unsupported, why)),
+        why => Err(io::Error::other(why.unwrap_or_else(|| "lume-comp dive_last_press failed".into()))),
+    }
 }
 
 /// Reply to [`WmRequest::LayerGeometry`].
@@ -1525,6 +1560,7 @@ mod tests {
                         | WmRequest::DiveAcquire { .. }
                         | WmRequest::DiveTurn { .. }
                         | WmRequest::DiveTurnCheck { .. }
+                        | WmRequest::DiveLastPress { .. }
                         | WmRequest::DiveRelease { .. }
                         | WmRequest::DiveInput { .. }
                         | WmRequest::LayerGeometry { .. }
@@ -1795,6 +1831,7 @@ mod tests {
                         | WmRequest::DiveAcquire { .. }
                         | WmRequest::DiveTurn { .. }
                         | WmRequest::DiveTurnCheck { .. }
+                        | WmRequest::DiveLastPress { .. }
                         | WmRequest::DiveRelease { .. }
                         | WmRequest::DiveInput { .. }
                         | WmRequest::LayerGeometry { .. }

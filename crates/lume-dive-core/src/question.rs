@@ -184,13 +184,18 @@ impl Question {
     }
 }
 
+/// How the daemon begins to say that a click was no yes, before the word for why. The question stays open then.
+pub const NOT_COUNTED: &str = "not counted: ";
+
 /// All that the user reads of a question, in Portuguese. Another language is another module like this one.
 pub mod pt {
     use super::{Already, Deal, Does, FILE_NAME_MAX, FORM_MAX, InApp, Place, Question, TEXT_MAX, TITLE_MAX, Which, quoted};
 
     pub const YES: &str = "Sim";
     pub const NO: &str = "Não";
-    pub const FIELD: &str = "sim ou não";
+    pub const FIELD: &str = "não, ou outro pedido";
+    /// A yes that was written.
+    pub const ONLY_BY_A_CLICK: &str = "Para autorizar, clique no botão com o mouse, o touchpad ou o dedo.";
     pub const SAID_NO: &str = "Certo, não fiz.";
     pub const NO_ANSWER: &str = "Não fiz: faltou a sua resposta.";
     pub const NOT_ASKED: &str = "Não fiz: isso precisa do seu sim.";
@@ -207,6 +212,21 @@ pub mod pt {
     pub const MENU_CLOSED: &str = "Não cliquei: o menu fechou enquanto eu perguntava. Peça de novo.";
     pub const LOSES: &str = "O que não foi salvo se perde.";
     pub const ASKING: &str = "Estou esperando a sua resposta.";
+
+    /// Why a click on "Sim" did not count, by the word of `lume-comp` or of the daemon. A word that this version does not know is one more
+    /// that nobody can tell the device of: no click fails without a reason.
+    pub fn not_counted(why: &str) -> &'static str {
+        match why {
+            "bluetooth" => "Este clique não contou: não deu para confirmar o seu mouse Bluetooth. Use o touchpad, a tela ou um mouse com fio deste computador.",
+            "sidecar" => "Pelo tablet ou celular não dá para autorizar. Use o mouse, o touchpad ou a tela deste computador. Para dizer não, pode ser daí.",
+            "program" => "Este clique veio de um programa, e não conta como resposta. Use o mouse, o touchpad ou a tela deste computador.",
+            "no_tap" => "Isto não contou: toque rápido no botão, sem segurar.",
+            "mixed" | "button" | "held" | "old" | "early" | "outside" => "Este clique não contou. Clique de novo em «Sim», uma vez, com o botão esquerdo.",
+            "too_old" => "O sistema em uso ainda não sabe dizer de onde veio o clique, e sem isso o «sim» não vale. Atualize o LumeOS, saia da sessão e entre de novo.",
+            "another_window" => "Esta não é a janela do Dive que o sistema abriu, e por ela o «sim» não vale. Saia da sessão e entre de novo.",
+            _ => "Isto não contou como resposta: não deu para saber de que aparelho veio. Use o mouse, o touchpad ou a tela deste computador.",
+        }
+    }
 
     pub fn line(question: &Question) -> String {
         // Whoever asks refuses a name that is longer than its kind may be; none is cut here.
@@ -458,6 +478,22 @@ pub fn typed_answer(words: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The words of `who_pressed.rs` of lume-comp and of `pressed.rs`, and one of later.
+    #[test]
+    fn every_yes_that_does_not_count_says_why_and_what_does() {
+        let unknown = pt::not_counted("unknown");
+        for why in ["none", "locked", "of_the_future", ""] {
+            assert_eq!(pt::not_counted(why), unknown, "{why}");
+        }
+        for why in ["bluetooth", "sidecar", "program", "no_tap", "mixed", "button", "held", "old", "early", "outside", "too_old", "another_window"] {
+            let said = pt::not_counted(why);
+            assert!(said != unknown && said.ends_with('.'), "{why}");
+        }
+        for why in ["bluetooth", "sidecar", "program", "unknown"] {
+            assert!(pt::not_counted(why).contains("touchpad"), "{why}: what counts instead");
+        }
+    }
 
     fn press(what: &str) -> Question {
         Question {

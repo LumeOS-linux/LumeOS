@@ -139,6 +139,21 @@ pub struct StepEntry {
     pub detail: String,
 }
 
+/// A part of a surface, in its own logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Spot {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Spot {
+    pub fn has(&self, (x, y): (f64, f64)) -> bool {
+        (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
+    }
+}
+
 /// Request sent by `lume-dive` UI, CLI, or `lume-dived --mcp` to the daemon socket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -190,7 +205,13 @@ pub enum ClientRequest {
     /// Cancel any in-flight turn, release `lume-comp` lease, and clear ghost cursor.
     Stop,
     /// The user's answer to a [`DaemonEvent::Asked`]. Only from the HUD that shows it.
-    Answer { id: u64, go: bool },
+    Answer {
+        id: u64,
+        go: bool,
+        /// Where "Sim" is on the surface that shows it. A yes counts only for a click in there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Spot>,
+    },
     /// Add or replace click-through overlay items on the screen.
     OverlayAdd { items: Vec<OverlayItem> },
     /// Remove all active click-through overlay items.

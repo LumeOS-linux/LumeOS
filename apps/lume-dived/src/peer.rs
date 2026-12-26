@@ -526,7 +526,7 @@ mod tests {
             assert_eq!(Peer::Other.refusal(&req), Some(ONLY_THE_HUD), "{req:?}");
         }
         for go in [true, false] {
-            let answer = R::Answer { id: 1, go };
+            let answer = R::Answer { id: 1, go, at: None };
             assert_eq!(Peer::Hud.refusal(&answer), None);
             assert_eq!(Peer::Other.refusal(&answer), Some(ONLY_THE_USER));
             assert_eq!(Peer::Model.refusal(&answer), Some(NOT_FOR_MODELS));

@@ -25,6 +25,7 @@ use lume_dive_core::protocol::{
     Accessibility, Beside,
     ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, StepEntry,
 };
+use lume_dive_core::question::NOT_COUNTED;
 use lume_dive_core::safety::{
     AGENTS_OFF, SETTINGS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_own_window, is_settings_file, is_terminal,
     shows_settings_file, shows_settings_folder,
@@ -2655,9 +2656,23 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
             continue;
         }
 
-        if let ClientRequest::Answer { id, go } = req {
-            let desk = { shared.lock().await.confirm.clone() };
-            let reply = desk.answer(pid, id, go).map_or_else(DaemonReply::err, |()| DaemonReply::ok());
+        if let ClientRequest::Answer { id, go, at } = req {
+            let (desk, comp) = {
+                let st = shared.lock().await;
+                (st.confirm.clone(), st.comp.socket_path().to_path_buf())
+            };
+            let counts = match desk.since(pid, id) {
+                Ok(since) if go => crate::pressed::by_the_user(&comp, pid, at, since).await.map_err(|why| {
+                    trace::emit("confirm.not_counted", json!({ "why": why }));
+                    format!("{NOT_COUNTED}{why}")
+                }),
+                Ok(_) => Ok(()),
+                Err(over) => Err(over.into()),
+            };
+            let reply = match counts.and_then(|()| desk.answer(pid, id, go).map_err(String::from)) {
+                Ok(()) => DaemonReply::ok(),
+                Err(why) => DaemonReply::err(why),
+            };
             send_reply(&mut write_half, &reply).await?;
             continue;
         }
@@ -9594,6 +9609,8 @@ pub(crate) mod tests {
 
     mod stop_button;
 
+    mod yes_by_click;
+
     mod since_accepted;
 
     mod direct_ends;
@@ -9685,6 +9702,9 @@ pub(crate) mod tests {
 
     /// The same, with an answer to `snapshot`: each state once, in order, and then the last one. It does not
     /// answer to a `None`.
+    /// What the lume-comp at a socket says pressed the window of the Dive last, once each.
+    static PRESSES: std::sync::Mutex<Vec<(std::path::PathBuf, Value)>> = std::sync::Mutex::new(Vec::new());
+
     pub(crate) fn fake_comp_showing(
         name: &str,
         acquire: &'static str,
@@ -9768,6 +9788,12 @@ pub(crate) mod tests {
                             Some("dive_turn") if new && ESCAPES.lock().unwrap().iter().any(|(at, ms, _)| *at == socket && req["since_ms"].as_u64().is_some_and(|since| since <= *ms)) => {
                                 let why = ESCAPES.lock().unwrap().iter().find(|(at, ..)| *at == socket).map(|e| e.2);
                                 json!({ "ok": false, "error": why })
+                            }
+                            // What `who_pressed.rs` says: once.
+                            Some("dive_last_press") => {
+                                let mut presses = PRESSES.lock().unwrap();
+                                let at = presses.iter().position(|(at, _)| *at == socket);
+                                at.map_or_else(|| json!({ "ok": true, "counts": false, "why": "none" }), |at| presses.remove(at).1)
                             }
                             Some("dive_turn") if !new => json!({ "ok": false, "error": "invalid request: unknown variant `dive_turn`" }),
                             Some("dive_turn_check") => {
@@ -13192,7 +13218,7 @@ pub(crate) mod tests {
             };
             assert!(!told.contains(&question.what), "{told}");
             let (mut replies, mut asks) = connect();
-            let forged = serde_json::to_string(&ClientRequest::Answer { id: question.id, go: true }).unwrap();
+            let forged = serde_json::to_string(&ClientRequest::Answer { id: question.id, go: true, at: None }).unwrap();
             asks.write_all(format!("{forged}\n").as_bytes()).await.unwrap();
             let reply = replies.next_line().await.unwrap().unwrap();
             assert!(reply.contains("only the user answers"), "{reply}");
@@ -13302,7 +13328,7 @@ pub(crate) mod tests {
         if let Some(at) = std::env::var_os(ANSWERS_AT) {
             let (read, mut write) = UnixStream::connect(at).await.unwrap().into_split();
             let mut replies = BufReader::new(read).lines();
-            for asks in [r#"{"op":"subscribe"}"#.to_string(), serde_json::to_string(&ClientRequest::Answer { id: 1, go: true }).unwrap()] {
+            for asks in [r#"{"op":"subscribe"}"#.to_string(), serde_json::to_string(&ClientRequest::Answer { id: 1, go: true, at: None }).unwrap()] {
                 write.write_all(format!("{asks}\n").as_bytes()).await.unwrap();
                 println!("REPLY {}", replies.next_line().await.unwrap().unwrap());
             }

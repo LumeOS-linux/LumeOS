@@ -49,6 +49,10 @@ pub enum WmRequest {
     DiveTurnCheck {
         turn: u64,
     },
+    /// What pressed the window of the Dive last, which is the process `pid`. `lume-comp` tells it once.
+    DiveLastPress {
+        pid: u32,
+    },
     DiveRelease {
         lease_id: u64,
     },
