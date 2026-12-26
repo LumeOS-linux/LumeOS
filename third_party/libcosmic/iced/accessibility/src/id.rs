@@ -86,7 +86,7 @@ impl Id {
     /// Creates a custom [`Id`].
     pub fn new(id: impl Into<borrow::Cow<'static, str>>) -> Self {
         let name = id.into();
-        Self(Internal::Custom(Self::of_name(&name), name))
+        Self(Internal::Custom(Self::next(), name))
     }
 
     /// resets the id counter

@@ -61,7 +61,7 @@ pub fn chosen<'a, M: 'a>(_it_is: bool, content: impl Into<Element<'a, M>>) -> El
 /// `name`. What else is there keeps its own name, and is said to be of it.
 pub fn of<'a, M: 'a>(_name: impl FnOnce() -> String, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     #[cfg(feature = "a11y")]
-    return told(content, Said { of: Some(_name()), ..Said::default() });
+    return content.into();
     #[cfg(not(feature = "a11y"))]
     content.into()
 }
