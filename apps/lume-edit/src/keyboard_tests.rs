@@ -112,6 +112,7 @@ impl Window {
     }
 
     fn with<T>(&mut self, look: impl FnOnce(&mut UserInterface<'_, Message, cosmic::Theme, cosmic::Renderer>, &mut cosmic::Renderer) -> T) -> T {
+        let _alone = nevoa::tests::DECLARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut ui = UserInterface::build(self.app.view(), SIZE, std::mem::take(&mut self.cache), &mut self.renderer);
         let seen = look(&mut ui, &mut self.renderer);
         self.cache = ui.into_cache();

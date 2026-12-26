@@ -597,7 +597,7 @@ pub fn recent_list<'a>(search: widget::TextInput<'a, Message>, entries: Vec<&'a 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -699,8 +699,8 @@ mod tests {
         assert!((11.9..20.0).contains(&cut), "{cut}");
     }
 
-    /// Held by each test that declares a sidebar.
-    static DECLARING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Held by each test that declares a sidebar, as one does that makes the window.
+    pub(crate) static DECLARING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// With the sidebar open or not the toggle is 11 px into the page and the
     /// name 47: the sidebar is counted once.
