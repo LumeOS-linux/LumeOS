@@ -283,7 +283,7 @@ async fn a_stop_with_the_space_down_presses_no_button() {
         let shared = acting(&sock);
         {
             let mut st = shared.lock().await;
-            st.wm_state.windows[0].id = "slow-space".into();
+            (st.wm_state.windows[0].id, st.wm_state.windows[0].app_id) = ("slow-space".into(), "google-chrome".into());
             st.wm_state.focused_window = Some("slow-space".into());
         }
         let text = if space == Space::Up { "type \"a b\"\n" } else { "type \"a b c d e f g h i j k l m n o p\"\n" };
@@ -508,7 +508,7 @@ async fn the_request_after_one_that_ended_with_a_key_down_writes() {
         let shared = acting(&sock);
         let mut scene = {
             let mut st = shared.lock().await;
-            st.wm_state.windows[0].id = "slow-space".into();
+            (st.wm_state.windows[0].id, st.wm_state.windows[0].app_id) = ("slow-space".into(), "google-chrome".into());
             st.wm_state.focused_window = Some("slow-space".into());
             Scene::empty(1, Some(&st.wm_state.windows[0]), "")
         };

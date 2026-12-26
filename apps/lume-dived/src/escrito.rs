@@ -669,8 +669,8 @@ mod tests {
             }
             for (name, holds) in STAYS {
                 let (lines, acts, _, summary) = asked_of(&format!("{by:?}-{name}").replace(['(', ')', '"'], "-"), by, holds, false).await;
-                // Where nobody can read it the question says so, and the end does not say what went out. Of a button without a name it is not known that it sends.
-                let is_unseen = name == "never-told" && by != By::Click("");
+                // Where nobody can read it the question says so, and the end does not say what went out. So it is with a button without a name behind a text of the Dive.
+                let is_unseen = name == "never-told";
                 let says_so = lines.first().is_some_and(|line| line.starts_with("Não consigo ler o texto desta janela. Confira antes: "));
                 if (lines.len(), acts, says_so) != (1, 1, is_unseen) || is_unseen && summary.contains("Enviei") {
                     wrong.push(format!("{by:?} {name}: {lines:?}, {acts}: {summary}"));

@@ -892,7 +892,7 @@ pub(crate) mod tests {
         let still = || mostra("1", SITE, Some(&campo()), &[]);
         for (name, act) in [("click", click(&botao())), ("enter", tecla(&["Return"])), ("ctrl-l", tecla(&["ctrl", "l"])), ("ctrl-tab", tecla(&["ctrl", "Tab"])), ("save", tecla(&["ctrl", "s"])), ("paste", tecla(&["ctrl", "v"])), ("up", tecla(&["Up"])), ("down-a-page", tecla(&["Page_Down"])), ("space", tecla(&["space"]))] {
             for ms in [0, 50, 700] {
-                let (shared, ..) = vista(&format!("{name}-{ms}"), Some(still())).await;
+                let (shared, ..) = vista_de("google-chrome", &format!("{name}-{ms}"), Some(still())).await;
                 assert!(vai(&shared, &act).await.is_ok(), "{name}");
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 for next in [texto(), tecla(&["Return"]), click(&botao()), click(&campo())] {
