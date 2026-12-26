@@ -22,7 +22,7 @@ use crate::scene::{Element, Olhar, SceneClient};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
 use crate::worker_pool::WarmWorkerPool;
-use crate::{doing, escrito, porta, refusal, sistema, tecla, trace, trava};
+use crate::{doing, escrito, espaco, porta, refusal, sistema, tecla, trace, trava};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
 const TELLS_EVERY: usize = 25;
@@ -730,7 +730,8 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
             Some(id) => Ok(vec![id.clone()]),
             None => {
                 refresh_windows(shared).await;
-                takers(&mut *shared.lock().await, &ops, None)
+                // It lies over the window in front, which would be asked about first.
+                if !is_of_a_scene && espaco::goes_to_the_launcher(shared).await { Ok(vec![SCREEN.into()]) } else { takers(&mut *shared.lock().await, &ops, None) }
             }
         };
         let went = match to {
@@ -1258,6 +1259,9 @@ async fn first_of(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windo
             De::Texto(passe) | De::TextoDaCena(passe) | De::Larga(passe) => {
                 // What it was let out for, once more before each part.
                 presas = shared.lock().await.presas.clone();
+                if id == SCREEN && matches!(de, De::Texto(_)) && !espaco::is_the_launcher(shared).await {
+                    return Err(espaco::NO_LAUNCHER.into());
+                }
                 trava::deixa(shared, &Vai::Entrada { ops: &ops, presas: &presas, janela: id }, de).await?;
                 passe
             }

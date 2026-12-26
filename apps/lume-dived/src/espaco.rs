@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Where a text with a space may go. A space presses the button that has the keyboard, and a box may come up under a text at any time. In a browser
+//! the Dive takes the keyboard off that button before the key comes up, see `brake::off_the_button`. In any other app it cannot, and some press
+//! on the way down already: so nothing with a space goes there, but for the few apps of the list, and that is known before the first letter.
+//!
+//! What is no window has one name here: the launcher, the menus of the bar, the switcher, where one letter closes a window. So letters go only to
+//! the launcher, only when the Dive opened it for this request, and only while lume-comp says that it is there. Who has the keyboard it does not
+//! say: a switcher that the user brings up over the launcher may get a part of the text before it is seen.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use lume_dive_core::config::Asks as When;
+use lume_dive_core::keys;
+use lume_wm::{WmState, WmWindow};
+use tokio::sync::Mutex;
+
+use crate::actions;
+use crate::daemon::{SharedState, app_of_lumeos};
+use crate::direct::SCREEN;
+use crate::pergunta::{Act, acts_of, as_shortcuts, runs_commands};
+use crate::porta::Vai;
+
+/// The apps of LumeOS where no button takes a space. One that is measured comes in with its name, and one that fails goes out.
+const APPS: &[&str] = &["lume-edit"];
+/// The same for the launcher.
+const LAUNCHER: bool = true;
+/// And for a terminal. Where the user keeps the Dive out of them, as it is out of the box, that is told in its own words.
+const TERMINALS: bool = false;
+
+/// The layer of the launcher, see `lume-launcher-ui`.
+const NAMESPACE: &str = "lume_launcher_rs";
+/// How long lume-comp may take to say that it is there.
+const TOLD_IN: Duration = Duration::from_millis(100);
+
+const NO_SPACE: &str = "refused: in this app a space may press a button that comes up under the text, so a text with a space does not go there, in whole or in parts, and no key space into a field. Nothing was typed. \
+     If the same service has a page, open that in the browser with open. If not, tell the user so with say, and stop. The app:";
+pub(crate) const NO_LAUNCHER: &str = "refused: no letter goes to the bar, the switcher or a launcher that the Dive did not open for this task. Nothing was typed there. To open an app write open \"Name\", or press super+space first";
+/// What the user reads when the model insists.
+const SAYS_NO_LAUNCHER: &str = "Parei: não escrevo na barra, na troca de janelas nem no lançador que não fui eu a abrir. Peça-me para abrir o programa pelo nome.";
+
+/// What the user reads when the model insists on what was turned down for `why`.
+pub(crate) fn says(why: &str) -> Option<String> {
+    if why.contains(NO_LAUNCHER) {
+        return Some(SAYS_NO_LAUNCHER.into());
+    }
+    let (_, app) = why.split_once(NO_SPACE)?;
+    Some(format!("Não escrevi nada em {}: ali um espaço pode apertar um botão que abra a meio. Escrevo frases no navegador, no Editor e no lançador; se houver o mesmo serviço numa página, peça para abri-la no navegador.", app.trim()))
+}
+
+/// To call before anything is asked about `vai`: no yes makes it right.
+pub(crate) async fn confere(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> Result<(), String> {
+    let (id, writes, has_space, is_a_key) = match vai {
+        Vai::Texto { tudo, janela, .. } => (*janela, true, tudo.contains(' '), false),
+        Vai::Entrada { ops, presas, janela } => {
+            let acts = acts_of(&as_shortcuts(ops, presas), presas.ponteiro);
+            let text = |act: &Act| if let Act::Text(text) = act { Some(text.contains(' ')) } else { None };
+            // With nothing but Shift a key is a letter.
+            let key = |act: &Act| if let Act::Keys(names) = act { letter(names) } else { None };
+            let is_a_key = acts.iter().any(|act| key(act) == Some("space"));
+            (*janela, acts.iter().any(|act| text(act).is_some() || key(act).is_some()), acts.iter().any(|act| text(act) == Some(true)) || is_a_key, is_a_key)
+        }
+        _ => return Ok(()),
+    };
+    if !writes || !has_space && id != SCREEN {
+        return Ok(());
+    }
+    if id == SCREEN {
+        return if is_the_launcher(shared).await { Ok(()) } else { Err(NO_LAUNCHER.into()) };
+    }
+    let (client, wm, when) = {
+        let st = shared.lock().await;
+        (st.scene_client.clone(), st.wm_state.clone(), st.asks_when())
+    };
+    let Some(window) = wm.windows.iter().find(|w| w.id == id) else { return Ok(()) };
+    if takes(window) || runs_commands(window) && when == When::AlwaysNeverTerminal {
+        return Ok(());
+    }
+    if actions::is_browser(&window.app_id) {
+        return Ok(());
+    }
+    if is_a_key && client.olha(window, &wm).await.is_some_and(|olhar| olhar.campo().is_none()) {
+        // It is told of no field, so this is a key like any other, and asked about as ever.
+        return Ok(());
+    }
+    Err(format!("{NO_SPACE} «{}»", called(window)))
+}
+
+/// The key that `names` write, alone or with Shift.
+fn letter(names: &[&'static str]) -> Option<&'static str> {
+    let mut plain = names.iter().copied().filter(|name| !keys::is_shift(name));
+    let one = plain.next().filter(|_| plain.next().is_none())?;
+    (one == "space" || one.len() == 1 || one.starts_with(|c: char| c.is_ascii_lowercase()) && one.chars().all(|c| c.is_ascii_lowercase())).then_some(one)
+}
+
+/// Whether a text with a space goes to `w` without a word.
+pub(crate) fn takes(w: &WmWindow) -> bool {
+    lumeos(w).is_some_and(|name| APPS.contains(&name)) || TERMINALS && runs_commands(w)
+}
+
+fn lumeos(w: &WmWindow) -> Option<&'static str> {
+    #[cfg(test)]
+    if let Some(name) = APPS.iter().chain(&["lume-edit", "lume-files", "lume-settings"]).copied().find(|name| w.app_id.strip_prefix("test:") == Some(*name)) {
+        return Some(name);
+    }
+    app_of_lumeos(w)
+}
+
+/// As the user knows it. Never the title, which may be of what is open.
+fn called(w: &WmWindow) -> String {
+    let id = w.app_id.trim();
+    let last = id.rsplit('.').next().filter(|last| !last.is_empty()).unwrap_or(id);
+    if last.is_empty() { "este programa".into() } else { last.to_string() }
+}
+
+/// The Dive pressed what opens the launcher. It may have closed one that was open, and that is asked about in [`is_the_launcher`].
+pub(crate) fn opened(st: &mut SharedState, keys: &[String]) {
+    if keys::combo(keys).is_some_and(|names| matches!(&names[..], [key, "space"] if keys::is_super(key))) {
+        st.lancador = Some(st.turns);
+    }
+}
+
+/// Whether what is written now is for the launcher, which the Dive opened for this request, and lume-comp says that it is there.
+pub(crate) async fn is_the_launcher(shared: &Arc<Mutex<SharedState>>) -> bool {
+    #[cfg(test)]
+    let there = tests::LAYER.with_borrow(|layer| layer.as_ref().map(|layer| layer()));
+    #[cfg(not(test))]
+    let there: Option<bool> = None;
+    // Most tests write to what is no window, and tell nothing of a launcher.
+    #[cfg(test)]
+    if there.is_none() {
+        return true;
+    }
+    let is_ours = {
+        let st = shared.lock().await;
+        st.lancador == Some(st.turns)
+    };
+    LAUNCHER && is_ours && match there {
+        Some(there) => there,
+        None => tokio::time::timeout(TOLD_IN, lume_wm::lume_comp::layer_geometry(NAMESPACE)).await.is_ok_and(|told| told.is_ok()),
+    }
+}
+
+/// The same before the first letter, where the window in front is not to be asked about instead.
+pub(crate) async fn goes_to_the_launcher(shared: &Arc<Mutex<SharedState>>) -> bool {
+    let st = shared.lock().await;
+    if st.lancador != Some(st.turns) {
+        return false;
+    }
+    drop(st);
+    is_the_launcher(shared).await
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::confirm::tests::cards;
+    use crate::daemon::tests::{inputs, window};
+    use crate::direct::tests::{sent, turn_of, typed, writes};
+    use crate::scene::tests::{OLHAR, campo, mostra};
+
+    thread_local! {
+        /// Whether the launcher is there.
+        pub(crate) static LAYER: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn only_a_key_that_writes_is_a_letter() {
+        for (names, is) in [(vec!["space"], Some("space")), (vec!["q"], Some("q")), (vec!["Shift_L", "q"], Some("q")), (vec!["comma"], Some("comma")), (vec!["Control_L", "q"], None), (vec!["Return"], None), (vec!["Tab"], None), (vec!["Super_L", "space"], None), (vec!["Left"], None), (vec!["F5"], None)] {
+            assert_eq!(letter(&names), is, "{names:?}");
+        }
+    }
+
+    /// Nothing of a text with a space goes to an app that nobody measured, and nobody is asked. What has none is asked about where the app does not
+    /// say where the keyboard is, and all that writes nothing is as it was.
+    #[tokio::test]
+    async fn a_text_with_a_space_goes_only_where_no_button_takes_it() {
+        const DONE: &str = "done \"Feito.\"\n";
+        // What the model writes twice; whether the app says that a field has the keyboard; what is typed, how many questions come, and whether it ends
+        // with why.
+        for (name, app, reply, field, types, asks, ends) in [
+            ("office", "libreoffice-writer", "type \"bom dia\"\n", false, "", 0, true),
+            ("tells-its-field", "org.gnome.Notes", "type \"bom dia\"\n", true, "", 0, true),
+            ("electron", "teams-for-linux", "type \"bom dia\"\n", true, "", 0, true),
+            ("files", "test:lume-files", "type \"bom dia\"\n", false, "", 0, true),
+            ("settings", "test:lume-settings", "type \"bom dia\"\n", false, "", 0, true),
+            ("key", "org.gnome.Notes", "press space\n", true, "", 0, true),
+            ("held", "org.gnome.Notes", "press shift+space\n", true, "", 0, true),
+            ("editor", "test:lume-edit", "type \"bom dia\"\n", false, "bom dia", 0, false),
+            ("browser", "firefox", "type \"bom dia\"\n", true, "bom dia", 0, false),
+            ("word", "org.gnome.Notes", "type \"oi\"\n", true, "oi", 0, false),
+            ("word-untold", "libreoffice-writer", "type \"oi\"\n", false, "", 1, false),
+            ("click", "libreoffice-writer", "scroll 100 50 0 200\n", false, "", 0, false),
+        ] {
+            let name = format!("espaco-{name}");
+            let (cli, mind) = writes(&name, &[&[reply], if ends { &[reply] } else { &[DONE] }, &[DONE], &[DONE], &[DONE]], false);
+            let (shared, seen, task) = turn_of(&name, "escreve bom dia", mind).await;
+            let mut asked_for = {
+                let mut st = shared.lock().await;
+                st.config.asks = lume_dive_core::config::Asks::Always;
+                st.wm_state = WmState { focused_window: Some("1".into()), windows: vec![window("1", app, (0, 0, 800, 600), true)], ..WmState::default() };
+                cards(&st)
+            };
+            let mut there = crate::scene::Scene::empty(1, None, "");
+            (there.window_id, there.app_id) = ("1".into(), app.into());
+            let its = crate::scene::Element { states: campo().states | 1 << crate::scene::STATE_FOCUSED, page: (app == "firefox").then_some(1.0), ..campo() };
+            if field {
+                there.elements = vec![its.clone()];
+            }
+            actions::tests::describe_screen(Some(there));
+            OLHAR.set(Some(Box::new(move |id| Some(mostra(id, None, field.then_some(&its), &[])))));
+            let mut questions = 0;
+            let mut ended = std::pin::pin!(crate::direto::tests::ends(&shared, task));
+            let (_, _, said) = loop {
+                tokio::select! {
+                    ended = &mut ended => break ended,
+                    Some((_, answer)) = asked_for.recv() => {
+                        questions += 1;
+                        tokio::time::sleep(crate::confirm::TOO_SOON + Duration::from_millis(20)).await;
+                        answer.send(false).unwrap();
+                    }
+                }
+            };
+            OLHAR.take();
+            actions::tests::describe_screen(None);
+            let heard = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            let text: String = sent(&seen).iter().filter_map(typed).collect();
+            assert_eq!((text.as_str(), questions), (types, asks), "{name}: {heard}");
+            assert_eq!(heard.contains("in this app a space may press a button"), ends, "{name}: {heard}");
+            assert!(!ends || inputs(&seen) == 0, "{name}");
+            assert_eq!(said.starts_with("Não escrevi nada em «"), ends, "{name}: {said}");
+        }
+    }
+
+    /// Out of the box no text goes to a terminal, and the user reads so. With that turned off a space does not go there either.
+    #[tokio::test]
+    async fn a_terminal_is_turned_down_in_its_own_words() {
+        use lume_dive_core::config::Asks;
+        let free = crate::porta::Presas::default();
+        for (name, asks, tells) in [("kept-out", Asks::AlwaysNeverTerminal, false), ("let-in", Asks::Always, true)] {
+            let (sock, seen) = crate::daemon::tests::fake_comp(&format!("espaco-terminal-{name}"), "ok");
+            let shared = crate::daemon::tests::acting(&sock);
+            {
+                let mut st = shared.lock().await;
+                st.config.asks = asks;
+                st.wm_state = WmState { focused_window: Some("1".into()), windows: vec![window("1", "foot", (0, 0, 800, 600), true)], ..WmState::default() };
+            }
+            let why = crate::porta::passes(&shared, &Vai::Texto { tudo: "ls -la", presas: &free, janela: "1" }).await.unwrap_err();
+            assert_eq!((why.contains(NO_SPACE), inputs(&seen)), (tells, 0), "{name}: {why}");
+            assert!(tells || why == lume_dive_core::safety::TERMINALS_OFF, "{name}: {why}");
+        }
+    }
+
+    /// Letters go to the launcher alone, when the Dive opened it for this request and as long as it is there.
+    #[tokio::test]
+    async fn letters_go_to_the_launcher_that_the_dive_opened_and_to_nothing_else_of_the_shell() {
+        const DONE: &str = "done \"Feito.\"\n";
+        const OPENS: &str = "press super+space\n";
+        // The replies, until how many inputs the launcher is there, what is typed, and what the user reads.
+        for (name, replies, lasts, types, reads) in [
+            ("ours", vec![OPENS, "type \"bom q\"\n"], usize::MAX, "bom q", None),
+            ("of-the-user", vec!["type \"bom q\"\n", "type \"qm\"\n"], usize::MAX, "", Some(SAYS_NO_LAUNCHER)),
+            ("a-letter", vec!["press q\n", "press m\n"], usize::MAX, "", Some(SAYS_NO_LAUNCHER)),
+            ("closed-by-it", vec![OPENS, "type \"qm\"\n", "type \"qm\"\n"], 0, "", Some(SAYS_NO_LAUNCHER)),
+            ("closes", vec![OPENS, "type \"bomq\"\n"], 2, "bo", None),
+        ] {
+            let name = format!("lancador-{name}");
+            let next: Vec<[&str; 1]> = replies.into_iter().map(|one| [one]).collect();
+            let replies: Vec<&[&str]> = next.iter().map(|one| &one[..]).chain([&[DONE][..], &[DONE], &[DONE]]).collect();
+            let (cli, mind) = writes(&name, &replies, false);
+            let (shared, seen, task) = turn_of(&name, "escreve", mind).await;
+            // No window has the keyboard.
+            shared.lock().await.wm_state = WmState::default();
+            let counts = Arc::clone(&seen);
+            LAYER.set(Some(Box::new(move || inputs(&counts) < lasts)));
+            let (_, _, said) = crate::direto::tests::ends(&shared, task).await;
+            LAYER.set(None);
+            let heard = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            let text: String = sent(&seen).iter().filter_map(typed).collect();
+            assert_eq!(text, types, "{name}: {heard}");
+            assert!(reads.is_none_or(|reads| said == reads), "{name}: {said}");
+        }
+    }
+}
