@@ -2849,6 +2849,8 @@ pub(crate) mod tests {
             ("same", chat, chat, WRITES, "done \"Feito.\"\n", 0, Some("the address of the one that was there")),
             ("closed", text, first, WRITES, WRITES, 2, Some("had no window")),
         ] {
+            let has_space = name == "space";
+            let shown = move |all: Shown| if has_space { direct::tests::in_chrome(showing(all)) } else { showing(all) };
             let name = format!("shows-{name}");
             let dir = std::env::temp_dir().join(format!("lume-dived-shows-{}-{name}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
@@ -2860,14 +2862,14 @@ pub(crate) mod tests {
             let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
             shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "prova".into(), command: bin.to_string_lossy().into_owned() }];
             let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
-            daemon::tests::after_inputs(&sock, 0, showing(before));
+            daemon::tests::after_inputs(&sock, 0, shown(before));
             tokio::spawn(async move {
                 while !ran.exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 *pages.lock().unwrap() = then;
-                daemon::tests::after_inputs(&sock, 0, showing(then));
+                daemon::tests::after_inputs(&sock, 0, shown(then));
             });
             let (_, _, summary) = ends(&shared, task).await;
             let to: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap_or_default().into()).collect();
@@ -3377,6 +3379,7 @@ pub(crate) mod tests {
         type Says = fn(&str) -> Option<String>;
         const FIRST: &str = "bom dia pessoal";
         let (paper, chat): (Shown, Shown) = (&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, false)]);
+        let showing = |all: Shown| direct::tests::in_chrome(showing(all));
         let lost: Says = |typed| Some(typed.chars().skip(4).collect());
         let all: Says = |typed| Some(typed.into());
         let end = || Act::Press { keys: vec!["end".into()] };
@@ -3633,6 +3636,8 @@ pub(crate) mod tests {
             // a menu is no window
             ("menu", false, None, shows(vec![window("1", own, true)]), "press f5\nclick 100 50\n", 1, 1, false),
         ] {
+            let shown = |wm: lume_wm::WmState| if name == "erases-space" { direct::tests::in_chrome(wm) } else { wm };
+            let (before, then) = (shown(before.unwrap_or_else(|| shows(vec![window("1", own, true)]))), shown(then));
             let name = format!("came-up-{name}");
             let done: &[&str] = &["done \"Feito.\"\n"];
             let (cli, mind) = direct::tests::writes(&name, &[&[reply], &[reply], done, done], false);
@@ -3640,7 +3645,7 @@ pub(crate) mod tests {
             std::fs::write(&cli.bin, script).unwrap();
             let (shared, seen, task) = direct::tests::turn_of(&name, "salva", mind).await;
             let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
-            daemon::tests::after_inputs(&sock, 0, before.unwrap_or_else(|| shows(vec![window("1", own, true)])));
+            daemon::tests::after_inputs(&sock, 0, before);
             let asked = format!("{}.asked", cli.bin);
             if thinks {
                 let asked = asked.clone();
@@ -4058,6 +4063,9 @@ pub(crate) mod tests {
         let (shared, seen, task) = direct::tests::turn_of(name, "aperta a tecla", mind).await;
         {
             let mut st = shared.lock().await;
+            if name.starts_with("short-") {
+                st.wm_state = direct::tests::in_chrome(std::mem::take(&mut st.wm_state));
+            }
             st.wm_state.windows[0].id = id.into();
             st.wm_state.focused_window = Some(id.into());
         }
@@ -4549,6 +4557,7 @@ pub(crate) mod tests {
             let name = format!("caixa-espaco-{name}");
             let (_cli, mind) = direct::tests::writes(&name, &[&["type \"bo dia\"\n"], &["type \"mais isto\"\n"], &["done \"Escrevi.\"\n"]], false);
             let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            direct::tests::to_chrome(&shared).await;
             let sent = Arc::clone(&seen);
             let space = move |pressed: bool| direct::tests::sent(&sent).iter().any(|op| op["keysym"] == "space" && op["pressed"] == pressed);
             LETTERS.set(Some(Box::new(|| Some(2))));
@@ -4571,6 +4580,7 @@ pub(crate) mod tests {
             let name = format!("caixa-tarde-{name}");
             let (_cli, mind) = direct::tests::writes(&name, &[&["type \"bo dia\"\n"], &["done \"Escrevi.\"\n"], &["done \"Escrevi.\"\n"]], false);
             let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            direct::tests::to_chrome(&shared).await;
             let (sent, down) = (Arc::clone(&seen), std::cell::Cell::new(None::<Instant>));
             LETTERS.set(Some(Box::new(|| None)));
             // When the space came to the fake.
@@ -4846,7 +4856,7 @@ pub(crate) mod tests {
         // What the model writes in each reply; when the page tells of itself; whether the keyboard and the things of the list are of the browser; how
         // many inputs go out, and what the user reads: nothing of it for one that just ends.
         for (name, app, replies, tells, beside, inputs, reads) in [
-            ("text", "firefox", vec!["type \"bom dia\"\n", "type \"bom dia\"\n"], NEVER, false, 0, Some(SAYS_MUTE)),
+            ("text", "google-chrome", vec!["type \"bom dia\"\n", "type \"bom dia\"\n"], NEVER, false, 0, Some(SAYS_MUTE)),
             ("word", "firefox", vec!["type \"oi\"\n", "click 100 50\n"], NEVER, false, 0, Some(SAYS_MUTE)),
             ("enter", "firefox", vec!["press enter\n", "press space\n"], NEVER, false, 0, Some(SAYS_MUTE)),
             ("keys", "firefox", vec!["press ctrl+a\n", "press ctrl+v\n"], NEVER, false, 0, Some(SAYS_MUTE)),
@@ -4857,7 +4867,7 @@ pub(crate) mod tests {
             // Something was done in between.
             ("in-between", "firefox", vec!["press enter\n", "press ctrl+t\n", "press enter\n"], NEVER, false, 1, None),
             // Two letters are one input, and a space is two: down and up.
-            ("bar", "firefox", vec!["type \"bom dia\"\n"], NEVER, true, 6, None),
+            ("bar", "google-chrome", vec!["type \"bom dia\"\n"], NEVER, true, 6, None),
             ("tab", "firefox", vec!["press ctrl+t\n"], NEVER, false, 1, None),
             ("wheel", "firefox", vec!["scroll 100 50 0 200\n"], NEVER, false, 1, None),
             ("of-the-browser", "firefox", vec!["click 100 50\n"], NEVER, true, 1, None),
@@ -4870,7 +4880,7 @@ pub(crate) mod tests {
             ("another-app", "org.app", vec!["type \"oi\"\n"], NEVER, false, 1, None),
         ] {
             let name = format!("muda-{name}");
-            let insists = reads.is_some();
+            let (insists, is_browser) = (reads.is_some(), crate::actions::is_browser(app));
             let next: Vec<[&str; 1]> = replies.into_iter().map(|one| [one]).collect();
             let replies: Vec<&[&str]> = next.iter().map(|one| &one[..]).chain([&[DONE][..], &[DONE], &[DONE]]).collect();
             let (cli, mind) = direct::tests::writes(&name, &replies, false);
@@ -4881,7 +4891,7 @@ pub(crate) mod tests {
             (there.window_id, there.app_id, there.elements) = ("1".into(), app.into(), vec![element("Guia", 200.0, 100.0, false)]);
             crate::actions::tests::describe_screen(Some(there));
             BESIDE.set(beside);
-            BAR.set(Some(Box::new(move |_| Some(app == "firefox"))));
+            BAR.set(Some(Box::new(move |_| Some(is_browser))));
             let asked_first = std::rc::Rc::new(std::cell::Cell::new(None::<Instant>));
             let first = std::rc::Rc::clone(&asked_first);
             TELLS.set(Some(Box::new(move || {
@@ -4893,8 +4903,8 @@ pub(crate) mod tests {
             let field = crate::scene::Element { page: (!beside).then_some(1.0), ..campo() };
             OLHAR.set(Some(Box::new(move |id| {
                 let is_told = tells == 0 || tells != NEVER && asked_first.get().is_some_and(|at| at.elapsed() >= Duration::from_millis(tells));
-                let there = mostra(id, is_told.then_some("https://chat.com/c/1"), (is_told || beside || app != "firefox").then_some(&field), &[]);
-                Some(if app == "firefox" { of_a_browser(there) } else { there })
+                let there = mostra(id, is_told.then_some("https://chat.com/c/1"), (is_told || beside || !is_browser).then_some(&field), &[]);
+                Some(if is_browser { of_a_browser(there) } else { there })
             })));
             let (_, ok, summary) = ends(&shared, task).await;
             (OLHAR.take(), TELLS.take(), BAR.take());
@@ -4904,7 +4914,7 @@ pub(crate) mod tests {
             let is_asked = tokio::time::timeout(Duration::from_millis(1), cards.recv()).await.is_ok();
             let is = (daemon::tests::inputs(&seen), is_asked, !ok && summary == SAYS_MUTE);
             let hears = asked.lines().skip(1).any(|heard| heard.contains("does not tell the Dive what is on this page"));
-            let should_hear = tells == NEVER && !beside && app == "firefox" && !["muda-tab", "muda-wheel", "muda-closes"].contains(&&*name);
+            let should_hear = tells == NEVER && !beside && is_browser && !["muda-tab", "muda-wheel", "muda-closes"].contains(&&*name);
             // All of it is in the bar, and the space did not send the keyboard elsewhere.
             let ops = direct::tests::sent(&seen);
             let letters: String = ops.iter().filter_map(direct::tests::typed).collect();
@@ -4953,6 +4963,7 @@ pub(crate) mod tests {
             let name = format!("google-{site:?}");
             let (cli, mind) = direct::tests::writes(&name, &[&["type \"bom dia\"\n"], &["type \"bom dia\"\n"], &["done \"Feito.\"\n"]], false);
             let (shared, seen, task) = direct::tests::turn_of(&name, "escreve bom dia na ata", mind).await;
+            direct::tests::to_chrome(&shared).await;
             shared.lock().await.config.asks = lume_dive_core::config::Asks::Always;
             crate::scene::tests::SPOT.set(Spot::Drawing(site));
             let (_, ok, summary) = ends(&shared, task).await;
