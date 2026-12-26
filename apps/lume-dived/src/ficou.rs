@@ -183,16 +183,19 @@ impl Ficou {
     }
 }
 
-/// What the user reads where a text of the request before is half there, and this one neither wrote in its field nor pressed Enter there. `wrote`: it
-/// did somewhere else. `None`: it was about something else.
-pub(crate) fn of_before(request: &str, said: &str, is_done: bool, bare: bool, acted: bool, wrote: bool) -> Option<String> {
-    /// With another text written elsewhere a request to send one may well be about that.
+/// Whether `request` is about what the one before left half done. `wrote`: a text went somewhere else, and one to send may well be about that.
+pub(crate) fn goes_on(request: &str, wrote: bool) -> bool {
     const THE_SAME: &[&str] = &["continu", "prosseg"];
     const GOES_ON: &[&str] = &["continu", "acab", "termin", "complet", "finaliz", "prosseg", "segue", "envi", "mand", "send", "finish"];
     let names = if wrote { THE_SAME } else { GOES_ON };
-    let goes_on = crate::router::normalize_pt(request).split(' ').any(|word| names.iter().any(|one| word.starts_with(one)));
+    crate::router::normalize_pt(request).split(' ').any(|word| names.iter().any(|one| word.starts_with(one)))
+}
+
+/// What the user reads where a text of the request before is half there, and this one neither wrote in its field nor pressed Enter there. `wrote`: it
+/// did somewhere else. `None`: it was about something else.
+pub(crate) fn of_before(request: &str, said: &str, is_done: bool, bare: bool, acted: bool, wrote: bool) -> Option<String> {
     let orders = || !acted && crate::proof::asks_to_act(request) && (is_done || crate::proof::Orders::of(request).acts > 0);
-    (goes_on || orders()).then(|| format!("{}{}", if acted { LEFT_CLICKED } else { LEFT }, quotes(said, bare)))
+    (goes_on(request, wrote) || orders()).then(|| format!("{}{}", if acted { LEFT_CLICKED } else { LEFT }, quotes(said, bare)))
 }
 
 fn quotes(said: &str, bare: bool) -> String {
