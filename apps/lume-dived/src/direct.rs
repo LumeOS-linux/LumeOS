@@ -21,7 +21,7 @@ use crate::scene::{Element, SceneClient};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
 use crate::worker_pool::WarmWorkerPool;
-use crate::{doing, porta, refusal, sistema, trace, trava};
+use crate::{doing, porta, refusal, sistema, tecla, trace, trava};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
 const TELLS_EVERY: usize = 25;
@@ -687,6 +687,9 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
             start = start.max(Instant::now().checked_sub(gaps(at + together)).unwrap_or(start));
         }
         let (ops, count) = piece(&letters[at..], together);
+        if !is_of_a_scene && letters[at..] == ['\n'] {
+            tecla::antes(shared, &["enter".into()], at > 0).await;
+        }
         let to = match &window {
             Some(id) => Ok(vec![id.clone()]),
             None => {

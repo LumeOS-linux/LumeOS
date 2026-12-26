@@ -767,10 +767,13 @@ impl Cena {
     }
 }
 
+/// The lower edge of the pill of Dive and some room, from the top of the screen. And how wide the window of the pill is, in the middle,
+/// unless the user moved it.
+const PILL: f64 = 92.0;
+const PILL_WIDE: f64 = 524.0;
+
 /// What the pill of Dive leaves of `area`, on a screen that begins at `top`. A window that fills the screen has its board under it.
 fn under_the_pill(area: Area, top: f64) -> Area {
-    /// Its lower edge and some room, from the top of the screen.
-    const PILL: f64 = 92.0;
     let y = area.y.max(top + PILL);
     Area { y, h: area.y + area.h - y, ..area }
 }
@@ -1104,6 +1107,43 @@ impl Photo {
             (None, None) => false,
             _ => true,
         }).take(FEW + 1).count() <= FEW
+    }
+
+    /// Whether nothing changed in `rect` but a caret that blinks, and the pill of Dive, which says something else all the time. A caret that
+    /// went on to another place is a change.
+    pub(crate) fn is_still(&self, now: &Self, rect: Rect) -> bool {
+        const OTHER: f64 = 40.0;
+        /// What is about a caret, in a picture that was packed.
+        const ABOUT: f64 = 12.0;
+        const CARET: (f64, f64) = (4.0, 30.0);
+        const PACKED: (f64, f64) = (24.0, 56.0);
+        if self.scale != now.scale || self.pixels.dimensions() != now.pixels.dimensions() {
+            return false;
+        }
+        let place = |x: f64, from: f64, most: u32| ((x - from) * self.scale).clamp(0.0, f64::from(most)) as u32;
+        let (wide, high) = self.pixels.dimensions();
+        let (left, right) = (place(rect.x, self.x, wide), place(rect.x + rect.w, self.x, wide));
+        let (top, bottom) = (place(rect.y, self.y, high), place(rect.y + rect.h, self.y, high));
+        let middle = self.x + f64::from(wide) / self.scale / 2.0;
+        let pill = (place(middle - PILL_WIDE / 2.0, self.x, wide)..place(middle + PILL_WIDE / 2.0, self.x, wide), place(self.y + PILL, self.y, high));
+        // Of what differs by more than that: how wide and how high it is.
+        let mut found = [(OTHER, CARET, None::<[u32; 4]>), (ABOUT, PACKED, None)];
+        for (x, y) in (top..bottom).flat_map(|y| (left..right).map(move |x| (x, y))) {
+            let (was, is) = (self.pixels.get_pixel(x, y).0, now.pixels.get_pixel(x, y).0);
+            if was == is || y < pill.1 && pill.0.contains(&x) {
+                continue;
+            }
+            let apart = far(was, is);
+            for (least, _, area) in &mut found {
+                if apart > *least {
+                    let [x0, y0, x1, y1] = area.unwrap_or([x, y, x, y]);
+                    *area = Some([x0.min(x), y0.min(y), x1.max(x), y1.max(y)]);
+                }
+            }
+        }
+        left < right
+            && top < bottom
+            && found.iter().all(|(_, most, area)| area.is_none_or(|[x0, y0, x1, y1]| f64::from(x1 - x0 + 1) <= most.0 * self.scale.max(1.0) && f64::from(y1 - y0 + 1) <= most.1 * self.scale.max(1.0)))
     }
 
     /// Whether `rect` shows about the same, made small: a caret that blinks and a clock are none of it, a line that came is.
@@ -1941,7 +1981,8 @@ pub(crate) mod tests {
         DREW.take();
         FAKE.set(Some(Fake::new(&[])));
         let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
-        assert!(ok && summary == "Desenhado e salvo.", "{summary}");
+        // Nothing shows whether it was saved.
+        assert!(ok && summary == "Apertei Ctrl+S, mas isso não aparece na tela, e não consegui conferir.", "{summary}");
         let sent: Vec<_> = seen.lock().unwrap().iter().flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).collect();
         assert!(sent.len() == 1 && sent[0]["type"] == "key_combo", "only what came after it: {sent:?}");
         assert_eq!(DREW.take().len(), 8);
