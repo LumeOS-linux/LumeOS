@@ -67,7 +67,7 @@ const STATE_DEFUNCT: u32 = 6;
 pub const STATE_EDITABLE: u32 = 7;
 const STATE_EXPANDABLE: u32 = 9;
 const STATE_EXPANDED: u32 = 10;
-const STATE_FOCUSED: u32 = 12;
+pub(crate) const STATE_FOCUSED: u32 = 12;
 pub const STATE_MULTI_LINE: u32 = 17;
 const STATE_SELECTED: u32 = 23;
 const STATE_SHOWING: u32 = 25;
@@ -2126,6 +2126,10 @@ struct Foco {
     is_field: bool,
     /// It says that it takes more than one line.
     has_lines: bool,
+    /// All that it says of itself, for what else is asked about it.
+    states: u64,
+    /// It was found by the search in a page, which stops at the border of one.
+    in_page: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2138,6 +2142,19 @@ struct Caixa {
 }
 
 impl Olhar {
+    /// The one thing of `win` that has the keyboard, as a list with nothing else in it. `None` when nothing has it, or several things: what
+    /// that means is for a whole list to tell.
+    pub(crate) fn em_cena(&self, win: &WmWindow) -> Option<Scene> {
+        let [has] = &self.foco[..] else { return None };
+        // By its role alone it may be one that takes a text and does not say so.
+        let role = role_label(has.role)?;
+        let element = Element {
+            id: 0, role, name: has.name.clone(), rect: has.rect, offscreen: false, states: has.states | 1 << STATE_FOCUSED, obj: has.obj.clone(),
+            page: has.in_page.then_some(1.0), menu: false,
+        };
+        Some(Scene { elements: vec![element], note: None, frame: Some(self.frame.clone()), has_page: has.in_page, ..Scene::empty(0, Some(win), "") })
+    }
+
     /// Whether one field that takes a text has the keyboard, and nothing else.
     pub(crate) fn tem_campo(&self) -> bool {
         matches!(&self.foco[..], [Foco { is_field: true, .. }])
@@ -2197,12 +2214,16 @@ async fn olhar_de(conn: &zbus::Connection, frame: &ObjRef, is_browser: bool) -> 
         let mut seen = HashSet::new();
         Some(found.into_iter().collect::<Option<Vec<_>>>()?.into_iter().flatten().filter(|obj| obj != frame && seen.insert(obj.clone())).collect::<Vec<_>>())
     };
+    // The window itself is the last place, and what is found there is in no page.
+    let of_pages: HashSet<ObjRef> = foco.iter().take(places.len() - 1).flatten().flatten().cloned().collect();
+    let of_pages = &of_pages;
     let looks = once(foco)?.into_iter().map(|obj| async move {
+        let in_page = of_pages.contains(&obj);
         let (role, name, area, states) = tokio::join!(read_role(conn, &obj), property(conn, &obj, "Name"), extents(conn, &obj), read_states(conn, &obj));
         let (x, y, w, h) = area.unwrap_or_default();
         let rect = Rect { x: x.into(), y: y.into(), w: w.into(), h: h.into() };
         let (role, states) = (role?, states?);
-        Some(Foco { obj, role, name: name.unwrap_or_default(), rect, is_field: states >> STATE_EDITABLE & 1 == 1, has_lines: states >> STATE_MULTI_LINE & 1 == 1 })
+        Some(Foco { obj, role, name: name.unwrap_or_default(), rect, is_field: states >> STATE_EDITABLE & 1 == 1, has_lines: states >> STATE_MULTI_LINE & 1 == 1, states, in_page })
     });
     let foco = join_all(looks).await.into_iter().collect::<Option<Vec<_>>>()?;
     // The page itself is said to have the keyboard along with its field.
@@ -3115,7 +3136,10 @@ pub(crate) mod tests {
             frame: ObjRef::for_test("a", id),
             pagina: pagina.map(String::from),
             is_browser: pagina.is_some(),
-            foco: campo.iter().map(|e| Foco { obj: e.obj.clone(), role: 79, name: e.name.clone(), rect: e.rect, is_field: e.is_editable(), has_lines: e.has(STATE_MULTI_LINE) }).collect(),
+            foco: campo.iter().map(|e| Foco {
+                obj: e.obj.clone(), role: INTERACTIVE_ROLES.iter().find(|(_, label)| *label == e.role).map_or(79, |(role, _)| *role), name: e.name.clone(), rect: e.rect,
+                is_field: e.is_editable(), has_lines: e.has(STATE_MULTI_LINE), states: e.states, in_page: e.page.is_some(),
+            }).collect(),
             // Each by its place, and what it is called after a space.
             caixas: caixas.iter().map(|said| said.split_once(' ').unwrap_or((said, ""))).map(|(path, name)| Caixa { obj: ObjRef::for_test("a", path), name: name.into(), is_box: true }).collect(),
         }

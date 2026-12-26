@@ -6,12 +6,13 @@
 //! their monitor, on a process and on the brightness. The clipboard has none of its own: to copy and to paste are keys.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use lume_wm::{DiveInputOp, WmAction, WmWindow};
 use tokio::sync::Mutex;
 
 use crate::daemon::SharedState;
-use crate::scene::Scene;
+use crate::pergunta;
 use crate::trava;
 
 /// What is held down right now.
@@ -26,6 +27,10 @@ pub(crate) struct Presas {
 }
 
 impl Presas {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.teclas.is_empty() && !self.botao
+    }
+
     /// A key that makes a command of a letter.
     pub(crate) fn com_atalho(&self) -> bool {
         self.teclas.iter().any(|key| trava::with_others(key) && !key.to_lowercase().starts_with("shift"))
@@ -56,7 +61,6 @@ impl Presas {
 }
 
 /// What is about to go out.
-#[allow(dead_code)]
 pub(crate) enum Vai<'a> {
     Entrada { ops: &'a [DiveInputOp], presas: &'a Presas, janela: &'a str },
     Arrasto { pontos: &'a [(f64, f64)], presas: &'a Presas, janela: &'a str },
@@ -82,10 +86,12 @@ pub(crate) enum De<'a> {
     TextoDaCena(&'a Passe),
 }
 
+/// Why an act may go out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Resposta {
-    /// Nobody has to be asked.
+    /// Nothing about it has to be asked.
     Livre,
-    #[allow(dead_code)]
+    /// The user said yes to exactly this.
     Sim,
 }
 
@@ -116,8 +122,12 @@ pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> R
         _ => None,
     };
     if !matches!(vai, Vai::Entrada { ops, .. } if solta(ops)) {
-        match antes(shared, vai, None).await? {
-            Resposta::Livre => {}
+        let began = Instant::now();
+        let lida = trava::leitura(shared, vai).await;
+        match pergunta::antes(shared, vai, lida).await? {
+            // To find out that nobody has to be asked may take a while too.
+            Resposta::Livre if began.elapsed() <= trava::AT_ONCE => {}
+            Resposta::Livre => trava::deixa(shared, vai, de).await?,
             // The question had the keyboard, and what is compared is still what was there before it.
             Resposta::Sim => trava::volta(shared, vai, de).await?,
         }
@@ -129,29 +139,9 @@ pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> R
     Ok(Passe { janela })
 }
 
-const SEM_PERGUNTA: &str = "não foi feito: esta versão ainda não sabe perguntar antes, e sem isso não age";
-
-/// In the place of `pergunta::antes`, until that is there.
-async fn antes(_: &Arc<Mutex<SharedState>>, _: &Vai<'_>, _: Option<Arc<Scene>>) -> Result<Resposta, String> {
-    sem_pergunta(option_env!("LUME_DIVE_PROVA"), cfg!(test))
-}
-
-/// Nothing goes out, but in a test and in a build that was made to measure what is around the question. That one is never handed over.
-fn sem_pergunta(prova: Option<&str>, testa: bool) -> Result<Resposta, String> {
-    if testa || prova == Some("trava") { Ok(Resposta::Livre) } else { Err(SEM_PERGUNTA.into()) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_build_that_cannot_ask_does_nothing() {
-        for prova in [None, Some(""), Some("1"), Some("nevoa")] {
-            assert!(sem_pergunta(prova, false).is_err_and(|why| why.starts_with("não foi feito")), "{prova:?}");
-        }
-        assert!(sem_pergunta(Some("trava"), false).is_ok());
-    }
 
     #[test]
     fn what_is_down_is_known_and_what_lets_go_is_told() {

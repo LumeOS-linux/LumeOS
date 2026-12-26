@@ -26,6 +26,8 @@ use crate::trace;
 /// How long a field has to take the keyboard after a click on it. The time only ends the wait.
 const FOCUS_IN: Duration = Duration::from_millis(600);
 const NEXT: Duration = Duration::from_millis(15);
+/// What the screen showed counts for no longer than this. After it the same is asked again.
+pub(crate) const AT_ONCE: Duration = Duration::from_millis(3);
 
 /// What the model wrote for.
 pub(crate) struct Visto {
@@ -37,6 +39,10 @@ pub(crate) struct Visto {
     olhar: Option<Olhar>,
     foto: Option<Arc<CapturedFrame>>,
     preso: Option<Preso>,
+    /// Something went out since the picture: from then on its list tells nothing of what the next act meets.
+    saiu: bool,
+    /// What the window said when the last act was compared.
+    lido: Option<Olhar>,
 }
 
 /// An act went out that may have changed the screen.
@@ -157,7 +163,7 @@ impl Visto {
     /// The picture that the model gets, what the window said right before it, and the list that was read with it.
     pub(crate) async fn de(shared: &Arc<Mutex<SharedState>>, antes: Antes, cena: Option<Arc<Scene>>, foto: Option<CapturedFrame>) {
         let mut st = shared.lock().await;
-        st.visto = Some(Self { turn: st.turns, janela: antes.janela, cena, olhar: antes.olhar, foto: foto.map(Arc::new), preso: None });
+        st.visto = Some(Self { turn: st.turns, janela: antes.janela, cena, olhar: antes.olhar, foto: foto.map(Arc::new), preso: None, saiu: false, lido: None });
     }
 }
 
@@ -183,6 +189,9 @@ pub(crate) fn esta_preso(st: &SharedState) -> bool {
 /// To call right before `vai` goes: from then on the screen may be another one.
 pub(crate) fn sai(st: &mut SharedState, vai: &Vai<'_>, de: De<'_>) {
     let turn = st.turns;
+    if let Some(visto) = st.visto.as_mut().filter(|visto| visto.turn == turn) {
+        visto.saiu |= !matches!(vai, Vai::Entrada { ops, presas, .. } if is_harmless(ops, presas));
+    }
     if matches!(de, De::Cena | De::TextoDaCena(_)) {
         // It looks at what it drew.
         return;
@@ -303,9 +312,27 @@ impl Visto {
     }
 }
 
+/// What is known already of the window that `vai` is for, so that nobody has to read it once more for the question. For a key or a text it is
+/// what has the keyboard, as [`deixa`] found it right before this. For the pointer it is the list of the picture, and only until something
+/// went out: a click gives the keyboard to another field, and may put another button in the same place.
+pub(crate) async fn leitura(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> Option<Arc<Scene>> {
+    let (janela, points) = match vai {
+        Vai::Entrada { ops, janela, .. } => (*janela, ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. }))),
+        Vai::Arrasto { janela, .. } => (*janela, true),
+        Vai::Texto { janela, .. } => (*janela, false),
+        _ => return None,
+    };
+    let st = shared.lock().await;
+    let visto = st.visto.as_ref().filter(|visto| visto.turn == st.turns && visto.janela.as_deref() == Some(janela))?;
+    if points {
+        return visto.cena.clone().filter(|_| !visto.saiu);
+    }
+    let window = st.wm_state.windows.iter().find(|w| w.id == janela)?;
+    visto.lido.as_ref()?.em_cena(window).map(Arc::new)
+}
+
 /// The same, with the controls in hand since then: to get them may have taken a while. Then it goes.
 pub(crate) async fn ainda(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>, since: Instant) -> Result<(), String> {
-    const AT_ONCE: Duration = Duration::from_millis(3);
     if since.elapsed() > AT_ONCE {
         deixa(shared, vai, de).await?;
     }
@@ -352,12 +379,19 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) ->
     if is_scene && preso.is_some() {
         return Err(Mudou::Ato);
     }
+    let keeps = |st: &mut SharedState, now: &Option<Olhar>| {
+        if let Some(visto) = &mut st.visto {
+            visto.lido.clone_from(now);
+        }
+    };
+    keeps(&mut *shared.lock().await, &None);
     // Once the field is proved the rest is asked as ever: a click that comes next is on something else.
     let is_proved = preso.is_some();
     let (now, wm, client) = match preso {
         Some(preso) => prova(shared, &janela, olhar.as_ref(), &preso.campo.ok_or(Mudou::Ato)?).await?,
         None => agora(shared, &janela, olhar.as_ref()).await?,
     };
+    keeps(&mut *shared.lock().await, &now);
     if let (Some(was), Some(now), false) = (&olhar, &now, is_proved) {
         was.compara(now, is_scene)?;
         if at.is_none() && !is_scene && !was.same_keyboard(now) {
@@ -750,6 +784,64 @@ mod tests {
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
             assert_eq!(went, goes, "{name}: {summary}: {asked}");
             assert_eq!(asked.lines().nth(1).unwrap().contains("every command of your last reply ran"), takes, "{name}: {asked}");
+        }
+    }
+
+    /// All the way with the question: a click on a field, its text and Enter in one reply. In the picture the keyboard is in the search, where
+    /// Enter sends nothing, so whoever goes by that list lets the one of the form out.
+    #[tokio::test]
+    async fn the_enter_of_a_form_waits_for_a_yes_and_the_one_of_a_search_does_not() {
+        use crate::confirm;
+        let one_line = 1 << crate::scene::STATE_EDITABLE | 1 << crate::actions::STATE_SINGLE_LINE;
+        let search = || Element { id: 1, role: "entry", states: one_line, page: Some(1.0), ..element("Pesquisar", 100.0, 100.0, false) };
+        let form = || Element { id: 2, role: "entry", states: one_line, page: Some(1.0), ..element("Nome", 100.0, 300.0, false) };
+        for (name, on, answer, enters) in [("no", 2, Some(false), 0), ("nobody", 2, None, 0), ("yes", 2, Some(true), 1), ("search", 1, None, 1)] {
+            let name = format!("trava-pergunta-{name}");
+            let reply = format!("click #{on}\ntype \"Ana\"\npress enter\n");
+            let (cli, mind) = crate::direct::tests::writes(&name, &[&[reply.as_str()], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, seen, task) = crate::direct::tests::turn_of(&name, "escreve Ana", mind).await;
+            let mut cards = {
+                let mut st = shared.lock().await;
+                st.config.asks = lume_dive_core::config::Asks::Always;
+                confirm::tests::cards(&st)
+            };
+            let sent = Arc::clone(&seen);
+            // Until the first click the search has it.
+            let has = Arc::new(move || {
+                let clicked = sent.lock().unwrap().iter().any(|r| r["op"] == "dive_input" && r["ops"].to_string().contains("pointer_click"));
+                if clicked && on == 2 { form() } else { search() }
+            });
+            let now = Arc::clone(&has);
+            crate::actions::tests::describe_app(move || {
+                let mut cena = Scene::empty(1, None, "");
+                (cena.window_id, cena.app_id) = ("1".into(), "firefox".into());
+                let with = |field: Element| if field.obj == now().obj { Element { states: field.states | 1 << crate::scene::STATE_FOCUSED, ..field } } else { field };
+                cena.elements = vec![with(search()), with(form())];
+                cena
+            });
+            crate::scene::tests::OLHAR.set(Some(Box::new(move |id| Some(mostra(id, SITE, Some(&has()), &[])))));
+            let answers = async {
+                let Ok(Some((question, says))) = tokio::time::timeout(Duration::from_secs(8), cards.recv()).await else { return false };
+                assert!(question.line().contains("Enter"), "{name}: {}", question.line());
+                if let Some(go) = answer {
+                    tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
+                    says.send(go).unwrap();
+                }
+                true
+            };
+            let is_search = on == 1;
+            let ((_, _, summary), was_asked) = if is_search {
+                (crate::direto::tests::ends(&shared, task).await, false)
+            } else {
+                tokio::join!(crate::direto::tests::ends(&shared, task), answers)
+            };
+            crate::scene::tests::OLHAR.take();
+            crate::actions::tests::describe_screen(None);
+            let ops: Vec<serde_json::Value> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).collect();
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!(was_asked, !is_search, "{name}: {summary}: {asked}");
+            assert_eq!(ops.iter().filter_map(|op| op["text"].as_str()).collect::<String>(), "Ana", "{name}: {summary}: {asked}");
+            assert_eq!(ops.iter().filter(|op| op["type"] == "key_combo").count(), enters, "{name}: {summary}: {asked}");
         }
     }
 

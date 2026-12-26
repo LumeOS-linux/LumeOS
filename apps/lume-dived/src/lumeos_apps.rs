@@ -31,7 +31,11 @@ pub(crate) enum App {
 
 impl App {
     fn of(front: &WmWindow) -> Option<Self> {
-        Some(match crate::daemon::app_of_lumeos(front)? {
+        let program = crate::daemon::app_of_lumeos(front);
+        // No test has the file of an app where it is installed.
+        #[cfg(test)]
+        let program = program.or_else(|| ["lume-edit", "lume-files", "lume-viewer"].into_iter().find(|name| front.app_id.strip_prefix("test:") == Some(*name)));
+        Some(match program? {
             // Its name is what it says of itself, and only makes it stricter.
             "lume-files" if low(&front.app_id).contains("chooser") => Self::Chooser,
             "lume-files" => Self::Files,
@@ -1793,6 +1797,57 @@ fn leaves_with(front: &WmWindow, ops: &[DiveInputOp], was: Option<String>) -> Op
     } else {
         let writes = ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { text } if text.contains(char::is_alphanumeric)));
         was.filter(|_| !writes && !any(&|c| c.plain() && c.key == "Escape"))
+    }
+}
+
+/// The question of the editor about a text that is not saved, "Save Changes?", for the direct Dive, which knows no more of it than what the
+/// Dive did: the editor tells nothing of itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Closing {
+    window: String,
+    /// The box is over the text of this title. With another one in front it is gone.
+    title: String,
+    /// It is surely there, or a Tab may have given the keyboard to one of its buttons: then a letter in the text says nothing of it, for the
+    /// text gets the letters under the box too.
+    firm: bool,
+}
+
+impl Closing {
+    fn is_over(&self, front: &WmWindow) -> bool {
+        is_editor(front) && self.window == front.id && self.title == front.title.trim()
+    }
+
+    /// After `ops`, each key of which is a whole shortcut, went to `front`.
+    pub(crate) fn after(was: Option<Self>, front: &WmWindow, ops: &[DiveInputOp]) -> Option<Self> {
+        if !is_editor(front) {
+            return was;
+        }
+        let here = was.filter(|was| was.is_over(front));
+        let any = |fits: &dyn Fn(&Combo) -> bool| ops.iter().any(|op| Combo::of(op).is_some_and(|c| fits(&c)));
+        if !is_unsaved(&front.title) || any(&|c| c.key == "Escape") {
+            return None;
+        }
+        let opens = |firm| Some(Self { window: front.id.clone(), title: front.title.trim().into(), firm });
+        let tabs = |op: &DiveInputOp| matches!(op, DiveInputOp::TypeText { text } if text.contains('\t')) || Combo::of(op).is_some_and(|c| c.key == "Tab");
+        let was_firm = here.as_ref().is_some_and(|here| here.firm);
+        match () {
+            () if any(&|c| c.ctrl && low(c.key) == "w") => opens(true),
+            // Nobody sees what a click there presses: it may be the cross of the tab.
+            () if ops.iter().any(clicks) => opens(was_firm),
+            () if here.is_some() && ops.iter().any(tabs) => opens(true),
+            () if !was_firm && ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { text } if text.contains(char::is_alphanumeric))) => None,
+            () => here,
+        }
+    }
+
+    /// Whether `op` in `front` may press one of its buttons.
+    pub(crate) fn may_press(&self, front: &WmWindow, op: &DiveInputOp) -> bool {
+        self.is_over(front)
+            && match op {
+                // A line break is Enter, and a space presses what has the keyboard as well.
+                DiveInputOp::TypeText { text } => self.firm && text.contains(char::is_whitespace) || text.contains('\t'),
+                op => Combo::of(op).is_some_and(|c| matches!(c.key, "Return" | "KP_Enter" | "space")),
+            }
     }
 }
 

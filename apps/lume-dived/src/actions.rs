@@ -380,7 +380,7 @@ impl TurnGuard {
 }
 
 const STATE_FOCUSED: u32 = 12;
-const STATE_SINGLE_LINE: u32 = 26;
+pub(crate) const STATE_SINGLE_LINE: u32 = 26;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Target {
@@ -3321,12 +3321,12 @@ pub(crate) fn only_moves(ops: &[DiveInputOp]) -> bool {
     ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }))
 }
 
-fn as_target(e: &Element, in_page: bool) -> risk::Target<'_> {
+pub(crate) fn as_target(e: &Element, in_page: bool) -> risk::Target<'_> {
     risk::Target { opens: e.opens(), link: Link::Unknown, name: &e.name, role: e.role, editable: e.is_editable(), one_line: takes_one_line(e), in_page }
 }
 
 /// Whether a field stands in the row of a button, as the one for a message does.
-fn is_beside(field: &Element, button: &Element) -> bool {
+pub(crate) fn is_beside(field: &Element, button: &Element) -> bool {
     const APART: f64 = 240.0;
     let (field, button) = (field.rect, button.rect);
     let row = field.y < button.y + button.h && button.y < field.y + field.h;
@@ -3344,7 +3344,7 @@ fn is_close(field: &Element, button: &Element) -> bool {
 
 /// Whether a text waits in a field close to `button`. A search and a filter have one too: they take one line, say what
 /// they are for, and hold little. A field that does not say how much it holds may hold a text.
-async fn has_draft(client: &SceneClient, scene: &Scene, button: &Element) -> bool {
+pub(crate) async fn has_draft(client: &SceneClient, scene: &Scene, button: &Element) -> bool {
     const LITTLE: i32 = 20;
     let fields = scene.elements.iter().filter(|e| e.is_editable() && !e.offscreen && e.role != "password" && is_close(e, button));
     let look = futures_util::future::join_all(fields.map(async |field| {
@@ -3457,7 +3457,7 @@ pub const NOT_ASKED_FOR: &str = "refused: this window does not say what is in it
 
 /// Refuses keys that would go to a terminal: to `field`, or to one that is too small to be listed.
 /// `true` when nobody can tell, in a window where it could be one.
-async fn may_be_terminal(client: &SceneClient, scene: &Scene, field: Option<&Element>) -> Result<bool, String> {
+pub(crate) async fn may_be_terminal(client: &SceneClient, scene: &Scene, field: Option<&Element>) -> Result<bool, String> {
     // Where a test has no app to ask, what is there is no terminal, unless the test is about that.
     #[cfg(test)]
     if !tests::TERMINAL_UNTOLD.get() && !client.has_app().await {
@@ -6971,7 +6971,7 @@ pub(crate) mod tests {
 
         async fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {
             // Turned on from the beginning: the switch that ends a request goes by what it begins with.
-            let mut st = SharedState::new(DiveConfig { enabled: true, ..DiveConfig::default() }, tokio::sync::broadcast::channel(16).0);
+            let mut st = SharedState::new(DiveConfig { enabled: true, asks: lume_dive_core::config::Asks::Never, ..DiveConfig::default() }, tokio::sync::broadcast::channel(16).0);
             st.comp = LumeCompBackend::with_socket(socket);
             st.scene_client = SceneClient::on_bus(&format!("unix:path={}", socket.with_file_name("bus").display())).await;
             st.status.mode = DiveMode::Act;
@@ -7054,6 +7054,44 @@ pub(crate) mod tests {
         async fn run_at(shared: &Arc<Mutex<SharedState>>, steps: &[Value]) -> Report {
             front_is_seen(shared).await;
             run_steps(shared, steps, None, Some("global"), Actor::Agent, None).await
+        }
+
+        /// For the question of the direct Dive: where Enter only looks something up, and where it may send.
+        #[test]
+        fn what_has_the_keyboard_is_told_by_the_app_itself() {
+            const COMBO: u32 = 11;
+            let desk = Desk { address: Address::Told("https://loja.example/"), ..Desk::new(Some(0), vec![widget("Nome", ENTRY, "")]) };
+            on("what_has_the_keyboard_is_told_by_the_app_itself", desk, async |shared, desk| {
+                for (app, paged, dialog, name, role, one_line, wanted) in [
+                    ("firefox", false, false, "Search with Google or enter address", ENTRY, true, "Search"),
+                    ("google-chrome", false, false, "Address and search bar", ENTRY, true, "Search"),
+                    ("firefox", false, false, "Find in page", ENTRY, true, "Search"),
+                    // A box that a page has the browser open, whatever its field is called.
+                    ("firefox", false, true, "Digite EXCLUIR para confirmar", ENTRY, true, "Line"),
+                    ("google-chrome", false, true, "Address and search bar", ENTRY, true, "Line"),
+                    ("firefox", false, false, "Nome de usuário", ENTRY, true, "Line"),
+                    ("firefox", true, false, "Pesquisar produtos", ENTRY, true, "Search"),
+                    // It asks, and is no more than slow.
+                    ("firefox", true, false, "Pesquisar produtos", ENTRY, false, "Lines"),
+                    ("firefox", true, false, "Nome", ENTRY, true, "Line"),
+                    ("firefox", true, false, "Mensagem", ENTRY, false, "Lines"),
+                    ("firefox", true, false, "Pesquisar", PASSWORD, true, "Line"),
+                    ("firefox", true, false, "Pesquise ou digite um comando", ENTRY, true, "Line"),
+                    ("org.example.form", false, false, "Pesquisar", ENTRY, true, "Search"),
+                    ("org.example.form", false, false, "Nome", ENTRY, true, "Line"),
+                    ("firefox", true, false, "Enviar", BUTTON, true, "Control"),
+                    ("firefox", true, false, "Estado", COMBO, true, "Control"),
+                ] {
+                    {
+                        let mut desk = desk.lock().unwrap();
+                        (desk.app, desk.paged, desk.dialog, desk.wrap) = (app, paged, dialog, dialog.then_some(&[][..]));
+                        desk.widgets = vec![Widget { one_line, ..widget(name, role, "") }];
+                    }
+                    assert_eq!(crate::pergunta::tests::focus_in(&shared, "1").await, wanted, "{app}, in a page: {paged}, in a box: {dialog}: {name}");
+                }
+                desk.lock().unwrap().focus = None;
+                assert_eq!(crate::pergunta::tests::focus_in(&shared, "1").await, "Unknown");
+            });
         }
 
         #[test]

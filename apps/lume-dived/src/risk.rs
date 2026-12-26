@@ -1358,7 +1358,7 @@ fn announced_or_does(text: &str, does: bool) -> Option<Kind> {
 }
 
 /// Whether a text names a file that runs when it is opened. The code of a program is only read in a page.
-fn runs(text: &str) -> bool {
+pub(crate) fn runs(text: &str) -> bool {
     const READ_AS_TEXT: &[&str] = &["js", "mjs", "cjs", "ts", "py", "rb", "lua", "php", "pl", "awk", "tcl", "com", "app", "out", "bin", "run", "service"];
     let endings: Vec<&str> = PROGRAMS.iter().chain(SCRIPTS).copied().filter(|end| !READ_AS_TEXT.contains(end)).collect();
     names_file(text, &endings)
@@ -2018,6 +2018,24 @@ pub fn is_search(target: &Target) -> bool {
     target.editable && target.role != "password" && has(&name, SEARCHES) && !has(&name, NO_SEARCH)
 }
 
+/// Whether a field of the browser itself is called as its bar for addresses or the one that finds in the page. Another field, or a language
+/// that is not listed, is none.
+pub fn is_bar_of_browser(target: &Target) -> bool {
+    const ADDRESS: [&str; 5] = ["address and search bar", "barra de endereco e de pesquisa", "barra de enderecos e de pesquisa", "barra de endereco e pesquisa", "search or enter address"];
+    const FIND: [&str; 8] = ["find", "find in page", "localizar", "localizar na pagina", "encontrar", "encontrar na pagina", "procurar na pagina", "pesquisar na pagina"];
+    // The name of who searches stands between.
+    const ENDS: [&str; 5] = [" or enter address", " ou digite um endereco", " ou digite o endereco", " ou digitar endereco", " ou insira o endereco"];
+    let name = plain(target.name);
+    let name = name.trim();
+    let looks_up = || ["search ", "pesquis"].iter().any(|start| name.starts_with(start)) && ENDS.iter().any(|end| name.ends_with(end));
+    target.editable && !target.in_page && target.role != "password" && (ADDRESS.contains(&name) || FIND.contains(&name) || looks_up())
+}
+
+/// Whether a field says that it takes commands, also when it searches too.
+pub fn speaks_of_commands(name: &str) -> bool {
+    has(&plain(name), &["comando", "comandos", "command", "commands"])
+}
+
 fn is_address_bar(target: &Target, around: &Around) -> bool {
     target.editable && !target.in_page && crate::actions::is_browser(around.app_id)
 }
@@ -2051,6 +2069,32 @@ pub fn judge(press: Press, target: Option<&Target>, around: &Around) -> Verdict 
         found => found,
     }
 }
+
+/// The same for the direct Dive, where it does not count that the user asked for it: the model may have misread them. It also asks before
+/// what others see, such as a like, and before what turns the computer off.
+pub fn always(press: Press, target: Option<&Target>, around: &Around) -> Verdict {
+    // The request takes some acts for harmless and others for dangerous: only the second counts.
+    let found = match needs(press, target, &Around { asked: "", ..*around }) {
+        Verdict::Free => needs(press, target, around),
+        found => found,
+    };
+    let Some(target) = target.filter(|t| found == Verdict::Free && !t.editable && matches!(press, Press::Click | Press::Space)) else { return found };
+    let name = plain(target.name);
+    // "Seguir para o carrinho" leads somewhere, and "Curtidas" and "Seguindo: 120" are read.
+    let few = name.split_whitespace().count() <= 3 && !name.contains(|c: char| c.is_ascii_digit()) && !has(&name, &["para", "to", "comprando", "lendo", "shopping", "reading", "next", "proximo"]);
+    if few && starts(&name, SEEN_BY_OTHERS) {
+        return by("what others see", Verdict::Ask(Kind::Send));
+    }
+    if few && starts(&name, ENDS_THE_COMPUTER) {
+        return by("what turns the computer off", Verdict::Ask(Kind::Other));
+    }
+    found
+}
+
+/// What the name of a button that others notice begins with, beside those of [`SEND`].
+const SEEN_BY_OTHERS: &[&str] = &["seguir", "siga", "seguindo", "deixar de seguir", "follow", "following", "unfollow", "curtir", "curta", "descurtir", "like", "unlike", "gostei", "nao gostei", "dislike", "reagir", "react", "participar", "entrar no grupo", "join", "adicionar amigo", "add friend", "conectar", "connect"];
+/// And what one that turns the computer off begins with.
+const ENDS_THE_COMPUTER: &[&str] = &["desligar", "desliga", "desligue", "reiniciar", "reinicie", "suspender", "hibernar", "shut down", "shutdown", "power off", "turn off", "restart", "reboot", "hibernate"];
 
 /// Whether it is only free because the user asked for this very act, which counts once.
 pub fn is_agreed(press: Press, target: Option<&Target>, around: &Around) -> bool {

@@ -34,6 +34,7 @@ mod named;
 mod onde;
 mod open;
 mod peer;
+mod pergunta;
 mod porta;
 mod proof;
 mod quadro;
