@@ -26,7 +26,7 @@ const LOOKS_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 
 const READS_IN: Duration = Duration::from_millis(300);
 
 /// For the model.
-pub(crate) const MUTE: &str = "refused: the browser does not tell the Dive what is on this page, so no text, key, click or drag goes into it, and no other way into it works. \
+pub(crate) const MUTE: &str = "não foi feito: the browser does not tell the Dive what is on this page, so no text, key, click or drag goes into it, and no other way into it works. \
      Its address bar, its tabs, back, forward and the wheel do. If the task needs this page, tell the user so with say, and stop";
 /// What the user reads when the model insists.
 pub(crate) const SAYS_MUTE: &str = "Parei: o navegador não mostra ao Dive o que está nesta página. Nada foi escrito nem clicado nela. Feche e abra o navegador, e peça de novo.";
