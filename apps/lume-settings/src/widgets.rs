@@ -253,7 +253,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for HeadAndTail<'a, M> {
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         let parts = self.parts.iter().zip(&tree.children).zip(layout.children());
         cosmic::iced_accessibility::A11yTree::join(parts.map(|((part, tree), layout)| part.as_widget().a11y_nodes(layout, tree, cursor)))
     }
@@ -346,14 +346,14 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for Around<'a, M> {
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
-        let parts = [&self.content, &self.mark].iter().zip(&tree.children).zip(layout.children());
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let parts = [&self.content, &self.mark].into_iter().zip(&tree.children).zip(layout.children());
         cosmic::iced_accessibility::A11yTree::join(parts.map(|((part, tree), layout)| part.as_widget().a11y_nodes(layout, tree, cursor)))
     }
 
     #[cfg(feature = "a11y")]
     fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
-        let parts = [&self.content, &self.mark].iter().zip(&tree.children).zip(layout.children());
+        let parts = [&self.content, &self.mark].into_iter().zip(&tree.children).zip(layout.children());
         parts.for_each(|((part, tree), layout)| part.as_widget().a11y_covers(layout, tree, out));
     }
 
@@ -717,7 +717,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for SliderWidget<'a, M> {
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         self.input.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
     }
 
@@ -846,7 +846,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for SliderFace {
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, _: Layout<'_>, _: &Tree, _: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, _: Layout<'_>, _: &Tree, _: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         // A drawing: what it shows is said by the words beside it.
         cosmic::iced_accessibility::A11yTree::default()
     }
@@ -2124,7 +2124,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for DemoOpen<'a, M> {
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         self.content.as_widget().a11y_nodes(layout, tree, cursor)
     }
 
@@ -2294,7 +2294,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for HoverBg<'a, M> {
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
     }
 
@@ -2493,7 +2493,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for SvgPlate<'a, M> {
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         let Some(at) = layout.children().next() else { return cosmic::iced_accessibility::A11yTree::default() };
         self.content.as_widget().a11y_nodes(at, &tree.children[0], cursor)
     }
@@ -2729,7 +2729,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for ScrollSpy<'a, M> {
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
     }
 
@@ -2841,7 +2841,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for EdgeFadeScroll<'a, M>
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         self.inner.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
     }
 
@@ -3018,7 +3018,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TopDivider<'a, M> {
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
     }
 
@@ -3146,7 +3146,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for LastWhole<'_, M> {
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         let parts = self.parts.iter().zip(&tree.children).zip(layout.children());
         cosmic::iced_accessibility::A11yTree::join(parts.map(|((part, tree), layout)| part.as_widget().a11y_nodes(layout, tree, cursor)))
     }
@@ -3248,7 +3248,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TopFadeHeader<'a, M> 
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         self.header.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
     }
 
@@ -3378,7 +3378,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for DecorativeOverlay<'a,
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         let parts = self.children.iter().zip(&tree.children).zip(layout.children());
         cosmic::iced_accessibility::A11yTree::join(parts.map(|((part, tree), layout)| part.as_widget().a11y_nodes(layout, tree, cursor)))
     }
@@ -3520,7 +3520,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TileOverlay<'a, M> {
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         let parts = self.children.iter().zip(&tree.children).zip(layout.children());
         cosmic::iced_accessibility::A11yTree::join(parts.map(|((part, tree), layout)| part.as_widget().a11y_nodes(layout, tree, cursor)))
     }
@@ -3693,7 +3693,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for ViewportSpy<'a, M> {
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
     }
 
@@ -3798,7 +3798,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for BoundsYSpy<'a, M> {
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
     }
 
@@ -3903,7 +3903,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for TopGapDivider<'a, M> 
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
     }
 
@@ -4069,7 +4069,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for GroupWindowSpy<'a, M>
     }
 
     #[cfg(feature = "a11y")]
-    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: cosmic::iced::mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
     }
 
