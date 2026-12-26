@@ -667,6 +667,9 @@ async fn carry_out_one(shared: &Arc<Mutex<SharedState>>, act: &Act, scale: Scale
     Ok(None)
 }
 
+/// Of a text that broke off: it was for the launcher, and for no field of a window.
+pub(crate) const TO_THE_LAUNCHER: &str = " in the launcher";
+
 /// Types `text` where the keyboard is: `wpm` words a minute, of five letters each, or as fast as programs keep up with. Each letter has
 /// its own time from the first one on, so what a send takes is not added to the pace.
 pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Option<u16>, is_of_a_scene: bool) -> Result<(), String> {
@@ -691,6 +694,11 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
     // One for all of it.
     let mut passe: Option<Arc<Passe>> = None;
     let mut entram: Option<tecla::Entram> = None;
+    // What closed may have opened something, and what is in front then has none of these letters.
+    let broke_off = |at: usize, window: Option<&str>, why: &str| {
+        let place = if window == Some(SCREEN) { TO_THE_LAUNCHER } else { "" };
+        format!("only the first {at} of {} characters were typed{place}, and then: {why}", letters.len())
+    };
     if !is_of_a_scene {
         // So it stays when the text breaks off.
         shared.lock().await.entrou = Some(false);
@@ -766,7 +774,7 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
                 st.half |= at > 0 && !is_of_a_scene;
                 escrito::mexeu(&mut st);
                 drop(st);
-                return Err(if at == 0 { why } else { format!("only the first {at} of {} characters were typed, and then: {why}", letters.len()) });
+                return Err(if at == 0 { why } else { broke_off(at, window.as_deref(), &why) });
             }
         }
         if let (true, Some(one), Some(id)) = (is_space, &passe, &window)
@@ -777,7 +785,7 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
             st.half = true;
             escrito::mexeu(&mut st);
             drop(st);
-            return Err(format!("only the first {at} of {} characters were typed, and then: {why}", letters.len()));
+            return Err(broke_off(at, window.as_deref(), &why));
         }
         if !is_of_a_scene {
             escrito::foram(shared, &letters[at..at + count]).await;
@@ -2168,7 +2176,7 @@ pub(crate) mod tests {
             shared.lock().await.wm_state = wm;
         };
         let (went, ()) = tokio::join!(daemon::as_task(&shared, write(&shared, "um texto que ainda vai longe", None, false)), goes);
-        assert_eq!(went.unwrap_err(), "only the first 3 of 28 characters were typed, and then: what they went to, as the launcher, closed or lost the keyboard");
+        assert_eq!(went.unwrap_err(), "only the first 3 of 28 characters were typed in the launcher, and then: what they went to, as the launcher, closed or lost the keyboard");
         let to: Vec<_> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap().to_string()).collect();
         assert_eq!(to, ["menu-elsewhere", SCREEN, SCREEN, SCREEN, SCREEN], "none for the window that is there now");
     }
