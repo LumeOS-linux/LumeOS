@@ -418,6 +418,45 @@ where
         )
     }
 
+    /// lume: what is in it. No click of the left button is its own to tell of.
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        tree: &Tree,
+        cursor: mouse::Cursor,
+    ) -> cosmic::iced_accessibility::A11yTree {
+        let is_told = self.on_press.is_none() && self.on_release.is_none();
+        self.content
+            .as_widget()
+            .a11y_nodes(layout, &tree.children[0], cursor)
+            .in_part(!is_told)
+    }
+
+    /// lume: with a press of the left button to answer, all of it.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        tree: &Tree,
+        out: &mut Vec<cosmic::iced_accessibility::Over>,
+    ) {
+        if self.on_press.is_some() {
+            let b = layout.bounds();
+            out.push(cosmic::iced_accessibility::Over::new(
+                b.x,
+                b.y,
+                b.width,
+                b.height,
+                cosmic::iced_accessibility::Cover::Taken,
+            ));
+            return;
+        }
+        self.content
+            .as_widget()
+            .a11y_covers(layout, &tree.children[0], out);
+    }
+
     fn draw(
         &self,
         tree: &Tree,

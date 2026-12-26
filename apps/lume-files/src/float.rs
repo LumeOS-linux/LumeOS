@@ -279,6 +279,20 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for MuteCursor<'_> {
         self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
     }
 
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        // It is out of reach of the hand: there is nothing in it to click.
+        if self.muted {
+            return cosmic::iced_accessibility::A11yTree::default();
+        }
+        self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.content.as_widget().a11y_covers(layout, &tree.children[0], out);
+    }
+
     fn draw(
         &self,
         tree: &Tree,
