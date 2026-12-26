@@ -1012,6 +1012,30 @@ fn a_press_on_what_says_the_selection_is_of_nothing_under_it() {
     }
 }
 
+/// The paths offered lie over the folder: a press on them is of the path or of
+/// nothing, and on their edge of nothing.
+#[test]
+fn a_press_on_the_paths_offered_is_of_nothing_under_them() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, false);
+        let mut edit = pathbar::PathEdit::new(String::new());
+        let (request, dir) = edit.input("/srv/a".into(), Path::new("/srv")).expect("the folder is asked for");
+        let names: Vec<String> = ["alpha", "area", "atlas", "azure"].map(String::from).into();
+        edit.listed(request, dir, names, Path::new("/srv"));
+        sim.app.path_edit = Some(edit);
+        sim.frame();
+        let (first, last) = (said_at(&mut sim, |text| text == "alpha"), said_at(&mut sim, |text| text == "azure"));
+        // From the first line to just past the last one's words, at a line's
+        // middle, between two of them, and by the card's side.
+        let (from, to) = (first.center_y(), last.y + last.height + 8.0);
+        let rows: Vec<f32> = (0..=((to - from) / 3.0) as u16).map(|i| from + 3.0 * f32::from(i)).collect();
+        let points: Vec<_> = [first.x + 10.0, first.x + 200.0].iter().flat_map(|&x| rows.iter().map(move |&y| Point::new(x, y))).collect();
+        let heard = heard_under(&mut sim, &points, |m| is_of_the_pointer(m) || matches!(m, Message::PathPick(_)));
+        assert!(heard.is_empty(), "{view:?}: {heard:#?}");
+        assert!(sim.selected().is_empty(), "{view:?}");
+    }
+}
+
 /// A click the app hears late is of the file it was made on, not of the one
 /// the pointer is on by then: in the window, and in Open and Save.
 #[test]
