@@ -715,6 +715,8 @@ fn star_cell<'a>(item: &'a Item, starred: &Starred, is_trash: bool) -> Element<'
             pressed: Box::new(move |_, t| column_title_style_a(t, 0.16, 1.0)),
         })
         .on_press(Message::StarToggle(vec![path.clone()]));
+    let what = if is_starred { "Unstar" } else { "Star" };
+    let button = lume_ui::told::called_by(|| format!("{what} {}", item.display_name), button);
     widget::container(button).width(STAR_W).align_x(Alignment::End).into()
 }
 
@@ -822,13 +824,14 @@ fn tree_prefix<'a>(tab: &'a Tab, item: &'a Item, indent: f32, interactive: bool)
             .rotation(cosmic::iced::Rotation::Floating(cosmic::iced::Radians(turn * std::f32::consts::FRAC_PI_2)));
         let icon = crate::chrome::tinted(icon, 1.0);
         if interactive {
-            widget::button::custom(icon)
+            let what = if path.as_deref().is_some_and(|p| tab.is_open(p)) { "Collapse" } else { "Expand" };
+            let button = widget::button::custom(icon)
                 .width(DISCLOSURE_W)
                 .height(DISCLOSURE_W)
                 .padding(0)
                 .class(lume_ui::flat_class(0.0, lume_ui::tokens::RADIUS_CTL))
-                .on_press_maybe(path.map(Message::ToggleExpand))
-                .into()
+                .on_press_maybe(path.map(Message::ToggleExpand));
+            lume_ui::told::called_by(|| format!("{what} {}", item.display_name), button)
         } else {
             // `center` sets the size too: Fill here took the whole row's
             // spare width and pushed a closing folder's icon far right.
@@ -2064,12 +2067,13 @@ fn other_locations<'a>(other: &'a crate::other::OtherLocations) -> Element<'a, M
             );
         }
         if let Some((key, item)) = &entry.eject {
-            row = row.push(
+            row = row.push(lume_ui::told::called_by(
+                || format!("Eject {}", entry.name),
                 widget::button::custom(widget::icon::from_name("media-eject-symbolic").size(14))
                     .padding(4)
                     .class(lume_ui::flat_class(0.0, 6.0))
                     .on_press(Message::Unmount(*key, item.clone())),
-            );
+            ));
         }
         computer_rows.push(
             widget::button::custom(row)
@@ -2117,12 +2121,13 @@ fn other_locations<'a>(other: &'a crate::other::OtherLocations) -> Element<'a, M
                 .spacing(12)
                 .align_y(Alignment::Center);
             if let Some((key, item)) = &entry.eject {
-                row = row.push(
+                row = row.push(lume_ui::told::called_by(
+                    || format!("Eject {}", entry.name),
                     widget::button::custom(widget::icon::from_name("media-eject-symbolic").size(14))
                         .padding(4)
                         .class(lume_ui::flat_class(0.0, 6.0))
                         .on_press(Message::Unmount(*key, item.clone())),
-                );
+                ));
             }
             network_rows.push(
                 widget::button::custom(row)

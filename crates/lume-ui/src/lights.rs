@@ -63,6 +63,14 @@ impl Light {
         }
     }
 
+    fn name(self) -> &'static str {
+        match self {
+            Light::Close => "Close",
+            Light::Minimize => "Minimize",
+            Light::Zoom => "Maximize",
+        }
+    }
+
     fn symbol(self) -> crate::symbol::Symbol {
         use crate::symbol::sym;
         match self {
@@ -165,7 +173,13 @@ pub fn only<'a, M: Clone + 'a>(
                     ..Default::default()
                 },
             )));
-            Element::new(Press { content: dot.into(), on_release: on(Event::Press(light)) })
+            let press = Press {
+                content: dot.into(),
+                on_release: on(Event::Press(light)),
+                #[cfg(feature = "a11y")]
+                id: widget::Id::unique(),
+            };
+            crate::told::called(light.name(), Element::new(press))
         })
         .collect();
     let row = widget::row::with_children(lights).spacing(PITCH - SIZE).align_y(Alignment::Center);
@@ -232,6 +246,8 @@ fn input(event: &cosmic::iced::Event) -> Option<Input> {
 struct Press<'a, M> {
     content: Element<'a, M>,
     on_release: M,
+    #[cfg(feature = "a11y")]
+    id: widget::Id,
 }
 
 mod press {
@@ -287,6 +303,16 @@ mod press {
             self.content
                 .as_widget_mut()
                 .update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+            #[cfg(feature = "a11y")]
+            if let Event::A11y(id, asked) = event
+                && cosmic::iced_accessibility::IdEq::eq(&self.id, id)
+            {
+                if asked.action == cosmic::iced_accessibility::accesskit::Action::Click {
+                    shell.publish(self.on_release.clone());
+                }
+                shell.capture_event();
+                return;
+            }
             let click = tree.state.downcast_mut::<Click>();
             let over = cursor.is_over(layout.bounds());
             match input(event) {
@@ -327,6 +353,20 @@ mod press {
             viewport: &Rectangle,
         ) {
             self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+        }
+        #[cfg(feature = "a11y")]
+        fn a11y_nodes(&self, layout: Layout<'_>, _tree: &Tree, _cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+            use cosmic::iced_accessibility::accesskit::{Action, Node, Rect, Role};
+            let b = layout.bounds();
+            let mut node = Node::new(Role::Button);
+            node.add_action(Action::Click);
+            node.set_bounds(Rect::new(b.x.into(), b.y.into(), (b.x + b.width).into(), (b.y + b.height).into()));
+            cosmic::iced_accessibility::A11yTree::leaf(node, self.id.clone())
+        }
+        #[cfg(feature = "a11y")]
+        fn a11y_covers(&self, layout: Layout<'_>, _tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+            let b = layout.bounds();
+            out.push(cosmic::iced_accessibility::Over::new(b.x, b.y, b.width, b.height, cosmic::iced_accessibility::Cover::Taken));
         }
     }
 }
@@ -429,7 +469,7 @@ pub fn window_menu_button<'a, M: Clone + 'a>(dark: bool, on_press: M) -> Element
         .height(crate::framed::WINDOW_MENU_W)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
-    widget::button::custom(content)
+    let button = widget::button::custom(content)
         .padding(0)
         .class(cosmic::style::Button::Custom {
             active: Box::new(move |_, _| {
@@ -462,8 +502,8 @@ pub fn window_menu_button<'a, M: Clone + 'a>(dark: bool, on_press: M) -> Element
                 s
             }),
         })
-        .on_press(on_press)
-        .into()
+        .on_press(on_press);
+    crate::told::called("Window menu", button)
 }
 
 /// The active window, as `activewindow` gives it.

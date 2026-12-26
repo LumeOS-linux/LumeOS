@@ -24,6 +24,7 @@ pub mod sidebar;
 pub mod tab_motion;
 pub mod text;
 pub mod theme;
+pub mod told;
 pub mod tone;
 pub mod unified;
 pub mod virtual_list;

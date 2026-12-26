@@ -81,6 +81,7 @@ use cosmic_files::item::FsKind;
 use cosmic_files::location::Location;
 use cosmic_files::mounter::{MOUNTERS, MounterItem, MounterItems, MounterKey, MounterMessage};
 use cosmic_files::operation::Operation;
+use lume_ui::told;
 
 use crate::layout::{Layout, View};
 use crate::tab::{FolderScan, FolderScanReq, Scan, ScanTarget, Tab, ToggleExpandOutcome};
@@ -4852,7 +4853,7 @@ impl App {
             } else {
                 Color::from_rgba(0.059, 0.090, 0.165, 0.06)
             };
-            let nav_btn = |s, on: bool, msg: Message| -> Element<'_, Message> {
+            let nav_btn = |name: &'static str, s, on: bool, msg: Message| -> Element<'_, Message> {
                 let c = if on { fg } else { Color { a: 0.30, ..fg } };
                 let glyph = widget::container(symbol(s, 11.5, Weight::Semibold).class(cosmic::style::Text::Color(c)))
                     .width(26)
@@ -4860,7 +4861,7 @@ impl App {
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center);
                 if on {
-                    widget::button::custom(glyph)
+                    let button = widget::button::custom(glyph)
                         .padding(0)
                         .class(cosmic::style::Button::Custom {
                             active: Box::new(|_, _| widget::button::Style::new()),
@@ -4878,16 +4879,16 @@ impl App {
                                 st
                             }),
                         })
-                        .on_press(msg)
-                        .into()
+                        .on_press(msg);
+                    told::called(name, button)
                 } else {
                     glyph.into()
                 }
             };
             widget::container(
                 widget::row::with_children(vec![
-                    nav_btn(sym::CHEVRON_LEFT, tab.can_back(), Message::Back),
-                    nav_btn(sym::CHEVRON_RIGHT, tab.can_forward(), Message::Forward),
+                    nav_btn("Back", sym::CHEVRON_LEFT, tab.can_back(), Message::Back),
+                    nav_btn("Forward", sym::CHEVRON_RIGHT, tab.can_forward(), Message::Forward),
                 ])
                 .spacing(1)
                 .align_y(Alignment::Center),
@@ -4911,9 +4912,9 @@ impl App {
         let view_menu_open = matches!(self.menu, Some(menu::ContextMenu { kind: menu::Kind::View, .. }));
         let views = glass::group(
             vec![
-                glass::toggle_button(sym("list.bullet"), tab.view == View::List, Some(Message::SetView(View::List)), look),
-                glass::toggle_button(sym("square.grid.2x2"), tab.view == View::Grid, Some(Message::SetView(View::Grid)), look),
-                glass::toggle_button(
+                told::called("View as a list", glass::toggle_button(sym("list.bullet"), tab.view == View::List, Some(Message::SetView(View::List)), look)),
+                told::called("View as icons", glass::toggle_button(sym("square.grid.2x2"), tab.view == View::Grid, Some(Message::SetView(View::Grid)), look)),
+                told::called("View options", glass::toggle_button(
                     lume_ui::symbol::symbol(
                         symbol_or_dot("chevron.down"),
                         lume_ui::text::Style::Subheadline.size(),
@@ -4922,14 +4923,14 @@ impl App {
                     view_menu_open,
                     Some(Message::ViewMenuToggle),
                     look,
-                ),
+                )),
             ],
             look,
         );
 
         let folder_menu_open = self.menu.as_ref().is_some_and(|m| m.kind == menu::Kind::Folder);
         let more: Element<'_, Message> =
-            glass::toggle_button(sym("ellipsis"), folder_menu_open, Some(Message::FolderMenuToggle), look);
+            told::called("Folder actions", glass::toggle_button(sym("ellipsis"), folder_menu_open, Some(Message::FolderMenuToggle), look));
         let actions = glass::capsule(more, look);
 
         let search: Element<'_, Message> = if let Some(query) = tab.search_query() {
@@ -5048,24 +5049,24 @@ impl App {
         let p = look::palette();
         let named = |name: &str, size: f32| glyph(symbol_or_dot(name), size);
 
-        let go = |s, on: bool, message| look::bar_button(glyph(s, 13.0), BAR_GLYPH, false, on.then_some(message));
+        let go = |name: &'static str, s, on: bool, message| told::called(name, look::bar_button(glyph(s, 13.0), BAR_GLYPH, false, on.then_some(message)));
         let nav = widget::row::with_capacity(2)
-            .push(go(sym::CHEVRON_LEFT, tab.can_back(), Message::Back))
-            .push(go(sym::CHEVRON_RIGHT, tab.can_forward(), Message::Forward))
+            .push(go("Back", sym::CHEVRON_LEFT, tab.can_back(), Message::Back))
+            .push(go("Forward", sym::CHEVRON_RIGHT, tab.can_forward(), Message::Forward))
             .spacing(NAV_GAP);
         let menu_open = |kind| self.menu.as_ref().is_some_and(|m| m.kind == kind);
         let fit = self.bar_fit();
         let views = fit.views.then(|| widget::row::with_capacity(2)
             .push(look::choices(vec![
-                look::choice(named("list.bullet", 16.0), tab.view == View::List, Message::SetView(View::List)),
-                look::choice(named("square.grid.2x2", 15.0), tab.view == View::Grid, Message::SetView(View::Grid)),
+                told::called("View as a list", look::choice(named("list.bullet", 16.0), tab.view == View::List, Message::SetView(View::List))),
+                told::called("View as icons", look::choice(named("square.grid.2x2", 15.0), tab.view == View::Grid, Message::SetView(View::Grid))),
             ]))
-            .push(look::bar_button(
+            .push(told::called("View options", look::bar_button(
                 glyph(sym::CHEVRON_DOWN, 12.0),
                 BAR_GLYPH,
                 menu_open(menu::Kind::View),
                 Some(Message::ViewMenuToggle),
-            ))
+            )))
             .spacing(2));
         let more = look::bar_button(
             named("ellipsis", 16.0),
@@ -5073,11 +5074,12 @@ impl App {
             menu_open(menu::Kind::Folder) || !fit.views && menu_open(menu::Kind::View),
             Some(Message::FolderMenuToggle),
         );
+        let more = told::called("Folder actions", more);
         let search_w = self.search_w();
         let search: Element<'_, Message> = if let Some(query) = tab.search_query() {
             look::open_field(query, self.search_id.clone(), search_w, !fit.more).into()
         } else if fit.search.is_none() {
-            look::bar_button(look::field_glyph(sym::MAGNIFYINGGLASS), BAR_GLYPH, false, Some(Message::SearchToggle))
+            told::called("Search", look::bar_button(look::field_glyph(sym::MAGNIFYINGGLASS), BAR_GLYPH, false, Some(Message::SearchToggle)))
         } else {
             let label = widget::row::with_capacity(2)
                 .push(look::field_glyph(sym::MAGNIFYINGGLASS))
@@ -5680,29 +5682,29 @@ impl Application for App {
             let window = Size::new(self.window_w, self.window_h);
             let card = float::panel(ql.view(window, self.scale), lume_ui::tokens::RADIUS_DIALOG, None);
             layers.push(
-                widget::container(widget::mouse_area(card).on_press(Message::None).on_right_press(Message::None))
+                widget::container(widget::mouse_area(card).only_covers().on_press(Message::None).on_right_press(Message::None))
                     .center(Length::Fill)
                     .into(),
             );
         }
         if self.menu.is_some() || self.bookmark_menu.is_some() {
-            layers.push(
+            layers.push(told::called(
+                "Close the menu",
                 widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill))
                     .on_press(Message::MenuClose)
                     .on_right_press(Message::MenuClose)
                     .on_middle_press(Message::MenuClose)
-                    .on_scroll(|_| Message::None)
-                    .into(),
-            );
+                    .on_scroll(|_| Message::None),
+            ));
         }
         if let Some(filter_card) = self.chooser.as_ref().and_then(chooser::ChooserState::filter_menu_view) {
-            layers.push(
+            layers.push(told::called(
+                "Close the menu",
                 widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill))
                     .on_press(Message::Chooser(chooser::Event::ToggleFilterMenu))
                     .on_right_press(Message::Chooser(chooser::Event::ToggleFilterMenu))
-                    .on_scroll(|_| Message::None)
-                    .into(),
-            );
+                    .on_scroll(|_| Message::None),
+            ));
             let left_pad = self.content_x()
                 + 16.0
                 + if self.chooser.as_ref().is_some_and(chooser::ChooserState::show_new_folder_button) {
@@ -5711,7 +5713,7 @@ impl Application for App {
                     0.0
                 };
             layers.push(
-                widget::container(widget::mouse_area(filter_card).on_press(Message::None))
+                widget::container(widget::mouse_area(filter_card).only_covers().on_press(Message::None))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .align_x(Alignment::Start)

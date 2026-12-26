@@ -524,12 +524,12 @@ fn icon_size<'a>(can_out: bool, can_in: bool) -> Element<'a, Message> {
     use lume_ui::symbol::{sym, symbol};
 
     if look::nevoa() {
-        let step = |s, on: bool, message| {
-            look::glyph_button(look::glyph(s, 12.0), 26.0, on.then_some(message))
+        let step = |name: &'static str, s, on: bool, message| {
+            lume_ui::told::called(name, look::glyph_button(look::glyph(s, 12.0), 26.0, on.then_some(message)))
         };
         let steps = widget::row::with_capacity(2)
-            .push(step(sym::MINUS, can_out, Message::ZoomOut))
-            .push(step(sym::PLUS, can_in, Message::ZoomIn))
+            .push(step("Smaller icons", sym::MINUS, can_out, Message::ZoomOut))
+            .push(step("Larger icons", sym::PLUS, can_in, Message::ZoomIn))
             .spacing(2);
         let row = widget::row::with_capacity(2)
             .push(lume_ui::text::text("Icon Size", lume_ui::text::Style::Row).width(Length::Fill))
@@ -605,9 +605,9 @@ fn icon_size<'a>(can_out: bool, can_in: bool) -> Element<'a, Message> {
 
     let stepper = widget::container(
         widget::row::with_children(vec![
-            step_btn(sym::MINUS, can_out, can_out.then_some(Message::ZoomOut), [7.0, 0.0, 0.0, 7.0]).into(),
+            lume_ui::told::called("Smaller icons", step_btn(sym::MINUS, can_out, can_out.then_some(Message::ZoomOut), [7.0, 0.0, 0.0, 7.0])),
             divider.into(),
-            step_btn(sym::PLUS, can_in, can_in.then_some(Message::ZoomIn), [0.0, 7.0, 7.0, 0.0]).into(),
+            lume_ui::told::called("Larger icons", step_btn(sym::PLUS, can_in, can_in.then_some(Message::ZoomIn), [0.0, 7.0, 7.0, 0.0])),
         ])
         .align_y(Alignment::Center),
     )

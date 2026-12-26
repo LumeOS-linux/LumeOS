@@ -356,6 +356,7 @@ pub fn card_capped<'a>(
         })));
     // Presses and scroll wheel events over the menu keep it open and never scroll beneath.
     widget::mouse_area(card)
+        .only_covers()
         .on_press(Message::None)
         .on_right_press(Message::None)
         .on_scroll(|_| Message::None)
@@ -383,6 +384,7 @@ fn new_card<'a>(
         None => menu,
     };
     widget::mouse_area(menu)
+        .only_covers()
         .on_press(Message::None)
         .on_right_press(Message::None)
         .on_scroll(|_| Message::None)

@@ -234,9 +234,10 @@ pub fn scaled<'a>(s: Symbol, size: f32, weight: Weight, scale: Scale) -> Text<'a
     let size = size * scale.factor();
     let (has_text, has_display, has_pro) = installed_sf_families();
     if has_text || has_display || has_pro {
-        Text::new(s.char().to_string()).size(size).font(font(size, weight))
+        Text::new(s.char().to_string()).drawing().size(size).font(font(size, weight))
     } else {
         Text::new(fallback_glyph(s))
+            .drawing()
             .size(size)
             .font(Font { weight, ..Font::DEFAULT })
     }

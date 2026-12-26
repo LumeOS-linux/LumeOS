@@ -204,7 +204,7 @@ impl ColumnsDialog {
 
         let header = widget::container(
             widget::row::with_children(vec![
-                widget::container(close_dot).width(24).align_x(Alignment::Start).into(),
+                widget::container(lume_ui::told::called("Close", close_dot)).width(24).align_x(Alignment::Start).into(),
                 widget::container(
                     lume_ui::text::emphasized("Visible Columns", lume_ui::text::Style::Body)
                         .class(cosmic::style::Text::Color(fg)),
@@ -360,6 +360,7 @@ impl ColumnsDialog {
 
         // Releases outside the rows end a drag; scroll events are captured so the folder stays put.
         widget::mouse_area(widget::container(body).width(WIDTH))
+            .only_covers()
             .on_release(ev(Event::Cancel))
             .on_scroll(|_| Message::None)
             .into()
@@ -385,8 +386,8 @@ impl ColumnsDialog {
         let can_down = index + 1 < count;
 
         let reorder_alpha = if hovered { 0.72 } else { 0.28 };
-        let up_btn = reorder_button(UP_SVG, can_up, reorder_alpha, fg, ev(Event::MoveUp(col)));
-        let down_btn = reorder_button(DOWN_SVG, can_down, reorder_alpha, fg, ev(Event::MoveDown(col)));
+        let up_btn = lume_ui::told::called_by(|| format!("Move {} up", col.label()), reorder_button(UP_SVG, can_up, reorder_alpha, fg, ev(Event::MoveUp(col))));
+        let down_btn = lume_ui::told::called_by(|| format!("Move {} down", col.label()), reorder_button(DOWN_SVG, can_down, reorder_alpha, fg, ev(Event::MoveDown(col))));
 
         let row_line = widget::row::with_children(vec![
             if look::nevoa() { look::bare_tick(on, col.label(), move |on| Message::ColumnsDialogEvent(Event::Toggle(col, on))) } else { mac_checkbox(on, false, accent, dark) },
