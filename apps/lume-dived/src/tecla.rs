@@ -228,6 +228,34 @@ pub(crate) fn sai(st: &mut SharedState) {
     }
 }
 
+/// The screen that a click is made by. `None` once something else went out since its picture.
+pub(crate) type Before = Option<(WmState, Antes, Arc<CapturedFrame>)>;
+
+/// To call right before a click goes out.
+pub(crate) fn before_a_click(st: &SharedState) -> Before {
+    let visto = st.visto.as_ref().filter(|visto| visto.turn() == st.turns)?;
+    let (antes, foto) = visto.sem_nada_a_sair()?;
+    Some((st.wm_state.clone(), antes, foto))
+}
+
+/// Nobody knows whether the app took the click that went out. It is asked about as a key is: a task does not end as done with it when the
+/// screen shows nothing of it.
+pub(crate) async fn clicked(shared: &Arc<Mutex<SharedState>>, before: Before) {
+    let (wm, antes, foto) = match before {
+        Some((wm, antes, foto)) => (wm, antes, (*foto).clone()),
+        // As late as it is, the app may do it later still.
+        None => {
+            let Ok((foto, wm)) = direto::picture(shared).await else { return };
+            (wm, Antes::le(shared).await, foto)
+        }
+    };
+    let mut st = shared.lock().await;
+    st.tecla = Some(Arc::new(Tecla { turn: st.turns, name: CLICK.into(), wm, foto, antes, letters: None, empty: None, at: Instant::now() }));
+}
+
+/// The name of such a click, which no key has.
+const CLICK: &str = "clique";
+
 /// What became of the last act, when it was a key.
 pub(crate) enum Sinal {
     /// Nothing on the screen changed since.
@@ -350,6 +378,8 @@ impl Sinal {
         let (Self::Nada(key) | Self::Mexe(key)) = self;
         let name = &key.name;
         match self {
+            Self::Nada(_) if name == CLICK => "Cliquei, mas não sei se o programa recebeu o clique, e não vi a tela mudar. Confira na tela antes de pedir de novo.".into(),
+            Self::Mexe(_) if name == CLICK => "Cliquei, mas não sei se o programa recebeu o clique. Confira na tela.".into(),
             _ if self.is_quiet() => format!("Apertei {name}, mas isso não aparece na tela, e não consegui conferir."),
             Self::Nada(_) => format!("Apertei {name}, mas não vi a tela mudar. Confira na tela antes de pedir de novo."),
             Self::Mexe(_) => format!("Apertei {name}. Confira na tela se foi."),
