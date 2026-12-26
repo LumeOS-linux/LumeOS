@@ -1985,13 +1985,14 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             (None, Some(said)) if this.ran.is_empty() && this.broken.is_none() && failed.is_none() && !said.trim().is_empty() => Some((said, false)),
             _ => None,
         };
-        if let Some((said, is_done)) = ends_with.filter(|_| left_its_enter) {
+        let is_half = rest.as_ref().is_some_and(|rest| !rest.text.is_empty());
+        if let Some((said, is_done)) = ends_with.filter(|_| is_half || left_its_enter) {
             // Whatever the model says of it, the Dive did not send that text. A click may have, and that nobody knows.
-            if clicked_since {
+            if clicked_since && !is_half {
                 return ended(true, &format!("{} A IA disse: «{}»", crate::continua::MAY_BE_SENT, said.trim()));
             }
             let more = if is_done || is_bare(said) { String::new() } else { format!(" A IA disse: «{}»", said.trim()) };
-            return ended(false, &format!("{}{more}", crate::continua::SAYS_ENTER_LEFT));
+            return ended(false, &format!("{}{more}", if is_half { crate::continua::SAYS_HALF } else { crate::continua::SAYS_ENTER_LEFT }));
         }
         if let Some((said, is_done)) = ends_with
             && let Some(sign) = tecla::sinal(shared, true).await
@@ -2033,7 +2034,11 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 Undone::Insists if shared.lock().await.half => return ended(false, HALF_DONE),
                 Undone::Insists => return ended(false, moving.says(1).unwrap_or("Não terminei: o último passo não saiu.")),
                 Undone::InPart => {
-                    told.push_str("If the new picture shows all of the task there without it, write done again.\n");
+                    if let Some(rest) = rest.as_ref().filter(|_| is_half) {
+                        told.push_str(&rest.told());
+                    } else {
+                        told.push_str("If the new picture shows all of the task there without it, write done again.\n");
+                    }
                     None
                 }
             };
@@ -3918,6 +3923,10 @@ pub(crate) mod tests {
             ("its-enter-done", "type \"abcdefghi\\n\"\n", all, vec!["type \"ghi\"\n"], ("abcdefghi", 0), crate::continua::SAYS_ENTER_LEFT),
             ("enter-done", TEXT, all, vec!["type \"ghi\"\n"], ("abcdefghi", 0), crate::continua::SAYS_ENTER_LEFT),
             ("enter-said", TEXT, all, vec!["type \"ghi\"\n", "say \"Enviei a mensagem.\"\n"], ("abcdefghi", 0), "Escrevi o que faltava do texto, mas não apertei Enter, e não enviei esta mensagem. Confira e envie. A IA disse: «Enviei a mensagem.»"),
+            // It never writes what is missing, whatever it says and wherever it clicks: half of a text is in the field, and nothing of this was sent.
+            ("half-done", TEXT, all, vec![], ("abcdef", 0), crate::continua::SAYS_HALF),
+            ("half-done-no-enter", "type \"abcdefghi\"\n", all, vec![], ("abcdef", 0), crate::continua::SAYS_HALF),
+            ("half-clicked", TEXT, all, vec!["click 300 50\n"], ("abcdef", 0), crate::continua::SAYS_HALF),
             // The click after all of it may have been on what sends it.
             ("enter-clicked", TEXT, all, vec!["type \"ghi\"\n", "click 300 50\n"], ("abcdefghi", 0), "Não apertei Enter: confira na tela se a mensagem foi enviada. A IA disse: «Enviei.»"),
             ("enter-done-keyboard", TEXT, all, vec!["click 300 50\n", "type \"ghi\"\n"], ("abcdefghi", 0), crate::continua::SAYS_ENTER_LEFT),
@@ -3992,10 +4001,10 @@ pub(crate) mod tests {
             let ops = direct::tests::sent(&seen);
             let went = ops.iter().filter(|op| op["type"] == "key_combo").count();
             assert_eq!((typed_now(&seen).as_str(), went), (typed, enters), "{name}: {summary}: {asked}");
-            assert_eq!((ok, summary.as_str()), (enters == 1 || name.ends_with("clicked"), reads), "{name}: {asked}");
+            assert_eq!((ok, summary.as_str()), (enters == 1 || name.ends_with("enter-clicked"), reads), "{name}: {asked}");
             // The question before the Enter is a new one, and reads the field anew. The others are of the click, and of the text that had its own Enter.
             let of_the_enter = |line: &&String| line.starts_with("Envio o que está em «Mensagem»");
-            assert_eq!((asked_of.iter().filter(of_the_enter).count(), asked_of.len()), (enters, enters + usize::from(name.ends_with("keyboard") || name.ends_with("clicked") || first != TEXT)), "{name}: {asked_of:?}");
+            assert_eq!((asked_of.iter().filter(of_the_enter).count(), asked_of.len()), (enters, enters + usize::from(name.ends_with("keyboard") || name.ends_with("clicked") || first.contains("\\n"))), "{name}: {asked_of:?}");
             if reads == "Enviei." {
                 let heard = asked.lines().nth(1).unwrap();
                 let missing = &"abcdefghi"[6..];
