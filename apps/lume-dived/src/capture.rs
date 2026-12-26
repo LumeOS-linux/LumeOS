@@ -329,7 +329,7 @@ impl ScreenCache {
 
     /// Fires a non-blocking speculative background capture (deduplicated) while the user speaks.
     pub fn trigger_speculative(&self, comp: LumeCompBackend, arrivals: Arrivals, wm_state: WmState, config: DiveConfig) {
-        if !crate::onde::acts_here() {
+        if !crate::onde::is_for_tests() {
             // Nobody would get it, see `get_fresh`.
             return;
         }

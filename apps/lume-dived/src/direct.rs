@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use crate::capture::{CapturedFrame, capture_screen};
 use crate::daemon::{self, SharedState, in_front, refresh_windows};
 use crate::porta::{De, Passe, Vai};
-use crate::brake::{self, Action, Brake, LEAVES_WITHIN, Off};
+use crate::brake::{self, LEAVES_WITHIN, Off};
 use crate::scene::{Element, Olhar, SceneClient};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
