@@ -935,83 +935,6 @@ fn button(down: bool) -> Event {
     Event::Mouse(if down { mouse::Event::ButtonPressed(left) } else { mouse::Event::ButtonReleased(left) })
 }
 
-/// Where the bar that says what is selected says it.
-#[derive(Default)]
-struct SaidSelected(Option<Rectangle>);
-
-impl Operation for SaidSelected {
-    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
-        operate(self);
-    }
-
-    fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
-        if text.contains("” selected") {
-            self.0 = Some(bounds);
-        }
-    }
-}
-
-/// The bar that says what is selected lies over the last items: a press there
-/// is of none of them, nor does it change what is selected; the wheel turned
-/// there goes on scrolling them.
-#[test]
-fn a_press_on_what_says_the_selection_is_of_nothing_under_it() {
-    for view in [View::List, View::Grid] {
-        let mut sim = Sim::new(view, false);
-        let (name, at) = sim.middle();
-        sim.press(at);
-        sim.event(button(false));
-        assert_eq!(sim.selected(), [name.clone()]);
-        let mut said = SaidSelected::default();
-        sim.ui(|ui, renderer, _| ui.operate(renderer, &mut said));
-        let bar = said.0.expect("the bar");
-        // All along it: whatever of an item is there, its star too.
-        for i in 0..=20 {
-            let on_it = Point::new(bar.x + bar.width * i as f32 / 20.0, bar.center_y());
-            for which in [mouse::Button::Left, mouse::Button::Right, mouse::Button::Middle] {
-                sim.app.last_click = None;
-                sim.point(on_it);
-                let down = sim.asked(Event::Mouse(mouse::Event::ButtonPressed(which)));
-                let up = sim.asked(Event::Mouse(mouse::Event::ButtonReleased(which)));
-                let heard: Vec<_> = down.into_iter().chain(up).filter(|m| !matches!(m, Message::None)).collect();
-                assert!(heard.is_empty(), "{view:?}, {which:?} at {on_it:?}: {heard:?}");
-            }
-        }
-        assert_eq!((sim.selected(), sim.app.menu.is_some()), (vec![name], false), "{view:?}");
-        let on_it = Point::new(bar.center_x(), bar.center_y());
-        let was = sim.look().pane.expect("the listing").1.y;
-        let mut turned = Gliding::new(sim, on_it);
-        turned.frames(1000);
-        assert!(turned.y() > was + 10.0, "{view:?}: {} after {was}", turned.y());
-    }
-}
-
-/// The same of a card over the folder, on its edge as in its middle.
-#[test]
-fn a_press_on_a_card_is_of_nothing_under_it() {
-    let _still = anim::still();
-    for view in [View::List, View::Grid] {
-        let mut sim = Sim::new(view, false);
-        let (name, at) = sim.middle();
-        sim.press(at);
-        sim.event(button(false));
-        sim.send(Message::QuickLook);
-        assert!(sim.app.quick_look.is_some());
-        // In the picture, and on the card's edge, clear of its buttons.
-        for on_it in [Point::new(500.0, 500.0), Point::new(500.0, 800.0)] {
-            for which in [mouse::Button::Left, mouse::Button::Right, mouse::Button::Middle] {
-                sim.app.last_click = None;
-                sim.point(on_it);
-                let down = sim.asked(Event::Mouse(mouse::Event::ButtonPressed(which)));
-                let up = sim.asked(Event::Mouse(mouse::Event::ButtonReleased(which)));
-                let heard: Vec<_> = down.into_iter().chain(up).filter(|m| !matches!(m, Message::None)).collect();
-                assert!(heard.is_empty(), "{view:?}, {which:?} at {on_it:?}: {heard:?}");
-            }
-        }
-        assert_eq!(sim.selected(), [name]);
-    }
-}
-
 /// What is heard of what is under `points` when each is pressed, with each of
 /// the buttons, and dragged from; all but what `is_its_own`, of what is over it.
 fn heard_under(sim: &mut Sim, points: &[Point], is_its_own: impl Fn(&Message) -> bool) -> Vec<String> {
@@ -1065,6 +988,30 @@ fn said_at(sim: &mut Sim, is_it: impl Fn(&str) -> bool) -> Rectangle {
     said.0.iter().find(|(text, _)| is_it(text)).unwrap_or_else(|| panic!("not in {:?}", said.0)).1
 }
 
+/// The bar that says what is selected lies over the last items: a press there
+/// is of none of them, nor does it change what is selected; the wheel turned
+/// there goes on scrolling them.
+#[test]
+fn a_press_on_what_says_the_selection_is_of_nothing_under_it() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, false);
+        let (name, at) = sim.middle();
+        sim.press(at);
+        sim.event(button(false));
+        assert_eq!(sim.selected(), [name.clone()]);
+        let bar = said_at(&mut sim, |text| text.contains("” selected"));
+        // All along it: whatever of an item is there, its star too.
+        let points: Vec<_> = (0..=20).map(|i| Point::new(bar.x + bar.width * i as f32 / 20.0, bar.center_y())).collect();
+        let heard = heard_under(&mut sim, &points, is_of_the_pointer);
+        assert!(heard.is_empty(), "{view:?}: {heard:#?}");
+        assert_eq!(sim.selected(), [name], "{view:?}");
+        let was = sim.look().pane.expect("the listing").1.y;
+        let mut turned = Gliding::new(sim, Point::new(bar.center_x(), bar.center_y()));
+        turned.frames(1000);
+        assert!(turned.y() > was + 10.0, "{view:?}: {} after {was}", turned.y());
+    }
+}
+
 /// The paths offered lie over the folder: a press on them is of the path or of
 /// nothing, and on their edge of nothing.
 #[test]
@@ -1086,6 +1033,27 @@ fn a_press_on_the_paths_offered_is_of_nothing_under_them() {
         let heard = heard_under(&mut sim, &points, |m| is_of_the_pointer(m) || matches!(m, Message::PathPick(_)));
         assert!(heard.is_empty(), "{view:?}: {heard:#?}");
         assert!(sim.selected().is_empty(), "{view:?}");
+    }
+}
+
+/// Quick Look's card lies over the folder: a press on it is of none of the
+/// files behind it.
+#[test]
+fn a_press_on_quick_look_is_of_nothing_under_it() {
+    let _still = anim::still();
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, false);
+        let (name, at) = sim.middle();
+        sim.press(at);
+        sim.event(button(false));
+        sim.send(Message::QuickLook);
+        assert!(sim.app.quick_look.is_some());
+        sim.frame();
+        // In the picture and by the card's sides, clear of its buttons.
+        let points: Vec<_> = [200.0, 350.0, 500.0, 650.0, 800.0].iter().flat_map(|&x| [300.0, 420.0, 500.0, 620.0, 800.0].map(|y| Point::new(x, y))).collect();
+        let heard = heard_under(&mut sim, &points, is_of_the_pointer);
+        assert!(heard.is_empty(), "{view:?}: {heard:#?}");
+        assert_eq!(sim.selected(), [name], "{view:?}");
     }
 }
 
