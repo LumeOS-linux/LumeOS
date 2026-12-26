@@ -18,6 +18,7 @@ enum How {
     Escaped,
     /// lume-comp takes the controls away.
     Lost,
+    Locked,
     TurnedOff,
 }
 
@@ -230,4 +231,77 @@ async fn a_stop_with_the_space_down_presses_no_button() {
         assert!(matches!(how, How::Asks | How::Fails) || st.space_in.is_none() && st.lease.is_none() && !st.turn_open, "{what}");
         st.cancel_turn_and_drop_lease(DivePhase::Idle, None);
     }
+}
+
+/// Whatever ended a request with a key down, and whoever let go of it: the next one clicks on a field and writes in it.
+#[tokio::test]
+async fn the_request_after_one_that_ended_with_a_key_down_writes() {
+    use crate::scene::tests::campo;
+    use crate::scene::{Element, Scene};
+    stands_in();
+    const TEXT: &str = "type \"a b c d e f g h i j k l m n o p\"\n";
+    for (at, (text, how)) in [
+        (TEXT, How::Stopped),
+        (TEXT, How::Asks),
+        (TEXT, How::Escaped),
+        (TEXT, How::Lost),
+        (TEXT, How::Locked),
+        (TEXT, How::Fails),
+        ("hold ctrl\n", How::Stopped),
+        ("hold shift\n", How::Escaped),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let what = format!("{text:?}, {how:?}");
+        let name = format!("turn-key-down-{at}");
+        let (sock, seen) = fake_comp(&name, "ok");
+        let shared = acting(&sock);
+        let mut scene = {
+            let mut st = shared.lock().await;
+            st.wm_state.windows[0].id = "slow-space".into();
+            st.wm_state.focused_window = Some("slow-space".into());
+            Scene::empty(1, Some(&st.wm_state.windows[0]), "")
+        };
+        scene.elements = vec![Element { id: 1, role: "entry", ..campo() }];
+        crate::actions::tests::describe_screen(Some(scene));
+        let (first, second) = (writes(&name, &[&[text]], true).0, writes(&format!("{name}-next"), &[&["press #1\ntype \"oi\"\n"], &["done \"Escrevi.\"\n"]], false).0);
+        shared.lock().await.config.claude_bin = Some(first.bin.clone());
+        assert!(start_prompt_turn(&shared, "escreve isso".into(), None, None).await.ok);
+        let is_down = async {
+            loop {
+                let st = shared.lock().await;
+                if let Some(id) = st.lease.as_ref().map(DiveLeaseClient::lease_id).filter(|_| !st.presas.teclas.is_empty()) {
+                    return (st, id);
+                }
+                drop(st);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let (mut st, id) = tokio::time::timeout(Duration::from_secs(20), is_down).await.unwrap_or_else(|_| panic!("{what}: {:?}", seen.lock().unwrap()));
+        st.config.claude_bin = Some(second.bin.clone());
+        let turn = st.comp_turn.as_ref().unwrap().number;
+        match how {
+            How::Escaped => on_aborted(&mut st, id, DiveAbortReason::DoubleEscape, Some(turn)),
+            How::Lost => on_aborted(&mut st, id, DiveAbortReason::Superseded, None),
+            How::Locked => on_aborted(&mut st, id, DiveAbortReason::SessionLocked, Some(turn)),
+            How::Fails => slow(&sock, Duration::from_secs(1)),
+            How::Asks => {}
+            _ => st.cancel_turn_and_drop_lease(DivePhase::Idle, None),
+        }
+        let mut events = st.events_tx.subscribe();
+        drop(st);
+        if how == How::Fails {
+            assert!(!finished(&mut events).await.0, "{what}");
+        } else if how != How::Asks {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let before = seen.lock().unwrap().len();
+        let mut events = shared.lock().await.events_tx.subscribe();
+        assert!(start_prompt_turn(&shared, "escreve oi".into(), None, None).await.ok, "{what}");
+        let end = finished(&mut events).await;
+        let typed: String = seen.lock().unwrap()[before..].iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap()).filter_map(|op| op["text"].as_str().map(String::from)).collect();
+        assert_eq!((end, typed.as_str()), ((true, "Escrevi.".to_string()), "oi"), "{what}");
+    }
+    crate::actions::tests::describe_screen(None);
 }

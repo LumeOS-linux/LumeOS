@@ -736,6 +736,8 @@ impl SharedState {
             self.lease_before_turn = 0;
         }
         self.newest_lease = lease.lease_id();
+        // lume-comp let go of all that was down with the one before, whoever ended it.
+        self.presas = porta::Presas { ponteiro: self.presas.ponteiro, ..porta::Presas::default() };
         if self.turn_open {
             self.leased_turn = Some(self.turns);
         }
@@ -4587,6 +4589,7 @@ pub(crate) async fn start_prompt_turn(
         st.status.esc_ends_the_look = false;
         // It begins with nothing of before.
         st.ends_the_lease();
+        st.presas = porta::Presas::default();
         st.let_go_of_turn();
         st.front = Front::default();
         st.left = None;
