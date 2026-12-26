@@ -202,7 +202,7 @@ pub fn lume_comp_binds(here: Here) -> Vec<BindGroup> {
         );
     }
     if here.dive {
-        to("APPLICATIONS & SHELL", vec![bind("Super + Alt + D", "Toggle Dive", false)]);
+        to("APPLICATIONS & SHELL", vec![bind("Super + Alt + D", "Toggle Dive", false), bind("Super + Alt + V", "Talk to Dive", false)]);
     }
     groups
 }
