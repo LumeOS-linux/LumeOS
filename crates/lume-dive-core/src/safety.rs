@@ -140,16 +140,18 @@ pub fn commands_agents(name: &str) -> bool {
         "antigravity", "claude", "codex", "chatgpt", "opencode", "jetbrains", "intellij", "pycharm", "webstorm", "phpstorm", "rubymine", "rustrover",
         "goland", "datagrip", "android-studio", "gnome.builder", "gnome-builder", "neovide",
     ];
-    const WORDS: [&str; 33] = [
+    const WORDS: [&str; 35] = [
         "gvim", "nvim", "geany", "rstudio", "spyder", "qtcreator", "eclipse", "sublime", "subl", "jan", "aider", "code",
         "codium", "cursor", "zed", "zeditor", "idea", "clion", "rider", "fleet", "kiro", "trae", "void",
         "positron", "theia", "lapce", "kate", "kdevelop", "emacs", "goose", "t3code", "t3tools", "herdr",
+        // What is typed there goes to another computer.
+        "anydesk", "vncviewer",
     ];
     let name = name.to_lowercase();
     PARTS.iter().any(|part| name.contains(part))
         || name.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
         // The whole name: sites of the same company are windows of a browser, and each site that Firefox keeps as an app has a number.
-        || matches!(name.as_str(), "vfr-app" | "ffpwa-01maj4embdz12a0r9vhnpacj4c")
+        || matches!(name.as_str(), "vfr-app" | "ffpwa-01maj4embdz12a0r9vhnpacj4c" | "virt-manager" | "org.virt-manager.virt-manager" | "virt-viewer" | "remote-viewer")
 }
 
 #[cfg(test)]
@@ -230,12 +232,13 @@ mod tests {
             "jetbrains-idea", "jetbrains-pycharm-ce", "com.jetbrains.IntelliJ-IDEA-Community", "Claude", "codex", "windsurf",
             "org.kde.kate", "org.gnome.Builder", "emacs", "gvim", "nvim-qt", "geany", "rstudio", "spyder", "org.qt-project.qtcreator",
             "sublime_text", "lm-studio", "com.t3tools.T3Code", "t3code", "T3-Code.AppImage", "herdr-app", "vfr-app", "FFPWA-01MAJ4EMBDZ12A0R9VHNPACJ4C",
+            "anydesk", "vncviewer", "org.virt-manager.virt-manager", "virt-manager", "virt-viewer", "remote-viewer",
         ] {
             assert!(commands_agents(name), "{name}");
         }
         for name in ["", "firefox", "google-chrome", "asterly-graphee", "lume-files", "lume-edit", "steam", "org.gnome.TextEditor", "zoom", "app.drey.Warp"]
             .into_iter()
-            .chain(["chrome-kb.vfr.com.br__-Default", "chrome-helpdesklite.vfr.com.br__-Default", "chrome-omni.vfr.com.br__-Default", "Obsidian", "gridcraft", "com.exemplo.T3Player", "FFPWA-01MAJ4EMBDZ12A0R9VHNPACJ4D"])
+            .chain(["chrome-kb.vfr.com.br__-Default", "chrome-helpdesklite.vfr.com.br__-Default", "chrome-omni.vfr.com.br__-Default", "Obsidian", "gridcraft", "com.exemplo.T3Player", "FFPWA-01MAJ4EMBDZ12A0R9VHNPACJ4D", "desk", "vncnotas", "virtualbox-notas", "photo-viewer"])
         {
             assert!(!commands_agents(name), "{name}");
         }
