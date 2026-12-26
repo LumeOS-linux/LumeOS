@@ -58,12 +58,29 @@ pub(crate) enum Mudou {
     Caixa,
     Foco,
     Alvo,
+    /// The same where nothing of the list is, by the picture.
+    Lugar,
     Calado,
     /// The picture of an app that tells nothing of itself.
     Imagem,
     /// Letters are commands with the key that is held.
     Presa,
     NuncaVisto,
+}
+
+const OTHER_LOOKS: &str = "the window does not look as in your picture, and its app tells nothing of itself";
+const OTHER_PLACE: &str = "it does not look as in your picture any more in that place";
+
+/// What went on moving. A video, a clock or a game never looks as in the picture that the model wrote for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mexe {
+    Janela,
+    Lugar,
+}
+
+/// Whether `why` is that something looks other than in the picture, and nothing else is known to have changed.
+pub(crate) fn mexe(why: &str) -> Option<Mexe> {
+    if why.contains(OTHER_LOOKS) { Some(Mexe::Janela) } else { why.contains(OTHER_PLACE).then_some(Mexe::Lugar) }
 }
 
 impl Mudou {
@@ -75,6 +92,7 @@ impl Mudou {
             Self::Caixa => "box",
             Self::Foco => "keyboard",
             Self::Alvo => "target",
+            Self::Lugar => "place",
             Self::Calado => "not_told",
             Self::Imagem => "picture",
             Self::Presa => "held_key",
@@ -90,8 +108,9 @@ impl Mudou {
             Self::Caixa => "a box or a menu came up after your picture",
             Self::Foco => "the keyboard is somewhere else than in your picture",
             Self::Alvo => "what is there now is not what your picture has in that place",
+            Self::Lugar => OTHER_PLACE,
             Self::Calado => "the app does not tell any more what it shows",
-            Self::Imagem => "the window does not look as in your picture, and its app tells nothing of itself",
+            Self::Imagem => OTHER_LOOKS,
             Self::Presa => "a key is held down that makes commands of the letters: release it first, and for a shortcut use press",
             Self::NuncaVisto => "there is no picture that it was written for",
         };
@@ -190,8 +209,17 @@ pub(crate) fn with_others(key: &str) -> bool {
     ["shift", "control", "ctrl", "alt", "super", "meta", "iso_level"].iter().any(|name| key.to_lowercase().starts_with(name))
 }
 
+fn is_super(key: &str) -> bool {
+    ["super", "meta"].iter().any(|name| key.to_lowercase().starts_with(name))
+}
+
+pub(crate) fn is_alt(key: &str) -> bool {
+    key.to_lowercase().starts_with("alt")
+}
+
 /// Whether `ops` may change the screen, and where the one plain click is that they are. To move and to scroll shows more of the same thing, a
-/// key that only goes with others does nothing by itself, and letters go where the keyboard is. With such a key held all of it does more.
+/// key that only goes with others does nothing by itself, and letters go where the keyboard is. With such a key held all of it does more. To let
+/// go of Super opens the launcher, and of Alt the menu of the window when nothing went out with it: a stroke in between makes it a copy.
 fn muda(ops: &[DiveInputOp], presas: &Presas) -> Option<Option<(f64, f64)>> {
     if !presas.teclas.is_empty() && ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. } | DiveInputOp::PointerScroll { .. })) {
         return Some(None);
@@ -202,10 +230,19 @@ fn muda(ops: &[DiveInputOp], presas: &Presas) -> Option<Option<(f64, f64)>> {
     let changes = |op: &DiveInputOp| match op {
         DiveInputOp::PointerClick { .. } | DiveInputOp::KeyCombo { .. } => true,
         DiveInputOp::PointerButton { pressed, .. } => *pressed,
-        DiveInputOp::KeySym { keysym, pressed } => *pressed && !with_others(keysym),
+        DiveInputOp::KeySym { keysym, pressed: true } => !with_others(keysym),
         _ => false,
     };
-    ops.iter().any(changes).then_some(None)
+    let mut held = presas.clone();
+    let opens = |op: &DiveInputOp| {
+        let is_up = match op {
+            DiveInputOp::KeySym { keysym, pressed: false } => is_super(keysym) || is_alt(keysym) && held.alt_so,
+            _ => false,
+        };
+        held.follows(std::slice::from_ref(op));
+        is_up
+    };
+    (ops.iter().any(changes) || ops.iter().any(opens)).then_some(None)
 }
 
 /// Whether `ops` are only keys that select, move or erase inside of the field that has the keyboard. No others are: up and down choose the
@@ -347,7 +384,7 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) ->
         };
     }
     // Nothing of the list is there, so the picture has to tell.
-    parece(shared, foto, Mudou::Alvo, |was, now| was.is_alike_around(now, at)).await
+    parece(shared, foto, Mudou::Lugar, |was, now| was.is_alike_around(now, at)).await
 }
 
 /// Whether the screen looks as in the picture, by `is`.
@@ -535,6 +572,65 @@ mod tests {
         for act in [lume_wm::WmAction::FocusWindow { id: "2".into() }, lume_wm::WmAction::CloseWindow { id: "2".into() }] {
             assert!(porta::passes(&shared, &Vai::Janela(&act)).await.is_ok(), "another window by its name");
             assert!(vai(&shared, &texto()).await.is_err());
+        }
+    }
+
+    /// Super alone opens the launcher, and Alt alone a menu, and both of them do it as they go up.
+    #[tokio::test]
+    async fn a_key_that_opens_something_as_it_goes_up_holds_back_the_rest() {
+        let key = |name: &str, pressed| DiveInputOp::KeySym { keysym: name.into(), pressed };
+        let around = || DiveInputOp::PointerMoveAbs { x: 5.0, y: 5.0 };
+        for (name, sends, goes) in [
+            ("super", vec![vec![key("Super_L", true)], vec![key("Super_L", false)]], false),
+            ("super-together", vec![vec![key("Super_L", true), key("Super_L", false)]], false),
+            ("super-and-the-pointer", vec![vec![key("Super_L", true)], vec![around()], vec![key("Super_L", false)]], false),
+            ("alt", vec![vec![key("Alt_L", true)], vec![key("Alt_L", false)]], false),
+            ("alt-together", vec![vec![key("Alt_L", true), key("Alt_L", false)]], false),
+            ("alt-and-the-pointer", vec![vec![key("Alt_L", true)], vec![around()], vec![key("Alt_L", false)]], false),
+            ("alt-with-shift", vec![vec![key("Alt_L", true)], vec![key("Shift_L", true)], vec![key("Shift_L", false)], vec![key("Alt_L", false)]], false),
+            ("press-super", vec![tecla(&["Super_L"]).to_vec()], false),
+            ("press-alt", vec![tecla(&["Alt_L"]).to_vec()], false),
+            ("ctrl", vec![vec![key("Control_L", true)], vec![key("Control_L", false)]], true),
+            ("shift", vec![vec![key("Shift_L", true)], vec![key("Shift_L", false)]], true),
+        ] {
+            let (shared, ..) = vista(&format!("goes-up-{name}"), Some(mostra("1", SITE, Some(&campo()), &[]))).await;
+            for ops in &sends {
+                assert!(vai(&shared, ops).await.is_ok(), "{name}: {ops:?}");
+                shared.lock().await.presas.follows(ops);
+            }
+            assert!(shared.lock().await.presas.teclas.is_empty(), "{name}");
+            let went = vai(&shared, &texto()).await;
+            assert_eq!(went.is_ok(), goes, "{name}: {went:?}");
+            assert!(goes || went.is_err_and(|why| why.contains("may have changed the screen")), "{name}");
+        }
+        // What went out while it was held was what it was for, and to let go of it opens nothing more.
+        let used = |op: DiveInputOp| {
+            let mut held = Presas::default();
+            held.follows(&[key("Alt_L", true), op]);
+            muda(&[key("Alt_L", false)], &held)
+        };
+        assert_eq!([used(DiveInputOp::PointerButton { button: Left, pressed: true }), used(click(&botao())[0].clone()), used(DiveInputOp::PointerScroll { dx: 0.0, dy: 3.0 })], [None; 3]);
+        assert_eq!(used(around()), Some(None));
+        // Held anew it is alone again.
+        let mut held = Presas::default();
+        held.follows(&[key("Alt_L", true), click(&botao())[0].clone(), key("Alt_L", false), key("Alt_L", true)]);
+        assert_eq!(muda(&[key("Alt_L", false)], &held), Some(None));
+    }
+
+    /// The same from the lines of the model to lume-comp: the text was for the window, and the launcher would have got it.
+    #[tokio::test]
+    async fn a_line_that_lets_go_of_super_ends_what_the_reply_does() {
+        for (name, wanted) in [("super", 2), ("alt", 2), ("shift", 3)] {
+            let reply = format!("hold {name}\nrelease {name}\ntype \"oi\"\n");
+            let name = format!("trava-solta-{name}");
+            let (cli, mind) = crate::direct::tests::writes(&name, &[&[reply.as_str()], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, seen, task) = crate::direct::tests::turn_of(&name, "escreve oi", mind).await;
+            crate::scene::tests::OLHAR.set(Some(Box::new(|id| Some(mostra(id, SITE, Some(&campo()), &[])))));
+            let (_, _, summary) = crate::direto::tests::ends(&shared, task).await;
+            crate::scene::tests::OLHAR.take();
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!(daemon::tests::inputs(&seen), wanted, "{name}: {summary}: {asked}");
+            assert_eq!(asked.lines().nth(1).unwrap().contains("every command of your last reply ran"), wanted == 3, "{name}: {asked}");
         }
     }
 

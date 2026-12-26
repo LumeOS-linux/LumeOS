@@ -1052,6 +1052,46 @@ fn is_one_line(text: &str) -> bool {
     !text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
+/// How often in a row nothing went out because the screen looked other than in the picture. The model writes the same again for each new
+/// one, and without an end it goes on for as long as the video does.
+#[derive(Default)]
+struct Moving {
+    window: usize,
+    place: usize,
+}
+
+impl Moving {
+    /// After a reply that was broken off for `broken`. A click that went out says nothing of whether a key will: that one asks for the whole
+    /// window. `keyed`: a text or a key went out.
+    fn follows(&mut self, broken: Option<&str>, ran: bool, keyed: bool) {
+        if ran {
+            self.place = 0;
+        }
+        if keyed {
+            self.window = 0;
+        }
+        match broken.and_then(trava::mexe) {
+            Some(trava::Mexe::Janela) => self.window += 1,
+            Some(trava::Mexe::Lugar) => self.place += 1,
+            None => {}
+        }
+    }
+
+    /// Why it stops, for the user.
+    fn ends(&self) -> Option<&'static str> {
+        self.says(EMPTY_HANDED)
+    }
+
+    /// The same once it was so `often` in a row.
+    fn says(&self, often: usize) -> Option<&'static str> {
+        match () {
+            () if self.window >= often => Some("Parei: a tela não para de mudar, e este programa não me diz o que mostra."),
+            () if self.place >= often => Some("Parei: a tela não para de mudar no lugar em que eu ia clicar."),
+            () => None,
+        }
+    }
+}
+
 /// What one reply came to.
 #[derive(Default)]
 struct Round {
@@ -1078,6 +1118,8 @@ struct Round {
     held: Option<Held>,
     /// A text went out in this reply.
     wrote: bool,
+    /// A text or a key did.
+    keyed: bool,
     /// What was opened last, when the Dive knows that it is no terminal.
     known: Option<daemon::Opening>,
     /// When each window that is on no picture was first in front of an act.
@@ -1175,6 +1217,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let mut seen: Option<CapturedFrame> = None;
     let (mut history, mut told): (Vec<String>, String) = (Vec::new(), String::new());
     let (mut empty, mut failures) = (0, 0);
+    let mut moving = Moving::default();
     let mut undone: Option<Undone> = None;
     let mut listed_before = HashSet::new();
     let mut notes: Vec<String> = Vec::new();
@@ -1445,6 +1488,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 "failed": this.broken.is_some(), "let_go": this.let_go.is_some(), "done": this.done.is_some(), "end": failed.as_deref().map(refusal::class),
             }),
         );
+        moving.follows(this.broken.as_deref(), !this.ran.is_empty(), this.keyed);
         history.append(&mut this.ran.clone());
         of_scene.append(&mut this.of_scene);
         is_to_draw_now |= this.no_scene;
@@ -1509,13 +1553,16 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             continue;
         }
         failures = 0;
+        if let Some(why) = moving.ends() {
+            return ended(false, why);
+        }
         told = this.told();
         if let (Some(which), true) = (undone, this.done.is_some()) {
             told.push_str("done does not count: nothing ran since the command that failed. Do what it was for in another way. If it cannot be done, say why with say \"...\" and stop.\n");
             undone = match which {
                 Undone::Nothing => Some(Undone::Insists),
                 Undone::Insists if only_that => return ended(false, TAKEN),
-                Undone::Insists => return ended(false, "Não terminei: o último passo não saiu."),
+                Undone::Insists => return ended(false, moving.says(1).unwrap_or("Não terminei: o último passo não saiu.")),
                 Undone::InPart => {
                     told.push_str("If the new picture shows all of the task there without it, write done again.\n");
                     None
@@ -1665,7 +1712,10 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
     }
     hands.since = Some(Instant::now());
     match went {
-        Ok(()) => this.ran.push(line.said),
+        Ok(()) => {
+            this.keyed |= matches!(line.act, Act::Type { .. } | Act::TypeItem { .. } | Act::Press { .. });
+            this.ran.push(line.said);
+        }
         Err(why) => {
             this.in_doubt = !surely_nothing(&why);
             this.broken = Some(format!("{:?} failed: {why}", line.said));
@@ -2852,6 +2902,49 @@ pub(crate) mod tests {
         let (read, ok, summary) = ends(&shared, task).await;
         assert!(!ok && summary.contains("demorou demais"), "{summary}");
         assert_eq!(read.iter().filter(|line| *line == ASKS_AGAIN).count(), 1);
+        assert_eq!(daemon::tests::inputs(&seen), 0);
+    }
+
+    #[test]
+    fn a_screen_that_never_rests_ends_the_request_and_says_so() {
+        let (looks, place) = ("\"type\" failed: não foi feito: the window does not look as in your picture, and its app tells nothing of itself. This did not", "não foi feito: it does not look as in your picture any more in that place. This");
+        let after = |rounds: &[(Option<&str>, bool, bool)]| {
+            let mut moving = Moving::default();
+            rounds.iter().cycle().take(EMPTY_HANDED * rounds.len()).for_each(|(broken, ran, keyed)| moving.follows(*broken, *ran, *keyed));
+            moving.ends()
+        };
+        assert!(after(&[(Some(looks), false, false)]).is_some_and(|why| why.contains("não para de mudar") && why.contains("não me diz")));
+        assert!(after(&[(Some(place), false, false)]).is_some_and(|why| why.contains("não para de mudar no lugar")));
+        // the click goes out each time, and the text for it never
+        assert!(after(&[(None, true, false), (Some(looks), false, false)]).is_some());
+        for (name, rounds) in [
+            ("a text went out", &[(None, true, true), (Some(looks), false, false)][..]),
+            ("a click went out", &[(None, true, false), (Some(place), false, false)]),
+            ("another reason", &[(Some("não foi feito: another window is in front than in your picture"), false, false)]),
+            ("no reason", &[(None, false, false)]),
+        ] {
+            assert_eq!(after(rounds), None, "{name}");
+        }
+    }
+
+    /// A video in an app that tells nothing of itself: each picture is another one.
+    #[tokio::test]
+    async fn an_app_that_never_rests_gets_no_letter_and_the_user_hears_why() {
+        fn goes_on(at: usize) {
+            crate::capture::AFTER_SHOT.set(Some(Box::new(move || {
+                crate::capture::PICTURE.with_borrow_mut(|now| now.as_mut().unwrap().base64 = format!("shot {at}"));
+                goes_on(at + 1);
+            })));
+        }
+        let reply: &[&str] = &["type \"oi\"\n"];
+        let (_cli, mind) = direct::tests::writes("never-rests", &[reply; EMPTY_HANDED + 2], false);
+        let (shared, seen, task) = direct::tests::turn_of("never-rests", "escreve oi", mind).await;
+        crate::scene::tests::OLHAR.set(Some(Box::new(|_| None)));
+        goes_on(0);
+        let (_, ok, summary) = ends(&shared, task).await;
+        crate::capture::AFTER_SHOT.take();
+        crate::scene::tests::OLHAR.take();
+        assert!(!ok && summary.contains("a tela não para de mudar"), "{summary}");
         assert_eq!(daemon::tests::inputs(&seen), 0);
     }
 

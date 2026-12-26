@@ -21,6 +21,8 @@ pub(crate) struct Presas {
     pub(crate) botao: bool,
     /// Where the pointer was put last.
     pub(crate) ponteiro: Option<(f64, f64)>,
+    /// Alt is down, and nothing was pressed, turned or dragged since: to let go of it is to press it alone.
+    pub(crate) alt_so: bool,
 }
 
 impl Presas {
@@ -32,6 +34,12 @@ impl Presas {
     /// These went out.
     pub(crate) fn follows(&mut self, ops: &[DiveInputOp]) {
         for op in ops {
+            match op {
+                DiveInputOp::KeySym { keysym, pressed } if trava::is_alt(keysym) => self.alt_so = *pressed,
+                DiveInputOp::KeySym { keysym, .. } if trava::with_others(keysym) => {}
+                DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerButton { pressed: false, .. } => {}
+                _ => self.alt_so = false,
+            }
             match op {
                 DiveInputOp::KeySym { keysym, pressed } => {
                     self.teclas.retain(|key| key != keysym);
