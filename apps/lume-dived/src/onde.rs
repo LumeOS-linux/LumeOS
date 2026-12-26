@@ -125,7 +125,7 @@ fn let_now() -> Lets {
     #[cfg(test)]
     return if LET.get() { Lets::Yes } else { Lets::No };
     #[cfg(not(test))]
-    let_act::read(&lume_dive_core::paths::config_path(), machine_id().as_deref())
+    let_act::read(&crate::session::settings_file(), machine_id().as_deref())
 }
 
 fn machine_id() -> Option<String> {
