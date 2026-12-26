@@ -28,11 +28,11 @@ pub enum Peer {
 pub const NOT_FROM_OUTSIDE: &str = "refused: in this version no program outside Lume Dive may act on the screen, and no setting changes that. \
      Trying again does not help. Reading the screen still works. Tell the user, who may ask for it in the Lume Dive window or by voice";
 
-/// The same where the Dive only looks: what it reads is for the user, in its window.
+/// The same outside of a machine of tests: what it reads is for the user, in its window.
 pub const ONLY_ITS_WINDOW: &str = "refused: on this computer only the window of Lume Dive may ask it something, look at the screen through it or read \
      what it says, and nothing changes that. Tell the user, who may ask there";
 
-/// Whether a program outside may ask for `req` where the Dive only looks: what stops it or brings up its window, and how it stands.
+/// Whether a program outside may ask for `req` outside of a machine of tests: what stops it or brings up its window, and how it stands.
 /// Without a `_`: a new request has to say.
 pub fn is_for_all(req: &ClientRequest) -> bool {
     use ClientRequest as R;
@@ -141,7 +141,7 @@ impl Peer {
     /// Why this peer may not ask for `req`, if it may not.
     pub fn refusal(self, req: &ClientRequest) -> Option<&'static str> {
         use ClientRequest as R;
-        if matches!(self, Self::Other | Self::NewHud) && !is_for_all(req) && !crate::onde::acts_here() {
+        if matches!(self, Self::Other | Self::NewHud) && !is_for_all(req) && !crate::onde::is_for_tests() {
             return Some(if self == Self::NewHud { RESTART } else { ONLY_ITS_WINDOW });
         }
         match (self, req) {

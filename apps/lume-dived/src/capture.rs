@@ -214,7 +214,7 @@ pub async fn picture_of_now(
         let asked = Instant::now();
         let before = comp.snapshot().await.ok();
         let mut us = asked.elapsed();
-        if before.is_none() && !crate::onde::acts_here() {
+        if before.is_none() && !crate::onde::is_for_tests() {
             return Err(crate::onde::NOBODY_TOLD.into());
         }
         let mut frame = capture_screen(before.as_ref().unwrap_or(wm), config, window_id, max_dim_override).await?;
@@ -226,8 +226,8 @@ pub async fn picture_of_now(
             still_shareable(after, config)?;
         }
         let (Some(before), Some(after)) = (before, after) else {
-            // Where the Dive may act the window in front was looked at before the picture.
-            return if crate::onde::acts_here() { Ok(frame) } else { Err(crate::onde::NOBODY_TOLD.into()) };
+            // In a machine of tests the window in front was looked at before the picture.
+            return if crate::onde::is_for_tests() { Ok(frame) } else { Err(crate::onde::NOBODY_TOLD.into()) };
         };
         let same = same_windows(&before, &after);
         let count = after.windows.len();
@@ -260,8 +260,8 @@ impl ScreenCache {
 
     /// Returns a fresh cached fullscreen capture if captured within `max_age`.
     pub async fn get_fresh(&self, max_age: Duration) -> Option<CapturedFrame> {
-        // Where the Dive only looks each picture is taken and looked at anew.
-        if !crate::onde::acts_here() {
+        // Outside of a machine of tests each picture is taken and looked at anew.
+        if !crate::onde::is_for_tests() {
             return None;
         }
         let guard = self.latest.lock().await;

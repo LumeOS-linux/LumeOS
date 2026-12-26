@@ -48,6 +48,8 @@ pub(crate) enum Lock {
 thread_local! {
     /// The locks that a test finds shut. Without any it is of a machine where the Dive may act.
     pub(crate) static SHUT: std::cell::RefCell<Vec<Lock>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The user let it act here: it may, and the machine is none of tests.
+    pub(crate) static LET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Another terminal is in sight, or the session is locked.
     pub(crate) static AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -59,16 +61,25 @@ pub(crate) fn lets(lock: Lock) -> bool {
     #[cfg(not(test))]
     {
         let _ = lock;
-        acts_here()
+        may_act()
     }
 }
 
-/// Whether the Dive may act on this machine: only a virtual machine marked for it, for now. Read anew each time, for the mark may be
-/// gone, and what cannot be read is a no. After one no it stays so until the daemon starts again: what lume-comp must be able to do was
-/// not asked for meanwhile, and a request that the Dive began by one rule does not go on by another.
-pub(crate) fn acts_here() -> bool {
+/// Whether the Dive may act on this machine: only a virtual machine marked for it, for now. It says nothing of what may be sent, kept or
+/// heard, nor of who may ask for it: that is [`is_for_tests`].
+pub(crate) fn may_act() -> bool {
     #[cfg(test)]
     return SHUT.with_borrow(Vec::is_empty);
+    #[cfg(not(test))]
+    is_for_tests()
+}
+
+/// Whether this is a virtual machine marked for tests, where nobody has anything to keep private. Read anew each time, for the mark may be
+/// gone, and what cannot be read is a no. After one no it stays so until the daemon starts again: what lume-comp must be able to do was
+/// not asked for meanwhile, and a request that the Dive began by one rule does not go on by another.
+pub(crate) fn is_for_tests() -> bool {
+    #[cfg(test)]
+    return SHUT.with_borrow(Vec::is_empty) && !LET.get();
     #[cfg(not(test))]
     {
         static WAS_SHUT: AtomicBool = AtomicBool::new(false);
@@ -87,14 +98,14 @@ fn stays(was_shut: &AtomicBool, now: bool) -> bool {
 /// What `lume-comp` can do for the Dive. All that it needs is for acts: where it only looks, one of any age will do.
 pub(crate) async fn serves(socket: &Path) -> io::Result<Serves> {
     match DiveLeaseClient::serves_at(socket).await? {
-        Serves::TooOld if !acts_here() => Ok(Serves::Listens),
+        Serves::TooOld if !may_act() => Ok(Serves::Listens),
         serves => Ok(serves),
     }
 }
 
 /// Why the mode of now lets nothing out: `why`, or that there is no other mode here.
 pub(crate) fn why_not(why: &'static str) -> &'static str {
-    if acts_here() { why } else { ONLY_LOOKS }
+    if may_act() { why } else { ONLY_LOOKS }
 }
 
 /// What the Dive does here when the user would like `mode`.
@@ -104,10 +115,10 @@ pub(crate) fn mode(lock: Lock, mode: DiveMode) -> DiveMode {
 
 /// Whether the user still has to read what goes to the AI. In a machine marked for tests nobody is there to read it.
 pub(crate) fn has_to_tell(config: &DiveConfig) -> bool {
-    !config.is_told() && !acts_here()
+    !config.is_told() && !is_for_tests()
 }
 
-/// Whether a window, or a tab, is one that the user keeps private. Where the Dive only looks the names that the user reads of are always
+/// Whether a window, or a tab, is one that the user keeps private. Except in a machine of tests, the names that the user reads of are always
 /// among them, whatever `dive.json` lists, and a title is enough: the vault of a browser is a page of it.
 pub(crate) fn is_private(app_id: &str, title: &str, config: &DiveConfig) -> bool {
     const VAULTS: [&str; 10] = ["scrcpy", "bitwarden", "keepass", ".kdbx", "1password", "enpass", "seahorse", "senhas e chaves", "passwords and keys", "gnome-keyring"];
@@ -116,7 +127,7 @@ pub(crate) fn is_private(app_id: &str, title: &str, config: &DiveConfig) -> bool
     if is_window_blocked(app_id, title, config) {
         return true;
     }
-    if acts_here() {
+    if is_for_tests() {
         return false;
     }
     let made_with = default_blocked_app_ids();
@@ -129,7 +140,7 @@ pub(crate) fn is_private(app_id: &str, title: &str, config: &DiveConfig) -> bool
 /// runs. lume-comp may not say which process that is, and it may not be read: then only what the window says counts.
 pub(crate) fn is_private_window(w: &WmWindow, config: &DiveConfig) -> bool {
     let runs = || std::fs::read_link(format!("/proc/{}/exe", w.pid)).ok()?.file_name().map(|name| name.to_string_lossy().into_owned());
-    is_private(&w.app_id, &w.title, config) || !acts_here() && w.pid != 0 && runs().is_some_and(|program| is_private(&program, "", config))
+    is_private(&w.app_id, &w.title, config) || !is_for_tests() && w.pid != 0 && runs().is_some_and(|program| is_private(&program, "", config))
 }
 
 /// Asked right before anything of the screen is put together for a model, be it the picture, a text or the title of a window: when one
@@ -139,7 +150,7 @@ pub(crate) fn may_show(wm: &WmState, config: &DiveConfig) -> Result<(), String> 
     if has_to_tell(config) {
         return Err(NOT_TOLD.into());
     }
-    if acts_here() {
+    if is_for_tests() {
         return Ok(());
     }
     if wm.windows.is_empty() && wm.outputs.is_empty() {
@@ -154,10 +165,9 @@ pub(crate) fn may_show(wm: &WmState, config: &DiveConfig) -> Result<(), String> 
     }
 }
 
-/// The windows that a model may hear of: a private one that is away is not told of either. Where the Dive may act all of them are, for
-/// it may have to leave one alone.
+/// The windows that a model may hear of: a private one that is away is not told of either. In a machine of tests all of them are.
 pub(crate) fn told_of(mut wm: WmState, config: &DiveConfig) -> WmState {
-    if !acts_here() {
+    if !is_for_tests() {
         wm.windows.retain(|w| !is_private_window(w, config));
     }
     wm
@@ -167,15 +177,16 @@ pub(crate) fn told_of(mut wm: WmState, config: &DiveConfig) -> WmState {
 /// AI was waited for. Whoever was given no `lume-comp` to ask sends nothing.
 pub(crate) async fn may_send(comp: Option<&LumeCompBackend>, config: &DiveConfig) -> Result<(), String> {
     match comp {
-        _ if acts_here() => Ok(()),
+        _ if is_for_tests() => Ok(()),
         Some(comp) => may_tell(comp, config).await,
         None => Err(ONLY_LOOKS.into()),
     }
 }
 
 /// Asked by the models that only serve what acts or speaks: their questions have parts of the screen in them, and nobody holds those back.
+/// To let the Dive act on a computer lets none of these work.
 pub(crate) fn may_help() -> Result<(), String> {
-    if acts_here() { Ok(()) } else { Err(ONLY_LOOKS.into()) }
+    if is_for_tests() { Ok(()) } else { Err(ONLY_LOOKS.into()) }
 }
 
 /// What the user reads when a request ends in the middle for `why`. `None`: it is another reason.
@@ -188,7 +199,7 @@ pub(crate) fn held_back(why: &str) -> Option<&'static str> {
 /// Whether anything of the screen may go to a model right now: lume-comp says which windows there are, none in sight is private, and the
 /// screen is open.
 pub(crate) async fn may_tell(comp: &LumeCompBackend, config: &DiveConfig) -> Result<(), String> {
-    if acts_here() {
+    if is_for_tests() {
         return Ok(());
     }
     is_open(comp.socket_path()).await?;
@@ -198,7 +209,7 @@ pub(crate) async fn may_tell(comp: &LumeCompBackend, config: &DiveConfig) -> Res
 /// Whether the screen is open, asked before and after a picture: lume-comp says whether it is locked.
 /// Without an answer there is no picture.
 pub(crate) async fn is_open(socket: &Path) -> Result<(), String> {
-    if acts_here() {
+    if is_for_tests() {
         return Ok(());
     }
     // The session last: lume-comp may take its time.
@@ -277,16 +288,16 @@ async fn is_seen(socket: &Path) -> Result<(), String> {
 
 /// Whether the pictures that went out stay on this computer for a while.
 pub(crate) fn keeps_pictures(config: &DiveConfig) -> bool {
-    config.keep_pictures && acts_here()
+    config.keep_pictures && is_for_tests()
 }
 
 /// Why the Dive does not come on with the AI that the settings ask for: the user reads the name of the one that gets what they send, and
 /// no other may answer in its place.
 pub(crate) fn other_ai(config: &DiveConfig) -> Option<&'static str> {
-    (!acts_here() && config.engine.answering().1.is_some()).then_some("O Dive continua desligado: neste computador ele só usa o Claude, e as configurações pedem outra IA. Escolha Claude nelas.")
+    (!is_for_tests() && config.engine.answering().1.is_some()).then_some("O Dive continua desligado: neste computador ele só usa o Claude, e as configurações pedem outra IA. Escolha Claude nelas.")
 }
 
-/// What of an event goes to the record on the disk where the Dive only looks: numbers, yes and no, and why something failed, in the fixed
+/// What of an event goes to the record on the disk outside of a machine of tests: numbers, yes and no, and why something failed, in the fixed
 /// words of the Dive. No text of the user, of the AI or of the screen is any of these. A field that comes later is left out too.
 pub(crate) fn recorded(fields: &Value) -> Value {
     fn of(key: &str, value: &Value) -> Option<Value> {
@@ -309,11 +320,11 @@ pub(crate) fn recorded(fields: &Value) -> Value {
     of("", fields).unwrap_or_default()
 }
 
-/// A line for the journal of the system: where the Dive only looks it says where in the program it is from, and not what it says, for that
+/// A line for the journal of the system: outside of a machine of tests it says where in the program it is from, and not what it says, for that
 /// may have words of the user, of the AI or of the screen in it.
 pub(crate) fn logged(out: &mut impl io::Write, record: &log::Record<'_>) -> io::Result<()> {
     let (level, target) = (record.level(), record.target());
-    if acts_here() {
+    if is_for_tests() {
         writeln!(out, "[{level} {target}] {}", record.args())
     } else {
         writeln!(out, "[{level} {target}] {}:{}", record.file().unwrap_or_default(), record.line().unwrap_or_default())
@@ -324,7 +335,7 @@ pub(crate) fn logged(out: &mut impl io::Write, record: &log::Record<'_>) -> io::
 pub(crate) fn hush_panics() {
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
-        if acts_here() {
+        if is_for_tests() {
             before(panic);
         } else if let Some(at) = panic.location() {
             eprintln!("lume-dived: a part of it broke off at {}:{}", at.file(), at.line());
@@ -334,7 +345,7 @@ pub(crate) fn hush_panics() {
 
 /// Asked right before the microphone opens.
 pub(crate) fn may_hear() -> Result<(), String> {
-    if acts_here() { Ok(()) } else { Err("refused: on this computer Lume Dive has no voice, and does not listen".into()) }
+    if is_for_tests() { Ok(()) } else { Err("refused: on this computer Lume Dive has no voice, and does not listen".into()) }
 }
 
 #[cfg(test)]

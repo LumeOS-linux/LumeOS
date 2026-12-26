@@ -392,7 +392,7 @@ impl SharedState {
             esc_ends_the_look: false,
             outside_shut: false,
             accessibility: None,
-            only_looks_here: !onde::acts_here(),
+            only_looks_here: !onde::may_act(),
             has_to_tell: onde::has_to_tell(&config),
             turn: 0,
         };
@@ -611,7 +611,7 @@ impl SharedState {
 
     /// What the window has to know of this machine.
     fn knows_where(&mut self) {
-        (self.status.only_looks_here, self.status.has_to_tell) = (!onde::acts_here(), onde::has_to_tell(&self.config));
+        (self.status.only_looks_here, self.status.has_to_tell) = (!onde::may_act(), onde::has_to_tell(&self.config));
     }
 
     /// Where it stands what the accessibility of the session was like before the Dive.
@@ -1462,10 +1462,10 @@ fn offer_soon(shared: &Arc<Mutex<SharedState>>) {
     let shared = Arc::clone(shared);
     tokio::spawn(async move {
         crate::a11y::offer(&shared).await;
-        // Where it only looks nobody has to click for that: what is offered here is only what the Dive itself turned on, and no screen
+        // Outside of a machine of tests nobody has to click for that: what is offered here is only what the Dive itself turned on, and no screen
         // reader needs it. `give_back` asks for both again.
         let is_ours = matches!(shared.lock().await.status.accessibility, Some(Accessibility::StillOn | Accessibility::SettingOn));
-        if is_ours && !onde::acts_here() {
+        if is_ours && !onde::is_for_tests() {
             let _ = crate::a11y::give_back(&shared).await;
         }
     });
@@ -2774,7 +2774,7 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
             reading_ahead(&shared, &mut lines, &mut waiting, false, work).await
         };
         let Some(mut reply) = done else { return Ok(()) };
-        if !onde::acts_here() {
+        if !onde::is_for_tests() {
             // By itself: in the condition it would hold the state for as long as `still_shows` waits for it, which is for ever.
             let open = shared.lock().await.turn_open_now();
             if peer == Peer::Model && let Some(of) = open && !still_shows(&shared, of).await {
@@ -3298,7 +3298,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
 
             let a11y = if include_a11y {
                 let scene = refresh_scene(shared, "mcp_context").await;
-                if !onde::acts_here() && private_tab(&scene, &config) {
+                if !onde::is_for_tests() && private_tab(&scene, &config) {
                     return DaemonReply::err(format!("{}: a tab", onde::PRIVATE_IN_SIGHT));
                 }
                 Some(json!({ "text": scene.to_prompt(), "elements": scene.elements, "note": scene.note }))
@@ -4824,7 +4824,7 @@ pub(crate) async fn start_prompt_turn(
             return;
         }
         let worker_pool = worker_pool.asking(shared_clone.lock().await.comp.clone());
-        let _watch = (!onde::acts_here()).then(|| Ends(tokio::spawn(holds_back_the_screen(Arc::clone(&shared_clone), turn))));
+        let _watch = (!onde::is_for_tests()).then(|| Ends(tokio::spawn(holds_back_the_screen(Arc::clone(&shared_clone), turn))));
         // Fast: one plan per look at the screen, from the warm worker.
         if tier == ExecutionTier::Fast {
             let climb = run_claude_skydive_loop(
@@ -4860,7 +4860,7 @@ pub(crate) async fn start_prompt_turn(
         let screen = unless_stopped(screen_for_a_long_request(Arc::clone(&shared_clone)), cancel_rx.clone()).await;
         let comp = shared_clone.lock().await.comp.clone();
         let may_tell = onde::may_tell(&comp, &config).await;
-        if may_tell.is_err() || !onde::acts_here() && screen.picture.is_none() {
+        if may_tell.is_err() || !onde::is_for_tests() && screen.picture.is_none() {
             // Nothing goes out, neither the titles nor what was asked for: an answer without the screen would be a guess.
             drop(at_work.take());
             let why = may_tell.err().or(screen.refused).unwrap_or_else(|| "screen capture failed".into());
@@ -7778,7 +7778,7 @@ async fn run_claude_skydive_loop(
             // A question is answered all the same, whatever the model planned with it.
             let answers = plan.say.as_deref().is_some_and(|say| !say.trim().is_empty()) && !crate::proof::asks_to_act(prompt);
             if !answers {
-                end = Some((false, if onde::acts_here() { ONLY_LOOKED } else { onde::ONLY_LOOKED }.into()));
+                end = Some((false, if onde::may_act() { ONLY_LOOKED } else { onde::ONLY_LOOKED }.into()));
                 break;
             }
         }

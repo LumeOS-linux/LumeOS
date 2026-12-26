@@ -334,6 +334,45 @@ async fn an_older_lume_comp_is_enough_to_look() {
     shut(&[]);
 }
 
+/// The user lets it act on their own computer: that opens no more than what acts. All that a machine of tests is let off is held there.
+#[tokio::test]
+async fn where_the_user_lets_it_act_all_that_is_theirs_is_kept_as_before() {
+    use crate::onde::{LET, is_for_tests, may_act};
+    assert!(may_act() && is_for_tests());
+    LET.set(true);
+    assert!(may_act() && !is_for_tests(), "it may act, and it is no machine of tests");
+    assert_eq!((crate::onde::mode(Lock::Kept, DiveMode::Act), crate::onde::why_not("x")), (DiveMode::Act, "x"));
+    let (sock, _) = fake_comp("let-to-act-keeps", "ok");
+    let shared = acting(&sock);
+    assert!(!shared.lock().await.status.only_looks_here);
+    // what goes to the AI
+    let config = DiveConfig { told: Some(TOLD), ..DiveConfig::default() };
+    let mut wm = alone("1", "firefox", PLACE);
+    wm.windows.push(window("2", "org.keepassxc.KeePassXC", (0, 0, 300, 200), false));
+    assert!(still_shareable(&wm, &config).unwrap_err().contains("KeePassXC"));
+    assert_eq!(crate::onde::told_of(wm, &config).windows.len(), 1);
+    assert!(crate::onde::has_to_tell(&DiveConfig { told: None, ..config.clone() }), "and only once the user read of it");
+    assert!(crate::onde::may_help().is_err() && crate::onde::may_send(None, &config).await.is_err());
+    crate::onde::AWAY.set(true);
+    assert!(crate::onde::is_open(&sock).await.is_err(), "a locked screen");
+    crate::onde::AWAY.set(false);
+    let cache = shared.lock().await.screen_cache.clone();
+    cache.store(taken()).await;
+    assert!(cache.get_fresh(Duration::from_secs(60)).await.is_none(), "no picture of before");
+    assert!(crate::onde::other_ai(&DiveConfig { engine: DiveEngine::Gemini, ..config.clone() }).is_some());
+    // what is heard, and what is written down
+    assert!(crate::onde::may_hear().is_err());
+    assert!(!crate::onde::keeps_pictures(&config));
+    crate::trace::tests::noted();
+    crate::trace::emit("x", json!({ "text": "abacaxi" }));
+    assert!(!crate::trace::tests::noted().concat().contains("abacaxi"));
+    // who may ask
+    let ask = ClientRequest::Prompt { text: "oi".into(), mode: None, engine: None };
+    assert!(Peer::Other.refusal(&ask).is_some() && Peer::Hud.refusal(&ask).is_none());
+    LET.set(false);
+    assert!(Peer::Other.refusal(&ask).is_none());
+}
+
 #[tokio::test]
 async fn nobody_opens_the_microphone_where_it_only_looks() {
     let (sock, _) = fake_comp("only-looks-voice", "ok");

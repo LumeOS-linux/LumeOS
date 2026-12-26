@@ -232,7 +232,7 @@ pub fn end_turn(outcome: &str) {
 
 /// Writes one event. `fields` must be a JSON object; its keys are merged into the envelope.
 pub fn emit(ev: &str, fields: Value) {
-    let fields = if crate::onde::acts_here() { fields } else { crate::onde::recorded(&fields) };
+    let fields = if crate::onde::is_for_tests() { fields } else { crate::onde::recorded(&fields) };
     #[cfg(test)]
     EMITTED.with_borrow_mut(|all| all.push(json!({ "ev": ev, "fields": fields }).to_string()));
     let Some(tracer) = TRACER.get() else { return };
