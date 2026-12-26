@@ -227,6 +227,14 @@ async fn a_stop_with_the_space_down_presses_no_button() {
         let after = of(id).split_off(before);
         let wanted = if space == Space::Up || how == How::Escaped { vec![] } else { vec![json!({ "type": "key_combo", "keys": ["Tab"] }), json!({ "type": "key_sym", "keysym": "space", "pressed": false })] };
         assert_eq!(after, wanted, "{what}");
+        {
+            // lume-comp takes nothing of a turn that is over.
+            let seen = seen.lock().unwrap();
+            let last = seen.iter().rposition(|r| r["op"] == "dive_input" && r["lease_id"] == id).unwrap();
+            let turn = seen.iter().find(|r| r["took"] == id).map(|r| r["turn"].clone()).unwrap();
+            let over = seen.iter().position(|r| r["op"] == "turn_over" && r["turn"] == turn);
+            assert!(wanted.is_empty() || over.is_none_or(|over| over > last), "{what}: it was over before: {seen:?}");
+        }
         let mut st = shared.lock().await;
         assert!(matches!(how, How::Asks | How::Fails) || st.space_in.is_none() && st.lease.is_none() && !st.turn_open, "{what}");
         st.cancel_turn_and_drop_lease(DivePhase::Idle, None);

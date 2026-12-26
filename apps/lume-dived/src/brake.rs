@@ -11,7 +11,7 @@
 //! `nothing_acts_around_the_brake` fails when a new call goes around.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ use crate::accept::{NOT_HEARD, TOO_LATE};
 use crate::actions::{MENU_OPEN, MENU_STAYED, Seen, is_browser, lists_a_menu, only_moves};
 use crate::confirm::{self, ASKING, Subject, Yes};
 use crate::daemon::{
-    ask_what_opened, Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, MENU_IN_DOUBT, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
+    ask_what_opened, Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, Listens, MENU_IN_DOUBT, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
     update_wm_state,
 };
@@ -774,12 +774,14 @@ pub(crate) struct Away {
     pub(crate) wm: WmState,
     /// Held until it is over: the next one to take the controls waits for that.
     pub(crate) leaving: Arc<Mutex<()>>,
+    /// The turn that the controls are for. It stays open for as long as this has it at hand, see [`HeldLease::turn`].
+    pub(crate) turn: Option<Weak<Listens>>,
 }
 
 /// The last of a lease that ends with a space down in `window`: the keyboard goes on to the next thing, and to the page itself, for a box may
 /// keep it on its button. Then the key comes up, and nothing more goes out. Nothing is read first, and what fails or takes too long is left
 /// out. The answer may be the one to the space itself, for whoever sent it was stopped, so the lease is given back before the connection closes.
-pub(crate) fn leaves_the_space(mut lease: DiveLeaseClient, window: String, Away { scene, wm, leaving }: Away) -> impl Future<Output = ()> + Send + 'static {
+fn leaves_the_space(mut lease: DiveLeaseClient, window: String, turn: Option<Arc<Listens>>, Away { scene, wm, leaving, .. }: Away) -> impl Future<Output = ()> + Send + 'static {
     // From now on, and not once somebody comes to run it.
     let first = Arc::clone(&leaving).try_lock_owned();
     async move {
@@ -787,6 +789,8 @@ pub(crate) fn leaves_the_space(mut lease: DiveLeaseClient, window: String, Away 
             Ok(over) => over,
             Err(_) => leaving.lock_owned().await,
         };
+        // The request is over, and lume-comp turns down what comes after it was told so: that is once this ends.
+        let _open = turn;
         let [tab, up] = crate::direct::off_the_space();
         let away = async {
             let _ = lease.send_input_to(vec![tab], &window).await;
@@ -801,6 +805,17 @@ pub(crate) fn leaves_the_space(mut lease: DiveLeaseClient, window: String, Away 
     }
 }
 
+impl Away {
+    /// For a turn that is open still.
+    pub(crate) fn leaves_the_space(self, lease: DiveLeaseClient, window: String) -> impl Future<Output = ()> + Send + 'static {
+        leaves_the_space(lease, window, self.open(), self)
+    }
+
+    fn open(&self) -> Option<Arc<Listens>> {
+        self.turn.as_ref().and_then(Weak::upgrade)
+    }
+}
+
 /// The lease while one task has it: the only way to send input to the compositor.
 pub(crate) struct HeldLease {
     /// First, so that nothing more of the task goes out by the time the lease is dropped.
@@ -810,12 +825,15 @@ pub(crate) struct HeldLease {
     brake: Brake,
     /// The window where a space is down, or may be. The task ends at any moment, also while the answer to it is on its way.
     space: Option<String>,
+    /// For as long as that is so: whoever stops the task lets go of the turn first.
+    turn: Option<Arc<Listens>>,
     away: Away,
 }
 
 impl HeldLease {
     pub(crate) fn new(client: DiveLeaseClient, brake: Brake, loan: Loan, space: Option<String>, away: Away) -> Self {
-        Self { loan, client: Some(client), brake, space, away }
+        let turn = space.as_ref().and_then(|_| away.open());
+        Self { loan, client: Some(client), brake, space, turn, away }
     }
 
     pub(crate) fn client(&self) -> &DiveLeaseClient {
@@ -830,7 +848,7 @@ impl HeldLease {
         let client = self.client.as_mut().ok_or_else(stopped)?;
         let is_down = crate::direct::touches_the_space(&ops);
         if is_down == Some(true) {
-            self.space = Some(to.id.clone());
+            (self.space, self.turn) = (Some(to.id.clone()), self.away.open());
         }
         tokio::select! {
             biased;
@@ -841,7 +859,7 @@ impl HeldLease {
                 }
                 // It lets go of all with a batch that it turns down.
                 if is_down == Some(false) && sent.is_ok() || sent.as_ref().is_err_and(|err| lume_wm::lume_comp::InputRefused::of(err).is_some()) {
-                    self.space = None;
+                    (self.space, self.turn) = (None, None);
                 }
                 sent
             }
@@ -876,7 +894,7 @@ impl Drop for HeldLease {
     fn drop(&mut self) {
         self.loan.end();
         if let (Some(client), Some(window)) = (self.client.take(), self.space.take()) {
-            self.loan.runtime.spawn(leaves_the_space(client, window, self.away.clone()));
+            self.loan.runtime.spawn(leaves_the_space(client, window, self.turn.take(), self.away.clone()));
         }
     }
 }

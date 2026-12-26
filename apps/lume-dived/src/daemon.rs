@@ -1333,7 +1333,7 @@ impl SharedState {
     }
 
     fn away(&self) -> crate::brake::Away {
-        crate::brake::Away { scene: self.scene_client.clone(), wm: self.wm_state.clone(), leaving: Arc::clone(&self.leaving) }
+        crate::brake::Away { scene: self.scene_client.clone(), wm: self.wm_state.clone(), leaving: Arc::clone(&self.leaving), turn: self.comp_turn.as_ref().map(|turn| Arc::downgrade(&turn.held)) }
     }
 
     /// Lets go of the controls. Dropping `DiveLeaseClient` closes the lease socket, causing `lume-comp` to revoke the lease and release
@@ -1341,7 +1341,7 @@ impl SharedState {
     /// waits for that. Of a lease that a task has now the [`HeldLease`] does it.
     fn ends_the_lease(&mut self) {
         if let (Some(lease), Some(window)) = (self.lease.take(), self.space_in.take()) {
-            tokio::spawn(crate::brake::leaves_the_space(lease, window, self.away()));
+            tokio::spawn(self.away().leaves_the_space(lease, window));
         }
     }
 
@@ -2299,7 +2299,8 @@ struct CompTurn {
     number: u64,
     /// It heard Esc from this moment on.
     since: Accepted,
-    held: tokio::task::JoinHandle<()>,
+    /// Whoever has this too, as [`crate::brake::leaves_the_space`], has it open for so long.
+    held: Arc<Listens>,
     /// It is an [`Ear`] from now on.
     wake: Arc<tokio::sync::Notify>,
 }
@@ -2322,9 +2323,13 @@ struct Ear {
     until: Instant,
 }
 
-impl Drop for CompTurn {
+/// The connection that keeps a turn open for lume-comp, which takes no input of a turn that is over.
+#[derive(Debug)]
+pub(crate) struct Listens(tokio::task::JoinHandle<()>);
+
+impl Drop for Listens {
     fn drop(&mut self) {
-        self.held.abort();
+        self.0.abort();
     }
 }
 
@@ -2335,6 +2340,9 @@ impl Drop for CompTurn {
 /// `since`: when the request was taken. lume-comp turns the turn down when the user stopped the Dive from that moment on, also
 /// when the daemon did not hear of it, and when it was not there to hear it.
 async fn open_comp_turn(shared: &Arc<Mutex<SharedState>>, turn: u64, since: Accepted) {
+    let leaving = { Arc::clone(&shared.lock().await.leaving) };
+    // The one before may be open still, for what takes the keyboard off a button.
+    drop(leaving.lock().await);
     let socket = {
         let st = shared.lock().await;
         if st.turns != turn || !st.wants_to_be_heard() || st.comp_turn.is_some() {
@@ -2415,7 +2423,7 @@ async fn ensure_heard(shared: &Arc<Mutex<SharedState>>, epoch: u64) -> Result<()
 fn hold(shared: &Arc<Mutex<SharedState>>, mut client: DiveTurnClient, number: u64, since: Accepted) -> CompTurn {
     let (shared, wake) = (Arc::clone(shared), Arc::new(tokio::sync::Notify::new()));
     let woken = Arc::clone(&wake);
-    let held = tokio::spawn(async move {
+    let held = Arc::new(Listens(tokio::spawn(async move {
         loop {
             let until = shared.lock().await.ear.as_ref().filter(|ear| ear.turn.number == number).map(|ear| ear.until);
             let over = async {
@@ -2453,7 +2461,7 @@ fn hold(shared: &Arc<Mutex<SharedState>>, mut client: DiveTurnClient, number: u6
         if st.turn_open && st.comp_turn.as_ref().is_some_and(|turn| turn.number == number) {
             st.lose_control();
         }
-    });
+    })));
     CompTurn { number, since, held, wake }
 }
 
@@ -9957,6 +9965,12 @@ pub(crate) mod tests {
                                 json!({ "ok": false, "error": "refused: the target window was not pinned by the step", "reason": "target_not_pinned" })
                             }
                             // turned down as well, and part of it may have gone out
+                            // it is told that the turn of this lease is over, whichever of the two came first
+                            Some("dive_input") if {
+                                let log = log.lock().unwrap();
+                                let turn = log.iter().find(|r| r["took"] == id).map(|r| r["turn"].clone()).filter(Value::is_u64);
+                                turn.is_some_and(|turn| log.iter().any(|r| r["op"] == "turn_over" && r["turn"] == turn))
+                            } => json!({ "ok": false, "error": "refused: the turn is over", "ops_done": 0, "typed": 0 }),
                             Some("dive_input") if req["target_window_id"] == "half" => {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere", "ops_done": 1, "typed": 0 })
                             }
