@@ -4395,7 +4395,7 @@ pub(crate) mod tests {
             let down = direct::tests::sent(&seen).iter().filter(|op| op["type"] == "pointer_button" && op["pressed"] == true).count();
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
             assert_eq!(down, usize::from(goes), "{name}: {summary}: {asked}");
-            assert!(cards.try_recv().is_err(), "{name}: nobody is asked");
+            assert!(tokio::time::timeout(Duration::from_millis(1), cards.recv()).await.is_err(), "{name}: nobody is asked");
             assert_eq!(!ok && summary == SAYS_NO_HOLD, reads.is_some(), "{name}: {summary}");
             assert_eq!(asked.contains("Write one whole `drag"), !goes, "{name}: {asked}");
         }
