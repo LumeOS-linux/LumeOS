@@ -772,6 +772,14 @@ impl Cena {
 /// unless the user moved it.
 const PILL: f64 = 92.0;
 const PILL_WIDE: f64 = 524.0;
+/// The same with what hangs under it while a request goes on, how to stop it and what comes next in up to four lines, and with the shadows. It
+/// is the whole of that window as long as nothing longer is in it, see `panel.rs` of `lume-dive`.
+const PILL_HANGS: f64 = 184.0;
+
+/// Whether a pixel is one of the pill, see [`Photo::pill`].
+fn is_in((across, down): &(std::ops::Range<u32>, u32), x: i32, y: i32) -> bool {
+    u32::try_from(x).is_ok_and(|x| across.contains(&x)) && u32::try_from(y).is_ok_and(|y| y < *down)
+}
 
 /// What the pill of Dive leaves of `area`, on a screen that begins at `top`. A window that fills the screen has its board under it.
 fn under_the_pill(area: Area, top: f64) -> Area {
@@ -1095,6 +1103,7 @@ pub(crate) struct Photo {
 
 impl Photo {
     /// Whether the same is drawn about `at`, over a word and less than two lines. One short word in the place of another is a few pixels.
+    /// What the pill says beside it does not count.
     pub(crate) fn is_alike_around(&self, now: &Self, (x, y): Point) -> bool {
         /// Two pictures of one screen are the same to the last bit but where something beside it changed.
         const OTHER: f64 = 40.0;
@@ -1102,8 +1111,11 @@ impl Photo {
         let rect = Rect { x: x - 60.0, y: y - 12.0, w: 120.0, h: 24.0 };
         let (Some((cx, cy)), true) = (self.pixel((x, y)), self.scale == now.scale) else { return false };
         let (wide, high) = ((rect.w / 2.0 * self.scale) as i32, (rect.h / 2.0 * self.scale) as i32);
+        let pill = self.pill(now);
+        // A point under it stands or falls by what is there.
+        let is_beside = !is_in(&pill, cx, cy);
         let there = (-high..=high).flat_map(|dy| (-wide..=wide).map(move |dx| (cx + dx, cy + dy)));
-        there.filter(|&(x, y)| match (self.get(x, y), now.get(x, y)) {
+        there.filter(|&(x, y)| !(is_beside && is_in(&pill, x, y))).filter(|&(x, y)| match (self.get(x, y), now.get(x, y)) {
             (Some(was), Some(is)) => far(was, is) > OTHER,
             (None, None) => false,
             _ => true,
@@ -1119,7 +1131,7 @@ impl Photo {
     /// The places of `rect` that are other than in `now`, in cells of [`Self::CELL`] pixels, added to `cells`.
     pub(crate) fn moves(&self, now: &Self, rect: Rect, cells: &mut HashSet<(u32, u32)>) {
         let Some((across, down)) = self.pixels_of(rect).filter(|_| self.pixels.dimensions() == now.pixels.dimensions()) else { return };
-        let pill = self.pill();
+        let pill = self.pill(now);
         for (x, y) in down.flat_map(|y| across.clone().map(move |x| (x, y))).filter(|(x, y)| *y >= pill.1 || !pill.0.contains(x)) {
             if far(self.pixels.get_pixel(x, y).0, now.pixels.get_pixel(x, y).0) > Self::ABOUT {
                 cells.insert((x / Self::CELL, y / Self::CELL));
@@ -1153,10 +1165,17 @@ impl Photo {
     /// What is about a caret, in a picture that was packed.
     const ABOUT: f64 = 12.0;
 
-    /// How far across and down the pill of Dive goes.
-    fn pill(&self) -> (std::ops::Range<u32>, u32) {
+    /// How far across and down the pill of Dive goes. Once it says something else than in `now` it is of another width, and so is its shadow,
+    /// and what hangs under it may be another one too. As long as it says the same all that is beside it is of the window.
+    fn pill(&self, now: &Self) -> (std::ops::Range<u32>, u32) {
         let middle = self.x + f64::from(self.pixels.width()) / self.scale / 2.0;
-        self.pixels_of(Rect { x: middle - PILL_WIDE / 2.0, y: self.y, w: PILL_WIDE, h: PILL }).map_or((0..0, 0), |(across, down)| (across, down.end))
+        let down_to = |high: f64| self.pixels_of(Rect { x: middle - PILL_WIDE / 2.0, y: self.y, w: PILL_WIDE, h: high }).map_or((0..0, 0), |(across, down)| (across, down.end));
+        const OTHER_WORDS: usize = 200;
+        let pill = down_to(PILL);
+        let is_other = self.pixels.dimensions() == now.pixels.dimensions()
+            // More than a caret: other words in the pill are some thousand points.
+            && (0..pill.1).flat_map(|y| pill.0.clone().map(move |x| (x, y))).filter(|(x, y)| far(self.pixels.get_pixel(*x, *y).0, now.pixels.get_pixel(*x, *y).0) > Self::ABOUT).take(OTHER_WORDS + 1).count() > OTHER_WORDS;
+        if is_other { down_to(PILL_HANGS) } else { pill }
     }
 
     fn pixels_of(&self, rect: Rect) -> Option<(std::ops::Range<u32>, std::ops::Range<u32>)> {
@@ -1176,7 +1195,7 @@ impl Photo {
             return false;
         }
         let Some((across, down)) = self.pixels_of(rect) else { return false };
-        let pill = self.pill();
+        let pill = self.pill(now);
         // Of what differs by more than that: how wide and how high it is.
         let mut found = [(OTHER, CARET, None::<[u32; 4]>), (Self::ABOUT, PACKED, None)];
         for (x, y) in down.flat_map(|y| across.clone().map(move |x| (x, y))) {
@@ -1211,7 +1230,13 @@ impl Photo {
             Some(all.iter().map(|pixel| pixel.iter().map(|part| f64::from(*part)).sum::<f64>() / 3.0).sum::<f64>() / all.len().max(1) as f64)
         };
         let (mut both, mut others) = (0, 0);
-        for cell in (0..down).flat_map(|row| (0..across).map(move |column| (column, row))) {
+        let pill = self.pill(now);
+        // Also of a cell that it covers in part.
+        let is_of_the_pill = |(column, row): (i32, i32)| {
+            let at = |column: i32, row: i32| self.pixel((rect.x + f64::from(column) * CELL, rect.y + f64::from(row) * CELL));
+            [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().filter_map(|(dx, dy)| at(column + dx, row + dy)).any(|(x, y)| is_in(&pill, x, y))
+        };
+        for cell in (0..down).flat_map(|row| (0..across).map(move |column| (column, row))).filter(|cell| !is_of_the_pill(*cell)) {
             match (mean(self, cell), mean(now, cell)) {
                 (Some(was), Some(is)) => (both, others) = (both + 1, others + usize::from((was - is).abs() > OTHER)),
                 (None, None) => {}
@@ -1538,6 +1563,38 @@ pub(crate) mod tests {
         assert!(!was.is_alike(&was, Rect { x: 2000.0, ..window }), "a window on another screen is on no picture");
         let half = Photo { pixels: RgbImage::from_pixel(400, 600, image::Rgb([250; 3])), x: 0.0, y: 0.0, scale: 1.0 };
         assert!(!was.is_alike(&half, window), "and what only one of them has is not the same");
+    }
+
+    /// The tabs of a browser that fills the screen are beside what hangs under the pill, and that says something else at each step.
+    #[test]
+    fn what_the_dive_says_of_itself_is_no_change_of_the_window() {
+        let photo = |blocks: &[[u32; 4]]| {
+            let mut pixels = RgbImage::from_pixel(1200, 800, image::Rgb([250; 3]));
+            for [x, y, wide, high] in blocks {
+                (*y..y + high).flat_map(|y| (*x..x + wide).map(move |x| (x, y))).for_each(|(x, y)| pixels.put_pixel(x, y, image::Rgb([30; 3])));
+            }
+            Photo { pixels, x: 0.0, y: 0.0, scale: 1.0 }
+        };
+        // The pill as it waits, and as it clicks: wider, with its shadow, and once more with another line under it.
+        let (waits, clicks, one, three) = ([500, 44, 200, 40], [480, 44, 240, 54], [391, 93, 418, 32], [391, 93, 418, 68]);
+        let tabs = Rect { x: 0.0, y: 78.0, w: 1200.0, h: 28.0 };
+        let window = Rect { x: 0.0, y: 72.0, w: 1200.0, h: 728.0 };
+        for (name, now, stands) in [
+            ("nothing", vec![waits, one], true),
+            ("the-shadow", vec![clicks, one], true),
+            ("another-line", vec![clicks, three], true),
+            ("a-tab-beside", vec![waits, one, [150, 84, 40, 12]], false),
+            ("a-tab-and-the-pill", vec![clicks, three, [900, 84, 40, 12]], false),
+            // As long as the pill says the same nothing is taken for the Dive.
+            ("under-it", vec![waits, one, [840, 95, 20, 11]], false),
+        ] {
+            let (was, now) = (photo(&[waits, one]), photo(&now));
+            assert_eq!(was.is_still(&now, tabs), stands, "{name}");
+            assert_eq!(was.is_alike_around(&now, (170.0, 90.0)), name != "a-tab-beside", "{name}: where nothing is listed");
+        }
+        let was = photo(&[waits, one]);
+        assert!(was.is_alike(&photo(&[clicks, three]), window) && !was.is_alike(&photo(&[clicks, one, [391, 200, 418, 40]]), window), "all of the window");
+        assert!(!was.is_still(&photo(&[clicks, one, [500, 210, 60, 12]]), Rect { y: 200.0, ..tabs }), "further down it is of the page");
     }
 
     fn photo_of(shapes: &[Shape]) -> Photo {
