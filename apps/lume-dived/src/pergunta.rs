@@ -26,7 +26,7 @@ use crate::actions;
 use crate::confirm::{self, Asks, CHANGED, Setting, Subject, Try, Yes};
 use crate::daemon::{SharedState, app_of_lumeos, hands_off, is_of_the_dive, refresh_windows};
 use crate::direct::SCREEN;
-use crate::lumeos_apps::{self, OWN_LOCK, Typed};
+use crate::lumeos_apps::{self, Closing, OWN_LOCK, Typed};
 use crate::porta::{Presas, Resposta, Vai};
 use crate::risk::{self, Around, Kind, Link, Press, Target, Verdict};
 use crate::scene::{Element, Scene, SceneClient, Terminal};
@@ -455,6 +455,11 @@ impl Seen {
         self.window.as_ref().map(|w| w.title.clone()).unwrap_or_default()
     }
 
+    /// Whether `op` may press a button of the box where the editor asks about what is not saved: one of them throws the text away.
+    fn may_answer_the_editor(&self, op: &DiveInputOp, hands: &Hands) -> bool {
+        self.window.as_ref().zip(hands.closing.as_ref()).is_some_and(|(window, closing)| closing.may_press(window, op))
+    }
+
     /// What is asked about the keys `names` of `whole`, which is `ops` by [`as_shortcuts`], in the window that has the keyboard.
     async fn keys(&self, names: &[&str], (ops, whole): (&[DiveInputOp], &[DiveInputOp]), hands: &Hands, focus: Focus) -> Result<Option<Subject>, String> {
         let said = spoken(names);
@@ -463,6 +468,9 @@ impl Seen {
                 return Ok(None);
             }
             return self.own(InApp::RunLine, Kind::Other, (self.title(), String::new(), hands.line.clone()), ops, Some(said)).await.map(Some);
+        }
+        if whole.iter().any(|op| self.may_answer_the_editor(op, hands)) {
+            return self.own(InApp::PressInEditor, Kind::Other, (self.title(), String::new(), None), ops, Some(said)).await.map(Some);
         }
         if let Some(window) = &self.window
             && let Some(known) = of_lumeos(window, whole, &self.asked)?
@@ -594,6 +602,9 @@ impl Seen {
         if self.runs {
             // A line that is not run yet does nothing, and one key may answer what a program waits for.
             return if !has_lines(all) && !is_one_key(all) { Ok(None) } else { self.own(InApp::RunLine, Kind::Other, whole(), &op, None).await.map(Some) };
+        }
+        if self.may_answer_the_editor(&op[0], hands) {
+            return self.own(InApp::PressInEditor, Kind::Other, (self.title(), String::new(), None), &op, None).await.map(Some);
         }
         let editor = self.window.as_ref().is_some_and(lumeos_apps::is_editor);
         if hands.all && (focus == Focus::Lines || editor) {
@@ -783,12 +794,14 @@ pub(crate) struct Hands {
     /// `None`: keys went there that nobody can follow, so what stands in the line is not known.
     line: Option<String>,
     all: bool,
+    /// The editor may be asking whether to save. It does so in its own window, whatever other one gets something meanwhile.
+    closing: Option<Closing>,
 }
 
 impl Hands {
     /// Of the window `id`. In another one nothing of this counts.
     pub(crate) fn of(self, id: &str) -> Self {
-        if self.window == id { self } else { Self { window: id.into(), line: Some(String::new()), all: false } }
+        if self.window == id { self } else { Self { window: id.into(), line: Some(String::new()), all: false, closing: self.closing } }
     }
 
     fn after(mut self, act: &Act) -> Self {
@@ -813,21 +826,28 @@ impl Hands {
 
 /// `vai` goes out now: what the next question has to know of it.
 async fn remembers(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) {
-    let (acts, id) = match vai {
-        Vai::Entrada { ops, presas, janela } => (acts_of(&as_shortcuts(ops, presas), presas.ponteiro), janela),
-        Vai::Texto { tudo, janela, .. } => (vec![Act::Text((*tudo).into())], janela),
+    let (whole, at, id) = match vai {
+        Vai::Entrada { ops, presas, janela } => (as_shortcuts(ops, presas), presas.ponteiro, janela),
+        Vai::Texto { tudo, janela, .. } => (vec![DiveInputOp::TypeText { text: (*tudo).into() }], None, janela),
         _ => return,
     };
+    let acts = acts_of(&whole, at);
     if acts.is_empty() {
         return;
     }
-    let desk = shared.lock().await.confirm.clone();
-    let now = acts.iter().fold(desk.hands(id), |hands, act| hands.after(act));
+    let (desk, front) = {
+        let st = shared.lock().await;
+        (st.confirm.clone(), st.wm_state.windows.iter().find(|w| w.id == *id).cloned())
+    };
+    let mut now = acts.iter().fold(desk.hands(id), |hands, act| hands.after(act));
+    if let Some(front) = front {
+        now.closing = Closing::after(now.closing.take(), &front, &whole);
+    }
     desk.keeps(now);
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::confirm::tests::{cards, line};
     use crate::daemon::tests::{acting, fake_comp};
@@ -1028,6 +1048,11 @@ mod tests {
         WmWindow { id: "1".into(), app_id: "foot".into(), title: "ana@casa".into(), focused: true, width: 800, height: 600, ..WmWindow::default() }
     }
 
+    /// What has the keyboard in the window `id`, read from its app.
+    pub(crate) async fn focus_in(shared: &Arc<Mutex<SharedState>>, id: &str) -> String {
+        format!("{:?}", Seen::of(shared, id, None).await.focus().await)
+    }
+
     async fn room(name: &str, asks: When) -> Arc<Mutex<SharedState>> {
         let (sock, _seen) = fake_comp(&format!("pergunta-{name}"), "ok");
         let shared = acting(&sock);
@@ -1049,7 +1074,7 @@ mod tests {
         let shared = room("terminal", When::Always).await;
         let there = seen(&shared, Some(terminal()), true).await;
         let enter = combo(&["enter"]);
-        let hands = |line: Option<&str>| Hands { window: "1".into(), line: line.map(Into::into), all: false };
+        let hands = |line: Option<&str>| Hands { window: "1".into(), line: line.map(Into::into), ..Hands::default() };
         let asked = async |there: &Seen, line| there.keys(&["Return"], (&enter, &enter), &hands(line), Focus::Unknown).await.unwrap();
         let known = asked(&there, Some("rm -r fotos")).await.unwrap();
         assert_eq!(line(&known), "Aperto Enter em «ana@casa»? Ali o que está escrito pode rodar como comando. Eu escrevi: «rm -r fotos». Confira na tela.");
@@ -1179,6 +1204,91 @@ mod tests {
             assert_eq!(answer(held, name, "e").await, Ok(Resposta::Livre), "{held} {name}");
         }
         assert!(cards.none_came());
+    }
+
+    /// The box of the editor that asks whether to save has buttons that nobody sees, and one of them throws the text away.
+    #[tokio::test]
+    async fn enter_and_space_may_press_a_button_of_the_editor_that_asks_whether_to_save() {
+        const TITLE: &str = "\u{2022} lista.txt";
+        const ASKS: &str = "Clico no editor";
+        let shared = room("editor-closes", When::Always).await;
+        let set = async |title: &str| {
+            let window = |id: &str, app_id: &str, title: &str| WmWindow { id: id.into(), app_id: app_id.into(), title: title.into(), ..WmWindow::default() };
+            shared.lock().await.wm_state.windows = vec![window("e", "test:lume-edit", title), window("o", "firefox", "Loja")];
+        };
+        let free = Presas::default();
+        let does = async |ops: &[DiveInputOp], janela: &str| remembers(&shared, &Vai::Entrada { ops, presas: &free, janela }).await;
+        let writes = async |tudo: &str| remembers(&shared, &Vai::Texto { tudo, presas: &free, janela: "e" }).await;
+        let asked = async |ops: &[DiveInputOp]| weigh(&shared, &Vai::Entrada { ops, presas: &free, janela: "e" }, None, false).await.unwrap().is_some_and(|asks| line(&asks).contains(ASKS));
+        let asked_of = async |tudo: &str| weigh(&shared, &Vai::Texto { tudo, presas: &free, janela: "e" }, None, false).await.unwrap().is_some_and(|asks| line(&asks).contains(ASKS));
+        let (close, tab, esc) = (combo(&["ctrl", "w"]), combo(&["tab"]), combo(&["esc"]));
+        let click = [DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: DiveMouseButton::Left, count: 1 }];
+        let presses = [combo(&["enter"]), combo(&["kp_enter"]), combo(&["space"]), combo(&["shift", "enter"])];
+        let forgets = async || {
+            set(TITLE).await;
+            does(&esc, "e").await;
+        };
+        let all_ask = async |name: &str, wanted: bool| {
+            for ops in &presses {
+                assert_eq!(asked(ops).await, wanted, "{name}: {ops:?}");
+            }
+        };
+        forgets().await;
+        all_ask("a text and no box", false).await;
+        assert!(!asked_of("um\ndois").await);
+        does(&close, "e").await;
+        all_ask("the box is there", true).await;
+        assert!(asked_of("um dois").await && asked_of("um\n").await && !asked_of("um").await);
+        // The text gets the letters under the box, and a visit to another window closes nothing.
+        writes("um").await;
+        does(&click, "o").await;
+        does(&tab, "e").await;
+        all_ask("still there", true).await;
+        does(&esc, "e").await;
+        all_ask("Escape closed it", false).await;
+        does(&close, "e").await;
+        set("\u{2022} outro.txt").await;
+        all_ask("another text is in front", false).await;
+        // What a click pressed nobody saw: a text says that the keyboard is in the document, unless a Tab came before it.
+        forgets().await;
+        does(&click, "e").await;
+        all_ask("after a click", true).await;
+        writes("oi").await;
+        all_ask("a click in the text, and a text", false).await;
+        does(&click, "e").await;
+        does(&tab, "e").await;
+        writes("oi").await;
+        all_ask("a Tab after the click", true).await;
+        forgets().await;
+        does(&click, "e").await;
+        assert!(asked_of("a\tb").await && !asked_of("a b").await);
+        // One that is saved closes without a word.
+        set("lista.txt").await;
+        does(&close, "e").await;
+        all_ask("nothing to save", false).await;
+    }
+
+    /// The same all the way: the shortcut goes out after a yes, and what comes next is another question.
+    #[tokio::test]
+    async fn the_enter_after_the_one_that_closes_a_text_asks_again() {
+        let shared = room("editor-closes-all-the-way", When::Always).await;
+        shared.lock().await.wm_state = WmState {
+            windows: vec![WmWindow { id: "e".into(), app_id: "test:lume-edit".into(), title: "\u{2022} lista.txt".into(), focused: true, ..WmWindow::default() }],
+            focused_window: Some("e".into()),
+            ..WmState::default()
+        };
+        let mut cards = cards(&*shared.lock().await);
+        let free = Presas::default();
+        for (ops, go) in [(combo(&["ctrl", "w"]), true), (combo(&["enter"]), false)] {
+            let vai = Vai::Entrada { ops: &ops, presas: &free, janela: "e" };
+            let answers = async {
+                let (_, answer) = tokio::time::timeout(Duration::from_secs(5), cards.recv()).await.expect("a question").unwrap();
+                tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
+                answer.send(go).unwrap();
+            };
+            let (said, ()) = tokio::join!(antes(&shared, &vai, None), answers);
+            assert_eq!(said.is_ok(), go, "{ops:?}: {said:?}");
+        }
     }
 
     /// A program of the system for a window to belong to: the Dive leaves the others alone.

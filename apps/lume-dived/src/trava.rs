@@ -787,6 +787,64 @@ mod tests {
         }
     }
 
+    /// All the way with the question: a click on a field, its text and Enter in one reply. In the picture the keyboard is in the search, where
+    /// Enter sends nothing, so whoever goes by that list lets the one of the form out.
+    #[tokio::test]
+    async fn the_enter_of_a_form_waits_for_a_yes_and_the_one_of_a_search_does_not() {
+        use crate::confirm;
+        let one_line = 1 << crate::scene::STATE_EDITABLE | 1 << crate::actions::STATE_SINGLE_LINE;
+        let search = || Element { id: 1, role: "entry", states: one_line, page: Some(1.0), ..element("Pesquisar", 100.0, 100.0, false) };
+        let form = || Element { id: 2, role: "entry", states: one_line, page: Some(1.0), ..element("Nome", 100.0, 300.0, false) };
+        for (name, on, answer, enters) in [("no", 2, Some(false), 0), ("nobody", 2, None, 0), ("yes", 2, Some(true), 1), ("search", 1, None, 1)] {
+            let name = format!("trava-pergunta-{name}");
+            let reply = format!("click #{on}\ntype \"Ana\"\npress enter\n");
+            let (cli, mind) = crate::direct::tests::writes(&name, &[&[reply.as_str()], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, seen, task) = crate::direct::tests::turn_of(&name, "escreve Ana", mind).await;
+            let mut cards = {
+                let mut st = shared.lock().await;
+                st.config.asks = lume_dive_core::config::Asks::Always;
+                confirm::tests::cards(&st)
+            };
+            let sent = Arc::clone(&seen);
+            // Until the first click the search has it.
+            let has = Arc::new(move || {
+                let clicked = sent.lock().unwrap().iter().any(|r| r["op"] == "dive_input" && r["ops"].to_string().contains("pointer_click"));
+                if clicked && on == 2 { form() } else { search() }
+            });
+            let now = Arc::clone(&has);
+            crate::actions::tests::describe_app(move || {
+                let mut cena = Scene::empty(1, None, "");
+                (cena.window_id, cena.app_id) = ("1".into(), "firefox".into());
+                let with = |field: Element| if field.obj == now().obj { Element { states: field.states | 1 << crate::scene::STATE_FOCUSED, ..field } } else { field };
+                cena.elements = vec![with(search()), with(form())];
+                cena
+            });
+            crate::scene::tests::OLHAR.set(Some(Box::new(move |id| Some(mostra(id, SITE, Some(&has()), &[])))));
+            let answers = async {
+                let Ok(Some((question, says))) = tokio::time::timeout(Duration::from_secs(8), cards.recv()).await else { return false };
+                assert!(question.line().contains("Enter"), "{name}: {}", question.line());
+                if let Some(go) = answer {
+                    tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
+                    says.send(go).unwrap();
+                }
+                true
+            };
+            let is_search = on == 1;
+            let ((_, _, summary), was_asked) = if is_search {
+                (crate::direto::tests::ends(&shared, task).await, false)
+            } else {
+                tokio::join!(crate::direto::tests::ends(&shared, task), answers)
+            };
+            crate::scene::tests::OLHAR.take();
+            crate::actions::tests::describe_screen(None);
+            let ops: Vec<serde_json::Value> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).collect();
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!(was_asked, !is_search, "{name}: {summary}: {asked}");
+            assert_eq!(ops.iter().filter_map(|op| op["text"].as_str()).collect::<String>(), "Ana", "{name}: {summary}: {asked}");
+            assert_eq!(ops.iter().filter(|op| op["type"] == "key_combo").count(), enters, "{name}: {summary}: {asked}");
+        }
+    }
+
     /// A form in one reply, as the model is told to write it: each field gets the keyboard by the click on it. The key that ends it is of a
     /// task that says to send or to save.
     #[tokio::test]

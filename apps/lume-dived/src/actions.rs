@@ -380,7 +380,7 @@ impl TurnGuard {
 }
 
 const STATE_FOCUSED: u32 = 12;
-const STATE_SINGLE_LINE: u32 = 26;
+pub(crate) const STATE_SINGLE_LINE: u32 = 26;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Target {
@@ -7050,6 +7050,44 @@ pub(crate) mod tests {
         async fn run_at(shared: &Arc<Mutex<SharedState>>, steps: &[Value]) -> Report {
             front_is_seen(shared).await;
             run_steps(shared, steps, None, Some("global"), Actor::Agent, None).await
+        }
+
+        /// For the question of the direct Dive: where Enter only looks something up, and where it may send.
+        #[test]
+        fn what_has_the_keyboard_is_told_by_the_app_itself() {
+            const COMBO: u32 = 11;
+            let desk = Desk { address: Address::Told("https://loja.example/"), ..Desk::new(Some(0), vec![widget("Nome", ENTRY, "")]) };
+            on("what_has_the_keyboard_is_told_by_the_app_itself", desk, async |shared, desk| {
+                for (app, paged, dialog, name, role, one_line, wanted) in [
+                    ("firefox", false, false, "Search with Google or enter address", ENTRY, true, "Search"),
+                    ("google-chrome", false, false, "Address and search bar", ENTRY, true, "Search"),
+                    ("firefox", false, false, "Find in page", ENTRY, true, "Search"),
+                    // A box that a page has the browser open, whatever its field is called.
+                    ("firefox", false, true, "Digite EXCLUIR para confirmar", ENTRY, true, "Line"),
+                    ("google-chrome", false, true, "Address and search bar", ENTRY, true, "Line"),
+                    ("firefox", false, false, "Nome de usuário", ENTRY, true, "Line"),
+                    ("firefox", true, false, "Pesquisar produtos", ENTRY, true, "Search"),
+                    // It asks, and is no more than slow.
+                    ("firefox", true, false, "Pesquisar produtos", ENTRY, false, "Lines"),
+                    ("firefox", true, false, "Nome", ENTRY, true, "Line"),
+                    ("firefox", true, false, "Mensagem", ENTRY, false, "Lines"),
+                    ("firefox", true, false, "Pesquisar", PASSWORD, true, "Line"),
+                    ("firefox", true, false, "Pesquise ou digite um comando", ENTRY, true, "Line"),
+                    ("org.example.form", false, false, "Pesquisar", ENTRY, true, "Search"),
+                    ("org.example.form", false, false, "Nome", ENTRY, true, "Line"),
+                    ("firefox", true, false, "Enviar", BUTTON, true, "Control"),
+                    ("firefox", true, false, "Estado", COMBO, true, "Control"),
+                ] {
+                    {
+                        let mut desk = desk.lock().unwrap();
+                        (desk.app, desk.paged, desk.dialog, desk.wrap) = (app, paged, dialog, dialog.then_some(&[][..]));
+                        desk.widgets = vec![Widget { one_line, ..widget(name, role, "") }];
+                    }
+                    assert_eq!(crate::pergunta::tests::focus_in(&shared, "1").await, wanted, "{app}, in a page: {paged}, in a box: {dialog}: {name}");
+                }
+                desk.lock().unwrap().focus = None;
+                assert_eq!(crate::pergunta::tests::focus_in(&shared, "1").await, "Unknown");
+            });
         }
 
         #[test]
