@@ -51,13 +51,12 @@ fn a_click() -> Value {
 async fn a_click_of_the_user_lets_it_act_and_another_takes_that_back() {
     use crate::onde::SHUT;
     OF_THE_SERVICE.set(Some(true));
-    // Nobody let anything, and it is no machine of tests: both are told by the same lock in these tests.
+    // Nobody let anything, and it is no machine of tests: the click finds it so.
     SHUT.set(vec![Lock::Brake, Lock::Mode, Lock::Kept]);
     let (shared, file, sock, _) = at_home("letting-both").await;
     assert_eq!(shared.lock().await.mode(), DiveMode::Guide);
-    SHUT.set(Vec::new());
-    LET.set(true);
     ABLE.set(true);
+    assert!(!may_act() && !LET.get());
     assert_eq!(clicks(&shared, &sock, a_click(), TOLD_OF_ACTS).await, Ok(()));
     {
         let st = shared.lock().await;
@@ -77,11 +76,12 @@ async fn a_click_of_the_user_lets_it_act_and_another_takes_that_back() {
     {
         let st = shared.lock().await;
         assert!(st.halt.load(Ordering::Acquire) != before && st.stopped_by == Some(LOOKS_ONLY), "what ran is over");
-        assert!(!may_act() && st.status.only_looks_here && !st.status.let_to_act);
+        assert_eq!((may_act(), st.status.only_looks_here, st.status.let_to_act), (false, true, false));
         assert_eq!((st.mode(), st.config.default_mode), (DiveMode::Guide, DiveMode::Guide));
         assert!(st.config.enabled, "it still looks");
     }
     assert_eq!(let_act::read(&file, HERE), Lets::No);
+    SHUT.set(Vec::new());
     OF_THE_SERVICE.set(None);
 }
 
@@ -127,8 +127,13 @@ async fn nothing_but_a_click_on_that_button_with_nothing_running_lets_it() {
     assert!(!dispatch_request(ask, &shared).await.ok);
     let forged = r#"{"op":"update_config","config":{"let_act":{"machine":"x","told":1,"asks":"always_never_terminal"},"default_mode":"act"}}"#;
     let forged: ClientRequest = serde_json::from_str(forged).unwrap();
-    let _ = asks_as(&shared, Peer::Hud, &forged).await;
+    assert!(saved(&file).get("default_mode").is_none());
+    assert!(asks_as(&shared, Peer::Hud, &forged).await.ok);
+    let now = saved(&file);
+    assert!(now.get("default_mode").is_some(), "the settings were saved: {now}");
+    assert_eq!(now.get(let_act::FIELD), None, "and what they said of this was not");
     assert_eq!(let_act::read(&file, HERE), Lets::No);
     LET.set(false);
+    crate::onde::SHUT.set(Vec::new());
     OF_THE_SERVICE.set(None);
 }

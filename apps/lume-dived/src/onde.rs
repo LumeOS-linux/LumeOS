@@ -68,7 +68,7 @@ thread_local! {
 /// Whether `lock` lets it act. Only a test opens one and not the others, to see that one is enough.
 pub(crate) fn lets(lock: Lock) -> bool {
     #[cfg(test)]
-    return !SHUT.with_borrow(|shut| shut.contains(&lock));
+    return !SHUT.with_borrow(|shut| shut.contains(&lock)) && (lock == Lock::Kept || !LET.get() || ABLE.get());
     #[cfg(not(test))]
     {
         // What is kept is what the user would like: a lume-comp that cannot do it yet takes nothing back.
@@ -125,7 +125,7 @@ fn let_now() -> Lets {
     #[cfg(test)]
     return if LET.get() { Lets::Yes } else { Lets::No };
     #[cfg(not(test))]
-    let_act::read(&lume_dive_core::paths::config_path(), machine_id().as_deref())
+    let_act::read(&crate::session::settings_file(), machine_id().as_deref())
 }
 
 fn machine_id() -> Option<String> {
@@ -141,12 +141,19 @@ pub(crate) fn lets_act(path: &Path, lets: bool) -> io::Result<()> {
     #[cfg(not(test))]
     LET_WAS_SHUT.store(true, Ordering::Release);
     #[cfg(test)]
-    LET.set(false);
+    {
+        // Without the word of the user it is the computer of somebody who gave none, and not a machine of tests.
+        LET.set(false);
+        SHUT.set(vec![Lock::Brake, Lock::Mode, Lock::Kept]);
+    }
     crate::session::save_let(lets, machine_id().as_deref(), path)?;
     #[cfg(not(test))]
     LET_WAS_SHUT.store(!lets, Ordering::Release);
     #[cfg(test)]
-    LET.set(lets);
+    if lets {
+        SHUT.set(Vec::new());
+        LET.set(true);
+    }
     Ok(())
 }
 
