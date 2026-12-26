@@ -790,6 +790,8 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
         shows_nothing_private(shared).await?;
         let antes = trava::Antes::le(shared).await;
         let (frame, wm) = picture(shared).await?;
+        // What lume-comp has not told yet is asked.
+        refresh_windows(shared).await;
         if shared.lock().await.arrivals.fades().is_some() {
             // It went away right before the picture, which goes to nobody.
             continue;
