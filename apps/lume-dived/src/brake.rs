@@ -22,7 +22,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::accept::{NOT_HEARD, TOO_LATE};
-use crate::actions::{MENU_OPEN, MENU_STAYED, Seen, lists_a_menu, only_moves};
+use crate::actions::{MENU_OPEN, MENU_STAYED, Seen, is_browser, lists_a_menu, only_moves};
 use crate::confirm::{self, ASKING, Subject, Yes};
 use crate::daemon::{
     ask_what_opened, Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, MENU_IN_DOUBT, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
@@ -33,7 +33,7 @@ use crate::glide::Halt;
 use crate::lumeos_apps::{is_same_picture, keeps_the_text};
 use crate::porta::Passe;
 use crate::risk::is_window_asked_for;
-use crate::scene::Element;
+use crate::scene::{Element, SceneClient};
 use crate::terminals;
 use crate::trace;
 
@@ -767,15 +767,38 @@ impl Drop for Loan {
 /// How long the last keys may take. After it the connection closes, and lume-comp lets go of what is down.
 const AWAY_WITHIN: Duration = Duration::from_millis(100);
 
-/// The last of a lease that ends with a space down in `window`: the keyboard goes on to the next thing, the key comes up there, and
-/// nothing more goes out. Nothing is read first, and one that fails ends as without it. The answer may be the one to the space itself, for
-/// whoever sent it was stopped, so the lease is given back before the connection closes.
-pub(crate) async fn leaves_the_space(mut lease: DiveLeaseClient, window: String) {
-    let away = async {
-        let _ = lease.send_input_to(crate::direct::off_the_space().into(), &window).await;
-        let _ = lease.release().await;
-    };
-    let _ = tokio::time::timeout(AWAY_WITHIN, away).await;
+/// What [`leaves_the_space`] needs of the state, from when the controls were taken.
+#[derive(Clone)]
+pub(crate) struct Away {
+    pub(crate) scene: SceneClient,
+    pub(crate) wm: WmState,
+    /// Held until it is over: the next one to take the controls waits for that.
+    pub(crate) leaving: Arc<Mutex<()>>,
+}
+
+/// The last of a lease that ends with a space down in `window`: the keyboard goes on to the next thing, and to the page itself, for a box may
+/// keep it on its button. Then the key comes up, and nothing more goes out. Nothing is read first, and what fails or takes too long is left
+/// out. The answer may be the one to the space itself, for whoever sent it was stopped, so the lease is given back before the connection closes.
+pub(crate) fn leaves_the_space(mut lease: DiveLeaseClient, window: String, Away { scene, wm, leaving }: Away) -> impl Future<Output = ()> + Send + 'static {
+    // From now on, and not once somebody comes to run it.
+    let first = Arc::clone(&leaving).try_lock_owned();
+    async move {
+        let _over = match first {
+            Ok(over) => over,
+            Err(_) => leaving.lock_owned().await,
+        };
+        let [tab, up] = crate::direct::off_the_space();
+        let away = async {
+            let _ = lease.send_input_to(vec![tab], &window).await;
+            if let Some(window) = wm.windows.iter().find(|w| w.id == window).filter(|w| is_browser(&w.app_id)) {
+                let page = scene.page_takes_the_keyboard(window, &wm, async { Ok(Clear::to_leave()) });
+                let _ = tokio::time::timeout(crate::direct::PAGE_TAKES_IN, page).await;
+            }
+            let _ = lease.send_input_to(vec![up], &window).await;
+            let _ = lease.release().await;
+        };
+        let _ = tokio::time::timeout(AWAY_WITHIN, away).await;
+    }
 }
 
 /// The lease while one task has it: the only way to send input to the compositor.
@@ -787,11 +810,12 @@ pub(crate) struct HeldLease {
     brake: Brake,
     /// The window where a space is down, or may be. The task ends at any moment, also while the answer to it is on its way.
     space: Option<String>,
+    away: Away,
 }
 
 impl HeldLease {
-    pub(crate) fn new(client: DiveLeaseClient, brake: Brake, loan: Loan, space: Option<String>) -> Self {
-        Self { loan, client: Some(client), brake, space }
+    pub(crate) fn new(client: DiveLeaseClient, brake: Brake, loan: Loan, space: Option<String>, away: Away) -> Self {
+        Self { loan, client: Some(client), brake, space, away }
     }
 
     pub(crate) fn client(&self) -> &DiveLeaseClient {
@@ -852,7 +876,7 @@ impl Drop for HeldLease {
     fn drop(&mut self) {
         self.loan.end();
         if let (Some(client), Some(window)) = (self.client.take(), self.space.take()) {
-            self.loan.runtime.spawn(leaves_the_space(client, window));
+            self.loan.runtime.spawn(leaves_the_space(client, window, self.away.clone()));
         }
     }
 }

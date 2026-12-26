@@ -262,6 +262,8 @@ pub(crate) struct SharedState {
     pub(crate) presas: porta::Presas,
     /// The window where a space of a text is down, along with `lease`: see `ends_the_lease`.
     space_in: Option<String>,
+    /// See [`crate::brake::Away`].
+    leaving: Arc<Mutex<()>>,
     /// The screen that the model of the direct Dive writes for.
     pub(crate) visto: Option<crate::trava::Visto>,
     /// The last key that went out, and the one that is about to: a question may come first, and a no. See `tecla.rs`.
@@ -496,6 +498,7 @@ impl SharedState {
             open_line: None,
             presas: porta::Presas::default(),
             space_in: None,
+            leaving: Arc::new(Mutex::new(())),
             visto: None,
             pictured: None,
             left_locked: None,
@@ -1329,12 +1332,16 @@ impl SharedState {
         }
     }
 
+    fn away(&self) -> crate::brake::Away {
+        crate::brake::Away { scene: self.scene_client.clone(), wm: self.wm_state.clone(), leaving: Arc::clone(&self.leaving) }
+    }
+
     /// Lets go of the controls. Dropping `DiveLeaseClient` closes the lease socket, causing `lume-comp` to revoke the lease and release
     /// any synthetically held inputs. A space that comes up so would press the button that got it, so the keyboard goes on first: nobody
     /// waits for that. Of a lease that a task has now the [`HeldLease`] does it.
     fn ends_the_lease(&mut self) {
         if let (Some(lease), Some(window)) = (self.lease.take(), self.space_in.take()) {
-            tokio::spawn(crate::brake::leaves_the_space(lease, window));
+            tokio::spawn(crate::brake::leaves_the_space(lease, window, self.away()));
         }
     }
 
@@ -8506,17 +8513,19 @@ pub(crate) async fn arm_kill_switch(shared: &Arc<Mutex<SharedState>>) -> Result<
     // The rules and not the whole door: that one comes back here for what is no input.
     let Ok(door) = Brake::rules(shared, &Action::Lease).await else { return Ok(()) };
     ensure_heard(shared, epoch).await?;
-    let (socket, loan, lost, turn) = {
+    let (socket, leaving, loan, lost, turn) = {
         let st = shared.lock().await;
         if st.lease.is_some() || !st.may_act(epoch) || !st.config.enabled {
             return Ok(());
         }
-        (st.comp.socket_path().to_path_buf(), Loan::new(shared, &door.brake), st.lost_its_lease(), st.lease_turn())
+        (st.comp.socket_path().to_path_buf(), Arc::clone(&st.leaving), Loan::new(shared, &door.brake), st.lost_its_lease(), st.lease_turn())
     };
     if lost {
         loan.lost().await;
         return Err(STOPPED.into());
     }
+    // A stop may take the keyboard off a button still, and lume-comp lets go of all of it for a new one.
+    drop(leaving.lock().await);
     let asked = DiveLeaseClient::acquire_for(&socket, DiveMode::Act, "lume-dived", turn).await;
     // Under this lock the lease is in the state, or the turn is over: only then is nothing owed.
     let mut st = shared.lock().await;
@@ -8572,7 +8581,7 @@ pub(crate) async fn take_lease(shared: &Arc<Mutex<SharedState>>) -> io::Result<H
     let epoch = task_gen(shared).await;
     let brake = Brake::admit(shared, &Action::Lease).await.map_err(io::Error::other)?.brake;
     ensure_heard(shared, epoch).await.map_err(io::Error::other)?;
-    let (held, space, socket, loan, lost, turn) = {
+    let (held, space, away, socket, loan, lost, turn) = {
         let mut st = shared.lock().await;
         if !st.may_act(epoch) {
             return Err(io::Error::other(STOPPED));
@@ -8581,13 +8590,16 @@ pub(crate) async fn take_lease(shared: &Arc<Mutex<SharedState>>) -> io::Result<H
         let held = st.lease.take();
         st.lent_to = held.as_ref().map(|lease| (lease.lease_id(), epoch));
         let space = st.space_in.take().filter(|_| held.is_some());
-        (held, space, st.comp.socket_path().to_path_buf(), Loan::new(shared, &brake), lost, st.lease_turn())
+        (held, space, st.away(), st.comp.socket_path().to_path_buf(), Loan::new(shared, &brake), lost, st.lease_turn())
     };
     if lost {
         loan.lost().await;
         return Err(io::Error::other(STOPPED));
     }
     let new = held.is_none();
+    if new {
+        drop(away.leaving.lock().await);
+    }
     let client = match held {
         Some(client) => client,
         None => match DiveLeaseClient::acquire_for(&socket, DiveMode::Act, "lume-dived", turn).await {
@@ -8609,7 +8621,7 @@ pub(crate) async fn take_lease(shared: &Arc<Mutex<SharedState>>) -> io::Result<H
             }
         },
     };
-    let lease = HeldLease::new(client, brake, loan, space);
+    let lease = HeldLease::new(client, brake, loan, space, away);
     let mut st = shared.lock().await;
     if !st.may_act(epoch) {
         // Stopped while asking: dropping it closes the socket and lume-comp lets go of everything.
