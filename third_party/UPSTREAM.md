@@ -75,7 +75,7 @@ Every upstream license is preserved verbatim in its corresponding `third_party/<
 - **One lock per connection (`src/sys/client_impl/mod.rs`):** a program has several `Backend`s on one `wl_display` (winit's, `iced/winit`'s, the clipboard's), each with a lock of its own around the user data of the objects. An event of one names the objects of the others (`wl_surface.enter` and `leave` carry every `wl_output` the program bound), and read the user data of one that was being freed: a crash, seen in the bar when a screen went off. `SharedDisplay` is the lock they all take, and upstream's sections are as they were. `set_data` takes it once (upstream `1a1ceac`, not published) and drops the old data after it. The test is `apps/lume-mirror/tests/shared_connection.rs`.
 
 ### 7. `third_party/accesskit_unix`
-- **Who asks (`src/context.rs`):** `wash2/accesskit` 6c20249 as it is, but for the property it follows: it knew `ScreenReaderEnabled` alone, which `at-spi2-core` 2.62 does not have, so that no window was ever described. It follows `IsEnabled` too. An error of the bus no longer panics the thread.
+- **Who asks (`src/context.rs`):** `wash2/accesskit` 6c20249 as it is, but for the property it follows: it knew `ScreenReaderEnabled` alone, which `at-spi2-core` 2.62 does not have, so that no window was ever described. It follows the name `org.lumeos.ReadsWindows` too, and not `IsEnabled`, a setting that stays on. An error of the bus no longer panics the thread.
 
 ---
 

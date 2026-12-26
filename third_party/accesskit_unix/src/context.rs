@@ -153,10 +153,12 @@ async fn run_event_loop(
 
     let status = StatusProxy::new(&session_bus).await?;
     // lume: at-spi2-core 2.62 has no ScreenReaderEnabled: with that alone
-    // nobody was ever answered. IsEnabled is what it has, and what Dive asks by.
+    // nobody was ever answered. IsEnabled, which it has, is a setting that
+    // stays on for good, and is not followed: see `ASKS`.
+    let dbus = zbus::fdo::DBusProxy::new(&session_bus).await?;
     let reader_changes = status.receive_screen_reader_enabled_changed().await.fuse();
     pin!(reader_changes);
-    let changes = status.receive_is_enabled_changed().await.fuse();
+    let changes = dbus.receive_name_owner_changed_with_args(&[(0, ASKS)]).await?.fuse();
     pin!(changes);
 
     #[cfg(not(feature = "tokio"))]
@@ -168,15 +170,15 @@ async fn run_event_loop(
     let mut atspi_bus = None;
     let mut adapters: Vec<AdapterEntry> = Vec::new();
 
-    follow(&status, &session_bus, executor, &mut atspi_bus, &mut adapters).await?;
+    follow(&status, &dbus, &session_bus, executor, &mut atspi_bus, &mut adapters).await?;
 
     loop {
         select! {
             _ = changes.next() => {
-                follow(&status, &session_bus, executor, &mut atspi_bus, &mut adapters).await?;
+                follow(&status, &dbus, &session_bus, executor, &mut atspi_bus, &mut adapters).await?;
             }
             _ = reader_changes.next() => {
-                follow(&status, &session_bus, executor, &mut atspi_bus, &mut adapters).await?;
+                follow(&status, &dbus, &session_bus, executor, &mut atspi_bus, &mut adapters).await?;
             }
             message = messages.next() => {
                 if let Some(message) = message {
@@ -187,21 +189,30 @@ async fn run_event_loop(
     }
 }
 
-/// lume: whether somebody asks. A property that is not there is not asked by.
-fn is_asked(is_enabled: Option<bool>, screen_reader: Option<bool>) -> bool {
-    is_enabled == Some(true) || screen_reader == Some(true)
+/// lume: the name on the session's bus that whoever reads the windows has
+/// while it reads them, and no longer. It goes with a program that dies, and
+/// nothing is left turned on.
+const ASKS: &str = "org.lumeos.ReadsWindows";
+
+/// Whether somebody asks. A property that is not there is not asked by.
+fn is_asked(reads: Option<bool>, screen_reader: Option<bool>) -> bool {
+    reads == Some(true) || screen_reader == Some(true)
 }
 
 /// Turns all windows on or off, if it is not as it was.
 async fn follow(
     status: &StatusProxy<'_>,
+    dbus: &zbus::fdo::DBusProxy<'_>,
     session_bus: &Connection,
     executor: &Executor<'_>,
     atspi_bus: &mut Option<Bus>,
     adapters: &mut [AdapterEntry],
 ) -> zbus::Result<()> {
     let asked = is_asked(
-        status.is_enabled().await.ok(),
+        match zbus::names::BusName::try_from(ASKS) {
+            Ok(name) => dbus.name_has_owner(name).await.ok(),
+            Err(_) => None,
+        },
         status.screen_reader_enabled().await.ok(),
     );
     if asked == atspi_bus.is_some() {
@@ -297,8 +308,9 @@ mod tests {
     use super::is_asked;
 
     #[test]
-    fn either_property_asks_and_a_missing_one_does_not() {
+    fn either_of_them_asks_and_a_missing_one_does_not() {
         assert!(is_asked(Some(true), None), "at-spi2-core 2.62");
+        assert!(zbus::names::BusName::try_from(super::ASKS).is_ok());
         assert!(is_asked(Some(false), Some(true)));
         for nobody in [(None, None), (Some(false), None), (Some(false), Some(false))] {
             assert!(!is_asked(nobody.0, nobody.1));
