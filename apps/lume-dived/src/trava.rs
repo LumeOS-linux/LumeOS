@@ -214,6 +214,10 @@ impl Antes {
         self.janela != now.janela || self.olhar.as_ref().zip(now.olhar.as_ref()).is_some_and(|(was, now)| was.is_of_another_page(now))
     }
 
+    pub(crate) fn olhar_ref(&self) -> Option<&Olhar> {
+        self.olhar.as_ref()
+    }
+
     pub(crate) fn olhar(self) -> Option<Olhar> {
         self.olhar
     }

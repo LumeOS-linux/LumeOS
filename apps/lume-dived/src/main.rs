@@ -16,6 +16,7 @@ mod brake;
 mod capture;
 mod cena;
 mod confirm;
+mod continua;
 mod daemon;
 mod deal;
 mod direct;

@@ -1747,6 +1747,35 @@ impl SceneClient {
         text_of(&conn, olhar.campo()?.0, &std::sync::atomic::AtomicUsize::new(MOST), DEEP).await
     }
 
+    /// Whether the next letter goes behind all that this field holds, and takes the place of nothing. Where it would not, the caret is put there.
+    pub(crate) async fn caret_at_the_end(&self, olhar: &Olhar) -> bool {
+        const MOVES_IN: Duration = Duration::from_millis(150);
+        #[cfg(test)]
+        if let Some(is) = tests::CARET.get() {
+            return is;
+        }
+        let looks = async {
+            let conn = self.connection().await.ok()?;
+            let field = olhar.campo()?.0;
+            // The last part is the one that the caret is in, where a field is made of some.
+            let last = self.parts_at(olhar).await?.last()?.0.clone();
+            let mut was_put = false;
+            loop {
+                let picked = call(&conn, &field, TEXT, "GetNSelections", &()).await?.body().deserialize::<i32>().ok()?;
+                let is_at_the_end = async |obj: &ObjRef| Some(number(&conn, obj, "CaretOffset").await? == self.letters_of(obj).await?);
+                if picked == 0 && (is_at_the_end(&field).await? || last != field && is_at_the_end(&last).await?) {
+                    return Some(true);
+                }
+                if !std::mem::replace(&mut was_put, true) {
+                    let end = self.letters_of(&last).await?;
+                    call(&conn, &last, TEXT, "SetCaretOffset", &(end,)).await?;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(MOVES_IN, looks).await.ok().flatten().unwrap_or(false)
+    }
+
     pub(crate) async fn letters_of(&self, obj: &ObjRef) -> Option<i32> {
         #[cfg(test)]
         if let Some(letters) = tests::LETTERS.with_borrow(|letters| letters.as_ref().map(|letters| letters())) {
@@ -2479,6 +2508,11 @@ impl Olhar {
         self.pagina.is_some()
     }
 
+    /// Whether a box of the page of `self` has the keyboard there, or nothing of it that tells.
+    pub(crate) fn is_under_a_box(&self, now: &Self) -> bool {
+        (&self.frame, &self.pagina) == (&now.frame, &now.pagina) && !now.tem_campo() && now.caixas.iter().any(|one| one.is_box)
+    }
+
     /// Whether one field has the keyboard in both, and it is the same one.
     pub(crate) fn same_field(&self, now: &Self) -> bool {
         self.pagina == now.pagina && self.campo().zip(now.campo()).is_some_and(|(was, now)| was.0 == now.0)
@@ -2541,6 +2575,12 @@ impl Olhar {
         };
         if now.caixas.iter().any(|one| (one.is_box || !is_scene && !is_for_the_field(one)) && !self.caixas.iter().any(|was| was.is(one))) { Err(Mudou::Caixa) } else { Ok(()) }
     }
+}
+
+/// A number that a text tells of itself.
+async fn number(conn: &zbus::Connection, obj: &ObjRef, name: &str) -> Option<i32> {
+    let value: OwnedValue = call(conn, obj, "org.freedesktop.DBus.Properties", "Get", &(TEXT, name)).await?.body().deserialize().ok()?;
+    i32::try_from(value).ok()
 }
 
 /// Whether an entry of the list `obj` is marked, so that Enter would take that one. `None` unless the app tells it of its entries.
@@ -3633,6 +3673,8 @@ pub(crate) mod tests {
         pub(crate) static BAR: std::cell::RefCell<Option<Box<dyn Fn() -> Option<bool>>>> = const { std::cell::RefCell::new(None) };
         /// Whether what is listed is of the browser itself.
         pub(crate) static BESIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Whether the caret goes to the end of the field in a test. Without it the bus is asked.
+        pub(crate) static CARET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         /// What the field with the keyboard holds in a test. Without it the bus is asked.
         pub(crate) static SAYS: std::cell::RefCell<Option<Box<dyn Fn() -> Option<String>>>> = const { std::cell::RefCell::new(None) };
     }

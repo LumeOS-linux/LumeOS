@@ -276,6 +276,8 @@ pub(crate) struct SharedState {
     pub(crate) vazio: Option<crate::tecla::Vazio>,
     /// What the Dive wrote in the field that has the keyboard.
     pub(crate) escrito: Option<crate::escrito::Escrito>,
+    /// The text that broke off, for the request after that one.
+    pub(crate) meio: Option<crate::continua::Meio>,
     /// The turn in which the Dive pressed what opens the launcher.
     pub(crate) lancador: Option<u64>,
     /// And nothing went out since: the next text is for that.
@@ -528,6 +530,7 @@ impl SharedState {
             next_tecla: None,
             vazio: None,
             escrito: None,
+            meio: None,
             lancador: None,
             lancador_vem: false,
             mudas: HashSet::new(),
@@ -1565,6 +1568,7 @@ async fn rest(shared: &Arc<Mutex<SharedState>>) {
             return;
         }
         st.before.forget();
+        st.meio = None;
         st.mudas.clear();
         (st.worker_pool.clone(), st.aimer.clone(), st.eyes.clone(), st.warm_deep.clone())
     };
