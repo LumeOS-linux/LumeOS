@@ -241,7 +241,8 @@ pub(crate) mod tests {
             ("click", "libreoffice-writer", "scroll 100 50 0 200\n", false, "", 0, false),
         ] {
             let name = format!("espaco-{name}");
-            let (cli, mind) = writes(&name, &[&[reply], if ends { &[reply] } else { &[DONE] }, &[DONE], &[DONE], &[DONE]], false);
+            let second = [if ends { reply } else { DONE }];
+            let (cli, mind) = writes(&name, &[&[reply], &second, &[DONE], &[DONE], &[DONE]], false);
             let (shared, seen, task) = turn_of(&name, "escreve bom dia", mind).await;
             let mut asked_for = {
                 let mut st = shared.lock().await;

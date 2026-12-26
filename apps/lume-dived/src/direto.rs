@@ -4078,10 +4078,10 @@ pub(crate) mod tests {
             let wrote = shared.lock().await.escrito.take();
             // The second one.
             let (cli, mind) = direct::tests::writes(&name, &replies, false);
-            let (shared, seen, task) = direct::tests::turn_of(&name, "continua", mind).await;
+            let number = left.turn() + if is("later") { 2 } else { 1 };
+            let (shared, seen, task) = direct::tests::turn_numbered(&name, "continua", mind, number).await;
             {
                 let mut st = shared.lock().await;
-                st.turns = left.turn() + if is("later") { 2 } else { 1 };
                 (st.meio, st.escrito) = (Some(left), wrote);
             }
             let sent = Arc::clone(&seen);
@@ -4547,7 +4547,7 @@ pub(crate) mod tests {
             crate::actions::tests::describe_screen(None);
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
             assert_eq!(daemon::tests::inputs(&seen), inputs, "{name}: {summary}: {asked}");
-            assert!(cards.try_recv().is_err(), "{name}: nobody is asked");
+            assert!(tokio::time::timeout(Duration::from_millis(1), cards.recv()).await.is_err(), "{name}: nobody is asked");
             assert_eq!(!ok && summary == SAYS_MUTE, insists, "{name}: {summary}");
             let hears = asked.lines().skip(1).any(|heard| heard.contains("does not tell the Dive what is on this page"));
             assert_eq!(hears, tells == NEVER && !beside && app == "firefox" && !["muda-tab", "muda-wheel"].contains(&&*name), "{name}: {asked}");
@@ -4577,7 +4577,7 @@ pub(crate) mod tests {
             let down = direct::tests::sent(&seen).iter().filter(|op| op["type"] == "pointer_button" && op["pressed"] == true).count();
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
             assert_eq!(down, usize::from(goes), "{name}: {summary}: {asked}");
-            assert!(cards.try_recv().is_err(), "{name}: nobody is asked");
+            assert!(tokio::time::timeout(Duration::from_millis(1), cards.recv()).await.is_err(), "{name}: nobody is asked");
             assert_eq!(!ok && summary == SAYS_NO_HOLD, reads.is_some(), "{name}: {summary}");
             assert_eq!(asked.contains("Write one whole `drag"), !goes, "{name}: {asked}");
         }
