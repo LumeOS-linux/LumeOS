@@ -27,6 +27,7 @@ mod eleven_realtime;
 mod engine;
 mod escrito;
 mod espaco;
+mod ficou;
 mod glide;
 mod keyper;
 mod lapis;
