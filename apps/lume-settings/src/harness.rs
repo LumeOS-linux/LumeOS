@@ -2770,11 +2770,31 @@ mod told {
             if update.nodes.iter().any(|(_, n)| n.role() == Role::PasswordInput && n.value().is_some()) {
                 wrong.push(format!("{section:?}, {which}: a password is told"));
             }
-            if update.nodes[0].1.author_id() != Some(COMPLETE) {
-                wrong.push(format!("{section:?}, {which}: something in it is silent"));
+            // A color is chosen on a drawing, and the screens are one: they are
+            // silent. What else is asked there is told.
+            let silent = which == "cor" || section == Section::Displays;
+            if (update.nodes[0].1.author_id() == Some(COMPLETE)) == silent {
+                wrong.push(format!("{section:?}, {which}: {}", if silent { "nothing in it is silent any more" } else { "something in it is silent" }));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// What is saved for a network, or paired by, is for the eyes: with it on
+    /// the screen, no word of the window has it.
+    #[test]
+    fn a_secret_on_the_screen_is_not_told() {
+        use pages::wifi::Msg;
+        const SECRET: &str = "not a real one";
+        let mut b = Bench::new(Section::Wifi);
+        b.app.pages.stage(Section::Wifi, "rede");
+        let _ = b.app.update(Message::Page(PageMsg::Wifi(Msg::ToggleRevealPassword)));
+        b.app.pages.allow_secret(true);
+        assert!(b.app.pages.wifi().unwrap().draws_secret(), "it is on the screen");
+        let update = b.told();
+        let said = words(&update, ROOT);
+        assert!(!said.iter().any(|w| w.contains(SECRET)), "{said:?}");
+        assert!(said.iter().any(|w| w == "Hide"), "{said:?}");
     }
 
     /// The seconds go by beside them: who read the button before one went

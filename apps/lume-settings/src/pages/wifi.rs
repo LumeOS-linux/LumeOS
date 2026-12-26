@@ -1116,7 +1116,8 @@ impl Page {
             let words = lume_ui::text::code(words, Style::Body, false)
                 .class(cosmic::style::Text::Color(if shown { look.fg } else { look.fg_subtle }))
                 .wrapping(Wrapping::None);
-            let words = widget::container(words).width(Length::Fill).clip(true).into();
+            // For the eyes only: who reads the window is not told of it.
+            let words = lume_ui::told::drawing(widget::container(words).width(Length::Fill).clip(true));
             col = col.push(with_reveal(words, self.details_show_pw, Msg::ToggleRevealPassword, look));
             if let Some((note, bad)) = self.copy_note() {
                 let ink = if bad { look.palette.danger } else { look.fg_subtle };
@@ -1138,14 +1139,9 @@ impl Page {
         }
         let can_connect = !self.password_input.is_empty() && !self.busy;
         let input = self.password_field();
-        let reveal_icon = if self.connect_show_pw {
-            "actions/symbolic/view-conceal-symbolic.svg"
-        } else {
-            "actions/symbolic/view-reveal-symbolic.svg"
-        };
         let field_row = widget::row::with_children(vec![
             crate::widgets::text_field(input, 13.0, crate::widgets::FieldEdge::Filled, look).into(),
-            sheet_eye_btn(reveal_icon, look, Some(Msg::ToggleConnectReveal)),
+            sheet_eye_btn(self.connect_show_pw, look, Msg::ToggleConnectReveal),
         ])
         .spacing(6)
         .align_y(Alignment::Center)
@@ -1272,11 +1268,6 @@ impl Page {
             } else {
                 self.details_password.masked_bullets()
             };
-            let reveal_icon = if self.details_show_pw {
-                "actions/symbolic/view-conceal-symbolic.svg"
-            } else {
-                "actions/symbolic/view-reveal-symbolic.svg"
-            };
             let pw_color = if shown { look.fg } else { look.fg_subtle };
             let pw_text = widget::container(
                 widget::text(shown_pw)
@@ -1289,8 +1280,9 @@ impl Page {
             .clip(true);
 
             let pw_row = widget::row::with_children(vec![
-                pw_text.into(),
-                sheet_eye_btn(reveal_icon, look, Some(Msg::ToggleRevealPassword)),
+                // As in the other look.
+                lume_ui::told::drawing(pw_text),
+                sheet_eye_btn(self.details_show_pw, look, Msg::ToggleRevealPassword),
             ])
             .spacing(6)
             .align_y(Alignment::Center);
@@ -1397,7 +1389,12 @@ fn wifi_sheet_badge<'a>(open_net: bool, look: &Look) -> Element<'a, Msg> {
         .into()
 }
 
-fn sheet_eye_btn<'a>(icon_path: &'static str, look: &Look, on_press: Option<Msg>) -> Element<'a, Msg> {
+fn sheet_eye_btn<'a>(shown: bool, look: &Look, on_press: Msg) -> Element<'a, Msg> {
+    let (name, icon_path) = if shown {
+        ("Hide", "actions/symbolic/view-conceal-symbolic.svg")
+    } else {
+        ("Show", "actions/symbolic/view-reveal-symbolic.svg")
+    };
     let hover = if look.dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.12)
     } else {
@@ -1409,7 +1406,7 @@ fn sheet_eye_btn<'a>(icon_path: &'static str, look: &Look, on_press: Option<Msg>
         s.border_radius = 7.0.into();
         s
     };
-    widget::button::custom(widget::container(symbolic_icon(icon_path, 15, look.fg_subtle)).center(28))
+    let button = widget::button::custom(widget::container(symbolic_icon(icon_path, 15, look.fg_subtle)).center(28))
         .width(28)
         .height(28)
         .padding(0)
@@ -1419,8 +1416,8 @@ fn sheet_eye_btn<'a>(icon_path: &'static str, look: &Look, on_press: Option<Msg>
             hovered: Box::new(move |_, _| style(Some(hover))),
             pressed: Box::new(move |_, _| style(Some(hover))),
         })
-        .on_press_maybe(on_press)
-        .into()
+        .on_press(on_press);
+    lume_ui::told::called(name, button)
 }
 
 fn tahoe_sheet_btn<'a>(

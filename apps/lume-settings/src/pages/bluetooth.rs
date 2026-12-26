@@ -816,7 +816,7 @@ impl Page {
                 .width(Length::Fill);
             let name_row: Element<'a, Msg> = widget::row::with_children(vec![
                 label("Name", 13.0, look.fg),
-                crate::widgets::text_field(name_input, 13.0, crate::widgets::FieldEdge::Plain, look).into(),
+                lume_ui::told::of(|| "Name".into(), crate::widgets::text_field(name_input, 13.0, crate::widgets::FieldEdge::Plain, look)),
             ])
             // A RowLayout's default spacing.
             .spacing(if new { lume_ui::tokens::now().group.row_gap } else { 5.0 })

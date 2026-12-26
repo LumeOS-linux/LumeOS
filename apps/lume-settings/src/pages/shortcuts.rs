@@ -1180,7 +1180,7 @@ impl Page {
             .push(
                 widget::row::with_children(vec![
                     text::<Msg>("Action Type", 12.5, look.fg, Weight::Medium).width(Length::Fill).into(),
-                    select(ACTION_TYPE_LABELS, Some(self.new_action_type), Msg::NewActionTypePick, look),
+                    lume_ui::told::of(|| "Action Type".into(), select(ACTION_TYPE_LABELS, Some(self.new_action_type), Msg::NewActionTypePick, look)),
                 ])
                 .spacing(10)
                 .align_y(Alignment::Center)
@@ -1269,7 +1269,7 @@ impl Page {
 
         let kind = widget::row::with_children(vec![
             widgets::styled::<Msg>("Action Type", lume_ui::text::Style::Body, false, look.fg).width(Length::Fill).into(),
-            select(ACTION_TYPE_LABELS, Some(self.new_action_type), Msg::NewActionTypePick, look),
+            lume_ui::told::of(|| "Action Type".into(), select(ACTION_TYPE_LABELS, Some(self.new_action_type), Msg::NewActionTypePick, look)),
         ])
         .spacing(10)
         .align_y(Alignment::Center);

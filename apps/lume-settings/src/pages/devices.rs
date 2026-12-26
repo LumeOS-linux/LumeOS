@@ -1472,7 +1472,8 @@ impl Page {
         let formatted_pin = if self.draws_secret() { format_pin(pin) } else { "••• •••".into() };
         let code: Element<'a, Msg> = if self.draws_secret() {
             let seed_payload = format!("{}|{}", pin, self.connect.relay_url);
-            Canvas::new(QrMatrixProgram::new(&seed_payload)).width(156.0).height(156.0).into()
+            // It is said by the words over it, and never what is in it.
+            lume_ui::told::drawing(Canvas::new(QrMatrixProgram::new(&seed_payload)).width(156.0).height(156.0))
         } else {
             widget::Space::new().width(156.0).height(156.0).into()
         };
@@ -1502,7 +1503,8 @@ impl Page {
             Color::from_rgba(0.059, 0.090, 0.165, 0.06)
         };
         let pin_edge = look.card_edge;
-        let pin_box = widget::container(
+        // For the eyes only: who reads the window is not told of it.
+        let pin_box = lume_ui::told::drawing(widget::container(
             widget::text(formatted_pin)
                 .size(20.0)
                 .font(Font { weight: Weight::Bold, ..Font::MONOSPACE })
@@ -1515,7 +1517,7 @@ impl Page {
                 border: Border { radius: 10.0.into(), width: 1.0, color: pin_edge },
                 ..Default::default()
             }
-        })));
+        }))));
 
         let relay_hint = self.relay_hint();
 
@@ -1534,7 +1536,7 @@ impl Page {
             widget::Space::new().height(8).into(),
             qr_plate.into(),
             widget::Space::new().height(8).into(),
-            pin_box.into(),
+            pin_box,
             text::<Msg>(relay_hint, 11.0, look.fg_subtle, Weight::Normal)
                 .align_x(cosmic::iced::alignment::Horizontal::Center)
                 .into(),
@@ -1599,7 +1601,7 @@ impl Page {
             .into(),
             widget::row::with_children(vec![
                 text::<Msg>("Sync Direction", 12.5, look.fg, Weight::Medium).width(Length::Fill).into(),
-                select(SYNC_DIRECTION_LABELS, Some(self.folder_mode_idx), Msg::FolderModePick, look),
+                lume_ui::told::of(|| "Sync Direction".into(), select(SYNC_DIRECTION_LABELS, Some(self.folder_mode_idx), Msg::FolderModePick, look)),
             ])
             .spacing(10)
             .align_y(Alignment::Center)
@@ -1743,7 +1745,7 @@ impl Page {
         use lume_ui::shell::button::Kind;
         let direction = widget::row::with_children(vec![
             widgets::styled::<Msg>("Sync Direction", lume_ui::text::Style::Body, false, look.fg).width(Length::Fill).into(),
-            select(SYNC_DIRECTION_LABELS, Some(self.folder_mode_idx), Msg::FolderModePick, look),
+            lume_ui::told::of(|| "Sync Direction".into(), select(SYNC_DIRECTION_LABELS, Some(self.folder_mode_idx), Msg::FolderModePick, look)),
         ])
         .spacing(10)
         .align_y(Alignment::Center);
