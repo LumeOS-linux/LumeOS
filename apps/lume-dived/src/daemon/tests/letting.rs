@@ -27,8 +27,8 @@ async fn at_home(name: &str) -> (Arc<Mutex<SharedState>>, PathBuf, PathBuf, Arc<
 
 /// The window says that its button was pressed, over the socket, and `press` is what lume-comp saw.
 async fn clicks(shared: &Arc<Mutex<SharedState>>, sock: &Path, press: Value, told: u32) -> Result<(), String> {
-    PRESSES.lock().unwrap().retain(|(at, _)| at != sock);
-    PRESSES.lock().unwrap().push((sock.to_path_buf(), press));
+    PRESSED.lock().unwrap().retain(|(at, _)| at != sock);
+    PRESSED.lock().unwrap().push((sock.to_path_buf(), press));
     let ours = sock.with_extension("dived");
     let _ = fs::remove_file(&ours);
     let listener = tokio::net::UnixListener::bind(&ours).unwrap();

@@ -33,7 +33,7 @@ async fn answers(name: &str, go: bool, presses: &[&dyn Fn(u64) -> Value]) -> (Ve
         tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
         let mut told = Vec::new();
         for press in presses {
-            PRESSES.lock().unwrap().push((sock.clone(), press(now_ms())));
+            PRESSED.lock().unwrap().push((sock.clone(), press(now_ms())));
             let answer = ClientRequest::Answer { id: question.id, go, at: Some(YES) };
             let daemon = async {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -88,5 +88,5 @@ async fn only_a_click_of_the_user_on_the_button_is_a_yes() {
     // A no counts from wherever it comes, and lume-comp is not asked.
     assert_eq!(answers("yes-no", false, &[program]).await, (vec![Ok(())], said_no, 0));
     OF_THE_SERVICE.set(None);
-    PRESSES.lock().unwrap().retain(|(at, _)| !at.to_string_lossy().contains("yes-"));
+    PRESSED.lock().unwrap().retain(|(at, _)| !at.to_string_lossy().contains("yes-"));
 }
