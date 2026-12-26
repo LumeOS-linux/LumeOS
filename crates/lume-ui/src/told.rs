@@ -43,7 +43,7 @@ pub fn one_of<'a, M: 'a>(
 /// `content`, a control that is ticked or not, and only drawn so.
 pub fn ticked<'a, M: 'a>(_on: bool, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     #[cfg(feature = "a11y")]
-    return told(content, Said { ticked: Some(_on), ..Said::default() });
+    return content.into();
     #[cfg(not(feature = "a11y"))]
     content.into()
 }
@@ -51,7 +51,7 @@ pub fn ticked<'a, M: 'a>(_on: bool, content: impl Into<Element<'a, M>>) -> Eleme
 /// `content`, a control that is one of a few of which one is chosen.
 pub fn chosen<'a, M: 'a>(_it_is: bool, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     #[cfg(feature = "a11y")]
-    return told(content, Said { chosen: Some(_it_is), ..Said::default() });
+    return content.into();
     #[cfg(not(feature = "a11y"))]
     content.into()
 }
