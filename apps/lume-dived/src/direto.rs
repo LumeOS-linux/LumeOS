@@ -1111,7 +1111,7 @@ const ELSEWHERE: &str = "The text before it went to a page that is not this one.
 const FIRST_LOOK: &str = "Look at the new picture, click the field that the text is for, and write then, without opening it again";
 
 /// What the model is to do about a text that nobody read back.
-const IN_PART: &str = "The text before it was sent, but it may have come in incomplete. In the new picture look first whether the window and the page that took it are still in front: if not, write nothing and go back there. Then compare it with what you wanted to write. If all of it is there, do not write it again, and go on with what did not go out. If something is missing, write only that, behind what is there, and erase nothing. If you cannot tell, stop and say so to the user. Do not open it again";
+const IN_PART: &str = "The text before it was sent, but it may have come in incomplete. In the new picture look first whether the window and the page that took it are still in front: if not, write nothing and go back there. Then compare it with what you wanted to write. If all of it is there, do not write it again, and go on with what did not go out. If what is there is the beginning of it and only the end is missing, write just that end behind it. If anything else is missing, or you cannot tell, write no more of it and erase nothing: stop, and say so to the user. Do not open it again";
 
 impl Opened {
     /// Whether `w`, which is in front, shows it. What was in front before may be a talk with somebody, or a terminal, that takes the text and its
@@ -3331,9 +3331,16 @@ pub(crate) mod tests {
             assert_eq!(this.broken.is_some(), why.is_some(), "{name}: {:?}", this.broken);
             assert!(this.broken.iter().all(|broken| broken.contains(why.unwrap()) && !broken.contains("/c/")), "{name}: {:?}", this.broken);
             // Only in the page that took the first text there is anything to write again.
-            let again = |broken: &String| (broken.contains("may have come in incomplete") && broken.contains("write it again"), broken.contains("Write nothing and erase nothing here"));
+            let again = |broken: &String| (broken.contains("may have come in incomplete") && broken.contains("only the end is missing"), broken.contains("Write nothing and erase nothing here"));
             assert!(this.broken.iter().map(again).all(|told| told == (name == "loses-it", name != "loses-it")), "{name}: {:?}", this.broken);
         }
+    }
+
+    /// A page that has just opened loses the first letters. Behind what is there they would make it worse, and the user may have written there too.
+    #[test]
+    fn of_a_text_that_came_in_part_only_the_end_is_written() {
+        assert!(IN_PART.contains("only the end is missing, write just that end behind it. If anything else is missing, or you cannot tell, write no more of it and erase nothing"), "{IN_PART}");
+        assert!(!["erase it", "ctrl+a", "write only that", "write it anew"].iter().any(|what| IN_PART.contains(what)), "{IN_PART}");
     }
 
     /// A box with a field comes up between two texts for a page. It is no part of what they are for.
