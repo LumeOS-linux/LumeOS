@@ -50,6 +50,11 @@ impl Escrito {
         if self.turn == turn { self.text.clone() } else { String::new() }
     }
 
+    /// The field, when it was written in in that turn.
+    pub(crate) fn field(&self, turn: u64) -> Option<Olhar> {
+        (self.turn == turn).then(|| self.olhar.clone())
+    }
+
     /// Of `whole`, which broke off in the turn `turn` after `prior` was written: its field, what that may have held before it, and how many of its
     /// letters went out.
     pub(crate) fn what_broke(&self, turn: u64, whole: &str, prior: &str) -> Option<(Olhar, [String; 2], usize)> {

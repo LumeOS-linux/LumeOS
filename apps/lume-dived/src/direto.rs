@@ -29,6 +29,7 @@ use crate::cena::{Cena, NoScene};
 use crate::daemon::{self, SharedState, on_the_heap, refresh_windows};
 use crate::direct::{self, Allowed, Ended, Scale, takers, drag, open_eyed, send, send_to, windows_of};
 use crate::engine::NO_ANSWER;
+use crate::ficou::Ficou;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::porta::De;
 use crate::router::normalize_pt;
@@ -1444,10 +1445,10 @@ struct Round {
     did: bool,
     /// A text was to end with an Enter, and only what was missing of it went out.
     left_its_enter: bool,
-    /// An Enter went out, or what was written is to go.
-    entered: bool,
-    /// A click went out that may have sent it as well.
-    clicked: bool,
+    /// What the request before left half written was gone on with, or was seen to be whole, or gone.
+    settled: bool,
+    /// What became of the text that broke off in this request, until now.
+    ficou: Ficou,
     /// The pointer went somewhere.
     moved: bool,
     /// Nothing went to the window of this app yet.
@@ -1456,6 +1457,8 @@ struct Round {
     held: Option<Held>,
     /// A text went out in this reply.
     wrote: bool,
+    /// The same, wherever it went.
+    typed: bool,
     /// A text or a key did.
     keyed: bool,
     /// A text was the last of all that did, whole or in part.
@@ -1606,8 +1609,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let mut in_doubt = false;
     // Whether anything at all went out for this request, or may have.
     let (mut acted, mut moved) = (false, false);
-    // The user asked for a text with an Enter, and that did not go out yet.
-    let (mut left_its_enter, mut clicked_since) = (false, false);
+    // What became of a text that broke off, whether the request before left one that nobody went on with, and whether any text went out.
+    let (mut ficou, mut is_left, mut wrote) = (Ficou::default(), crate::continua::is_left(shared).await, false);
     // Where the app in front takes one: a drawing, from the picture right before it.
     let mut cena: Option<Cena> = None;
     let mut takes_no_scene = false;
@@ -1725,6 +1728,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         if let Some(goes_on) = goes_on {
             trace::emit("direct.goes_on", json!({ "missing": goes_on.text.chars().count() }));
             told.push_str(&goes_on.told());
+            if goes_on.text.is_empty() {
+                ficou.is_there();
+            }
             rest = Some(goes_on);
         } else if let Some(fell) = fell {
             return ended(false, match fell {
@@ -1783,7 +1789,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             format!("{picture}Windows:\n{}{}{earlier}{before}{noted}{takes}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale))
         };
         let mut again = false;
-        let mut this = Round { drawn: drawn.clone(), is_taken, to_draw: is_to_draw(request), by_hand, rest: rest.take(), ..Round::default() };
+        let mut this = Round { drawn: drawn.clone(), is_taken, to_draw: is_to_draw(request), by_hand, rest: rest.take(), ficou: std::mem::take(&mut ficou), ..Round::default() };
         let mut spent = Spent::default();
         // Told at once, and then it gets the few seconds that a tunnel takes to come back.
         if !crate::session::keyper_takes_calls().await {
@@ -1910,8 +1916,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         (wrote_last, sent_it, broke, opened_in) = (this.wrote_last, this.sent_it, this.broken.is_some(), this.page.take());
         moved |= this.moved;
         acted |= this.in_doubt || this.did || cena.as_ref().is_some_and(Cena::began);
-        left_its_enter = this.left_its_enter || left_its_enter && !this.entered;
-        clicked_since = left_its_enter && !this.left_its_enter && (clicked_since || this.clicked);
+        ficou = std::mem::take(&mut this.ficou);
+        is_left &= !this.settled;
+        wrote |= this.typed;
         // Whatever way it ended: nothing is held while the model thinks.
         this.let_go = hands.let_go(shared).await.or(this.let_go.take());
         shared.lock().await.times.model(epoch, spent);
@@ -1985,14 +1992,14 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             (None, Some(said)) if this.ran.is_empty() && this.broken.is_none() && failed.is_none() && !said.trim().is_empty() => Some((said, false)),
             _ => None,
         };
-        let is_half = rest.as_ref().is_some_and(|rest| !rest.text.is_empty());
-        if let Some((said, is_done)) = ends_with.filter(|_| is_half || left_its_enter) {
-            // Whatever the model says of it, the Dive did not send that text. A click may have, and that nobody knows.
-            if clicked_since && !is_half {
-                return ended(true, &format!("{} A IA disse: «{}»", crate::continua::MAY_BE_SENT, said.trim()));
+        if let Some((said, is_done)) = ends_with {
+            let bare = is_bare(said);
+            if is_left && let Some(so) = crate::ficou::of_before(request, said, is_done, bare, acted, wrote) {
+                return ended(false, &so);
             }
-            let more = if is_done || is_bare(said) { String::new() } else { format!(" A IA disse: «{}»", said.trim()) };
-            return ended(false, &format!("{}{more}", if is_half { crate::continua::SAYS_HALF } else { crate::continua::SAYS_ENTER_LEFT }));
+            if let Some((ok, so)) = ficou.ends(said, is_done, bare) {
+                return ended(ok, &so);
+            }
         }
         if let Some((said, is_done)) = ends_with
             && let Some(sign) = tecla::sinal(shared, true).await
@@ -2034,7 +2041,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 Undone::Insists if shared.lock().await.half => return ended(false, HALF_DONE),
                 Undone::Insists => return ended(false, moving.says(1).unwrap_or("Não terminei: o último passo não saiu.")),
                 Undone::InPart => {
-                    if let Some(rest) = rest.as_ref().filter(|_| is_half) {
+                    if let Some(rest) = rest.as_ref().filter(|rest| !rest.text.is_empty()) {
                         told.push_str(&rest.told());
                     } else {
                         told.push_str("If the new picture shows all of the task there without it, write done again.\n");
@@ -2113,7 +2120,9 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
         }
         _ if this.broken.is_some() => {
             // The Enter of the text that broke off.
-            this.left_its_enter |= this.cut.is_some() && matches!(&line.act, Act::Press { keys } if tecla::is_enter(keys));
+            if matches!(&line.act, Act::Press { keys } if sends(keys)) {
+                this.ficou.wants_an_enter();
+            }
             this.skipped += 1;
             return;
         }
@@ -2215,8 +2224,10 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
     this.by_hand.began |= matches!(line.act, Act::Drag { .. } | Act::Path { .. } | Act::HoldMouse { .. }) && went.as_ref().err().is_none_or(|why| !surely_nothing(why));
     match went {
         Ok(()) => {
+            this.typed |= matches!(line.act, Act::Type { .. } | Act::TypeItem { .. });
             this.keyed |= matches!(line.act, Act::Type { .. } | Act::TypeItem { .. } | Act::Press { .. });
             this.did |= does_something(&line.act);
+            let selected = hands.selected;
             if does_something(&line.act) {
                 hands.selected = matches!(&line.act, Act::Press { keys } if selects_all(keys));
             }
@@ -2225,27 +2236,43 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
             }
             this.wrote_last = matches!(line.act, Act::Type { .. } | Act::TypeItem { .. }) || this.wrote_last && !does_something(&line.act);
             this.sent_it = !this.left_its_enter && (ends_in_its_enter(&line.act) || this.sent_it && !does_something(&line.act));
-            // What is selected is to be taken away, or written anew.
-            this.entered |= matches!(&line.act, Act::Press { keys } if tecla::is_enter(keys) || selects_all(keys));
-            // It may be on what sends the text, but not where that is not all there yet.
-            this.clicked |= matches!(line.act, Act::Click { .. } | Act::PressItem { .. }) && this.rest.is_none();
             this.moved |= matches!(line.act, Act::Move { .. });
             this.ran.push(line.said);
             // Nothing but the rest may be typed while there is one, and it is looked for before an Enter may send it.
-            if this.rest.take_if(|_| matches!(line.act, Act::Type { .. } | Act::Press { .. })).is_some_and(|rest| !rest.text.is_empty()) && crate::escrito::prova(shared).await.is_none() {
+            let wrote_rest = this.rest.take_if(|_| matches!(line.act, Act::Type { .. } | Act::Press { .. })).is_some_and(|rest| !rest.text.is_empty());
+            if wrote_rest && crate::escrito::prova(shared).await.is_none() {
                 this.cannot = Some(REST_NOT_THERE);
                 this.broken = Some("the text is not in its field as it was meant".into());
             } else if this.left_its_enter {
                 this.broken = Some(crate::continua::ENTER_LEFT.into());
             }
+            match &line.act {
+                // All that was in the field went away with it.
+                Act::Type { .. } if selected => this.ficou.anew(shared).await,
+                Act::Press { keys } if selected && takes_what_is_selected(keys) => this.ficou.anew(shared).await,
+                Act::Type { .. } if wrote_rest => this.ficou.is_whole(),
+                Act::Type { .. } | Act::TypeItem { .. } => this.ficou.wrote(shared).await,
+                Act::Press { keys } if pastes(keys) => this.ficou.wrote(shared).await,
+                act if may_send(act) => this.ficou.was_clicked(),
+                _ => {}
+            }
+            // The Enter of a text whose rest alone went out is not one.
+            if matches!(&line.act, Act::Press { keys } if sends(keys)) || !this.left_its_enter && ends_in_its_enter(&line.act) {
+                this.ficou.entered();
+            }
         }
         Err(why) => {
             this.in_doubt = !surely_nothing(&why);
+            if this.in_doubt && (may_send(&line.act) || matches!(&line.act, Act::Press { keys } if sends(keys))) {
+                this.ficou.was_clicked();
+            }
             this.wrote_last |= matches!(line.act, Act::Type { .. } | Act::TypeItem { .. }) && this.in_doubt;
             this.sent_it &= !this.in_doubt;
             if let Act::Type { text, .. } | Act::TypeItem { text, .. } = &line.act {
                 this.cut = Cut::of(text, &why);
-                this.left_its_enter |= this.cut.is_some() && text.ends_with('\n');
+                if let Some(ficou) = Ficou::parou(shared, text, &why).await {
+                    this.ficou = ficou;
+                }
                 if this.rest.is_some() && this.in_doubt {
                     // The rest broke off as well, whatever it was: what is missing now nobody told, and a text goes on once.
                     this.cannot.get_or_insert(BOX_CAME);
@@ -2265,6 +2292,29 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
     }
 }
 
+/// Whether `keys` are an Enter that may send. With Shift it is a new line.
+fn sends(keys: &[String]) -> bool {
+    tecla::is_enter(keys) && !keys.iter().any(|key| key.trim().to_lowercase().starts_with("shift"))
+}
+
+/// Whether `act` may be on what sends a text, beside an Enter. A space presses a button that has the keyboard, and so may a shortcut.
+fn may_send(act: &Act) -> bool {
+    const ONLY_MOVE: &[&str] = &["left", "right", "up", "down", "home", "end", "pageup", "pagedown", "backspace", "delete", "del", "escape", "esc"];
+    match act {
+        Act::Click { .. } | Act::PressItem { .. } | Act::Drag { .. } | Act::Path { .. } | Act::HoldMouse { .. } | Act::Hold { .. } => true,
+        Act::Press { keys } => !tecla::is_enter(keys) && !selects_all(keys) && !pastes(keys) && !keys.last().is_some_and(|key| ONLY_MOVE.contains(&key.trim().to_lowercase().as_str())),
+        _ => false,
+    }
+}
+
+fn pastes(keys: &[String]) -> bool {
+    matches!(&keys.iter().map(|key| key.trim().to_lowercase()).collect::<Vec<_>>()[..], [ctrl, .., v] if ["ctrl", "control"].contains(&ctrl.as_str()) && v == "v")
+}
+
+fn takes_what_is_selected(keys: &[String]) -> bool {
+    pastes(keys) || matches!(keys, [key] if ["backspace", "delete", "del"].contains(&key.trim().to_lowercase().as_str()))
+}
+
 fn selects_all(keys: &[String]) -> bool {
     matches!(&keys.iter().map(|key| key.trim().to_lowercase()).collect::<Vec<_>>()[..], [ctrl, a] if ["ctrl", "control"].contains(&ctrl.as_str()) && a == "a")
 }
@@ -2275,6 +2325,10 @@ async fn what_goes(shared: &Arc<Mutex<SharedState>>, text: &str, selected: bool,
     if this.rest.is_some() {
         return Ok(text.into());
     }
+    // The rest of one that broke off in this request, or all of it once more, with an Enter in it.
+    if !selected && text.contains('\n') {
+        this.ficou.lets_an_enter(shared).await?;
+    }
     let next = continua::olha(shared, text, selected).await;
     if let Segue::Atras(field) | Segue::So(_, _, field) = &next
         && let Err(why) = continua::at_the_end(shared, field).await
@@ -2282,15 +2336,21 @@ async fn what_goes(shared: &Arc<Mutex<SharedState>>, text: &str, selected: bool,
         this.cannot = Some(why);
         return Err("não foi feito: the cursor is not at the end of what is in the field already".into());
     }
+    this.settled |= matches!(next, Segue::Como | Segue::Atras(_) | Segue::So(..) | Segue::La(..));
     match next {
-        Segue::Como | Segue::Atras(_) => {
+        Segue::Como | Segue::Fora | Segue::Atras(_) => {
             continua::comeca(shared, text).await;
             Ok(text.into())
         }
         Segue::So(rest, was, field) => {
+            this.ficou = Ficou::segue(&was, &field, text.ends_with('\n'));
             this.rest = Some(Rest { was, field, text: rest.clone() });
             this.left_its_enter = text.ends_with('\n');
             Ok(rest)
+        }
+        Segue::La(why, now, field) => {
+            this.ficou = Ficou::estava(&now, &field, text.ends_with('\n'));
+            Err(why)
         }
         Segue::Nada(why, ends) => {
             this.cannot = ends.or(this.cannot);
@@ -2451,16 +2511,21 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             on_the_heap(|| direct::write(shared, &text, *wpm, false)).await
         }
         Act::Press { keys } => {
-            if tecla::is_enter(keys) && this.rest.is_none() && crate::continua::is_half(shared).await {
+            let its_half = if tecla::is_enter(keys) && this.rest.is_none() { crate::continua::is_half(shared).await } else { None };
+            if its_half == Some(true) {
                 return Err("não foi feito: only the beginning of the text of the last request is in this field. Write what is missing of it first".into());
             }
             if tecla::is_enter(keys) && crate::continua::is_mixed(shared).await {
                 this.cannot = Some(crate::continua::MIXED);
                 return Err("não foi feito: the field has a part of another text too, and no Enter goes to it".into());
             }
+            if sends(keys) {
+                this.ficou.lets_an_enter(shared).await?;
+            }
             on_the_heap(|| tecla::antes(shared, keys, this.keyed)).await;
             let went = on_the_heap(|| send(shared, combo(keys.clone()), None)).await;
             if went.is_ok() {
+                this.settled |= its_half == Some(false);
                 crate::espaco::opened(&mut *shared.lock().await, keys);
             }
             went
@@ -3890,17 +3955,45 @@ pub(crate) mod tests {
         }
     }
 
+    /// One line of a table that is wrong hides none of the others.
+    macro_rules! same {
+        ($wrong:expr, $is:expr, $should:expr, $($name:tt)+) => {
+            match (&$is, &$should) {
+                (is, should) => {
+                    if *is != *should {
+                        $wrong.push(format!("{}\n  left: {is:?}\n right: {should:?}", format!($($name)+)));
+                    }
+                }
+            }
+        };
+    }
+
+    #[test]
+    fn what_may_be_on_what_sends_a_text() {
+        let press = |keys: &[&str]| Act::Press { keys: keys.iter().map(|key| key.to_string()).collect() };
+        for (keys, may) in [(&["tab"][..], true), (&["space"], true), (&["ctrl", "s"], true), (&["ctrl", "a"], false), (&["ctrl", "v"], false), (&["backspace"], false), (&["shift", "left"], false), (&["escape"], false)] {
+            assert_eq!(may_send(&press(keys)), may, "{keys:?}");
+        }
+        for (keys, does) in [(&["enter"][..], true), (&["ctrl", "enter"], true), (&["shift", "enter"], false), (&["a"], false)] {
+            assert_eq!(sends(&keys.iter().map(|key| key.to_string()).collect::<Vec<_>>()), does, "{keys:?}");
+        }
+    }
+
     /// A box comes up under a text. Where the field proves that it has each letter that went out, once and in its order, the model writes what is
     /// missing: once, in that field, with no Enter before it is all there, and no key while the box has the keyboard. Anything else ends it as ever.
     #[tokio::test]
     async fn a_text_goes_on_after_a_box_only_where_its_field_proves_that_it_has_all_of_it() {
+        use crate::ficou;
         use crate::scene::tests::{ADDRESS, OLHAR, SAYS, element, mostra};
         const SITE: &str = "https://chat.com/c/1";
         const TEXT: &str = "type \"abcdefghi\"\npress enter\n";
         const REST: &str = "type \"ghi\"\npress enter\n";
         const DONE: &str = "done \"Enviei.\"\n";
+        const ALONE: &str = "type \"abcdefghi\"\n";
         type Says = fn(&str) -> Option<String>;
         let all: Says = |typed| Some(typed.into());
+        let anew: Says = |typed| Some(typed.get(6..).filter(|new| !new.is_empty()).unwrap_or(typed).into());
+        let mut wrong = Vec::new();
         // Whether the box takes the keyboard until a click closes it, or is there twice, or another page is there with it; what the field says when
         // the Dive wrote that much; what the model writes next; what is typed in all, how many Enters go out, and what the user reads.
         for (name, first, says, next, (typed, enters), reads) in [
@@ -3920,22 +4013,40 @@ pub(crate) mod tests {
             ("order", TEXT, |typed: &str| Some(typed.chars().rev().collect()), vec![REST], ("abcdef", 0), BOX_CAME),
             ("untold", TEXT, |_: &str| None, vec![REST], ("abcdef", 0), BOX_CAME),
             // It says that it is sent, and nothing was: the Enter stood in the text, or in the line after it.
-            ("its-enter-done", "type \"abcdefghi\\n\"\n", all, vec!["type \"ghi\"\n"], ("abcdefghi", 0), crate::continua::SAYS_ENTER_LEFT),
-            ("enter-done", TEXT, all, vec!["type \"ghi\"\n"], ("abcdefghi", 0), crate::continua::SAYS_ENTER_LEFT),
-            ("enter-said", TEXT, all, vec!["type \"ghi\"\n", "say \"Enviei a mensagem.\"\n"], ("abcdefghi", 0), "Escrevi o que faltava do texto, mas não apertei Enter, e não enviei esta mensagem. Confira e envie. A IA disse: «Enviei a mensagem.»"),
+            ("its-enter-done", "type \"abcdefghi\\n\"\n", all, vec!["type \"ghi\"\n"], ("abcdefghi", 0), ficou::NO_ENTER),
+            ("enter-done", TEXT, all, vec!["type \"ghi\"\n"], ("abcdefghi", 0), ficou::NO_ENTER),
+            ("enter-said", TEXT, all, vec!["type \"ghi\"\n", "say \"Enviei a mensagem.\"\n"], ("abcdefghi", 0), "Escrevi o que faltava do texto, mas não apertei Enter, e não enviei esta mensagem. Confira na tela e envie. A IA disse: «Enviei a mensagem.»"),
             // It never writes what is missing, whatever it says and wherever it clicks: half of a text is in the field, and nothing of this was sent.
-            ("half-done", TEXT, all, vec![], ("abcdef", 0), crate::continua::SAYS_HALF),
-            ("half-done-no-enter", "type \"abcdefghi\"\n", all, vec![], ("abcdef", 0), crate::continua::SAYS_HALF),
-            ("half-clicked", TEXT, all, vec!["click 300 50\n"], ("abcdef", 0), crate::continua::SAYS_HALF),
+            ("half-done", TEXT, all, vec![], ("abcdef", 0), ficou::HALF),
+            ("half-done-no-enter", "type \"abcdefghi\"\n", all, vec![], ("abcdef", 0), ficou::HALF),
+            ("half-clicked", TEXT, all, vec!["click 300 50\n"], ("abcdef", 0), ficou::HALF_CLICKED),
             // The click after all of it may have been on what sends it.
             ("enter-clicked", TEXT, all, vec!["type \"ghi\"\n", "click 300 50\n"], ("abcdefghi", 0), "Não apertei Enter: confira na tela se a mensagem foi enviada. A IA disse: «Enviei.»"),
-            ("enter-done-keyboard", TEXT, all, vec!["click 300 50\n", "type \"ghi\"\n"], ("abcdefghi", 0), crate::continua::SAYS_ENTER_LEFT),
+            ("enter-done-keyboard", TEXT, all, vec!["click 300 50\n", "type \"ghi\"\n"], ("abcdefghi", 0), ficou::NO_ENTER),
             // Another page comes with it. Under what is missing comes a second box, or the keyboard goes elsewhere with no box to see, or another window is
             // in front for a moment.
             ("page", TEXT, all, vec![REST], ("abcdef", 0), BOX_CAME),
             ("second", TEXT, all, vec![REST, "type \"hi\"\n", REST], ("abcdefgh", 0), BOX_CAME),
             ("moves", TEXT, all, vec![REST, "type \"hi\"\n", REST], ("abcdefgh", 0), BOX_CAME),
             ("window", TEXT, all, vec![REST, "type \"hi\"\n", REST], ("abcdefgh", 0), BOX_CAME),
+            // No Enter was asked for, and it says that it is sent. Or all of it is there but the Enter.
+            ("rest-done", ALONE, all, vec!["type \"ghi\"\n"], ("abcdefghi", 0), "Escrevi o que faltava do texto, e não apertei Enter. A IA disse: «Enviei.»"),
+            ("whole-done", "type \"abcdef\\n\"\n", all, vec![], ("abcdef", 0), ficou::NO_ENTER_MAYBE),
+            // The keyboard left the field for a moment, and no box is there to see. Nobody tells the model what is missing, and no Enter goes to what
+            // nobody saw whole, be it by itself or in a text.
+            ("away-done", TEXT, all, vec![], ("abcdef", 0), ficou::HALF),
+            ("away-clicked", TEXT, all, vec!["click 300 50\n"], ("abcdef", 0), ficou::HALF_CLICKED),
+            ("away-tab", TEXT, all, vec!["press tab\n"], ("abcdef", 0), ficou::HALF_CLICKED),
+            ("away-enter", TEXT, all, vec!["press enter\n"], ("abcdef", 0), ficou::HALF),
+            ("away-its-enter", TEXT, all, vec!["type \"ghi\\n\"\n"], ("abcdef", 0), ficou::HALF),
+            ("away-lines", TEXT, all, vec!["type \"g\\nhi\"\n"], ("abcdef", 0), ficou::HALF),
+            ("away-rest", TEXT, all, vec!["type \"ghi\"\n"], ("abcdefghi", 0), ficou::NO_ENTER),
+            ("away-sent", TEXT, all, vec!["type \"ghi\"\n", "press enter\n"], ("abcdefghi", 1), "Enviei."),
+            ("away-maybe", TEXT, all, vec!["type \"gh\"\n"], ("abcdefgh", 0), ficou::NO_ENTER_MAYBE),
+            ("away-maybe-alone", ALONE, all, vec!["type \"gh\"\n"], ("abcdefgh", 0), "O texto parou a meio enquanto eu escrevia, e não sei se ficou inteiro. Confira na tela. A IA disse: «Enviei.»"),
+            ("away-maybe-enter", TEXT, all, vec!["type \"gh\"\n", "press enter\n"], ("abcdefgh", 0), ficou::NO_ENTER_MAYBE),
+            ("away-maybe-clicked", TEXT, all, vec!["type \"gh\"\n", "click 300 50\n"], ("abcdefgh", 0), "Não apertei Enter, e não sei se o texto está inteiro. Confira na tela se a mensagem foi enviada. A IA disse: «Enviei.»"),
+            ("away-anew", TEXT, anew, vec!["press ctrl+a\n", "type \"abcdefghi\"\n", "press enter\n"], ("abcdefabcdefghi", 1), "Enviei."),
             // What is missing goes out, and the field does not have it.
             ("lost-then", TEXT, |typed: &str| Some(typed.chars().take(8).collect()), vec![REST], ("abcdefghi", 0), REST_NOT_THERE),
         ] {
@@ -3970,8 +4081,17 @@ pub(crate) mod tests {
             let sent = Arc::clone(&seen);
             SAYS.set(Some(Box::new(move || says(&typed_now(&sent)))));
             let sent = Arc::clone(&seen);
+            let (is_away, left) = (name.starts_with("segue-away"), std::cell::Cell::new(None::<Instant>));
             OLHAR.set(Some(Box::new(move |id| {
                 let (letters, clicks) = (typed_now(&sent).len(), direct::tests::sent(&sent).iter().filter(|op| op["type"] == "pointer_click").count());
+                if is_away {
+                    // For less than it takes until the next picture.
+                    if letters >= 6 && left.get().is_none() {
+                        left.set(Some(Instant::now()));
+                    }
+                    let is_gone = left.get().is_some_and(|at| at.elapsed() < Duration::from_millis(60));
+                    return Some(mostra(id, Some(SITE), (!is_gone).then(field).as_ref(), &[]));
+                }
                 let is_there = letters >= 6 && !(takes_it && clicks > 0);
                 let boxes: &[&str] = match () {
                     () if !is_there => &[],
@@ -3999,29 +4119,37 @@ pub(crate) mod tests {
             crate::actions::tests::describe_screen(None);
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
             let ops = direct::tests::sent(&seen);
-            let went = ops.iter().filter(|op| op["type"] == "key_combo").count();
-            assert_eq!((typed_now(&seen).as_str(), went), (typed, enters), "{name}: {summary}: {asked}");
-            assert_eq!((ok, summary.as_str()), (enters == 1 || name.ends_with("enter-clicked"), reads), "{name}: {asked}");
+            let went = ops.iter().filter(|op| op["type"] == "key_combo" && op["keys"].as_array().is_some_and(|keys| keys.last().is_some_and(|key| key == "Return"))).count();
+            same!(wrong, (typed_now(&seen).as_str(), went), (typed, enters), "{name}: {summary}: {asked}");
+            // Where the Dive knows that all of it is there, the rest is for the user to see.
+            let is_done = reads == "Enviei." || reads.starts_with("Escrevi o que faltava do texto, e") || reads.starts_with("Não apertei Enter: confira");
+            same!(wrong, (ok, summary.as_str()), (is_done, reads), "{name}: {asked}");
             // The question before the Enter is a new one, and reads the field anew. The others are of the click, and of the text that had its own Enter.
             let of_the_enter = |line: &&String| line.starts_with("Envio o que está em «Mensagem»");
-            assert_eq!((asked_of.iter().filter(of_the_enter).count(), asked_of.len()), (enters, enters + usize::from(name.ends_with("keyboard") || name.ends_with("clicked") || first.contains("\\n"))), "{name}: {asked_of:?}");
-            if reads == "Enviei." {
-                let heard = asked.lines().nth(1).unwrap();
+            let others = usize::from(name.ends_with("keyboard") || name.ends_with("clicked") || first.contains("\\n"));
+            if !name.ends_with("tab") {
+                same!(wrong, (asked_of.iter().filter(of_the_enter).count(), asked_of.len()), (enters, enters + others), "{name}: {asked_of:?}");
+            }
+            if reads == "Enviei." && !is_away {
+                let heard = asked.lines().nth(1).unwrap_or_default();
                 let missing = &"abcdefghi"[6..];
-                assert!(heard.contains("A box came up while you wrote"), "{name}: {heard}");
-                assert_eq!(heard.contains(&format!("What is missing is \\\"{missing}\\\"")), typed.len() == 9, "{name}: {heard}");
+                same!(wrong, heard.contains("A box came up while you wrote"), true, "{name}: {heard}");
+                same!(wrong, heard.contains(&format!("What is missing is \\\"{missing}\\\"")), typed.len() == 9, "{name}: {heard}");
             }
         }
+        assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     /// A text broke off, and the user asks once more. What of it is in the field counts by what the field says, and not by what the model remembers:
     /// only what is missing goes out, behind it, and no Enter by itself. What proves nothing gets not one letter, and the user reads why.
     #[tokio::test]
     async fn the_request_after_a_text_that_broke_off_writes_only_what_is_missing_of_it() {
+        use crate::ficou;
         use crate::scene::tests::{ADDRESS, CARET, OLHAR, SAYS, element, mostra};
         const SITE: &str = "https://chat.com/c/1";
         const ALL: &str = "type \"abcdefghi\"\n";
         const DONE: &str = "done \"Pronto.\"\n";
+        let mut wrong = Vec::new();
         // How the first request goes, and the second: what the model writes in each (the first is stopped by a box at the seventh letter), what
         // the field holds before the second, what is typed in the second, how many Enters it sends, and what the user reads.
         for (name, first, there, second, (typed, enters), reads) in [
@@ -4029,7 +4157,7 @@ pub(crate) mod tests {
             ("the-rest", ALL, Some("abcdef"), vec!["type \"ghi\"\n"], ("ghi", 0), "Pronto."),
             ("its-enter", "type \"abcdefghi\\n\"\n", Some("abcdef"), vec!["type \"abcdefghi\\n\"\n", "press enter\n"], ("ghi", 1), "Pronto."),
             // It says that it is sent, and nothing was.
-            ("its-enter-done", "type \"abcdefghi\\n\"\n", Some("abcdef"), vec!["type \"abcdefghi\\n\"\n"], ("ghi", 0), crate::continua::SAYS_ENTER_LEFT),
+            ("its-enter-done", "type \"abcdefghi\\n\"\n", Some("abcdef"), vec!["type \"abcdefghi\\n\"\n"], ("ghi", 0), ficou::NO_ENTER),
             ("a-draft", ALL, Some("Ana, abcdef"), vec![ALL], ("ghi", 0), "Pronto."),
             ("less", ALL, Some("abcd"), vec![ALL], ("efghi", 0), "Pronto."),
             ("is-there", ALL, Some("abcdefghi"), vec![ALL, "press enter\n"], ("", 1), "Pronto."),
@@ -4042,11 +4170,20 @@ pub(crate) mod tests {
             // The user took it away, or it is about something else.
             ("empty", ALL, Some(""), vec![ALL], ("abcdefghi", 0), "Pronto."),
             // It has nothing to do with what is there: the model hears of that, and the same once more goes behind it. No Enter goes to the two of them.
-            ("another", ALL, Some("abcdef"), vec!["type \"bom\"\n"], ("", 0), "Pronto."),
+            ("another", ALL, Some("abcdef"), vec!["type \"bom\"\n"], ("", 0), ficou::LEFT),
             ("another-again", ALL, Some("abcdef"), vec!["type \"bom\"\n", "type \"bom\"\n"], ("bom", 0), "Pronto."),
             ("another-sent", ALL, Some("abcdef"), vec!["type \"bom\"\n", "type \"bom\"\n", "press enter\n"], ("bom", 0), crate::continua::MIXED),
             ("another-with-enter", ALL, Some("abcdef"), vec!["type \"bom\\n\"\n", "type \"bom\\n\"\n"], ("", 0), crate::continua::MIXED),
-            ("elsewhere", ALL, Some("abcdef"), vec![ALL], ("abcdefghi", 0), "Pronto."),
+            // The text goes to another field, and the one before is as it was.
+            ("elsewhere", ALL, Some("abcdef"), vec![ALL], ("abcdefghi", 0), ficou::LEFT_CLICKED),
+            // Nothing of it is written, whatever the model says, clicks or presses.
+            ("nothing", ALL, Some("abcdef"), vec![], ("", 0), ficou::LEFT),
+            ("nothing-said", ALL, Some("abcdef"), vec!["say \"Enviei.\"\n"], ("", 0), "O texto do pedido anterior ficou a meio. Agora não escrevi nada nem o enviei. Confira na tela. A IA disse: «Enviei.»"),
+            ("nothing-clicked", ALL, Some("abcdef"), vec!["click 300 50\n"], ("", 0), ficou::LEFT_CLICKED),
+            ("nothing-pressed", ALL, Some("abcdef"), vec!["press enter\n"], ("", 0), ficou::LEFT),
+            // All of it is there, and it is written once more: with its Enter, and without.
+            ("there-done", ALL, Some("abcdefghi"), vec![ALL], ("", 0), ficou::WAS_THERE),
+            ("there-to-send", ALL, Some("abcdefghi"), vec!["type \"abcdefghi\\n\"\n"], ("", 0), ficou::NO_ENTER_MAYBE),
             ("later", ALL, Some("abcdef"), vec![ALL], ("abcdefghi", 0), "Pronto."),
             // Something else is there, or nobody knows what or where in it, or a box has the keyboard.
             ("changed", ALL, Some("abcdeX"), vec![ALL], ("", 0), crate::continua::OTHER_THERE),
@@ -4100,16 +4237,18 @@ pub(crate) mod tests {
             (CARET.set(None), ADDRESS.set(None));
             let asked = std::fs::read_to_string(asked).unwrap();
             let went = direct::tests::sent(&seen).iter().filter(|op| op["type"] == "key_combo").count();
-            assert_eq!((typed_now(&seen).as_str(), went), (typed, enters), "{name}: {summary}: {asked}");
+            same!(wrong, (typed_now(&seen).as_str(), went), (typed, enters), "{name}: {summary}: {asked}");
             if !reads.is_empty() {
-                assert_eq!((ok, summary.as_str()), (reads == "Pronto.", reads), "{name}: {asked}");
-                // Where two texts are in one field, the next request sends them no more than this one.
-                assert_eq!(shared.lock().await.meio.is_some(), is("another") || is("another-again") || is("another-sent"), "{name}");
+                same!(wrong, (ok, summary.as_str()), (reads == "Pronto." || reads == ficou::WAS_THERE, reads), "{name}: {asked}");
+                // Where two texts are in one field, the next request sends them no more than this one. And what nobody went on with is still there.
+                let is_kept = is("another") || is("another-again") || is("another-sent") || name.contains("nothing");
+                same!(wrong, shared.lock().await.meio.is_some(), is_kept, "{name}: what is kept for the next one");
             }
-            assert_eq!(asked.contains("the Enter at its end did NOT go out"), name.contains("its-enter"), "{name}: {asked}");
+            same!(wrong, asked.contains("the Enter at its end did NOT go out"), name.contains("its-enter"), "{name}: {asked}");
             // What stands in the field beside its own text goes to no model.
-            assert!(!asked.contains("abcdeX") && !asked.contains("Ana,"), "{name}: {asked}");
+            same!(wrong, asked.contains("abcdeX") || asked.contains("Ana,"), false, "{name}: {asked}");
         }
+        assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     /// "Procura X e abre o primeiro" in one reply, with the Enter in the text. What came after that Enter is looked at and the request goes on, with one

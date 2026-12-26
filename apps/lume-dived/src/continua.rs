@@ -40,6 +40,11 @@ impl Meio {
     fn is_in(&self, now: &Antes) -> bool {
         self.janela.as_deref() == now.janela()
     }
+
+    /// Its window, and all that the Dive has to have written in the field once it is whole. The line break at its end is an Enter.
+    pub(crate) fn wanted(&self) -> (Option<String>, String) {
+        (self.janela.clone(), format!("{}{}", self.prior, self.text.strip_suffix('\n').unwrap_or(&self.text)))
+    }
 }
 
 struct Quebra {
@@ -81,21 +86,19 @@ pub(crate) const MIXED: &str = "Parei antes de enviar: no campo está também o 
 
 /// What the model reads once the missing part of a text went out that was to end with an Enter.
 pub(crate) const ENTER_LEFT: &str = "the Enter at its end did NOT go out: only what was missing of the text did, and all of it stands in its field now. That text was not sent. If it is to be sent, press enter alone in the next reply";
-/// And the user, when the model ends with that Enter still missing.
-pub(crate) const SAYS_ENTER_LEFT: &str = "Escrevi o que faltava do texto, mas não apertei Enter, e não enviei esta mensagem. Confira e envie.";
-/// And where the model ends before it wrote what is missing: the field has a part of the text.
-pub(crate) const SAYS_HALF: &str = "Parei: o texto está só a meio no campo, e não enviei esta mensagem. Confira antes de enviar.";
-/// The same as for the Enter, before what the model says, where a click since then may have sent it.
-pub(crate) const MAY_BE_SENT: &str = "Não apertei Enter: confira na tela se a mensagem foi enviada.";
 
 /// What the next text is to do.
 pub(crate) enum Segue {
     /// Go out as it is.
     Como,
+    /// The same, in another field than the text of the request before is in.
+    Fora,
     /// The same, behind what this field holds.
     Atras(Olhar),
     /// Only this goes out, and all of it has to be there afterwards.
     So(String, Antes, Olhar),
+    /// Not go out, for all of it is in its field: what the model hears.
+    La(String, Antes, Olhar),
     /// Not go out: what the model hears, and what the user reads when the request ends with it.
     Nada(String, Option<&'static str>),
 }
@@ -133,19 +136,21 @@ pub(crate) async fn olha(shared: &Arc<Mutex<SharedState>>, text: &str, selected:
     let now = Antes::le(shared).await;
     let (client, field, vez) = {
         let st = shared.lock().await;
-        let Some(broke) = st.meio.as_ref().and_then(|meio| meio.broke.as_ref()).filter(|_| !selected) else { return Segue::Como };
+        let Some(broke) = st.meio.as_ref().and_then(|meio| meio.broke.as_ref()) else { return Segue::Como };
         // Another field or another page is none of it. A box that has the keyboard would get the letters.
         match now.olhar_ref() {
+            Some(there) if selected && !broke.field.same_field(there) => return Segue::Fora,
+            _ if selected => return Segue::Como,
             Some(there) if broke.field.same_field(there) => {}
             Some(there) if broke.field.is_under_a_box(there) => return Segue::Nada(crate::direto::NOT_IN_ITS_FIELD.into(), None),
-            Some(_) => return Segue::Como,
+            Some(_) => return Segue::Fora,
             // Nobody knows that it is another field.
             None if st.meio.as_ref().is_some_and(|meio| meio.is_in(&now)) => {
                 drop(st);
                 shared.lock().await.meio = None;
                 return Segue::Nada("não foi feito: the window does not say which field has the keyboard".into(), Some(NOT_TOLD));
             }
-            None => return Segue::Como,
+            None => return Segue::Fora,
         }
         (st.scene_client.clone(), broke.field.clone(), (broke.before.clone(), broke.went))
     };
@@ -180,7 +185,7 @@ pub(crate) async fn olha(shared: &Arc<Mutex<SharedState>>, text: &str, selected:
         }
         Vez::La => {
             st.meio = None;
-            Segue::Nada("não foi feito: all of that text is in its field already. Do not write it again. If it is to be sent, press enter by itself".into(), None)
+            Segue::La("não foi feito: all of that text is in its field already. Do not write it again. If it is to be sent, press enter by itself".into(), now, field)
         }
         Vez::Outra(rest) if !std::mem::replace(&mut meio.told, true) => Segue::Nada(
             format!("não foi feito: the beginning of the text of the last request is in this field. Write only what is missing of it, {rest:?}, or select all of the field with ctrl+a first and write all of yours"),
@@ -218,23 +223,23 @@ pub(crate) async fn at_the_end(shared: &Arc<Mutex<SharedState>>, field: &Olhar) 
     Err(NO_END)
 }
 
-/// Whether an Enter would send a part of the text: the field still has just that, or does not say what it has.
-pub(crate) async fn is_half(shared: &Arc<Mutex<SharedState>>) -> bool {
+/// Whether an Enter would send a part of the text: the field still has just that, or does not say what it has. `None`: it is for something else.
+pub(crate) async fn is_half(shared: &Arc<Mutex<SharedState>>) -> Option<bool> {
     let text = shared.lock().await.meio.as_ref().filter(|meio| meio.broke.is_some()).map(|meio| meio.text.clone());
-    let Some(text) = text else { return false };
+    let text = text?;
     let now = Antes::le(shared).await;
     let (client, field, before, went) = {
         let st = shared.lock().await;
-        let Some(broke) = st.meio.as_ref().and_then(|meio| meio.broke.as_ref()) else { return false };
+        let broke = st.meio.as_ref().and_then(|meio| meio.broke.as_ref())?;
         match now.olhar_ref() {
             Some(there) if broke.field.same_field(there) => {}
-            Some(_) => return false,
-            None => return st.meio.as_ref().is_some_and(|meio| meio.is_in(&now)),
+            Some(_) => return None,
+            None => return st.meio.as_ref().is_some_and(|meio| meio.is_in(&now)).then_some(true),
         }
         (st.scene_client.clone(), broke.field.clone(), broke.before.clone(), broke.went)
     };
     let says = tokio::time::timeout(SAYS_IN, client.text_at(&field)).await.ok().flatten();
-    says.is_none_or(|says| matches!(vez_de(&before, &text, went, &text, &says), Vez::So(_)))
+    Some(says.is_none_or(|says| matches!(vez_de(&before, &text, went, &text, &says), Vez::So(_))))
 }
 
 const NO_ENTER: &str = "não foi feito: the field has a part of another text too, and no Enter goes to it";
@@ -257,6 +262,11 @@ pub(crate) async fn is_mixed(shared: &Arc<Mutex<SharedState>>) -> bool {
     };
     let says = tokio::time::timeout(SAYS_IN, client.text_at(&field)).await.ok().flatten();
     says.is_none_or(|says| signs(&says).windows(part.len()).any(|there| there == part))
+}
+
+/// Whether a text of the request before broke off, to ask once [`begins`] looked for it.
+pub(crate) async fn is_left(shared: &Arc<Mutex<SharedState>>) -> bool {
+    shared.lock().await.meio.as_ref().is_some_and(|meio| meio.broke.is_some())
 }
 
 /// `text` is about to go out.
