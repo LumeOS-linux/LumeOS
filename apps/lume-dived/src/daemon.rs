@@ -262,6 +262,9 @@ pub(crate) struct SharedState {
     pub(crate) presas: porta::Presas,
     /// The screen that the model of the direct Dive writes for.
     pub(crate) visto: Option<crate::trava::Visto>,
+    /// The last key that went out, and the one that is about to: a question may come first, and a no. See `tecla.rs`.
+    pub(crate) tecla: Option<Arc<crate::tecla::Tecla>>,
+    pub(crate) next_tecla: Option<crate::tecla::Tecla>,
     /// See `direct::takers`.
     pub(crate) pictured: Option<crate::direct::Pictured>,
     /// See `lapis::gives_the_lock_back`.
@@ -496,6 +499,8 @@ impl SharedState {
             leased_turn: None,
             direct: None,
             half: false,
+            tecla: None,
+            next_tecla: None,
             stopped_by: None,
             newest_lease: 0,
             windows_news: 0,
@@ -5145,7 +5150,11 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveI
     let told = ops.clone();
     // Whoever stops it meanwhile leaves it so.
     let half = in_flight(shared, de).await;
-    shared.lock().await.went_out();
+    {
+        let mut st = shared.lock().await;
+        st.went_out();
+        crate::tecla::sai(&mut st);
+    }
     let sent = lease.send(ops, &Pinned::anywhere(id)).await;
     // Only its own numbers say that nothing of it went out.
     let nothing = |err: &io::Error| is_elsewhere(err, id) || InputRefused::of(err).is_some_and(|refused| refused.counted && refused.ops_done == 0 && refused.typed == 0);

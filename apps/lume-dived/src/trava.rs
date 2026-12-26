@@ -146,6 +146,22 @@ impl Antes {
         Self { janela: front.map(|w| w.id.clone()), olhar }
     }
 
+    /// Whether the app told both times what it shows, and it is something else now: another page, another box or another field.
+    pub(crate) fn is_another(&self, now: &Self) -> bool {
+        self.olhar.as_ref().zip(now.olhar.as_ref()).is_some_and(|(was, now)| !was.same(now))
+    }
+
+    /// The same for the window and its page alone: nothing changes these but whoever goes there.
+    pub(crate) fn is_elsewhere(&self, now: &Self) -> bool {
+        self.janela != now.janela || self.olhar.as_ref().zip(now.olhar.as_ref()).is_some_and(|(was, now)| was.is_of_another_page(now))
+    }
+
+    /// How many letters the field with the keyboard holds. `None` where nobody tells.
+    pub(crate) async fn letras(&self, shared: &Arc<Mutex<SharedState>>) -> Option<i32> {
+        let client = shared.lock().await.scene_client.clone();
+        tokio::time::timeout(FOCUS_IN, client.letters_at(self.olhar.as_ref()?)).await.ok()?
+    }
+
     /// Whether it is still so, once the picture and the list are there.
     pub(crate) async fn vale(&self, shared: &Arc<Mutex<SharedState>>) -> bool {
         refresh_windows(shared).await;
@@ -160,6 +176,14 @@ impl Antes {
 }
 
 impl Visto {
+    pub(crate) fn turn(&self) -> u64 {
+        self.turn
+    }
+
+    pub(crate) fn foto(&self) -> Option<Arc<CapturedFrame>> {
+        self.foto.clone()
+    }
+
     /// The picture that the model gets, what the window said right before it, and the list that was read with it.
     pub(crate) async fn de(shared: &Arc<Mutex<SharedState>>, antes: Antes, cena: Option<Arc<Scene>>, foto: Option<CapturedFrame>) {
         let mut st = shared.lock().await;

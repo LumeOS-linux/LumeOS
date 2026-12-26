@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Whether the last key showed anything. lume-comp says `ok` to a key that it sent, and nobody says whether the program took it. The model
+//! saw a text come in, and wrote «Enviei.» for an Enter that got lost.
+//!
+//! The picture is taken right before the key, for the one of the reply before it has not the text yet that this Enter is to send. It is
+//! compared once, when the task would end as done, or when Enter is to go out again. It goes to no model, and is written nowhere.
+//!
+//! Where something moves by itself the pictures tell nothing. Beside a sign that changes, what else changed is of the key. Beside a video
+//! nothing is, but the field that it emptied and the page that it left: else the user is asked to look. What rests for longer than the looks take is not known to move. A text that its program draws later than [`DRAWS_IN`] looks like an effect.
+//! Only the last act is asked about.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lume_dive_lines::scene::Rect;
+use lume_wm::WmState;
+use serde_json::json;
+use tokio::sync::Mutex;
+
+use crate::capture::CapturedFrame;
+use crate::cena::Photo;
+use crate::daemon::{self, SharedState};
+use crate::trava::Antes;
+use crate::{direto, trace};
+
+/// How long a program has to draw a text, before the picture that has to show it.
+const DRAWS_IN: Duration = Duration::from_millis(60);
+/// How long after a key a slow page may show nothing yet. Only a task that would end there waits for it.
+const COMES_IN: Duration = Duration::from_millis(if cfg!(test) { 900 } else { 3000 });
+/// Whether a window moves by itself: so long after a picture comes the next one, and so many of them. The pill counts the seconds: where it
+/// was moved it is one of the things that move.
+const AGAIN: Duration = Duration::from_millis(300);
+const LOOKS: usize = 4;
+/// What moves over this much of the window, in pixels of the picture and with the room about it, is a video, and no sign and no line of text.
+const VIDEO: (u32, u32) = (160, 96);
+
+/// A key that went out, and the screen right before it.
+pub(crate) struct Tecla {
+    turn: u64,
+    /// As the user reads it.
+    name: String,
+    wm: WmState,
+    foto: CapturedFrame,
+    /// What the window said of itself at that moment.
+    antes: Antes,
+    /// How many letters the field with the keyboard held. One that is empty may hold one, for its line.
+    letters: Option<i32>,
+    at: Instant,
+}
+
+fn last(keys: &[String]) -> String {
+    keys.last().map(|key| key.trim().to_lowercase()).unwrap_or_default()
+}
+
+pub(crate) fn is_enter(keys: &[String]) -> bool {
+    matches!(last(keys).as_str(), "enter" | "return" | "kp_enter")
+}
+
+/// Whether `keys` only move or select, or erase: most often another key comes right after them, and at the end of a page they show nothing.
+/// Or are one letter: that is a text, or a tool or a move in a game, and no shortcut.
+fn only_moves(keys: &[String]) -> bool {
+    let has = |names: &[&str]| keys.iter().any(|key| names.contains(&key.trim().to_lowercase().as_str()));
+    let (ctrl, other) = (has(&["ctrl", "control", "control_l"]), has(&["alt", "alt_l", "super", "super_l", "meta"]));
+    match last(keys).as_str() {
+        "home" | "end" | "left" | "right" | "up" | "down" | "backspace" | "delete" => !other,
+        "page_up" | "page_down" | "pageup" | "pagedown" | "space" | "tab" => !other && !ctrl,
+        "a" if ctrl => !other,
+        key if key.chars().count() == 1 => !ctrl && !other,
+        _ => false,
+    }
+}
+
+fn name(keys: &[String]) -> String {
+    let one = |key: &String| match key.trim().to_lowercase().as_str() {
+        "enter" | "return" | "kp_enter" => "Enter".into(),
+        "escape" | "esc" => "Esc".into(),
+        "ctrl" | "control" | "control_l" => "Ctrl".into(),
+        key => key.chars().take(1).flat_map(char::to_uppercase).chain(key.chars().skip(1)).collect::<String>(),
+    };
+    keys.iter().map(one).collect::<Vec<_>>().join("+")
+}
+
+/// To call right before `keys` are to go out. `wrote`: a text went out just now.
+pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, keys: &[String], wrote: bool) {
+    if only_moves(keys) {
+        return;
+    }
+    let began = Instant::now();
+    if wrote {
+        tokio::time::sleep(DRAWS_IN).await;
+    }
+    let shot = direto::picture(shared).await;
+    trace::emit("direct.before_key", json!({ "ms": began.elapsed().as_millis() as u64, "seen": shot.is_ok() }));
+    // Without a picture the next one fails too, and that ends the task.
+    if let Ok((foto, wm)) = shot {
+        let antes = Antes::le(shared).await;
+        let letters = antes.letras(shared).await;
+        let mut st = shared.lock().await;
+        st.next_tecla = Some(Tecla { turn: st.turns, name: name(keys), wm, foto, antes, letters, at: Instant::now() });
+    }
+}
+
+/// To call when something goes out.
+pub(crate) fn sai(st: &mut SharedState) {
+    if let Some(key) = st.next_tecla.take() {
+        st.tecla = Some(Arc::new(Tecla { at: Instant::now(), ..key }));
+    }
+}
+
+/// What became of the last act, when it was a key.
+pub(crate) enum Sinal {
+    /// Nothing on the screen changed since.
+    Nada(Arc<Tecla>),
+    /// Only what moves by itself changed, which tells nothing. Or nobody could look.
+    Mexe(Arc<Tecla>),
+}
+
+/// `None` where there is something that the key may have done, or the last act was no key. A page may be slow, so nothing is said to have come
+/// of it before [`COMES_IN`] is over. `waits`: the task is about to end, and nothing went out since the last picture that the model got.
+pub(crate) async fn sinal(shared: &Arc<Mutex<SharedState>>, waits: bool) -> Option<Sinal> {
+    let (was, last) = {
+        let st = shared.lock().await;
+        let last = st.visto.as_ref().filter(|visto| visto.turn() == st.turns).and_then(|visto| visto.foto());
+        (st.tecla.clone().filter(|key| key.turn == st.turns)?, last)
+    };
+    loop {
+        match compara(shared, &was, last.clone().filter(|_| waits)).await? {
+            Sinal::Nada(_) if waits && was.at.elapsed() < COMES_IN => tokio::time::sleep(AGAIN).await,
+            sign => return Some(sign),
+        }
+    }
+}
+
+async fn compara(shared: &Arc<Mutex<SharedState>>, was: &Arc<Tecla>, last: Option<Arc<CapturedFrame>>) -> Option<Sinal> {
+    // Where nobody can look, nobody saw what came of it either.
+    let unseen = || Some(Sinal::Mexe(Arc::clone(was)));
+    let Ok((foto, wm)) = direto::picture(shared).await else { return unseen() };
+    let windows = |wm: &WmState| {
+        let all = wm.windows.iter().map(|w| (w.id.clone(), w.title.clone(), (w.x, w.y, w.width, w.height), w.minimized)).collect::<Vec<_>>();
+        (daemon::in_front(wm).map(|w| w.id.clone()), all)
+    };
+    let antes = Antes::le(shared).await;
+    if was.antes.is_elsewhere(&antes) {
+        return None;
+    }
+    // Another title, box or field, or a window that came. In a call these come by themselves too.
+    let is_other = windows(&was.wm) != windows(&wm) || was.antes.is_another(&antes);
+    let rect = daemon::in_front(&wm).map_or(
+        Rect { x: foto.logical_x.into(), y: foto.logical_y.into(), w: foto.logical_width.into(), h: foto.logical_height.into() },
+        |w| Rect { x: w.x.into(), y: w.y.into(), w: w.width.into(), h: w.height.into() },
+    );
+    // What is no picture tells nothing. The model would not have got it either.
+    let (before, now) = (Photo::of(was.foto.clone()).await?, Photo::of(foto).await?);
+    if !is_other && before.is_still(&now, rect) {
+        trace::emit("direct.after_key", json!({ "shows": "nothing" }));
+        return Some(Sinal::Nada(Arc::clone(was)));
+    }
+    // What it did stays, and a window that moves goes on. The model thought between the last picture and this one: where nothing changed in
+    // that time one more look is enough, for what blinks.
+    let last = last?;
+    let looks = if Photo::of((*last).clone()).await?.is_still(&now, rect) { 1 } else { LOOKS };
+    let (mut last, mut cells) = (now, HashSet::new());
+    let mut looked = 0;
+    while looked < looks || !cells.is_empty() && looked < LOOKS {
+        tokio::time::sleep(AGAIN).await;
+        let Some(now) = direto::photo_now(shared).await else { return unseen() };
+        let now = Photo::of(now).await?;
+        last.moves(&now, rect, &mut cells);
+        (last, looked) = (now, looked + 1);
+    }
+    let boxes = Photo::boxes_of(cells);
+    let moves = if boxes.iter().any(|[x0, y0, x1, y1]| x1 - x0 >= VIDEO.0 && y1 - y0 >= VIDEO.1) {
+        // A clock, the words of a call or a notice change beside it, and none of them is of the key. The field that it emptied is.
+        !(was.letters.is_some_and(|letters| letters > 1) && antes.letras(shared).await.is_some_and(|letters| letters <= 1))
+    } else {
+        // What changed where nothing moves is of the key: the text left its field and stands in the talk, whatever sign changes beside it.
+        !is_other && !boxes.is_empty() && before.is_still_but(&last, rect, &boxes)
+    };
+    trace::emit("direct.after_key", json!({ "shows": if moves { "moves" } else { "something" } }));
+    moves.then(|| Sinal::Mexe(Arc::clone(was)))
+}
+
+impl Sinal {
+    /// Whether nobody can call it a failure: it most often shows nothing, or it is not known.
+    pub(crate) fn is_no_failure(&self) -> bool {
+        self.is_quiet() || matches!(self, Self::Mexe(_))
+    }
+
+    fn is_quiet(&self) -> bool {
+        let (Self::Nada(key) | Self::Mexe(key)) = self;
+        ["Ctrl+C", "Ctrl+S", "Esc"].contains(&key.name.as_str())
+    }
+
+    /// For the user, in the place of what the model says of it.
+    pub(crate) fn says(&self) -> String {
+        let (Self::Nada(key) | Self::Mexe(key)) = self;
+        let name = &key.name;
+        match self {
+            _ if self.is_quiet() => format!("Apertei {name}, mas isso não aparece na tela, e não consegui conferir."),
+            Self::Nada(_) => format!("Apertei {name}, mas não vi a tela mudar. Confira na tela antes de pedir de novo."),
+            Self::Mexe(_) => format!("Apertei {name}. Confira na tela se foi."),
+        }
+    }
+}
+
+/// Whether an Enter may go out: not again while nothing shows what became of the one before, for it may have sent the same already. Where
+/// it did anything at all, as to go on to the next cell of a sheet or to the next line, it may, and so after any other act.
+pub(crate) async fn de_novo(shared: &Arc<Mutex<SharedState>>, keys: &[String]) -> Result<(), String> {
+    let was_enter = shared.lock().await.tecla.as_ref().is_some_and(|key| key.name == name(keys));
+    if was_enter && matches!(sinal(shared, false).await, Some(Sinal::Nada(_))) {
+        return Err("não foi feito: the Enter before this one went out, and the screen did not change since. Nobody can tell whether it was taken, and another one might do the same thing twice. \
+             Do not press it again and do not try another way. If the task itself asks for more than one Enter here, ask the user with say \"...?\" whether to press it again, and stop. If not, tell them with say \"...\" that it could not be checked, and stop".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine;
+    use image::{Rgb, RgbImage};
+
+    use super::*;
+    use crate::scene::tests::{LETTERS, OLHAR, campo, mostra};
+    use crate::{capture, direct};
+
+    fn keys(all: &str) -> Vec<String> {
+        all.split('+').map(String::from).collect()
+    }
+
+    #[test]
+    fn a_key_has_the_name_that_the_user_reads() {
+        for (all, reads) in [("enter", "Enter"), ("Return", "Enter"), ("ctrl+t", "Ctrl+T"), ("ctrl+shift+t", "Ctrl+Shift+T"), ("f5", "F5"), ("esc", "Esc")] {
+            assert_eq!(name(&keys(all)), reads);
+        }
+        for (all, wanted) in [("page_down", true), ("ctrl+end", true), ("ctrl+a", true), ("backspace", true), ("enter", false), ("ctrl+c", false), ("ctrl+page_down", false), ("alt+left", false), ("a", true), ("alt+a", false)] {
+            assert_eq!(only_moves(&keys(all)), wanted, "{all}");
+        }
+    }
+
+    /// The screen with a line of text for each of `lines`. From 100 on it is the caret in that line, from 200 on one digit in it,
+    /// [`PILL`] is what the pill of Dive says, and from [`MOVIE`] on there is a video.
+    fn drawn(lines: &[u32]) -> CapturedFrame {
+        let mut paper = RgbImage::from_pixel(800, 600, Rgb([255; 3]));
+        for line in lines {
+            let (left, wide, high) = match line {
+                0..100 => (100, 200, 12),
+                100..200 => (310, 2, 18),
+                MOVIE.. => (400, 200, 100),
+                _ => (400, 8, 12),
+            };
+            let top = match *line {
+                PILL => 50,
+                MOVIE.. => 450,
+                _ => 100 + 40 * (line % 100),
+            };
+            for (x, y) in (0..wide).flat_map(|x| (0..high).map(move |y| (x, y))) {
+                // Stripes that go on by a step for each picture of the video.
+                let is_dark = *line < MOVIE || (x + y + 7 * (line - MOVIE)) % 20 < 10;
+                paper.put_pixel(left + x, top + y, Rgb([if is_dark { 0 } else { 200 }; 3]));
+            }
+        }
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        paper.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, base64: base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()), ..CapturedFrame::default() }
+    }
+
+    const PILL: u32 = 300;
+    const MOVIE: u32 = 400;
+
+    /// What the screen shows once lume-comp got that many inputs. It says `ok` to each of them, also to a key that nobody took.
+    type Shows = &'static [(u64, &'static [u32])];
+
+    /// Two letters are one input. In one that `moves` a video runs all the time, with the `pill` that is the pill, and in a `slow` one
+    /// what the last key does comes later. How the task ends for `replies`, how many inputs went out, and what the model read.
+    async fn ends(name: &str, replies: &[&[&str]], shows: Shows) -> (bool, String, u64, String) {
+        let name = format!("tecla-{name}");
+        let (cli, mind) = direct::tests::writes(&name, replies, false);
+        let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+        if name.contains("denied") {
+            // The key needs a yes, and there is no window that could ask for it.
+            shared.lock().await.config.asks = lume_dive_core::config::Asks::Always;
+        }
+        capture::PICTURE.set(Some(drawn(&[])));
+        OLHAR.set(Some(Box::new(|id| Some(mostra(id, None, Some(&campo()), &[])))));
+        if name.contains("title") {
+            let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
+            let mut now = shared.lock().await.wm_state.clone();
+            now.windows[0].title = "0:12".into();
+            daemon::tests::after_inputs(&sock, 2, now);
+        }
+        if name.contains("moves") {
+            let (sent, empties) = (Arc::clone(&seen), name.contains("emptied"));
+            LETTERS.set(Some(Box::new(move || if empties && daemon::tests::inputs(&sent) > 1 { 0 } else { 2 })));
+        }
+        let sent = Arc::clone(&seen);
+        let (is_slow, has_signs) = (name.contains("slow"), name.contains("signs"));
+        let moving = if name.contains("moves") { Some(MOVIE) } else { Some(PILL).filter(|_| name.contains("pill")) };
+        let draws = tokio::spawn(async move {
+            let (mut last, mut is, mut rounds): (u64, Vec<u32>, u32) = (0, Vec::new(), 0);
+            loop {
+                let now = daemon::tests::inputs(&sent) as u64;
+                let is_new = now != last;
+                if is_new {
+                    if is_slow && now > 1 {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                    }
+                    last = now;
+                    if let Some((_, lines)) = shows.iter().find(|(at, _)| *at == now) {
+                        is = lines.to_vec();
+                    }
+                }
+                rounds += 1;
+                if has_signs && last == 2 && rounds % 150 == 0 {
+                    let sign = is.pop().unwrap();
+                    is.push(if sign == 201 { 202 } else { 201 });
+                    capture::PICTURE.set(Some(drawn(&is)));
+                }
+                let more = moving.map(|line| if line == PILL { line + rounds / 20 % 2 } else { line + rounds / 20 % 20 }).filter(|line| *line == PILL || *line >= MOVIE);
+                if is_new || moving.is_some() && rounds % 20 == 0 {
+                    capture::PICTURE.set(Some(drawn(&is.iter().copied().chain(more).collect::<Vec<_>>())));
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let (_, ok, summary) = direto::tests::ends(&shared, task).await;
+        draws.abort();
+        OLHAR.take();
+        LETTERS.take();
+        capture::PICTURE.set(None);
+        let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+        (ok, summary, daemon::tests::inputs(&seen) as u64, asked)
+    }
+
+    /// lume-comp says `ok` and the key is lost: whatever the model makes of it, the user does not read that it is done.
+    #[tokio::test]
+    async fn a_key_that_showed_nothing_ends_no_task_as_done() {
+        const ENTER: &str = "Apertei Enter, mas não vi a tela mudar. Confira na tela antes de pedir de novo.";
+        const WRITES: &[&str] = &["type \"oi\"\npress enter\n"];
+        const SENT: &[&str] = &["done \"Enviei.\"\n"];
+        // The text is there after the first input, and what the key does after the second.
+        let (lost, taken): (Shows, Shows) = (&[(1, &[1])], &[(1, &[1]), (2, &[0])]);
+        let cases: &[(&str, &[&[&str]], Shows, bool, &str, u64)] = &[
+            ("sent", &[WRITES, SENT], taken, true, "Enviei.", 2),
+            ("lost", &[WRITES, SENT], lost, false, ENTER, 2),
+            ("lost-same-reply", &[&["type \"oi\"\npress enter\ndone \"Enviei.\"\n"], SENT], lost, false, ENTER, 2),
+            ("lost-break", &[&["type \"oi\\n\"\n"], SENT], lost, false, ENTER, 2),
+            ("pill-lost", &[WRITES, SENT], lost, false, ENTER, 2),
+            ("pill-sent", &[WRITES, SENT], taken, true, "Enviei.", 2),
+            ("moves-lost", &[WRITES, SENT], lost, true, "Apertei Enter. Confira na tela se foi.", 2),
+            ("moves-sent", &[WRITES, SENT], taken, true, "Apertei Enter. Confira na tela se foi.", 2),
+            // The clock of a call, beside its video, and then in its title.
+            ("moves-clock", &[WRITES, SENT], &[(1, &[1, 201]), (2, &[1, 202])], true, "Apertei Enter. Confira na tela se foi.", 2),
+            ("moves-title", &[WRITES, SENT], lost, true, "Apertei Enter. Confira na tela se foi.", 2),
+            ("title", &[WRITES, SENT], lost, true, "Enviei.", 2),
+            ("moves-emptied", &[WRITES, SENT], taken, true, "Enviei.", 2),
+            // A talk: the text leaves its field, and beside the message a sign becomes another one, and then another one.
+            ("signs", &[WRITES, SENT], &[(1, &[9]), (2, &[1, 201])], true, "Enviei.", 2),
+            ("slow", &[WRITES, SENT], taken, true, "Enviei.", 2),
+            // A caret that blinks is no effect, and one that went to the next line is.
+            ("blinks", &[WRITES, SENT], &[(1, &[1, 101]), (2, &[1])], false, ENTER, 2),
+            ("next-line", &[WRITES, SENT], &[(1, &[1, 101]), (2, &[1, 102])], true, "Enviei.", 2),
+            ("lost-refused", &[WRITES, &["type \"\u{7}\"\n"], SENT, SENT], lost, false, ENTER, 2),
+            ("lost-waits", &[WRITES, &["wait 10\n"], SENT], lost, false, ENTER, 2),
+            ("lost-says", &[WRITES, &["say \"A mensagem foi.\"\n"]], lost, false, "Apertei Enter, mas não vi a tela mudar. Confira na tela antes de pedir de novo. A IA disse: «A mensagem foi.»", 2),
+            ("lost-asks", &[WRITES, &["say \"Envio de novo?\"\n"]], lost, true, "Apertei Enter, mas não vi a tela mudar. Confira na tela antes de pedir de novo. A IA disse: «Envio de novo?»", 2),
+            ("lost-chats", &[WRITES, &["say \"Enviei! Quer mais alguma coisa?\"\n"]], lost, true, "Apertei Enter, mas não vi a tela mudar. Confira na tela antes de pedir de novo. A IA disse: «Enviei! Quer mais alguma coisa?»", 2),
+            ("lost-tab", &[&["press ctrl+t\n"], &["done \"Abri uma aba nova.\"\n"]], &[], false, "Apertei Ctrl+T, mas não vi a tela mudar. Confira na tela antes de pedir de novo.", 1),
+            ("tab", &[&["press ctrl+t\n"], &["done \"Abri uma aba nova.\"\n"]], &[(1, &[3])], true, "Abri uma aba nova.", 1),
+            ("copies", &[&["press ctrl+c\n"], &["done \"Copiei.\"\n"]], &[], true, "Apertei Ctrl+C, mas isso não aparece na tela, e não consegui conferir.", 1),
+            ("escapes", &[&["press escape\n"], &["done \"Fechei.\"\n"]], &[], true, "Apertei Esc, mas isso não aparece na tela, e não consegui conferir.", 1),
+            ("saves", &[&["press ctrl+s\n"], &["done \"Salvei.\"\n"]], &[], true, "Apertei Ctrl+S, mas isso não aparece na tela, e não consegui conferir.", 1),
+            ("saves-in-sight", &[&["press ctrl+s\n"], &["done \"Salvei.\"\n"]], &[(1, &[4])], true, "Salvei.", 1),
+            ("end-of-page", &[&["press page_down\n"], &["done \"O total é 42.\"\n"]], &[], true, "O total é 42.", 1),
+            // Only the last act is asked about.
+            ("then-another", &[&["press ctrl+c\n"], &["type \"oi\"\n"], &["done \"Escrevi.\"\n"]], &[(2, &[1])], true, "Escrevi.", 2),
+        ];
+        let mut wrong = Vec::new();
+        for (name, replies, shows, ok, reads, inputs) in cases {
+            let is = ends(name, replies, shows).await;
+            if (is.0, is.1.as_str(), is.2) != (*ok, *reads, *inputs) {
+                wrong.push(format!("{name}: {:?}", (is.0, is.1, is.2)));
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// Before a key there may be a question. Where the answer is no the key never went out, and nobody reads that it was pressed.
+    #[tokio::test]
+    async fn a_key_that_was_denied_is_not_told_as_pressed() {
+        let (ok, summary, sent, asked) = ends("denied", &[&["press enter\n"], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"]], &[]).await;
+        assert_eq!(sent, 0, "{summary}");
+        assert!(!ok && !summary.contains("Apertei"), "{summary}");
+        assert!(asked.contains("refused: "), "it was the question that kept it");
+    }
+
+    /// The one before may have been taken all the same, by a program that shows nothing of it.
+    #[tokio::test]
+    async fn an_enter_that_showed_nothing_is_not_pressed_again() {
+        const WRITES: &[&str] = &["type \"oi\"\npress enter\n"];
+        let (lost, taken): (Shows, Shows) = (&[(1, &[1])], &[(1, &[1]), (2, &[0]), (3, &[2])]);
+        for (name, again, shows, inputs) in [
+            ("again", "press enter\n", lost, 2),
+            ("again-break", "type \"\\n\"\n", lost, 2),
+            ("again-blinks", "press enter\n", &[(1, &[1, 101]), (2, &[1])], 2),
+            ("again-taken", "press enter\n", taken, 3),
+            // An empty line in an editor, the frame of a cell, and the number of a step.
+            ("again-line", "press enter\n", &[(1, &[1, 101]), (2, &[1, 102]), (3, &[1, 103])], 3),
+            ("again-step", "press enter\n", &[(1, &[1, 201]), (2, &[1, 202]), (3, &[1, 203])], 3),
+            // With something in between it is another one.
+            ("again-text", "type \"oi\"\npress enter\n", &[(1, &[1]), (4, &[2])], 4),
+            ("again-other", "press shift+enter\n", &[(1, &[1]), (3, &[2])], 3),
+        ] {
+            let (ok, summary, sent, asked) = ends(name, &[WRITES, &[again], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"]], shows).await;
+            let is_held = inputs == 2;
+            assert_eq!((sent, ok), (inputs, !is_held), "{name}: {summary}");
+            assert_eq!(asked.contains("Nobody can tell whether it was taken"), is_held, "{name}: whether the model reads why");
+            assert_eq!(summary.contains("não vi a tela mudar"), is_held, "{name}: {summary}");
+        }
+    }
+}

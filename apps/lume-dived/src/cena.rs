@@ -4,6 +4,7 @@
 //!
 //! The picture proves that a shape is there, and not that the drawing is good. What it cannot tell is never taken for right.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -767,10 +768,13 @@ impl Cena {
     }
 }
 
+/// The lower edge of the pill of Dive and some room, from the top of the screen. And how wide the window of the pill is, in the middle,
+/// unless the user moved it.
+const PILL: f64 = 92.0;
+const PILL_WIDE: f64 = 524.0;
+
 /// What the pill of Dive leaves of `area`, on a screen that begins at `top`. A window that fills the screen has its board under it.
 fn under_the_pill(area: Area, top: f64) -> Area {
-    /// Its lower edge and some room, from the top of the screen.
-    const PILL: f64 = 92.0;
     let y = area.y.max(top + PILL);
     Area { y, h: area.y + area.h - y, ..area }
 }
@@ -1104,6 +1108,87 @@ impl Photo {
             (None, None) => false,
             _ => true,
         }).take(FEW + 1).count() <= FEW
+    }
+
+    /// Whether nothing changed in `rect` but a caret that blinks, and the pill of Dive, which says something else all the time. A caret that
+    /// went on to another place is a change.
+    pub(crate) fn is_still(&self, now: &Self, rect: Rect) -> bool {
+        self.is_still_but(now, rect, &[])
+    }
+
+    /// The places of `rect` that are other than in `now`, in cells of [`Self::CELL`] pixels, added to `cells`.
+    pub(crate) fn moves(&self, now: &Self, rect: Rect, cells: &mut HashSet<(u32, u32)>) {
+        let Some((across, down)) = self.pixels_of(rect).filter(|_| self.pixels.dimensions() == now.pixels.dimensions()) else { return };
+        for (x, y) in down.flat_map(|y| across.clone().map(move |x| (x, y))) {
+            if far(self.pixels.get_pixel(x, y).0, now.pixels.get_pixel(x, y).0) > Self::ABOUT {
+                cells.insert((x / Self::CELL, y / Self::CELL));
+            }
+        }
+    }
+
+    /// The boxes about what moves, in pixels: what is close to each other moves together, and what is apart, as a sign beside a message and a
+    /// line in the head of the talk, does not.
+    pub(crate) fn boxes_of(mut cells: HashSet<(u32, u32)>) -> Vec<[u32; 4]> {
+        const NEAR: u32 = 3;
+        let mut boxes = Vec::new();
+        while let Some(first) = cells.iter().next().copied() {
+            cells.remove(&first);
+            let (mut next, mut area) = (vec![first], [first.0, first.1, first.0, first.1]);
+            while let Some((x, y)) = next.pop() {
+                area = [area[0].min(x), area[1].min(y), area[2].max(x), area[3].max(y)];
+                for close in (y.saturating_sub(NEAR)..=y + NEAR).flat_map(|y| (x.saturating_sub(NEAR)..=x + NEAR).map(move |x| (x, y))) {
+                    if cells.remove(&close) {
+                        next.push(close);
+                    }
+                }
+            }
+            // And one cell more on each side.
+            boxes.push([area[0].saturating_sub(1) * Self::CELL, area[1].saturating_sub(1) * Self::CELL, (area[2] + 2) * Self::CELL, (area[3] + 2) * Self::CELL]);
+        }
+        boxes
+    }
+
+    const CELL: u32 = 16;
+    /// What is about a caret, in a picture that was packed.
+    const ABOUT: f64 = 12.0;
+
+    fn pixels_of(&self, rect: Rect) -> Option<(std::ops::Range<u32>, std::ops::Range<u32>)> {
+        let (wide, high) = self.pixels.dimensions();
+        let place = |x: f64, from: f64, most: u32| ((x - from) * self.scale).clamp(0.0, f64::from(most)) as u32;
+        let across = place(rect.x, self.x, wide)..place(rect.x + rect.w, self.x, wide);
+        let down = place(rect.y, self.y, high)..place(rect.y + rect.h, self.y, high);
+        (!across.is_empty() && !down.is_empty()).then_some((across, down))
+    }
+
+    /// The same, whatever happens in `boxes`.
+    pub(crate) fn is_still_but(&self, now: &Self, rect: Rect, boxes: &[[u32; 4]]) -> bool {
+        const OTHER: f64 = 40.0;
+        const CARET: (f64, f64) = (4.0, 30.0);
+        const PACKED: (f64, f64) = (24.0, 56.0);
+        if self.scale != now.scale || self.pixels.dimensions() != now.pixels.dimensions() {
+            return false;
+        }
+        let place = |x: f64, from: f64, most: u32| ((x - from) * self.scale).clamp(0.0, f64::from(most)) as u32;
+        let (wide, high) = self.pixels.dimensions();
+        let Some((across, down)) = self.pixels_of(rect) else { return false };
+        let middle = self.x + f64::from(wide) / self.scale / 2.0;
+        let pill = (place(middle - PILL_WIDE / 2.0, self.x, wide)..place(middle + PILL_WIDE / 2.0, self.x, wide), place(self.y + PILL, self.y, high));
+        // Of what differs by more than that: how wide and how high it is.
+        let mut found = [(OTHER, CARET, None::<[u32; 4]>), (Self::ABOUT, PACKED, None)];
+        for (x, y) in down.flat_map(|y| across.clone().map(move |x| (x, y))) {
+            let (was, is) = (self.pixels.get_pixel(x, y).0, now.pixels.get_pixel(x, y).0);
+            if was == is || y < pill.1 && pill.0.contains(&x) || boxes.iter().any(|[x0, y0, x1, y1]| (*x0..*x1).contains(&x) && (*y0..*y1).contains(&y)) {
+                continue;
+            }
+            let apart = far(was, is);
+            for (least, _, area) in &mut found {
+                if apart > *least {
+                    let [x0, y0, x1, y1] = area.unwrap_or([x, y, x, y]);
+                    *area = Some([x0.min(x), y0.min(y), x1.max(x), y1.max(y)]);
+                }
+            }
+        }
+        found.iter().all(|(_, most, area)| area.is_none_or(|[x0, y0, x1, y1]| f64::from(x1 - x0 + 1) <= most.0 * self.scale.max(1.0) && f64::from(y1 - y0 + 1) <= most.1 * self.scale.max(1.0)))
     }
 
     /// Whether `rect` shows about the same, made small: a caret that blinks and a clock are none of it, a line that came is.
@@ -1941,7 +2026,8 @@ pub(crate) mod tests {
         DREW.take();
         FAKE.set(Some(Fake::new(&[])));
         let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
-        assert!(ok && summary == "Desenhado e salvo.", "{summary}");
+        // Nothing shows whether it was saved.
+        assert!(ok && summary == "Apertei Ctrl+S, mas isso não aparece na tela, e não consegui conferir.", "{summary}");
         let sent: Vec<_> = seen.lock().unwrap().iter().flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).collect();
         assert!(sent.len() == 1 && sent[0]["type"] == "key_combo", "only what came after it: {sent:?}");
         assert_eq!(DREW.take().len(), 8);

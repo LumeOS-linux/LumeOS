@@ -1602,8 +1602,21 @@ impl SceneClient {
     /// How many letters a field holds, without reading them. What is no text in it, such as a paragraph of its own,
     /// counts as one.
     pub async fn letters_in(&self, element: &Element) -> Option<i32> {
+        self.letters_of(&element.obj).await
+    }
+
+    /// The same of what `olhar` says has the keyboard, when that is one field.
+    pub(crate) async fn letters_at(&self, olhar: &Olhar) -> Option<i32> {
+        self.letters_of(&olhar.campo()?.0).await
+    }
+
+    async fn letters_of(&self, obj: &ObjRef) -> Option<i32> {
+        #[cfg(test)]
+        if let Some(letters) = tests::LETTERS.with_borrow(|letters| letters.as_ref().map(|letters| letters())) {
+            return Some(letters);
+        }
         let conn = self.connection().await.ok()?;
-        let reply = call(&conn, &element.obj, "org.freedesktop.DBus.Properties", "Get", &(TEXT, "CharacterCount")).await?;
+        let reply = call(&conn, obj, "org.freedesktop.DBus.Properties", "Get", &(TEXT, "CharacterCount")).await?;
         let value: OwnedValue = reply.body().deserialize().ok()?;
         i32::try_from(value).ok()
     }
@@ -2185,6 +2198,11 @@ impl Olhar {
     pub(crate) fn is_only_in(&self, obj: &ObjRef, name: &str) -> bool {
         let said = |name: &str| name.split_whitespace().collect::<Vec<_>>().join(" ");
         matches!(&self.foco[..], [has] if has.is_field && has.obj == *obj && said(&has.name) == said(name))
+    }
+
+    /// Whether another page is there.
+    pub(crate) fn is_of_another_page(&self, now: &Self) -> bool {
+        self.pagina != now.pagina
     }
 
     /// A field grows with its text, so its place only has to be about the same.
@@ -3127,6 +3145,11 @@ pub(crate) mod tests {
     thread_local! {
         /// The page of each window of a test. Without it the bus is asked.
         pub(crate) static PAGE: std::cell::RefCell<Option<Box<dyn Fn(&WmWindow) -> Option<PageNow>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// How many letters each field of a test holds. Without it the bus is asked.
+        pub(crate) static LETTERS: std::cell::RefCell<Option<Box<dyn Fn() -> i32>>> = const { std::cell::RefCell::new(None) };
     }
 
     thread_local! {
