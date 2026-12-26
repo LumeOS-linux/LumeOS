@@ -514,6 +514,61 @@ async fn a_picture_waits_until_a_private_window_that_went_away_is_drawn_no_more(
     shut(&[]);
 }
 
+/// The user reads why nothing happens yet, and a stop does not wait for it. The same when lume-comp was not heard for a while: nobody
+/// knows what was there.
+#[tokio::test]
+async fn the_wait_for_a_private_window_is_told_and_a_stop_ends_it() {
+    use crate::capture::{FADES_FOR, PICTURE};
+    use crate::doing::{FOR_THE_PRIVATE, WAIT};
+    shut(&ALL);
+    for (way, prompt) in [("short", "o que tem nessa tela?"), ("long", "compara os dois projetos")] {
+        for (what, stops) in [("vault", false), ("unheard", false), ("vault", true), ("nothing", false)] {
+            let name = format!("only-looks-fades-{way}-{what}-{stops}");
+            let (sock, _) = fake_comp(&name, "ok");
+            let shared = acting(&sock);
+            let (cli, heard) = listening(&name, r#"printf '%s\n' '{"type":"result","result":"{\"say\":\"Pronto.\",\"done\":true}"}'"#);
+            {
+                let mut st = shared.lock().await;
+                (st.config.told, st.config.claude_bin, st.status.mode) = (Some(TOLD), Some(cli.bin.clone()), DiveMode::Guide);
+            }
+            PICTURE.set(Some(taken()));
+            let mut events = shared.lock().await.events_tx.subscribe();
+            match what {
+                "vault" => [true, false].map(|is_in_sight| shared.try_lock().unwrap().arrivals.private(is_in_sight)).into_iter().collect(),
+                "unheard" => shared.lock().await.arrivals.lost(),
+                _ => {}
+            }
+            let began = Instant::now();
+            assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok, "{name}");
+            let mut told = false;
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("the turn ends").unwrap();
+                match event {
+                    DaemonEvent::StepLog { step } if step.kind == WAIT && step.detail == FOR_THE_PRIVATE => {
+                        told = true;
+                        assert!(!heard.exists(), "{name}: nothing went out yet");
+                        if stops {
+                            assert!(dispatch_request(ClientRequest::Stop, &shared).await.ok, "{name}");
+                        }
+                    }
+                    DaemonEvent::TurnFinished { .. } => break,
+                    _ => {}
+                }
+            }
+            let took = began.elapsed();
+            assert_eq!(told, what != "nothing", "{name}");
+            if stops {
+                assert!(took < FADES_FOR, "{name}: {took:?}");
+                tokio::time::sleep(FADES_FOR * 2).await;
+            } else if told {
+                assert!(took >= FADES_FOR - Duration::from_millis(50), "{name}: {took:?}");
+            }
+            assert_eq!(heard.exists(), !stops, "{name}");
+        }
+    }
+    shut(&[]);
+}
+
 /// The name in the notice is of the one AI that answers.
 #[tokio::test]
 async fn it_does_not_come_on_for_another_ai() {
