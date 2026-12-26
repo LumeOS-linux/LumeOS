@@ -695,6 +695,14 @@ fn list_header<'a>(sort: SortSpec, cols: Columns, place: Place) -> Element<'a, M
         .into()
 }
 
+/// `button`, the whole of a file in the listing: called as the file is, also
+/// where its name is cut by the window's edge, and the same one wherever the
+/// file goes.
+fn told_file<'a>(item: &Item, button: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    let key = || crate::tab::key(item).to_string_lossy().into_owned();
+    lume_ui::told::one_of(key, || item.display_name.clone(), button)
+}
+
 /// The star column: an outline star on every row (Nautilus shows them all,
 /// dimmed), filled where starred.
 fn star_cell<'a>(item: &'a Item, starred: &Starred, is_trash: bool) -> Element<'a, Message> {
@@ -1229,6 +1237,7 @@ fn list<'a>(
             .padding([0.0, ROW_PAD_X])
             .class(item_class(selected, ROW_RADIUS))
             .on_press_maybe(renaming.is_none().then_some(Message::Click(crate::tab::key(item).into_owned())));
+        let button = told_file(item, button);
         let button = crate::motion::item_highlight(button, (tab.id, tab.scan_gen), selected, locked, ROW_RADIUS);
         // The gap between rows (Nautilus's border-spacing) is half above
         // and half below each row, inside its pitch.
@@ -1364,6 +1373,7 @@ fn grid<'a>(
                 .padding([GRID_CELL_PAD - crate::icons::MARGIN, GRID_CELL_PAD, below, GRID_CELL_PAD])
                 .class(item_class(selected, GRID_RADIUS))
                 .on_press_maybe(renaming.is_none().then_some(Message::Click(crate::tab::key(item).into_owned())));
+            let button = told_file(item, button);
             let button = crate::motion::item_highlight(button, (tab.id, tab.scan_gen), selected, locked, GRID_RADIUS);
             let cell = cosmic_files::mouse_area::MouseArea::new(button)
                 .on_right_press(move |point| Message::ContextItem(crate::tab::key(item).into_owned(), point))
