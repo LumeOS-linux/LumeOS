@@ -278,6 +278,8 @@ pub(crate) struct SharedState {
     pub(crate) escrito: Option<crate::escrito::Escrito>,
     /// What the user is asked about, or said yes to last: the field, and what it held then.
     pub(crate) mostrado: Option<crate::escrito::Mostrado>,
+    /// What does not go out when the act that the user was asked about last does not: see `pergunta::nao_saiu`.
+    pub(crate) por_enviar: Option<&'static str>,
     /// The windows where the hand of the user ends what the Dive does.
     pub(crate) maos: Vec<crate::mao::Mao>,
     /// The window in front when the last picture was taken, with the count of then: turn, window, count.
@@ -543,6 +545,7 @@ impl SharedState {
             vazio: None,
             escrito: None,
             mostrado: None,
+            por_enviar: None,
             maos: Vec::new(),
             mao_na_foto: None,
             sem_ver: None,
@@ -5276,7 +5279,7 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, mut ops: Vec<D
         (como_texto::text_of(&st.wm_state, &ops, id, de).map(String::from), como_texto::is_barred(&st.wm_state, &ops, id, de))
     };
     if let Some(text) = text {
-        return deliver(shared, lease, &ops, &text, id, de).await;
+        return Box::pin(deliver(shared, lease, &ops, &text, id, de)).await;
     }
     if is_barred {
         return_lease(shared, Some(lease)).await;

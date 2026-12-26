@@ -124,8 +124,10 @@ fn in_lines(parts: Vec<(String, bool)>) -> String {
     let mut all = String::new();
     let mut before = None;
     for (part, is_a_line) in parts {
+        // A picture has no letters, and is told from an empty line.
+        let is_a_picture = part.is_empty() && !is_a_line;
         if let Some(was_a_line) = before.replace(is_a_line) {
-            all.push(if was_a_line || is_a_line { '\n' } else { ' ' });
+            all.push(if (was_a_line || is_a_line) && !is_a_picture { '\n' } else { ' ' });
         }
         all.push_str(&part);
     }
@@ -4019,6 +4021,7 @@ pub(crate) mod tests {
         assert_eq!(of(&[("um", true), ("dois", true)]), "um\ndois");
         assert_eq!(of(&[("um", false), ("dois", false), ("três", true)]), "um dois\ntrês");
         assert_eq!((of(&[("um", true)]), of(&[])), ("um".into(), String::new()));
+        assert_eq!((of(&[("um", true), ("", false)]), of(&[("um", true), ("", true)])), ("um ".into(), "um\n".into()));
     }
 
     #[test]

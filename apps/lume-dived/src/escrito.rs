@@ -610,6 +610,9 @@ mod tests {
         pub(super) static SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// So many of the questions that the user presses something in the window behind.
         static TOUCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// The field and the button go away with the yes, and the model does something else and says that it sent it.
+        static LEAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static HAS_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     #[test]
@@ -843,6 +846,9 @@ mod tests {
         let click: &[&str] = &["click 160 30\n"];
         let wrote = beside.is_none_or(|beside| beside.wrote);
         let replies: Vec<&[&str]> = if !wrote { vec![click, done, done, done] } else if let By::Click(_) = by { vec![first, click, done, done, done] } else { vec![first, done, done, done] };
+        let scrolls: &[&str] = &["scroll 100 150 0 200\n"];
+        let replies = if LEAVES.get() { replies.iter().flat_map(|reply| if *reply == done { vec![scrolls, done] } else { vec![*reply] }).collect() } else { replies };
+        HAS_LEFT.set(false);
         let (_cli, mind) = direct::tests::writes(&name, &replies, false);
         let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
         let mut cards = {
@@ -854,10 +860,10 @@ mod tests {
         actions::tests::describe_app(move || {
             let mut cena = Scene::empty(1, None, "");
             let button = Element { id: 2, page: Some(1.0), ..element(if let By::Click(name) = by { name } else { "Enviar" }, 300.0, 50.0, false) };
-            (cena.window_id, cena.app_id, cena.elements) = ("1".into(), "firefox".into(), vec![field(), button]);
+            (cena.window_id, cena.app_id, cena.elements) = ("1".into(), "firefox".into(), if HAS_LEFT.get() { Vec::new() } else { vec![field(), button] });
             cena
         });
-        OLHAR.set(Some(Box::new(move |id| Some(mostra(id, Some(SITE), Some(&field()).filter(|_| wrote), &[])))));
+        OLHAR.set(Some(Box::new(move |id| Some(mostra(id, Some(SITE), Some(&field()).filter(|_| wrote && !HAS_LEFT.get()), &[])))));
         crate::scene::tests::ADDRESS.set(Some(SITE));
         let yes = std::rc::Rc::new(std::cell::Cell::new(false));
         let says = |seen: &Arc<std::sync::Mutex<Vec<serde_json::Value>>>| {
@@ -895,6 +901,7 @@ mod tests {
                         lines.push(question.line());
                         tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
                         yes.set(true);
+                        HAS_LEFT.set(LEAVES.get());
                         if TOUCHES.get() > 0 {
                             TOUCHES.set(TOUCHES.get() - 1);
                             crate::daemon::tests::hand_in(&touched, "1");
@@ -972,6 +979,23 @@ mod tests {
         assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
+    /// What they said yes to is gone by then. Nothing goes out, and whatever the model does and says next, they read that it was not sent.
+    #[tokio::test]
+    async fn what_was_to_be_sent_and_is_gone_ends_the_request() {
+        const SAME: Holds = |typed, _| Some(typed.into());
+        LEAVES.set(true);
+        let mut wrong = Vec::new();
+        for by in [By::Enter, By::CtrlEnter, By::Click("Enviar"), By::Click("")] {
+            let (lines, acts, _, summary) = asked_of(&format!("{by:?}-gone").replace(['(', ')', '"'], "-"), by, SAME, false).await;
+            if (lines.len(), acts) != (1, 0) || !summary.starts_with("Parei: a tela mudou enquanto eu esperava a sua resposta, e eu não ") {
+                wrong.push(format!("{by:?}: {lines:?}, {acts}: {summary}"));
+            }
+        }
+        LEAVES.set(false);
+        HAS_LEFT.set(false);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// They press something in the window while they are asked, and all looks the same: the yes is for nothing any more, and they are asked once more.
     /// What they press with nobody watching, as the mouse that only moves, is no change.
     #[tokio::test]
@@ -1031,7 +1055,9 @@ mod tests {
             for by in BY.into_iter().filter(|by| wrote || matches!(by, By::Click(_))) {
                 let beside = Beside { holds, fields, is_all: true, wrote };
                 let (lines, acts, _, summary) = asked_beside(&format!("{by:?}-{name}").replace(['(', ')', '"'], "-"), by, SAME, false, Some(beside)).await;
-                let is_so = ends.map_or(acts == 1, |says| acts == 0 && summary.contains(says));
+                // A no to a button that has no name goes back to the model.
+                let is_known = !(name == "users-own" && by == By::Click(""));
+                let is_so = ends.map_or(acts == 1, |says| acts == 0 && if is_known { summary.contains(says) } else { !summary.contains("Enviei") });
                 let asked = if ends.is_some_and(|says| says != SAYS_LOST) { 2 } else { 1 };
                 if lines.len() != asked || !is_so {
                     wrong.push(format!("{by:?} {name}: {lines:?}, {acts}: {summary}"));

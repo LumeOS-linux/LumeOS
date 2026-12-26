@@ -125,6 +125,24 @@ pub(crate) fn solta(ops: &[DiveInputOp]) -> bool {
     !ops.is_empty() && ops.iter().all(|op| matches!(op, DiveInputOp::KeySym { pressed: false, .. } | DiveInputOp::PointerButton { pressed: false, .. }))
 }
 
+/// What has to be so for a yes to be good. The question had the keyboard, and what is compared is still what was there before it.
+async fn depois_do_sim(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>, sends: bool) -> Result<(), String> {
+    // Before the window is back as well: a page that sent the text may have another field there by now.
+    escrito::mudou(shared).await?;
+    trava::volta(shared, vai, de).await?;
+    let began = Instant::now();
+    escrito::mudou(shared).await?;
+    if sends {
+        escrito::inteiro(shared, None).await?;
+        escrito::confere(shared).await?;
+    }
+    // Something may have come up while the field was read.
+    if began.elapsed() > trava::AT_ONCE {
+        trava::volta(shared, vai, de).await?;
+    }
+    Ok(())
+}
+
 /// First what the screen shows, then the question, and what the screen shows once more when somebody had to answer it.
 pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> Result<Passe, String> {
     let de = if matches!(vai, Vai::Cena { .. }) { De::Cena } else { De::Ia };
@@ -147,21 +165,10 @@ pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> R
             // To find out that nobody has to be asked may take a while too.
             Resposta::Livre if began.elapsed() <= trava::AT_ONCE => {}
             Resposta::Livre => trava::deixa(shared, vai, de).await?,
-            // The question had the keyboard, and what is compared is still what was there before it.
             Resposta::Sim => {
                 sim = true;
-                // Before the window is back as well: a page that sent the text may have another field there by now.
-                escrito::mudou(shared).await?;
-                trava::volta(shared, vai, de).await?;
-                let began = Instant::now();
-                escrito::mudou(shared).await?;
-                if sends {
-                    escrito::inteiro(shared, None).await?;
-                    escrito::confere(shared).await?;
-                }
-                // Something may have come up while the field was read.
-                if began.elapsed() > trava::AT_ONCE {
-                    trava::volta(shared, vai, de).await?;
+                if let Err(why) = Box::pin(depois_do_sim(shared, vai, de, sends)).await {
+                    return Err(pergunta::nao_saiu(shared, why).await);
                 }
                 // Nothing of the user's text is kept any longer than that.
                 shared.lock().await.mostrado = None;

@@ -103,6 +103,9 @@ fn unseen(asked: &Subject) -> Option<String> {
 /// `why` of the question about `vai`, with what did not go out. What the user typed meanwhile went to the window behind the question, and may
 /// have sent the same thing: a model that sees it there would say that it sent it.
 fn without_a_yes(vai: &Vai<'_>, kind: Kind, why: String) -> String {
+    if GONE_WITH_IT.contains(&&*why) {
+        return with_what_is_left(left_by(vai, kind), why);
+    }
     let left = match vai {
         _ if kind == Kind::Send => NOT_SENT,
         Vai::Entrada { ops, .. } if crate::escrito::envia(ops) => NO_ENTER,
@@ -111,10 +114,38 @@ fn without_a_yes(vai: &Vai<'_>, kind: Kind, why: String) -> String {
     if [confirm::SAID_NO, confirm::NO_ANSWER].contains(&&*why) { why + left } else { why }
 }
 
+/// Why a question falls because the screen is another one, after a yes or before it.
+const GONE_WITH_IT: [&str; 3] = [CHANGED, confirm::WINDOW_GONE, confirm::MENU_CLOSED];
+
+/// What did not go out when `vai` does not, where it may send: also a button that has no name.
+fn left_by(vai: &Vai<'_>, kind: Kind) -> Option<&'static str> {
+    let is_enter = matches!(vai, Vai::Entrada { ops, .. } if crate::escrito::envia(ops));
+    may_send(vai, kind).then_some(if is_enter && kind != Kind::Send { NO_ENTER } else { NOT_SENT })
+}
+
+/// `why`, with that the request ends here. A reason that ends it in its own words stays as it is.
+fn with_what_is_left(left: Option<&'static str>, why: String) -> String {
+    let has_its_own = nobody_can(&why).or(ends_without_a_yes(&why)).or(crate::escrito::acaba(&why)).or(crate::direct::ends_with(&why)).is_some();
+    match left {
+        Some(left) if !has_its_own => format!("{}{why}{left}", if GONE_WITH_IT.iter().any(|gone| why.contains(gone)) { String::new() } else { format!("{CHANGED}: ") }),
+        _ => why,
+    }
+}
+
+/// To call when something that the user said yes to did not go out. Whether it was to send is known from the question. Then the request ends: a model
+/// that hears it does something else and says that it sent it.
+pub(crate) async fn nao_saiu(shared: &Arc<Mutex<SharedState>>, why: String) -> String {
+    let left = shared.lock().await.por_enviar;
+    with_what_is_left(left, why)
+}
+
 /// What the user reads then. It tells only of what the Dive did.
 pub(crate) fn ends_without_a_yes(why: &str) -> Option<&'static str> {
     let said_no = why.contains(confirm::SAID_NO);
+    let is_gone = !said_no && GONE_WITH_IT.iter().any(|gone| why.contains(gone));
     match () {
+        () if why.contains(NOT_SENT) && is_gone => Some("Parei: a tela mudou enquanto eu esperava a sua resposta, e eu não fiz este envio. Confira na tela."),
+        () if why.contains(NO_ENTER) && is_gone => Some("Parei: a tela mudou enquanto eu esperava a sua resposta, e eu não apertei Enter. Confira na tela como ficou."),
         () if why.contains(NOT_SENT) && said_no => Some("Parei: você disse «não», e eu não fiz este envio. Confira na tela se a mensagem foi enviada."),
         () if why.contains(NOT_SENT) => Some("Parei: não tive a sua resposta a tempo, e eu não fiz este envio. Confira na tela se a mensagem foi enviada."),
         () if why.contains(NO_ENTER) && said_no => Some("Parei: você disse «não», e eu não apertei Enter. Confira na tela como ficou."),
@@ -213,18 +244,19 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
             };
             let covered = now.as_ref().zip(yes.as_ref()).filter(|(now, yes)| yes.covers(now)).map(|(now, _)| now.kind);
             let stands = match covered {
-                Some(kind) => still_stands(shared, vai, kind, left).await?,
+                Some(kind) => Box::pin(still_stands(shared, vai, kind, left)).await?,
                 None => false,
             };
             match (now, yes) {
                 (Some(_), Some(_)) if stands => Ok(Try::Done(Resposta::Sim)),
                 (Some(mut now), _) => {
+                    shared.lock().await.por_enviar = left_by(vai, now.kind);
                     if may_send(vai, now.kind) {
                         let (Vai::Entrada { janela, .. } | Vai::Texto { janela, .. }) = vai else { return Ok(Try::Asks(now)) };
-                        if !matches!(vai, Vai::Texto { .. }) && crate::escrito::falta(shared).await {
+                        if !matches!(vai, Vai::Texto { .. }) && Box::pin(crate::escrito::falta(shared)).await {
                             return Err(crate::escrito::NOT_WHOLE.to_string());
                         }
-                        crate::mao::pergunta(shared, janela).await?;
+                        Box::pin(crate::mao::pergunta(shared, janela)).await?;
                         now.unread = crate::escrito::mostra(shared, janela).await;
                     } else {
                         shared.lock().await.mostrado = None;
@@ -2481,7 +2513,12 @@ pub(crate) mod tests {
                 assert_eq!(said.is_some(), tells.is_some(), "{kind:?} {why}: {said:?}");
                 assert!(said.is_none_or(|said| said.starts_with(begins) && said.contains(tells.unwrap()) && said.contains("Confira na tela")), "{kind:?} {why}: {said:?}");
             }
-            assert_eq!(without_a_yes(&vai, kind, CHANGED.into()), CHANGED, "there was a yes");
+            // There was a yes, and what may send ends here all the same: also a click on what has no name.
+            for gone in GONE_WITH_IT {
+                let said = ends_without_a_yes(&format!("\"a line\" failed: {}", without_a_yes(&vai, kind, gone.into())));
+                assert_eq!(said.is_some(), kind != Kind::Erase, "{kind:?} {gone}: {said:?}");
+                assert!(said.is_none_or(|said| said.starts_with("Parei: a tela mudou") && said.contains(tells.unwrap_or("este envio")) && said.contains("Confira na tela")), "{kind:?} {gone}: {said:?}");
+            }
         }
     }
 

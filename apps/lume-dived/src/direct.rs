@@ -1377,7 +1377,11 @@ async fn first_of(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, windo
                 &one
             }
         };
-        let (sent, elsewhere) = daemon::send_direct(shared, ops.clone(), id, passe, de).await;
+        let (mut sent, elsewhere) = daemon::send_direct(shared, ops.clone(), id, passe, de).await;
+        // What surely did not go out after a yes, and only that.
+        if passe.sim && let Err(why) = &sent && (why.starts_with("não foi feito") || reached_nobody(why)) {
+            sent = Err(crate::pergunta::nao_saiu(shared, why.clone()).await);
+        }
         went = sent.map(|()| id.clone());
         if !elsewhere {
             break;
