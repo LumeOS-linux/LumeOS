@@ -4926,6 +4926,7 @@ pub(crate) async fn drag_direct(
     }
     let mut st = shared.lock().await;
     st.presas.ponteiro = points.last().copied();
+    st.presas.alt_so &= went.is_err();
     st.lent_to = None;
     let (client, went, elsewhere) = match went {
         Ok(client) => (Some(client).filter(|_| st.may_act(epoch)), Ok(()), false),
