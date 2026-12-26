@@ -1735,17 +1735,22 @@ impl SceneClient {
 
     /// What that field holds, in the order it is read, with nothing for a picture in it.
     pub(crate) async fn text_at(&self, olhar: &Olhar) -> Option<String> {
-        const MOST: usize = 400;
-        const DEEP: usize = 40;
         if olhar.foco.iter().any(|has| has.role == ROLE_PASSWORD) {
             return None;
         }
+        self.text_in(&olhar.campo()?.0).await
+    }
+
+    /// The same of one that is known to be no password.
+    pub(crate) async fn text_in(&self, field: &ObjRef) -> Option<String> {
+        const MOST: usize = 400;
+        const DEEP: usize = 40;
         #[cfg(test)]
         if let Some(says) = tests::SAYS.with_borrow(|says| says.as_ref().map(|says| says())).or_else(|| tests::LETTERS.with_borrow(Option::is_some).then_some(None)) {
             return says;
         }
         let conn = self.connection().await.ok()?;
-        text_of(&conn, olhar.campo()?.0, &std::sync::atomic::AtomicUsize::new(MOST), DEEP).await
+        text_of(&conn, field.clone(), &std::sync::atomic::AtomicUsize::new(MOST), DEEP).await
     }
 
     /// Whether the next letter goes behind all that this field holds, and takes the place of nothing. Where it would not, the caret is put there.

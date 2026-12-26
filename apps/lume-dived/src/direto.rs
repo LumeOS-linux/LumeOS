@@ -1450,6 +1450,8 @@ struct Round {
     settled: bool,
     /// What became of the text that broke off in this request, until now.
     ficou: Ficou,
+    /// What the user reads at the end, for something that sent a text which nobody could read.
+    sem_ver: Option<String>,
     /// The pointer went somewhere.
     moved: bool,
     /// Nothing went to the window of this app yet.
@@ -1611,6 +1613,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let mut in_doubt = false;
     // Whether anything at all went out for this request, or may have.
     let (mut acted, mut moved) = (false, false);
+    let mut sem_ver: Option<String> = None;
     // What became of a text that broke off, whether the request before left one that nobody went on with, and whether any text went out.
     let (mut ficou, mut is_left, mut wrote) = (Ficou::default(), crate::continua::is_left(shared).await, false);
     // Where the app in front takes one: a drawing, from the picture right before it.
@@ -1919,6 +1922,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         moved |= this.moved;
         acted |= this.in_doubt || this.did || cena.as_ref().is_some_and(Cena::began);
         ficou = std::mem::take(&mut this.ficou);
+        sem_ver = this.sem_ver.take().or(sem_ver);
         is_left &= !this.settled;
         wrote |= this.typed;
         // Whatever way it ended: nothing is held while the model thinks.
@@ -2013,6 +2017,10 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             let asks = !is_done && said.trim_end().ends_with('?');
             let more = if is_done || is_bare(said) { String::new() } else { format!(" A IA disse: «{}»", said.trim()) };
             return ended(sign.is_no_failure() || asks, &(sign.says() + &more));
+        }
+        if let (Some((said, is_done)), Some(so)) = (ends_with, &sem_ver) {
+            let more = if is_done || is_bare(said) { String::new() } else { format!(" A IA disse: «{}»", said.trim()) };
+            return ended(true, &format!("{so}{more}"));
         }
         if let Some(done) = this.done.as_ref().filter(|_| undone.is_none() && this.is_over()) {
             if !acted {
@@ -2212,6 +2220,10 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
     };
     // Every other act there would come to the same.
     this.cannot = went.as_ref().err().and_then(|why| crate::pergunta::nobody_can(why).or(crate::pergunta::ends_without_a_yes(why)).or(crate::escrito::acaba(why)).or(direct::ends_with(why))).or(this.cannot);
+    let unseen = shared.lock().await.sem_ver.take();
+    if went.is_ok() && unseen.is_some() {
+        this.sem_ver = unseen;
+    }
     {
         // One that did not go out is none, and the last one that did is still the one before.
         let mut st = shared.lock().await;

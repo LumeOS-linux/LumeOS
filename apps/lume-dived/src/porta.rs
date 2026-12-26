@@ -150,16 +150,21 @@ pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> R
             // The question had the keyboard, and what is compared is still what was there before it.
             Resposta::Sim => {
                 sim = true;
+                // Before the window is back as well: a page that sent the text may have another field there by now.
+                escrito::mudou(shared).await?;
                 trava::volta(shared, vai, de).await?;
+                let began = Instant::now();
+                escrito::mudou(shared).await?;
                 if sends {
-                    let began = Instant::now();
                     escrito::inteiro(shared, None).await?;
                     escrito::confere(shared).await?;
-                    // Something may have come up while the field was read.
-                    if began.elapsed() > trava::AT_ONCE {
-                        trava::volta(shared, vai, de).await?;
-                    }
                 }
+                // Something may have come up while the field was read.
+                if began.elapsed() > trava::AT_ONCE {
+                    trava::volta(shared, vai, de).await?;
+                }
+                // Nothing of the user's text is kept any longer than that.
+                shared.lock().await.mostrado = None;
             }
         }
     }

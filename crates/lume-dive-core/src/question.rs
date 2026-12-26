@@ -22,6 +22,8 @@ pub const FORM_MAX: usize = 240;
 #[serde(rename_all = "snake_case")]
 pub enum Does {
     Send,
+    /// The same, where the window does not tell what stands in its field: the user looks there first.
+    SendUnseen,
     Close,
     /// A press, whatever comes of it.
     Press,
@@ -193,6 +195,7 @@ pub mod pt {
 
     pub const YES: &str = "Sim";
     pub const NO: &str = "Não";
+    const UNSEEN: &str = "Não consigo ler o texto desta janela. Confira antes:";
     pub const FIELD: &str = "não, ou outro pedido";
     /// A yes that was written.
     pub const ONLY_BY_A_CLICK: &str = "Para autorizar, clique no botão com o mouse, o touchpad ou o dedo.";
@@ -247,6 +250,11 @@ pub mod pt {
             }
             (Does::Close, None) => format!("Fecho a janela {}", question.which.as_ref().map_or_else(|| named("sem título"), |window| which(&what, window))),
             (Does::Close, Some(keys)) => format!("Aperto {keys} e fecho {}", named("o que está na frente")),
+            (Does::SendUnseen, Some(_)) => format!("{UNSEEN} envio o que está em {}", named("um campo sem nome")),
+            (Does::SendUnseen, None) => {
+                let inside = Some(quoted(&question.inside, TEXT_MAX)).filter(|inside| !inside.is_empty());
+                format!("{UNSEEN} clico em {}{}", named("algo que não sei o que é"), inside.map(|inside| format!(", com o texto «{inside}»")).unwrap_or_default())
+            }
             (Does::Send, Some(_)) => match question.text.as_deref().map(|text| quoted(text, FORM_MAX)) {
                 Some(text) if !text.is_empty() => format!("Envio «{text}» em {}", named("um campo sem nome")),
                 None if question.code => format!("Envio o código que está em {}", named("um campo sem nome")),
@@ -376,6 +384,7 @@ pub mod pt {
                 format!("{what} em {}? Aqui pode ser um terminal, e o que está escrito pode rodar como comando.{}", named("uma página sem nome"), site_of(question))
             }
             InApp::PressBlind => match keys_of(question) {
+                Some(keys) if question.text.is_some() => format!("{UNSEEN} aperto {keys} em {}?", named("algo que não é uma janela")),
                 Some(keys) => format!("Aperto {keys} em {}? Não sei o que isso faz ali.", named("algo que não é uma janela")),
                 None => format!("Clico num ponto de {}? Não sei o que há ali.", named("algo que não é uma janela, como a barra")),
             },
@@ -626,6 +635,11 @@ mod tests {
         assert_eq!(send.line(), "Clico em «Enviar» e envio «Mensagem: Chego às 8»? · loja.exemplo.com");
         let unread = Question { text: Some(String::new()), ..send.clone() };
         assert_eq!(unread.line(), "Clico em «Enviar» e envio um texto que não consegui ler? · loja.exemplo.com");
+        let unseen = Question { does: Does::SendUnseen, ..unread.clone() };
+        assert_eq!(unseen.line(), "Não consigo ler o texto desta janela. Confira antes: clico em «Enviar»? · loja.exemplo.com");
+        assert_eq!(Question { what: "Mensagem".into(), keys: Some("Return".into()), ..unseen }.line(), "Não consigo ler o texto desta janela. Confira antes: envio o que está em «Mensagem»? · loja.exemplo.com");
+        let blind = Question { does: Does::InApp(InApp::PressBlind), what: "Papo".into(), keys: Some("Enter".into()), site: Vec::new(), ..unread.clone() };
+        assert_eq!(blind.line(), "Não consigo ler o texto desta janela. Confira antes: aperto Enter em «Papo»?");
         let code = Question { code: true, ..send.clone() };
         assert_eq!(code.line(), "Clico em «Enviar» e envio «Mensagem: Chego às 8» e um código? · loja.exemplo.com");
         assert_eq!(Question { text: None, ..code.clone() }.line(), "Clico em «Enviar» e envio um código? · loja.exemplo.com");

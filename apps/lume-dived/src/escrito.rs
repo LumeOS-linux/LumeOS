@@ -34,6 +34,76 @@ const SHORT: usize = 8;
 const OTHER_TEXT: &str = "não foi feito: the field does not hold the text that was written in it";
 const NOT_SENT: &str = "Não enviei: o campo não tem o texto que escrevi. Confira na tela.";
 
+/// For the model as well, after a yes.
+const TEXT_CHANGED: &str = "não foi feito: what stands in the field changed while the user was asked, so the yes was for another text";
+const TEXT_LOST: &str = "não foi feito: the field told what stands in it before the user was asked, and does not any more";
+const SAYS_CHANGED: &str = "Parei: o texto do campo mudou enquanto eu esperava a sua resposta, e eu não fiz este envio. Confira na tela.";
+const SAYS_LOST: &str = "Parei: deixei de conseguir ler o texto do campo enquanto esperava a sua resposta, e eu não fiz este envio. Confira na tela.";
+
+/// The field that has the keyboard when the user is asked, and what it held once it was at rest. An editor makes signs, pictures and lines of its own
+/// of what was written, so it is compared with itself, and not with what the Dive wrote.
+pub(crate) struct Mostrado {
+    field: Olhar,
+    says: String,
+}
+
+/// To call when it is known that the user will be asked about something that may send, and before they are.
+pub(crate) async fn mostra(shared: &Arc<Mutex<SharedState>>) {
+    const RESTS_FOR: Duration = Duration::from_millis(100);
+    const RESTS_IN: Duration = Duration::from_millis(600);
+    let now = Antes::le(shared).await.olhar().filter(|now| now.campo().is_some());
+    let (client, field) = {
+        let mut st = shared.lock().await;
+        st.mostrado = None;
+        // Where a button has the keyboard the text is in the one that the Dive wrote in.
+        (st.scene_client.clone(), now.or_else(|| st.escrito.as_ref().and_then(|one| one.field(st.turns))))
+    };
+    let Some(field) = field else { return };
+    let began = Instant::now();
+    let mut held: Option<(String, Instant)> = None;
+    loop {
+        if let Some(says) = tokio::time::timeout(COMES_IN, client.text_at(&field)).await.ok().flatten()
+            && held.as_ref().is_none_or(|(was, _)| signs(was) != signs(&says))
+        {
+            held = Some((says, Instant::now()));
+        }
+        let is_over = held.as_ref().map_or(began.elapsed() >= COMES_IN, |(_, since)| since.elapsed() >= RESTS_FOR || began.elapsed() >= RESTS_IN);
+        if is_over {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shared.lock().await.mostrado = held.map(|(says, _)| Mostrado { field, says });
+}
+
+/// To call after the yes: that field, whatever has the keyboard now, has to hold the same, or just what the Dive wrote, whose last letters may have
+/// come late. The user may have typed there while they were asked, and sent it by their own hand. One that never told goes as it went.
+pub(crate) async fn mudou(shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+    let began = Instant::now();
+    let (client, field, was, wrote) = {
+        let st = shared.lock().await;
+        let Some(shown) = &st.mostrado else { return Ok(()) };
+        let wrote = st.escrito.as_ref().filter(|one| one.turn == st.turns && one.olhar.same_place(&shown.field)).and_then(|one| Some((one.before.clone()?, one.text.clone())));
+        (st.scene_client.clone(), shown.field.clone(), at_its_end(&shown.says), wrote)
+    };
+    loop {
+        let now = tokio::time::timeout(COMES_IN, client.text_at(&field)).await.ok().flatten();
+        if now.as_ref().is_some_and(|now| at_its_end(now) == was || wrote.as_ref().is_some_and(|(before, text)| is_just(before, text, now))) {
+            return Ok(());
+        }
+        if began.elapsed() >= COMES_IN {
+            trace::emit("direct.asked_text", json!({ "is": if now.is_some() { "other" } else { "untold" } }));
+            return Err(if now.is_some() { TEXT_CHANGED } else { TEXT_LOST }.into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// [`signs`], without the empty line that an editor puts at the end. A space there may be a picture that the user chose, which has no letters.
+fn at_its_end(text: &str) -> Vec<char> {
+    signs(text.trim_end_matches(['\n', '\u{200b}', '\u{feff}']))
+}
+
 /// What the Dive wrote in the field that has the keyboard, since it held `before`.
 pub(crate) struct Escrito {
     turn: u64,
@@ -313,7 +383,7 @@ fn is_just(before: &str, text: &str, now: &str) -> bool {
 
 /// What the user reads when `why` ends the task.
 pub(crate) fn acaba(why: &str) -> Option<&'static str> {
-    why.contains(OTHER_TEXT).then_some(NOT_SENT)
+    [(OTHER_TEXT, NOT_SENT), (TEXT_CHANGED, SAYS_CHANGED), (TEXT_LOST, SAYS_LOST)].into_iter().find(|(known, _)| why.contains(known)).map(|(_, says)| says)
 }
 
 fn letters(text: &str) -> Vec<char> {
@@ -470,7 +540,7 @@ mod tests {
     async fn an_enter_sends_only_what_the_user_said_yes_to() {
         const TEXT: &str = "type \"o pagamento sai na sexta\"\npress enter\n";
         type Says = fn(&str, Option<Duration>) -> Option<String>;
-        let cases: [(&str, &str, Says, usize); 9] = [
+        let cases: [(&str, &str, Says, usize); 10] = [
             ("same", TEXT, |typed, _| Some(typed.into()), 1),
             ("draft", TEXT, |typed, _| Some(format!("Ana, {typed}")), 1),
             ("untold", TEXT, |_, _| None, 1),
@@ -479,17 +549,152 @@ mod tests {
             ("lost-its-end", TEXT, |typed, yes| Some(if yes.is_some() { typed.chars().take(12).collect() } else { typed.into() }), 0),
             ("another", TEXT, |typed, yes| Some(if yes.is_some() { "não paga ninguém ainda".into() } else { typed.into() }), 0),
             ("another-hand", TEXT, |typed, yes| Some(if yes.is_some() { typed.replace("sai", "não sai") } else { typed.into() }), 0),
+            // It was so when the user was asked, and they saw a part of it.
+            ("lost-at-once", TEXT, |typed, _| Some(typed.chars().take(12).collect()), 0),
             // A key of the model may have erased it all.
             ("a-key-since", "type \"o pagamento sai na sexta\"\npress backspace\npress enter\n", |typed, _| Some(typed.chars().take(4).collect()), 1),
         ];
         for (name, reply, says, enters) in cases {
             let (summary, sent) = sends(name, reply, None, says).await;
             assert_eq!(sent, enters, "{name}: {summary}");
-            assert_eq!(summary == NOT_SENT, enters == 0, "{name}: {summary}");
+            assert_eq!(summary == NOT_SENT, name == "lost-at-once", "{name}: {summary}");
+            assert_eq!(summary == SAYS_CHANGED, enters == 0 && name != "lost-at-once", "{name}: {summary}");
         }
     }
 
     /// The field took its time, and a box came up meanwhile: the Enter would be for that one.
+    /// How the Dive sends in [`asked_of`].
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum By {
+        Enter,
+        /// On "Enviar", or on a button that has no name.
+        Click(&'static str),
+        /// By the line break at the end of a text that is not written yet.
+        Text,
+    }
+
+    /// What a field holds, by what the Dive typed so far and whether the user said yes already.
+    type Holds = fn(&str, bool) -> Option<String>;
+
+    /// A field that tells its text by its parts alone, or `is_plain`: the first question gets a yes, and the next ones a no. The questions, how often
+    /// something went out that may send, the letters that were typed, and the end.
+    async fn asked_of(name: &str, by: By, holds: Holds, is_plain: bool) -> (Vec<String>, usize, String, String) {
+        const SITE: &str = "https://conversa.com/a";
+        let name = format!("mudou-{name}");
+        let first: &[&str] = match by {
+            By::Enter => &["type \"abcdefghi\"\npress enter\n"],
+            By::Click(_) => &["type \"abcdefghi\"\n"],
+            By::Text => &["type \"abcdefghi\\n\"\n"],
+        };
+        let done: &[&str] = &["done \"Enviei.\"\n"];
+        let click: &[&str] = &["click 160 30\n"];
+        let replies: Vec<&[&str]> = if let By::Click(_) = by { vec![first, click, done, done, done] } else { vec![first, done, done, done] };
+        let (_cli, mind) = direct::tests::writes(&name, &replies, false);
+        let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+        let mut cards = {
+            let mut st = shared.lock().await;
+            st.config.asks = lume_dive_core::config::Asks::Always;
+            confirm::tests::cards(&st)
+        };
+        let field = || Element { id: 1, role: "entry", states: 1 << crate::scene::STATE_EDITABLE | 1 << crate::scene::STATE_FOCUSED, page: Some(1.0), ..element("Mensagem", 100.0, 100.0, false) };
+        actions::tests::describe_app(move || {
+            let mut cena = Scene::empty(1, None, "");
+            let button = Element { id: 2, page: Some(1.0), ..element(if let By::Click(name) = by { name } else { "Enviar" }, 300.0, 50.0, false) };
+            (cena.window_id, cena.app_id, cena.elements) = ("1".into(), "firefox".into(), vec![field(), button]);
+            cena
+        });
+        OLHAR.set(Some(Box::new(move |id| Some(mostra(id, Some(SITE), Some(&field()), &[])))));
+        crate::scene::tests::ADDRESS.set(Some(SITE));
+        let yes = std::rc::Rc::new(std::cell::Cell::new(false));
+        let says = |seen: &Arc<std::sync::Mutex<Vec<serde_json::Value>>>| {
+            let (said, sent) = (std::rc::Rc::clone(&yes), Arc::clone(seen));
+            move || holds(&direct::tests::sent(&sent).iter().filter_map(direct::tests::typed).collect::<String>(), said.get())
+        };
+        SAYS.set(Some(Box::new(says(&seen))));
+        if is_plain {
+            crate::scene::tests::FIELD.set(Some(Box::new(says(&seen))));
+        }
+        let mut lines = Vec::new();
+        let summary = {
+            let mut ended = std::pin::pin!(direto::tests::ends(&shared, task));
+            loop {
+                tokio::select! {
+                    (_, _, summary) = &mut ended => break summary,
+                    Some((question, answer)) = cards.recv() => {
+                        lines.push(question.line());
+                        tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
+                        yes.set(true);
+                        answer.send(lines.len() == 1).unwrap();
+                    }
+                }
+            }
+        };
+        (SAYS.take(), OLHAR.take(), crate::scene::tests::FIELD.take());
+        crate::scene::tests::ADDRESS.set(None);
+        actions::tests::describe_screen(None);
+        let ops = direct::tests::sent(&seen);
+        let acts = ops.iter().filter(|op| op["type"] == "pointer_click" || op["type"] == "key_combo").count();
+        (lines, acts, ops.iter().filter_map(direct::tests::typed).collect(), summary)
+    }
+
+    /// The user types in the field while they are asked, or sends the text by their own hand and begins another: the yes was for what stood there.
+    /// It is compared with itself, for an editor makes something else of what was written, and what only comes late is no change.
+    #[tokio::test]
+    async fn a_yes_is_for_the_text_that_stood_there_when_it_was_asked_for() {
+        const CHANGES: [(&str, Holds); 7] = [
+            ("begins", |typed, yes| Some(if yes { format!("nao{typed}") } else { typed.into() })),
+            ("amid", |typed, yes| Some(if yes { typed.replace("def", "dnaoef") } else { typed.into() })),
+            ("ends", |typed, yes| Some(if yes { format!("{typed}nao") } else { typed.into() })),
+            // A picture has no letters, and stands beside the text.
+            ("picture", |typed, yes| Some(if yes { format!("{typed} ") } else { typed.into() })),
+            ("sent", |typed, yes| Some(if yes { String::new() } else { typed.into() })),
+            ("another", |typed, yes| Some(if yes { "bom dia, Bia".into() } else { typed.into() })),
+            ("untold-now", |typed, yes| (!yes).then(|| typed.into())),
+        ];
+        const STAYS: [(&str, Holds); 5] = [
+            ("same", |typed, _| Some(typed.into())),
+            ("late", |typed, yes| Some(if yes { typed.into() } else { typed.chars().take(5).collect() })),
+            ("a-line", |typed, yes| Some(if yes { format!("{typed}\n") } else { typed.into() })),
+            ("otherwise", |typed, _| Some(format!("Ana, {}\u{a0}!", typed.to_uppercase()))),
+            ("never-told", |_, _| None),
+        ];
+        let mut wrong = Vec::new();
+        for by in [By::Enter, By::Click("Enviar"), By::Click("")] {
+            for (name, holds) in CHANGES {
+                let (lines, acts, typed, summary) = asked_of(&format!("{by:?}-{name}").replace(['(', ')', '"'], "-"), by, holds, false).await;
+                let reads = if name == "untold-now" { SAYS_LOST } else { SAYS_CHANGED };
+                if (lines.len(), acts, typed.as_str(), summary.as_str()) != (1, 0, "abcdefghi", reads) {
+                    wrong.push(format!("{by:?} {name}: {lines:?}, {acts}, {typed:?}: {summary}"));
+                }
+            }
+            for (name, holds) in STAYS {
+                let (lines, acts, _, summary) = asked_of(&format!("{by:?}-{name}").replace(['(', ')', '"'], "-"), by, holds, false).await;
+                // Where nobody can read it the question says so, and the end does not say what went out. Of a button without a name it is not known that it sends.
+                let is_unseen = name == "never-told" && by != By::Click("");
+                let says_so = lines.first().is_some_and(|line| line.starts_with("Não consigo ler o texto desta janela. Confira antes: "));
+                if (lines.len(), acts, says_so) != (1, 1, is_unseen) || is_unseen && summary.contains("Enviei") {
+                    wrong.push(format!("{by:?} {name}: {lines:?}, {acts}: {summary}"));
+                }
+            }
+            // One that tells its text as a whole is asked about once more, for what stands there now.
+            if by != By::Click("") {
+                let (lines, acts, _, summary) = asked_of(&format!("{by:?}-plain").replace(['(', ')', '"'], "-"), by, CHANGES[2].1, true).await;
+                if (lines.len(), acts) != (2, 0) {
+                    wrong.push(format!("{by:?} plain: {lines:?}, {acts}: {summary}"));
+                }
+            }
+        }
+        // It would go out behind what the user wrote there.
+        const BEFORE_IT: [(&str, Holds, bool); 2] = [("before-it", |_, yes| Some(if yes { "nao".into() } else { String::new() }), false), ("nothing-before", |typed, _| Some(typed.into()), true)];
+        for (name, holds, goes) in BEFORE_IT {
+            let (lines, _, typed, summary) = asked_of(name, By::Text, holds, false).await;
+            if (lines.len(), typed.starts_with("abcdefghi"), summary == SAYS_CHANGED) != (1, goes, !goes) {
+                wrong.push(format!("{name}: {lines:?}, {typed:?}: {summary}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
     #[tokio::test]
     async fn what_comes_up_while_the_field_is_read_gets_no_enter() {
         const TEXT: &str = "type \"o pagamento sai na sexta\"\npress enter\n";

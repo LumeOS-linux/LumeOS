@@ -75,6 +75,31 @@ pub(crate) fn nobody_can(why: &str) -> Option<&'static str> {
 const NOT_SENT: &str = ". The Dive did not send it, and the request ends here";
 const NO_ENTER: &str = ". The Dive did not press Enter, and the request ends here";
 
+/// Whether `op` presses a button, by a click or by the key that does it for the one that has the keyboard.
+fn presses(op: &DiveInputOp) -> bool {
+    match op {
+        DiveInputOp::PointerClick { .. } => true,
+        DiveInputOp::KeyCombo { keys } => keys.last().is_some_and(|key| key.as_str() == "space"),
+        _ => false,
+    }
+}
+
+/// Whether `vai` may send what stands in a field, as the Dive knows it: a button without a name may be the one that does.
+fn may_send(vai: &Vai<'_>, kind: Kind) -> bool {
+    match vai {
+        Vai::Entrada { janela, .. } | Vai::Texto { janela, .. } if *janela == SCREEN => false,
+        Vai::Entrada { ops, .. } => kind == Kind::Send || crate::escrito::envia(ops) || kind == Kind::Other && ops.iter().any(presses),
+        Vai::Texto { .. } => kind == Kind::Send,
+        _ => false,
+    }
+}
+
+/// What the user reads at the end when `asked` went out, and nobody could read the text that it sends.
+fn unseen(asked: &Subject) -> Option<String> {
+    let name = Some(quoted(&asked.name, 60)).filter(|name| !name.is_empty()).map(|name| format!(" em «{name}»")).unwrap_or_default();
+    (asked.kind == Kind::Send && asked.text == confirm::Text::Unseen).then(|| format!("{}{name}; confira se saiu.", if asked.keys.is_some() { "Apertei Enter" } else { "Cliquei" }))
+}
+
 /// `why` of the question about `vai`, with what did not go out. What the user typed meanwhile went to the window behind the question, and may
 /// have sent the same thing: a model that sees it there would say that it sent it.
 fn without_a_yes(vai: &Vai<'_>, kind: Kind, why: String) -> String {
@@ -175,7 +200,7 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
     }
     let kind = first.kind;
     let first = &std::sync::Mutex::new(Some(first));
-    confirm::until_done(shared, |yes: Option<Yes>| {
+    let said: Result<Resposta, String> = confirm::until_done(shared, |yes: Option<Yes>| {
         let known = first.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         async move {
             let now = match known {
@@ -187,14 +212,25 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
             };
             match (now, yes) {
                 (Some(now), Some(yes)) if yes.covers(&now) => Ok(Try::Done(Resposta::Sim)),
-                (Some(now), _) => Ok(Try::Asks(now)),
+                (Some(now), _) => {
+                    if may_send(vai, now.kind) {
+                        crate::escrito::mostra(shared).await;
+                    } else {
+                        shared.lock().await.mostrado = None;
+                    }
+                    shared.lock().await.sem_ver = unseen(&now);
+                    Ok(Try::Asks(now))
+                }
                 // It is another screen when what was asked about needs no question any more.
                 (None, _) => Err(CHANGED.to_string()),
             }
         }
     })
-    .await
-    .map_err(|why| without_a_yes(vai, kind, why))
+    .await;
+    if said.is_err() {
+        shared.lock().await.mostrado = None;
+    }
+    said.map_err(|why| without_a_yes(vai, kind, why))
 }
 
 /// Whether the page of the window `id` is the drawing site itself. It was read right before an act of a scene, and before the first one
@@ -823,7 +859,11 @@ impl Seen {
             Weight::Asks(kind) => kind,
         };
         let (Some(window), Some(scene)) = (&self.window, &self.scene) else {
-            return self.own(InApp::PressBlind, kind, (self.title(), String::new(), None), ops, Some(said)).await.map(Some);
+            let mut blind = self.own(InApp::PressBlind, kind, (self.title(), String::new(), None), ops, Some(said)).await?;
+            if kind == Kind::Send && self.window.is_some() {
+                blind.text = confirm::Text::Unseen;
+            }
+            return Ok(Some(blind));
         };
         let element = self.focused();
         let text = match element {
@@ -2338,6 +2378,16 @@ pub(crate) mod tests {
             }
             assert_eq!(without_a_yes(&vai, kind, CHANGED.into()), CHANGED, "there was a yes");
         }
+    }
+
+    #[test]
+    fn what_may_send_a_text_is_compared_with_it() {
+        let free = Presas::default();
+        let click = vec![DiveInputOp::PointerClick { x: Some(1.0), y: Some(1.0), button: DiveMouseButton::Left, count: 1 }];
+        for (ops, kind, janela, is) in [(combo(&["Return"]), Kind::Other, "1", true), (combo(&["ctrl", "Return"]), Kind::Send, "1", true), (click.clone(), Kind::Send, "1", true), (click.clone(), Kind::Other, "1", true), (combo(&["space"]), Kind::Other, "1", true), (click, Kind::Erase, "1", false), (combo(&["ctrl", "v"]), Kind::Other, "1", false), (combo(&["Return"]), Kind::Send, SCREEN, false)] {
+            assert_eq!(may_send(&Vai::Entrada { ops: &ops, presas: &free, janela }, kind), is, "{ops:?} {kind:?} {janela}");
+        }
+        assert!(may_send(&Vai::Texto { tudo: "oi\n", presas: &free, janela: "1" }, Kind::Send) && !may_send(&Vai::Texto { tudo: "oi", presas: &free, janela: "1" }, Kind::Other));
     }
 
     /// To end a program is asked every time. The yes is for these windows, and a no ends the request.

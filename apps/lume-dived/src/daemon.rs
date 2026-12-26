@@ -276,6 +276,10 @@ pub(crate) struct SharedState {
     pub(crate) vazio: Option<crate::tecla::Vazio>,
     /// What the Dive wrote in the field that has the keyboard.
     pub(crate) escrito: Option<crate::escrito::Escrito>,
+    /// What the user is asked about, or said yes to last: the field, and what it held then.
+    pub(crate) mostrado: Option<crate::escrito::Mostrado>,
+    /// The act that they were asked about sends a text that nobody could read: what they read when it went out.
+    pub(crate) sem_ver: Option<String>,
     /// The text that has to be whole in its field before an Enter goes there.
     pub(crate) primeiro: Option<crate::escrito::Primeiro>,
     /// The text that broke off, for the request after that one.
@@ -534,6 +538,8 @@ impl SharedState {
             next_tecla: None,
             vazio: None,
             escrito: None,
+            mostrado: None,
+            sem_ver: None,
             primeiro: None,
             meio: None,
             lancador: None,

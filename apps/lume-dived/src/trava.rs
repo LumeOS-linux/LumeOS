@@ -1141,6 +1141,7 @@ pub(crate) mod tests {
             });
             crate::scene::tests::OLHAR.set(Some(Box::new(move |id| Some(mostra(id, SITE, Some(&has()), &[])))));
             crate::scene::tests::ADDRESS.set(SITE);
+            crate::scene::tests::SAYS.set(Some(Box::new(|| Some("Ana".into()))));
             let answers = async {
                 let Ok(Some((question, says))) = tokio::time::timeout(Duration::from_secs(8), cards.recv()).await else { return false };
                 assert!(question.line().starts_with("Envio o que está em «Nome»?"), "{name}: {}", question.line());
@@ -1167,8 +1168,10 @@ pub(crate) mod tests {
             // What was turned down before it went is neither counted nor in doubt.
             let batches = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").count() as u64;
             assert_eq!(shared.lock().await.sent(), batches, "{name}");
-            assert!(!summary.to_lowercase().contains("confira na tela"), "{name}: {summary}");
+            assert_eq!(summary.contains("eu não fiz este envio"), enters == 0, "{name}: {summary}");
+            assert!(enters == 0 || !summary.to_lowercase().contains("confira na tela"), "{name}: {summary}");
         }
+        crate::scene::tests::SAYS.take();
     }
 
     /// A form in one reply, as the model is told to write it: each field gets the keyboard by the click on it. The key that ends it is of a

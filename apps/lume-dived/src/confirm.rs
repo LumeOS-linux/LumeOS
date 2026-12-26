@@ -354,6 +354,8 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
         (Kind::Send, Some(field)) if field.is_editable() => text_of(client, field, &at.window.title).await,
         // An amount or a name in a form is what it pays, and one that changes takes the yes back.
         (Kind::Send | Kind::Pay, Some(_)) => text_of_form(client, at.scene, &at.window.title).await,
+        // A key goes to a field, and the window does not tell of one.
+        (Kind::Send, None) if at.keys.is_some() => Text::Unseen,
         _ => Text::None,
     };
     let deal = match (at.kind, at.element) {
@@ -418,7 +420,17 @@ async fn is_code(client: &SceneClient, field: &Element, title: &str) -> bool {
 /// `field` is no password: those are refused before anything is asked.
 async fn text_of(client: &SceneClient, field: &Element, title: &str) -> Text {
     let (text, code) = tokio::join!(client.read_text(field), is_code(client, field, title));
-    text.map_or(Text::Unread, |text| Text::Read { fields: vec![Field { name: String::new(), text, code }], unread: false })
+    match text {
+        Some(text) => Text::Read { fields: vec![Field { name: String::new(), text, code }], unread: false },
+        None => by_parts(client, &[field]).await,
+    }
+}
+
+/// Of fields that do not tell their text as one: whether their parts do.
+async fn by_parts(client: &SceneClient, fields: &[&Element]) -> Text {
+    const TOLD_IN: Duration = Duration::from_millis(300);
+    let tell = join_all(fields.iter().map(|field| tokio::time::timeout(TOLD_IN, client.text_in(&field.obj)))).await;
+    if tell.into_iter().any(|says| says.is_ok_and(|says| says.is_some())) { Text::Unread } else { Text::Unseen }
 }
 
 /// What stands in the fields that a "Send" button may send: nobody says which ones it takes. A password or the
@@ -444,7 +456,7 @@ async fn text_of_form(client: &SceneClient, scene: &Scene, title: &str) -> Text 
         }
     }
     match (found.is_empty(), unread) {
-        (true, true) => Text::Unread,
+        (true, true) => by_parts(client, &fields).await,
         (true, false) => Text::None,
         _ => Text::Read { fields: found, unread },
     }
@@ -488,7 +500,10 @@ pub enum Text {
     /// Nothing is sent.
     #[default]
     None,
+    /// It is made of parts, and the question does not show them.
     Unread,
+    /// Not even by its parts.
+    Unseen,
     /// `unread` when there are more fields than these.
     Read { fields: Vec<Field>, unread: bool },
 }
@@ -539,6 +554,7 @@ impl std::fmt::Debug for Text {
         f.write_str(match self {
             Self::None => "None",
             Self::Unread => "Unread",
+            Self::Unseen => "Unseen",
             Self::Read { .. } => "Read(..)",
         })
     }
@@ -549,7 +565,7 @@ impl Text {
     fn shown(&self) -> Option<String> {
         let (fields, unread) = match self {
             Self::None => return None,
-            Self::Unread => return Some(String::new()),
+            Self::Unread | Self::Unseen => return Some(String::new()),
             Self::Read { fields, unread } => (fields, unread),
         };
         let (vital, others): (Vec<&Field>, Vec<&Field>) = fields.iter().filter(|field| !field.code).partition(|field| field.is_vital());
@@ -892,6 +908,10 @@ impl Yes {
     pub fn covers(&self, now: &Subject) -> bool {
         // Whether another one has the same name, or it was asked before, only decides what is shown.
         let mut asked = Subject { alike: now.alike, again: now.again, title: now.title.clone(), ..self.0.clone() };
+        // A slow window tells of the parts one time and not the other. What stands in them is compared in `escrito.rs`.
+        if [&asked.text, &now.text].into_iter().all(|text| matches!(text, Text::Unread | Text::Unseen)) {
+            asked.text = now.text.clone();
+        }
         if now.goes_where(&self.0) {
             (asked.near, asked.heads, asked.about) = (now.near.clone(), now.heads.clone(), now.about.clone());
         }
@@ -1303,6 +1323,7 @@ fn question(id: u64, subject: &Subject) -> Question {
             // What it does is no more than the model says of it.
             _ if subject.guess => Does::Press,
             _ if closes => Does::Close,
+            Kind::Send if subject.text == Text::Unseen => Does::SendUnseen,
             Kind::Send => Does::Send,
             _ => Does::Press,
         },

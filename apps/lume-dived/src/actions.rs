@@ -11192,7 +11192,7 @@ pub(crate) mod tests {
                     assert_eq!(read_before(&shared, "Enviar").await, "Clico em «Enviar» e envio «Mensagem: Chego às 8»?");
                     new_request(&shared).await;
                     desk.lock().unwrap().widgets[0].readable = false;
-                    assert_eq!(read_before(&shared, "Enviar").await, "Clico em «Enviar» e envio um texto que não consegui ler?");
+                    assert_eq!(read_before(&shared, "Enviar").await, "Não consigo ler o texto desta janela. Confira antes: clico em «Enviar»?");
                 });
             }
 
