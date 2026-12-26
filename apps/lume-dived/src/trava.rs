@@ -1379,7 +1379,7 @@ pub(crate) mod tests {
         use crate::confirm;
         const OTHER: Option<&str> = Some("https://site.com/b");
         let of = |address, has: Option<&Element>| Some(crate::scene::tests::of_a_browser(mostra("1", address, has, &[])));
-        for (name, was, then, writes, goes) in [
+        for (name, was, then, (writes, is_drawn), goes) in [
             ("same", of(SITE, None), of(SITE, None), true),
             ("page", of(SITE, None), of(OTHER, None), false),
             ("lost-address", of(SITE, None), of(None, None), false),
@@ -1400,10 +1400,12 @@ pub(crate) mod tests {
             ("silent-address-came", None, None, false),
         ]
         .into_iter()
-        .flat_map(|case| [(case.clone(), false), (case, true)])
-        .map(|((name, was, then, goes), writes)| (name, was, then, writes, goes && !(writes && name.contains("title"))))
+        .flat_map(|case| [(false, false), (true, false), (false, true), (true, true)].map(|how| (case.clone(), how)))
+        .map(|((name, was, then, goes), (writes, is_drawn))| (name, was, then, (writes, is_drawn), goes && !(writes && name.contains("title"))))
         {
-            let (shared, tela, sock, _) = vista(&format!("yes-{name}-{writes}"), was).await;
+            let (shared, tela, sock, _) = vista(&format!("yes-{name}-{writes}-{is_drawn}"), was).await;
+            // On a drawing one line is asked about as well.
+            crate::scene::tests::SPOT.set(if is_drawn { crate::scene::Spot::Drawing(crate::scene::Site::Other) } else { crate::scene::Spot::Told });
             let talk = |title: &str, front: &str| {
                 let mut now = janelas(front);
                 now.windows[0].title = title.into();
@@ -1419,7 +1421,7 @@ pub(crate) mod tests {
             let mut cards = confirm::tests::cards(&*shared.lock().await);
             let keys = [DiveInputOp::KeyCombo { keys: vec!["Return".into()] }];
             let presas = Presas::default();
-            let vai = if writes { Vai::Texto { tudo: "oi\ntudo bem?", presas: &presas, janela: "1" } } else { Vai::Entrada { ops: &keys, presas: &presas, janela: "1" } };
+            let vai = if writes { Vai::Texto { tudo: if is_drawn { "oi" } else { "oi\ntudo bem?" }, presas: &presas, janela: "1" } } else { Vai::Entrada { ops: &keys, presas: &presas, janela: "1" } };
             let asked = std::cell::Cell::new(0);
             let answers = async {
                 while let Some((_, says)) = cards.recv().await {
@@ -1446,12 +1448,13 @@ pub(crate) mod tests {
                 () = answers => unreachable!(),
             };
             let first = first.map(|_| ());
+            crate::scene::tests::SPOT.set(crate::scene::Spot::Told);
             crate::scene::tests::PAGE.set(None);
             crate::scene::tests::OLHAR.take();
             crate::capture::PICTURE.set(None);
             crate::actions::tests::describe_screen(None);
-            assert_eq!(asked.get(), 1 + usize::from(name.contains("title") && !writes), "{name}, a text: {writes}: {first:?}");
-            assert_eq!(first.is_ok(), goes, "{name}, a text: {writes}: {first:?}");
+            assert_eq!(asked.get(), 1 + usize::from(name.contains("title") && !writes), "{name}, a text: {writes}, on a drawing: {is_drawn}: {first:?}");
+            assert_eq!(first.is_ok(), goes, "{name}, a text: {writes}, on a drawing: {is_drawn}: {first:?}");
             assert!(goes || first.as_ref().is_err_and(|why| why.contains(confirm::CHANGED)), "{name}: {first:?}");
         }
     }
