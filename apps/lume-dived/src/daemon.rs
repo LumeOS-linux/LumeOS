@@ -10167,7 +10167,7 @@ pub(crate) mod tests {
                             _ if off.is_some() => off.unwrap(),
                             _ if text.is_some() => text.unwrap(),
                             Some("dive_acquire") if PUTS_TEXT.lock().unwrap().iter().any(|(at, _)| *at == socket) => {
-                                json!({ "ok": true, "lease_id": id, "features": [&lume_wm::lume_comp::NEEDED[..], &["insert_text"]].concat() })
+                                json!({ "ok": true, "lease_id": id, "features": lume_wm::lume_comp::NEEDED.into_iter().chain(["insert_text"]).collect::<Vec<_>>() })
                             }
                             Some("snapshot") => match screen {
                                 Some(state) => json!({ "ok": true, "state": state }),
