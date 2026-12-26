@@ -338,16 +338,27 @@ struct Holder {
     stop: Arc<AtomicBool>,
     notify: Arc<Notify>,
     device: String,
+    /// Closed when its [`Turn`] is gone.
+    gone: watch::Receiver<()>,
 }
 
-/// A session is over however its task ends: what it left in [`Place`] turns nobody away.
-struct OverOnDrop(Arc<AtomicBool>);
+/// Held by the task of a session from [`take_over`] to its very end. However that ends, the
+/// session is over then: what it left in [`Place`] turns nobody away, and it has let go of
+/// `sidecar.sock`.
+struct Turn {
+    stop: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    _here: watch::Sender<()>,
+}
 
-impl Drop for OverOnDrop {
+impl Drop for Turn {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
+
+/// How long the one before gets to end; it takes some 30 ms. After it, lume-comp has the word.
+const TO_LET_GO: Duration = Duration::from_secs(1);
 
 /// For how long an app that lost its session tries again by itself (60 s), and a little more.
 const OUSTED_FOR: Duration = Duration::from_secs(65);
@@ -665,8 +676,8 @@ where
     // and leaves it alone.
     let transport = settle_transport(&hello);
     let came = peer.transport();
-    let (session_stop, stop_notify) = match take_over(&hello.device_id, transport, came, &active_cancel).await {
-        Ok(session) => session,
+    let turn = match take_over(&hello.device_id, transport, came, &active_cancel).await {
+        Ok(turn) => turn,
         Err(why) => {
             warn!(%peer, device = %hello.device_name, "{why}");
             let mut reject = refusal(String::new(), why);
@@ -678,7 +689,7 @@ where
             return Err(why.into());
         }
     };
-    let _over = OverOnDrop(session_stop.clone());
+    let (session_stop, stop_notify) = (turn.stop.clone(), turn.notify.clone());
 
     // Either side may be the long one: a tablet held upright is 1600x2560.
     let req_w = hello.width.clamp(480, 3840) & !1;
@@ -1830,7 +1841,7 @@ fn remember_size(width: u32, height: u32, scale: f32) {
 }
 
 /// Takes the place of the session that is on, if a connection that came `came` may have it
-/// under `transport` (the choice that holds for its device): that one is stopped, given a moment
+/// under `transport` (the choice that holds for its device): that one is stopped, given [`TO_LET_GO`]
 /// to let go of `sidecar.sock` (lume-comp takes one client at a time), and this one is the one
 /// to stop next. Refused, nothing is touched: the session on goes on.
 ///
@@ -1843,12 +1854,12 @@ async fn take_over(
     transport: Option<crate::transport::TransportChoice>,
     came: crate::transport::Transport,
     active_cancel: &ActiveCancelSlot,
-) -> Result<(Arc<AtomicBool>, Arc<Notify>), &'static str> {
+) -> Result<Turn, &'static str> {
     if let Some(why) = transport.and_then(|c| crate::transport::refusal(c.transport, came)) {
         return Err(why);
     }
-    let session_stop = Arc::new(AtomicBool::new(false));
-    let stop_notify = Arc::new(Notify::new());
+    let (_here, gone) = watch::channel(());
+    let turn = Turn { stop: Arc::default(), notify: Arc::default(), _here };
     let mut place = active_cancel.lock().await;
     let now = tokio::time::Instant::now();
     place.ousted.retain(|_, since| now.duration_since(*since) < OUSTED_FOR);
@@ -1864,16 +1875,18 @@ async fn take_over(
         }
         place.ousted.insert(another, now);
     }
-    let holder = Holder { stop: session_stop.clone(), notify: stop_notify.clone(), device: device.into() };
-    if let Some(prev) = place.on.replace(holder) {
-        let was_stopped = prev.stop.swap(true, Ordering::Relaxed);
+    let holder = Holder { stop: turn.stop.clone(), notify: turn.notify.clone(), device: device.into(), gone };
+    if let Some(mut prev) = place.on.replace(holder) {
+        prev.stop.store(true, Ordering::Relaxed);
         prev.notify.notify_waiters();
         drop(place);
-        if !was_stopped {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+        // Also when it was ending by itself: a device that closes and opens again at once comes
+        // before that one has let go. The channel never carries anything: it only closes.
+        if tokio::time::timeout(TO_LET_GO, prev.gone.changed()).await.is_err() {
+            warn!(device = %prev.device, "the Sidecar session before is slow to end");
         }
     }
-    Ok((session_stop, stop_notify))
+    Ok(turn)
 }
 
 /// The choice of how `hello`'s device comes that holds: the newer of the PC's (`sidecar.json`)
@@ -2485,7 +2498,8 @@ mod tests {
     async fn a_connection_the_wrong_way_leaves_the_session_on_alone() {
         use crate::transport::{Transport, TransportChoice};
         let slot = ActiveCancelSlot::default();
-        let (on_stop, _) = take_over("tab", None, Transport::Usb, &slot).await.expect("nobody on");
+        let before = take_over("tab", None, Transport::Usb, &slot).await.expect("nobody on");
+        let on_stop = before.stop.clone();
         let cable = Some(TransportChoice { transport: Transport::Usb, changed_at_ms: 5 });
 
         let refused = take_over("tab", cable, Transport::Wifi, &slot).await;
@@ -2494,7 +2508,8 @@ mod tests {
         let kept = slot.lock().await.on.as_ref().map(|on| Arc::ptr_eq(&on.stop, &on_stop));
         assert_eq!(kept, Some(true), "still the one to stop next");
 
-        let (taken, _) = take_over("tab", cable, Transport::Usb, &slot).await.expect("by the cable");
+        let turn = take_over("tab", cable, Transport::Usb, &slot).await.expect("by the cable");
+        let taken = turn.stop.clone();
         assert!(on_stop.load(Ordering::Relaxed), "the one before is stopped");
         let now = slot.lock().await.on.as_ref().map(|on| Arc::ptr_eq(&on.stop, &taken));
         assert_eq!(now, Some(true), "the new one is the one to stop next");
@@ -2505,8 +2520,8 @@ mod tests {
         assert!(take_over("tab", auto, Transport::Wifi, &slot).await.is_ok());
     }
 
-    async fn opens(device: &str, slot: &ActiveCancelSlot) -> Result<Arc<AtomicBool>, &'static str> {
-        take_over(device, None, crate::transport::Transport::Wifi, slot).await.map(|(stop, _)| stop)
+    async fn opens(device: &str, slot: &ActiveCancelSlot) -> Result<Turn, &'static str> {
+        take_over(device, None, crate::transport::Transport::Wifi, slot).await
     }
 
     /// Two devices with the Sidecar open do not take the place from each other for ever: the app
@@ -2516,24 +2531,25 @@ mod tests {
         let slot = ActiveCancelSlot::default();
         let phone = opens("phone", &slot).await.unwrap();
         let tab = opens("tab", &slot).await.expect("the last one opened has the place");
-        assert!(phone.load(Ordering::Relaxed));
+        assert!(phone.stop.load(Ordering::Relaxed));
 
-        assert_eq!(opens("phone", &slot).await.unwrap_err(), ANOTHER_DEVICE);
-        assert!(!tab.load(Ordering::Relaxed), "the one on goes on");
+        assert_eq!(opens("phone", &slot).await.err().unwrap(), ANOTHER_DEVICE);
+        assert!(!tab.stop.load(Ordering::Relaxed), "the one on goes on");
 
         let phone = opens("phone", &slot).await.expect("opened again by hand");
-        assert!(tab.load(Ordering::Relaxed));
-        assert_eq!(opens("tab", &slot).await.unwrap_err(), ANOTHER_DEVICE);
-        assert!(!phone.load(Ordering::Relaxed));
+        assert!(tab.stop.load(Ordering::Relaxed));
+        assert_eq!(opens("tab", &slot).await.err().unwrap(), ANOTHER_DEVICE);
+        assert!(!phone.stop.load(Ordering::Relaxed));
     }
 
     /// One device whose link dropped comes back, noticed here (its session over) or not.
     #[tokio::test(start_paused = true)]
     async fn a_device_alone_always_comes_back() {
         let slot = ActiveCancelSlot::default();
+        let mut unnoticed = Vec::new();
         for _ in 0..3 {
-            let unnoticed = opens("phone", &slot).await.expect("back");
-            assert!(!unnoticed.load(Ordering::Relaxed));
+            unnoticed.push(opens("phone", &slot).await.expect("back"));
+            assert!(!unnoticed.last().unwrap().stop.load(Ordering::Relaxed));
         }
         slot.lock().await.on.as_ref().unwrap().stop.store(true, Ordering::Relaxed);
         assert!(opens("phone", &slot).await.is_ok());
@@ -2543,12 +2559,35 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn losing_the_place_is_forgotten() {
         let slot = ActiveCancelSlot::default();
-        opens("phone", &slot).await.unwrap();
-        drop(OverOnDrop(opens("tab", &slot).await.unwrap()));
-        assert!(opens("phone", &slot).await.is_ok(), "the tablet is gone");
+        let _phone = opens("phone", &slot).await.unwrap();
+        drop(opens("tab", &slot).await.unwrap());
+        let _phone = opens("phone", &slot).await.expect("the tablet is gone");
 
-        opens("tab", &slot).await.unwrap();
+        let _tab = opens("tab", &slot).await.unwrap();
         tokio::time::advance(OUSTED_FOR).await;
         assert!(opens("phone", &slot).await.is_ok(), "too long ago to be the app by itself");
+    }
+
+    /// A device that closes and opens again at once: the one before is ending by itself, stopped
+    /// already, and has not let go of `sidecar.sock`. The new one goes on only when it has.
+    #[tokio::test(start_paused = true)]
+    async fn the_next_session_waits_for_the_one_before_to_let_go() {
+        let slot = ActiveCancelSlot::default();
+        let before = opens("tab", &slot).await.unwrap();
+        before.stop.store(true, Ordering::Relaxed);
+        let began = tokio::time::Instant::now();
+        let ends = async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            drop(before);
+        };
+        let (next, ()) = tokio::join!(opens("tab", &slot), ends);
+        let _next = next.unwrap();
+        assert!((40..60).contains(&began.elapsed().as_millis()), "{:?}", began.elapsed());
+
+        // One that never ends does not hold the next for ever.
+        let began = tokio::time::Instant::now();
+        let last = opens("tab", &slot).await.unwrap();
+        assert!(began.elapsed() < TO_LET_GO + Duration::from_millis(10));
+        assert!(!last.stop.load(Ordering::Relaxed));
     }
 }
