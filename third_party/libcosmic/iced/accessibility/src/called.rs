@@ -3,8 +3,9 @@
 //! The number of a widget with no name is of its place: with the first row of
 //! a list gone, the button of the second has the number the first one's had,
 //! and what was asked of the one would be done to the other. One with a name
-//! has a new number in every view. Neither is told: each thing gets a number
-//! of its own, never given to another.
+//! has the same number in every view, and two windows may each have one of
+//! that name. Neither is told: each thing gets a number of its own, never
+//! given to another.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -251,7 +252,7 @@ mod tests {
         }))
     }
 
-    /// Rows with the name of their file: a new number every time.
+    /// Rows with the name of their file.
     fn named(rows: &[&'static str]) -> A11yTree {
         A11yTree::join(rows.iter().map(|file| {
             let id = Id::new(*file);
@@ -298,11 +299,11 @@ mod tests {
         let first = w.say(list(&["a", "b", "c"]));
         let redrawn = w.say(list(&["a", "b", "c"]));
         assert_eq!(told(&first), told(&redrawn));
-        assert_ne!(first, redrawn, "every view numbers them again");
+        assert_eq!(first, redrawn, "and so is the widget that hears of it");
         assert_eq!(told(&w.say(list(&["c", "b"]))), [first[2].0, first[1].0]);
-        // Two of one name are nobody in particular.
-        let twice = w.say(list(&["b", "b"]));
-        assert!(twice[0].0 != twice[1].0 && twice.iter().all(|t| t.0 != first[1].0));
+        // Two of one name are nobody in particular, and nothing is told.
+        let twice = described(ROOT, "w", (99.0, 99.0), list(&["b", "b"]), None);
+        assert!(matches!(twice, Err(crate::described::Wrong::Twice(_))));
     }
 
     /// A row of files: the id is the widget's own, and the file is its node's.

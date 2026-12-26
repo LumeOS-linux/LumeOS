@@ -345,15 +345,30 @@ fn what_is_covered_in_a_list_is_where_the_list_is_scrolled_to() {
     use cosmic::iced::widget::opaque;
     let view = || {
         let plate = widget::column::with_children(vec![widget::Space::new().height(80).into(), opaque(widget::Space::new().width(100).height(40))]);
-        let rows = widget::column::with_children(vec![four(), four()]);
+        let more = ["five", "six", "seven", "eight"].map(block);
+        let rows = widget::column::with_children(vec![four(), widget::column::with_children(more).into()]);
         widget::scrollable(on_one_another(vec![rows.into(), plate.into()])).id(Id::new("list")).height(200).into()
     };
     let (all, is_whole) = clicked(view, 0.0);
-    assert_eq!((names(&all), is_whole), (vec!["one", "two", "four", "one"], true));
+    assert_eq!((names(&all), is_whole), (vec!["one", "two", "four", "five"], true));
     let (all, _) = clicked(view, 50.0);
-    assert_eq!(names(&all), ["two", "four", "one", "two", "three"]);
+    assert_eq!(names(&all), ["two", "four", "five", "six", "seven"]);
     // Little of the first shows now, and its middle is where that is.
     assert_eq!((all[0].1, all[0].2), (0.0, 30.0));
+}
+
+/// Two of one name in a window are no one's: it is not told at all, rather
+/// than have what is asked of the one done to the other.
+#[test]
+fn a_window_with_two_of_one_name_is_not_told() {
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+    for (names, is_told) in [(["one", "two"], true), (["one", "one"], false)] {
+        let view: Element<'static, &'static str> = widget::column::with_children(names.map(block)).into();
+        let mut ui = UserInterface::build(view, Size::new(300.0, 200.0), Cache::default(), &mut renderer);
+        let (tree, focus) = ui.a11y_described(&renderer, mouse::Cursor::Unavailable).expect("no overlay");
+        assert_eq!(described(NodeId(9_000_000_000), "w", (300.0, 200.0), tree, focus.as_ref()).is_ok(), is_told, "{names:?}");
+    }
 }
 
 /// A window with a menu open: only its rows answer, and every one that is told.
