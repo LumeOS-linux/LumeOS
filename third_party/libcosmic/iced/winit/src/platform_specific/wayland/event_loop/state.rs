@@ -1560,7 +1560,7 @@ impl SctkState {
                             positioner.set_size(size.0 as i32, size.1 as i32);
                             existing.data.positioner = Arc::new(positioner);
                             existing.set_size(size.0, size.1, TOKEN_CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-                            _ = send_event(&self.events_sender, &self.proxy,
+                            send_event(&self.events_sender, &self.proxy,
                                 SctkEvent::PopupEvent { variant: crate::sctk_event::PopupEventVariant::Anchored(settings.positioner.anchor_rect), toplevel_id: existing.data.parent.wl_surface().clone(), parent_id: existing.data.parent.wl_surface().clone(), id: existing.popup.wl_surface().clone(), parent_window: existing.data.parent_window });
                             _ = send_event(&self.events_sender, &self.proxy,
                                 SctkEvent::PopupEvent { variant: crate::sctk_event::PopupEventVariant::Size(size.0, size.1), toplevel_id: existing.data.parent.wl_surface().clone(), parent_id: existing.data.parent.wl_surface().clone(), id: existing.popup.wl_surface().clone(), parent_window: existing.data.parent_window });
@@ -1735,7 +1735,7 @@ impl SctkState {
                             // update positioner
                             sctk_popup.data.positioner.set_size(w as i32, h as i32);
                             sctk_popup.popup.reposition(&sctk_popup.data.positioner, TOKEN_CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed));                        let surface = sctk_popup.popup.wl_surface().clone();
-                            _ = send_event(&self.events_sender, &self.proxy,
+                            send_event(&self.events_sender, &self.proxy,
                                 SctkEvent::PopupEvent { variant: crate::sctk_event::PopupEventVariant::Anchored(positioner.anchor_rect), toplevel_id: sctk_popup.data.parent.wl_surface().clone(), parent_id: sctk_popup.data.parent.wl_surface().clone(), id: surface.clone(), parent_window: sctk_popup.data.parent_window });
                             _ = send_event(&self.events_sender, &self.proxy,
                                 SctkEvent::PopupEvent { variant: crate::sctk_event::PopupEventVariant::Size(size.0, size.1), toplevel_id: sctk_popup.data.parent.wl_surface().clone(), parent_id: sctk_popup.data.parent.wl_surface().clone(), id: surface, parent_window: sctk_popup.data.parent_window });

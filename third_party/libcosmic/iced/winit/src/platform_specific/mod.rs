@@ -92,7 +92,7 @@ impl PlatformSpecific {
     ) -> Vec<wayland::popups::Popup> {
         let motions = &self.wayland.motions;
         self.wayland.popups.there(toplevel, |id| {
-            motions.get(&id).is_some_and(|m| m.was_gone())
+            motions.get(&id).is_some_and(wayland::motion::Motions::was_gone)
         })
     }
 
