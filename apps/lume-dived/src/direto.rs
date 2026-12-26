@@ -826,10 +826,39 @@ fn drew_nothing(said: &str) -> String {
 
 /// `so`, which the Dive knows, and then what the model says, unless that is only that all is done.
 fn after_what_is_so(so: &str, said: &str) -> String {
+    if is_bare(said) { so.into() } else { format!("{so} {}", said.trim()) }
+}
+
+/// Whether `said` tells nothing but that all is done.
+fn is_bare(said: &str) -> bool {
     const BARE: &[&str] = &["pronto", "tudo pronto", "esta pronto", "prontinho", "feito", "tudo feito", "esta feito", "terminei", "conclui", "concluido", "tarefa concluida", "finalizado", "tudo certo", "ok", "fim", "done", "all done", "finished",
         "desenhei", "ja desenhei", "desenhei tudo", "desenhado", "esta desenhado", "tudo desenhado", "fiz o desenho", "desenho feito", "desenho pronto", "o desenho esta pronto", "drawn", "drawing done"];
-    if said.trim().is_empty() || BARE.contains(&normalize_pt(said).as_str()) { so.into() } else { format!("{so} {}", said.trim()) }
+    said.trim().is_empty() || BARE.contains(&normalize_pt(said).as_str())
 }
+
+const NOTHING_DONE: &str = "Não mexi em nada.";
+const ONLY_MOVED: &str = "Só movi o ponteiro.";
+
+/// What the user reads when the model ends with `said`, and nothing of the request went out: the Dive knows that much. The answer to a
+/// question is told as it is, and so is a question of the model.
+fn untouched(said: &str, request: &str, moved: bool) -> String {
+    let said = said.trim();
+    let so = if moved { ONLY_MOVED } else { NOTHING_DONE };
+    let orders = crate::proof::asks_to_act(request) && crate::proof::Orders::of(request).acts > 0;
+    match said {
+        _ if is_bare(said) => so.into(),
+        _ if orders && !said.ends_with('?') => format!("{so} {said}"),
+        _ => said.into(),
+    }
+}
+
+/// Whether `act` changes anything: to move, to wait and to let go do not.
+fn does_something(act: &Act) -> bool {
+    !matches!(act, Act::Move { .. } | Act::Wait { .. } | Act::Release { .. } | Act::ReleaseMouse { .. } | Act::ReleaseAll | Act::Say { .. } | Act::Note { .. } | Act::Done { .. })
+}
+
+/// To ask for it again might do it twice. The other ends get [`daemon::MAYBE_DONE`], in `daemon::end_turn`.
+const HALF_DONE: &str = "Não terminei: o último passo pode ter saído em parte. Confira na tela antes de pedir de novo.";
 
 /// Keeps what the model wanted to remember, for a conversation that begins anew. The first stays, for it is most often the plan, and so do
 /// the last ones. A plan that is made anew goes along with the old one.
@@ -1218,6 +1247,10 @@ struct Round {
     drew: bool,
     /// The line that failed may have gone out all the same, whole or in part.
     in_doubt: bool,
+    /// One that changes something went out.
+    did: bool,
+    /// The pointer went somewhere.
+    moved: bool,
     /// Nothing went to the window of this app yet.
     opened: Option<Opened>,
     /// Until the end of the reply, whatever window comes after.
@@ -1361,7 +1394,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     // An act of this request of which nobody knows whether it went out: from then on no question is asked twice.
     let mut in_doubt = false;
     // Whether anything at all went out for this request, or may have.
-    let mut acted = false;
+    let (mut acted, mut moved) = (false, false);
     // Where the app in front takes one: a drawing, from the picture right before it.
     let mut cena: Option<Cena> = None;
     let mut takes_no_scene = false;
@@ -1614,7 +1647,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             break answer;
         };
         in_doubt |= this.in_doubt;
-        acted |= this.in_doubt || !this.ran.is_empty() || cena.as_ref().is_some_and(Cena::began);
+        moved |= this.moved;
+        acted |= this.in_doubt || this.did || cena.as_ref().is_some_and(Cena::began);
         // Whatever way it ended: nothing is held while the model thinks.
         this.let_go = hands.let_go(shared).await.or(this.let_go.take());
         shared.lock().await.times.model(epoch, spent);
@@ -1678,8 +1712,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             return ended(end.0, &end.1);
         }
         if let Some(done) = this.done.as_ref().filter(|_| undone.is_none() && this.is_over()) {
-            if !acted && is_to_draw(request) {
-                return ended(false, &drew_nothing(done));
+            if !acted {
+                return if is_to_draw(request) { ended(false, &drew_nothing(done)) } else { ended(true, &untouched(done, request, moved)) };
             }
             // What the model says of an act of the system it wrote before it was done.
             let of_the_system = sistema::in_one_line(&this.of_the_system);
@@ -1705,6 +1739,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             undone = match which {
                 Undone::Nothing => Some(Undone::Insists),
                 Undone::Insists if only_that => return ended(false, TAKEN),
+                Undone::Insists if shared.lock().await.half => return ended(false, HALF_DONE),
                 Undone::Insists => return ended(false, moving.says(1).unwrap_or("Não terminei: o último passo não saiu.")),
                 Undone::InPart => {
                     told.push_str("If the new picture shows all of the task there without it, write done again.\n");
@@ -1719,6 +1754,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 return match undone {
                     Some(_) => ended(false, &not_ended(&said)),
                     None if !acted && is_to_draw(request) && !said.trim_end().ends_with('?') => ended(false, &drew_nothing(&said)),
+                    None if !acted => ended(true, &untouched(&said, request, moved)),
                     None => ended(true, &said),
                 };
             }
@@ -1847,6 +1883,7 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
         return;
     }
     hands.since = Some(Instant::now());
+    let before = shared.lock().await.sent();
     let tugs = hands.leash.as_ref().and_then(Leash::tugs);
     let went = {
         let mut goes = Box::pin(one(shared, &line.act, hands, scale, scene, this, epoch));
@@ -1868,10 +1905,17 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
     match went {
         Ok(()) => {
             this.keyed |= matches!(line.act, Act::Type { .. } | Act::TypeItem { .. } | Act::Press { .. });
+            this.did |= does_something(&line.act);
+            this.moved |= matches!(line.act, Act::Move { .. });
             this.ran.push(line.said);
         }
         Err(why) => {
             this.in_doubt = !surely_nothing(&why);
+            // What goes by the input says so itself, in `daemon::send_direct`.
+            if this.in_doubt && matches!(line.act, Act::Sys { .. } | Act::Open { .. }) {
+                let mut st = shared.lock().await;
+                st.half |= st.sent() != before;
+            }
             this.broken = Some(format!("{:?} failed: {why}", line.said));
         }
     }
@@ -2887,6 +2931,123 @@ pub(crate) mod tests {
             assert_eq!(clicks, 0, "{name}: the late line of the first one");
             let _ = std::fs::remove_dir_all(at);
         }
+    }
+
+    /// Nothing went out: «Pronto.» is not true, and an answer is.
+    #[test]
+    fn when_nothing_went_out_the_user_reads_so_and_an_answer_is_told_as_it_is() {
+        for (request, said, reads) in [
+            ("abre o menu", "Pronto.", NOTHING_DONE),
+            ("abre o menu", "", NOTHING_DONE),
+            ("abre o menu", "O menu já está aberto.", "Não mexi em nada. O menu já está aberto."),
+            ("escreve oi no bloco de notas", "Escrevi o texto.", "Não mexi em nada. Escrevi o texto."),
+            ("abre o arquivo", "Qual deles?", "Qual deles?"),
+            ("que horas são?", "São 19h20.", "São 19h20."),
+            ("me diz as horas", "São 19h20.", "São 19h20."),
+            ("resume essa página", "É uma receita de pão.", "É uma receita de pão."),
+            ("quanto é 12 vezes 7?", "84.", "84."),
+            ("oi", "Oi! O que você precisa?", "Oi! O que você precisa?"),
+            ("obrigado", "De nada.", "De nada."),
+        ] {
+            assert_eq!(untouched(said, request, false), reads, "{request} / {said}");
+        }
+        assert_eq!(untouched("Pronto.", "põe o mouse em cima do Salvar", true), ONLY_MOVED);
+        assert_eq!(untouched("São 19h20.", "que horas são?", true), "São 19h20.");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_did_nothing_does_not_end_as_done() {
+        for (name, first, reads) in [("nothing-done", "done \"Pronto.\"", NOTHING_DONE), ("nothing-moved", "move 100 50", ONLY_MOVED), ("nothing-said", "say \"Pronto.\"", NOTHING_DONE)] {
+            let (ok, summary, _) = ends_after(name, "1", first, Some("done \"Pronto.\""), false).await;
+            assert_eq!((ok, summary.as_str()), (true, reads), "{name}");
+        }
+    }
+
+    /// A request of which the first reply is `first`, in the window `id`, and each one after it `then`: `None` ends the process, and no
+    /// other one answers. What the user reads, whether it is a success, and how often something went out.
+    async fn ends_after(name: &str, id: &str, first: &str, then: Option<&str>, is_blind: bool) -> (bool, String, u64) {
+        let at = std::env::temp_dir().join(format!("lume-dived-half-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&at);
+        let says = |text: &str| {
+            let text = event(json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": text } }));
+            format!("read -r l\n{text}\nprintf '%s\\n' '{{\"type\":\"result\",\"result\":\"\"}}'\n")
+        };
+        let rest = then.map_or_else(|| "read -r l\nexit 1\n".into(), |then| says(then).repeat(8));
+        let first = says(first).replacen("read -r l\n", &format!("read -r l\nmkdir '{}' 2>/dev/null || exit 1\n", at.display()), 1);
+        let cli = crate::model_cli::tests::FakeCli::saying(name, &format!("{first}{rest}"));
+        let mind = direct::Mind::Lines { config: DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() } };
+        let (shared, seen, task) = direct::tests::turn_of(name, "aperta a tecla", mind).await;
+        {
+            let mut st = shared.lock().await;
+            st.wm_state.windows[0].id = id.into();
+            st.wm_state.focused_window = Some(id.into());
+        }
+        if is_blind {
+            let until = async {
+                while daemon::tests::inputs(&seen) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                crate::capture::PICTURE.set(None);
+            };
+            tokio::time::timeout(Duration::from_secs(20), until).await.expect("the act goes out");
+        }
+        let (_, ok, summary) = ends(&shared, task).await;
+        let _ = std::fs::remove_dir_all(at);
+        let sent = shared.lock().await.sent();
+        (ok, summary, sent)
+    }
+
+    /// Whoever asks for it again might send it twice.
+    #[tokio::test]
+    async fn after_half_a_step_every_end_that_is_no_success_says_so_once() {
+        for (name, then, is_blind) in [
+            ("half-insists", Some("done \"Pronto.\""), false),
+            ("half-says", Some("say \"Não consegui.\""), false),
+            ("half-empty", Some("note \"nada\""), false),
+            ("half-breaks", None, false),
+            ("half-blind", Some("done \"Pronto.\""), true),
+        ] {
+            let (ok, summary, _) = ends_after(name, "half-typed", "press a", then, is_blind).await;
+            println!("{name}: {summary}");
+            assert!(!ok, "{name}: {summary}");
+            assert_eq!(summary.to_lowercase().matches("confira na tela").count(), 1, "{name}: {summary}");
+            assert!(!summary.contains("não saiu"), "{name}: {summary}");
+        }
+    }
+
+    /// The compositor counted that nothing went out, or the Dive itself turned it down.
+    #[tokio::test]
+    async fn after_a_step_that_surely_did_not_go_out_no_end_says_that_it_may_have() {
+        for (name, id, first, then, reads) in [
+            ("none-insists", "grabbed", "click 100 50", "done \"Pronto.\"", "Não terminei: o último passo não saiu."),
+            ("none-empty", "grabbed", "click 100 50", "note \"nada\"", "Parei: não achei o próximo passo."),
+            ("none-outside", "1", "click 4000 50", "done \"Pronto.\"", "Não terminei: o último passo não saiu."),
+        ] {
+            let (ok, summary, _) = ends_after(name, id, first, Some(then), false).await;
+            assert_eq!((ok, summary.as_str()), (false, reads), "{name}");
+        }
+        // a success stays as it is
+        let (ok, summary, sent) = ends_after("none-done", "1", "press a", Some("done \"Pronto.\""), false).await;
+        assert_eq!((ok, summary.as_str(), sent), (true, "Pronto.", 1));
+    }
+
+    /// lume-comp gets it and never answers: it may have gone out, and it goes out once.
+    #[tokio::test]
+    async fn an_enter_without_an_answer_is_told_as_one_that_may_have_gone_out() {
+        let (ok, summary, sent) = ends_after("lost-enter", "silent", "press enter", Some("press enter"), false).await;
+        assert_eq!((ok, sent), (false, 1), "{summary}");
+        assert_eq!(summary, "Parei: perdi o controle da tela. Talvez parte do pedido já tenha sido feita. Confira na tela antes de pedir de novo.");
+    }
+
+    #[tokio::test]
+    async fn a_drag_counts_as_sent_once() {
+        let (sock, _seen) = daemon::tests::fake_comp("direto-drag-counts", "ok");
+        let shared = daemon::tests::acting(&sock);
+        daemon::arm_kill_switch(&shared).await.unwrap();
+        let before = shared.lock().await.sent();
+        let mut hands = Hands::default();
+        hands.drag(&shared, &[(10.0, 10.0), (200.0, 100.0)]).await.unwrap();
+        assert_eq!(shared.lock().await.sent(), before + 1);
     }
 
     /// A screen of 1920x1200 with a browser at `rect`, and what the browser says of itself.

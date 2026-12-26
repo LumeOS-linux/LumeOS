@@ -716,6 +716,7 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
                 // Something of the shell took the letters so far, so there it is reached.
                 let why = if window.as_deref() == Some(SCREEN) && reached_nobody(&why) { "what they went to, as the launcher, closed or lost the keyboard".into() } else { why };
                 (record.end, record.error) = ("refused", Some(why.clone()));
+                shared.lock().await.half |= at > 0 && !is_of_a_scene;
                 return Err(if at == 0 { why } else { format!("only the first {at} of {} characters were typed, and then: {why}", letters.len()) });
             }
         }

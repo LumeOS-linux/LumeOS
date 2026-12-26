@@ -848,6 +848,10 @@ pub(crate) mod tests {
             assert_eq!(was_asked, !is_search, "{name}: {summary}: {asked}");
             assert_eq!(ops.iter().filter_map(|op| op["text"].as_str()).collect::<String>(), "Ana", "{name}: {summary}: {asked}");
             assert_eq!(ops.iter().filter(|op| op["type"] == "key_combo").count(), enters, "{name}: {summary}: {asked}");
+            // What was turned down before it went is neither counted nor in doubt.
+            let batches = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").count() as u64;
+            assert_eq!(shared.lock().await.sent(), batches, "{name}");
+            assert!(!summary.to_lowercase().contains("confira na tela"), "{name}: {summary}");
         }
     }
 

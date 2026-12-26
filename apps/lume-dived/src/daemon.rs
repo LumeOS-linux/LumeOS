@@ -270,6 +270,8 @@ pub(crate) struct SharedState {
     leased_turn: Option<u64>,
     /// The last turn that the direct Dive took: see `direct.rs`.
     pub(crate) direct: Option<u64>,
+    /// An act of the direct Dive in this turn may have gone out in part, or is on its way. See [`end_turn`].
+    pub(crate) half: bool,
     /// lume-comp is not telling the daemon anything: Esc twice would not be heard. So from the start of
     /// the daemon, and whenever the connection is lost, until the first word on the next one.
     pub(crate) deaf: bool,
@@ -493,6 +495,7 @@ impl SharedState {
             left: None,
             leased_turn: None,
             direct: None,
+            half: false,
             stopped_by: None,
             newest_lease: 0,
             windows_news: 0,
@@ -4371,7 +4374,14 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     // Whoever stopped it reads that alone.
     let blind = if stopped.is_none() { crate::a11y::tell_blind(&mut st.a11y_blind, front.as_deref()) } else { None };
     let blind = blind.map(|line| if summary.is_empty() { line } else { format!("{summary}\n{line}") });
+    let half = std::mem::take(&mut st.half);
     let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(went.as_deref()).or(stopped).or(blind.as_deref()).unwrap_or(summary));
+    // Who asks for it again might send it twice. Every end that is no success comes by here. One that was stopped has its own words.
+    let warned = (!ok && half && stopped.is_none() && st.direct == Some(turn) && !summary.to_lowercase().contains("confira na tela")).then(|| {
+        let said = summary.trim_end();
+        format!("{said}{} {MAYBE_DONE}", if said.is_empty() || said.ends_with(['.', '!', '?']) { "" } else { "." })
+    });
+    let summary = warned.as_deref().unwrap_or(summary);
     let way = std::mem::take(&mut st.way);
     let did = if st.direct == Some(turn) { way.line(in_front(&st.wm_state).map(|w| (w.app_id.as_str(), w.title.as_str()))) } else { st.proof.line().unwrap_or_default() };
     let asked = st.asked.clone();
@@ -4637,7 +4647,7 @@ pub(crate) async fn start_prompt_turn(
         }
         let direct = direct.filter(|_| st.acts_on_windows());
         if let Some(allowed) = direct {
-            st.direct = Some(turn);
+            (st.direct, st.half) = (Some(turn), false);
             st.times.routed(epoch, TurnPath::Fast);
             let (cancel_tx, _) = watch::channel(false);
             st.active_cancel = Some(cancel_tx);
@@ -5126,7 +5136,13 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveI
     }
     let sent_at = Instant::now();
     let told = ops.clone();
+    // Whoever stops it meanwhile leaves it so.
+    let half = in_flight(shared, de).await;
+    shared.lock().await.went_out();
     let sent = lease.send(ops, &Pinned::anywhere(id)).await;
+    // Only its own numbers say that nothing of it went out.
+    let nothing = |err: &io::Error| is_elsewhere(err, id) || InputRefused::of(err).is_some_and(|refused| refused.counted && refused.ops_done == 0 && refused.typed == 0);
+    lands(shared, de, half || sent.as_ref().is_err_and(|err| !nothing(err))).await;
     if sent.is_ok() {
         shared.lock().await.presas.follows(&told);
         // A text went out once its last part did, see `direct::write`.
@@ -5138,6 +5154,21 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveI
     let elsewhere = sent.as_ref().err().is_some_and(|err| is_elsewhere(err, id));
     settle_lease(shared, lease, &sent).await;
     (sent.map_err(|err| why_not(&err, id, elsewhere)), elsewhere)
+}
+
+/// An act of the model goes out from here on. Gives back whether one before it was left in doubt. A scene tells of itself how far it came.
+async fn in_flight(shared: &Arc<Mutex<SharedState>>, de: porta::De<'_>) -> bool {
+    let mut st = shared.lock().await;
+    let was = st.half;
+    st.half |= matches!(de, porta::De::Ia | porta::De::Texto(_));
+    was
+}
+
+/// It is over, and `half`: it may have gone out in part, or one before it.
+async fn lands(shared: &Arc<Mutex<SharedState>>, de: porta::De<'_>, half: bool) {
+    if matches!(de, porta::De::Ia | porta::De::Texto(_)) {
+        shared.lock().await.half = half;
+    }
 }
 
 /// Whether what was turned down for `id` may be for something else that is there. Of keys only when none went out.
@@ -5194,7 +5225,10 @@ pub(crate) async fn drag_direct(
     }
     let lease = lease.into_client();
     let sent_at = Instant::now();
+    let half = in_flight(shared, de).await;
+    shared.lock().await.went_out();
     let went = lume_wm::drag::drag(lease, id, points, hold, pace, halted(shared, epoch)).await;
+    lands(shared, de, half || matches!(&went, Err(Broke::Stopped | Broke::TooLong | Broke::Failed(_)))).await;
     if went.is_ok() {
         times::mine(shared).await.acted(sent_at);
     }
@@ -5878,7 +5912,7 @@ fn model_failure(error: &str) -> String {
     if error == crate::engine::NO_ANSWER { error.into() } else { format!("Não consegui: {}.", why_no_answer(error)) }
 }
 
-const MAYBE_DONE: &str = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
+pub(crate) const MAYBE_DONE: &str = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
 
 /// The same for a long request. What its tools did stays done, so asking again may do it twice.
 pub(crate) fn long_failure(error: &str, sent: bool) -> String {

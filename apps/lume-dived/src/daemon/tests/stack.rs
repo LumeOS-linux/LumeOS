@@ -15,21 +15,19 @@ fn room() -> usize {
     std::env::var("LUME_TEST_STACK_KB").ok().and_then(|kb| kb.parse().ok()).unwrap_or(HAS * 4)
 }
 
-/// How many KB of the stack of this thread were ever touched, as the kernel counts its pages.
-fn touched() -> usize {
-    let here = 0u8;
-    let at = &raw const here as usize;
-    let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
-    let mut lines = maps.lines().skip_while(|line| {
-        let ends = line.split_whitespace().next().and_then(|range| range.split_once('-'));
-        let number = |end| usize::from_str_radix(end, 16).ok();
-        !ends.and_then(|(from, to)| Some(number(from)? <= at && at < number(to)?)).unwrap_or(false)
-    });
-    let mut of = |name: &str| lines.by_ref().find_map(|line| line.strip_prefix(name)?.trim().strip_suffix(" kB")?.trim().parse::<usize>().ok()).unwrap();
-    let (size, rss, huge) = (of("Size:"), of("Rss:"), of("AnonHugePages:"));
-    // Something else beside it, or pages of 2 MB, would count as stack.
-    assert!((room()..room() + 256).contains(&size) && huge == 0, "this is not the stack alone: {size} KB, {huge} KB in large pages");
-    rss
+/// How many KB of the stack of this thread were ever touched below `top`: down to the lowest page that the kernel has. Never by the
+/// mapping it is in, which grows together with whatever stands beside it.
+fn touched(top: usize) -> usize {
+    use std::os::unix::fs::FileExt;
+    const PAGE: usize = 4096;
+    // What stands above the first frame is of the same thread.
+    let first = (top - (room() - 64) * 1024) / PAGE;
+    let mut pages = vec![0u8; (top / PAGE + 1 - first) * 8];
+    std::fs::File::open("/proc/self/pagemap").unwrap().read_exact_at(&mut pages, first as u64 * 8).unwrap();
+    // In memory, or swapped out.
+    let is_there = |page: &[u8]| u64::from_ne_bytes(page.try_into().unwrap()) >> 62 != 0;
+    let lowest = pages.chunks_exact(8).position(is_there).expect("this frame is there");
+    (top - (first + lowest) * PAGE) / 1024
 }
 
 /// `what` runs to its end in a thread of its own, and takes no more than [`MOST`].
@@ -43,10 +41,12 @@ pub(crate) fn stays_within<F: Future<Output = ()>>(name: &str, what: impl FnOnce
 fn taken(what: impl FnOnce() + Send) -> usize {
     std::thread::scope(|scope| {
         let run = move || {
-            let before = touched();
+            let here = 0u8;
+            let top = std::hint::black_box(&raw const here) as usize;
+            let before = touched(top);
             assert!(before <= 64, "the stack was used before: {before} KB");
             what();
-            touched()
+            touched(top)
         };
         let thread = std::thread::Builder::new().stack_size(room() * 1024).spawn_scoped(scope, run).unwrap();
         thread.join().unwrap_or_else(|why| std::panic::resume_unwind(why))
