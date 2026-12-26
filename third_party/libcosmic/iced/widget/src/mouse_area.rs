@@ -408,9 +408,20 @@ where
         if !self.answers_a_click() {
             return inside;
         }
-        // lume: it is a button, called by the words in it.
+        // lume: it is a button, called by the words in it. Around others that
+        // can be clicked it is what they are on (a card, a dialog that keeps
+        // the clicks on it), and all the words there are no name for it.
+        let is_around_others = inside
+            .root()
+            .iter()
+            .chain(inside.children())
+            .any(|n| n.node().supports_action(Action::Click));
         let b = layout.bounds();
-        let mut node = Node::new(Role::Button);
+        let mut node = Node::new(if is_around_others {
+            Role::Group
+        } else {
+            Role::Button
+        });
         node.add_action(Action::Click);
         node.set_bounds(Rect::new(
             f64::from(b.x),

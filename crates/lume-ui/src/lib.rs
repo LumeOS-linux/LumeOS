@@ -990,6 +990,7 @@ pub fn appear<'a, M: 'a>(content: impl Into<Element<'a, M>>, p: f32, dy: f32, fr
     }
     widget::motion(content)
         .opacity(p)
+        .passing(true)
         .offset(cosmic::iced::Vector::new(0.0, (1.0 - p) * dy))
         .scale(from_scale + (1.0 - from_scale) * p)
         .into()

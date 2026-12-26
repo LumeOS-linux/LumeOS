@@ -453,6 +453,11 @@ fn what_is_hardly_seen_or_leaves_is_not_told() {
         told(view.into(), 100.0, |_, _| ()).unwrap().0.len()
     };
     assert_eq!([at(1.0, false), at(0.5, false), at(0.4, false), at(0.0, false), at(0.9, true)], [1, 1, 0, 0, 0]);
+    // On its way in or out, whichever: not told, and the window says there is more.
+    let (all, is_whole) = clicked(|| crate::appear(block("save"), 0.9, 0.0, 1.0), 0.0);
+    assert!(all.is_empty() && !is_whole);
+    let (all, is_whole) = clicked(|| crate::appear(block("save"), 1.0, 0.0, 1.0), 0.0);
+    assert_eq!((names(&all), is_whole), (vec!["save"], true));
 }
 
 #[test]
@@ -463,6 +468,11 @@ fn what_can_be_clicked_says_so_and_answers() {
     let both = || widget::row::with_children(vec![row("one").on_press("one").on_release("up").into(), named("save").on_press("save").into()]).into();
     assert_eq!(asked(both(), 2, 0, Action::Click), ["one", "up"], "as the mouse does");
     assert_eq!(asked(both(), 2, 1, Action::Click), ["save"]);
+    // Around others that can be clicked, it is what they are on.
+    let card = || widget::mouse_area(widget::container(block("save")).padding(20)).on_press("card").into();
+    let roles: Vec<_> = nodes(card()).iter().filter(|n| n.supports_action(Action::Click)).map(Node::role).collect();
+    assert_eq!(roles, [Role::Group, Role::Button]);
+    assert_eq!(asked(card(), 2, 1, Action::Click), ["save"]);
     // One click on these does nothing.
     for idle in [row("one").on_enter("in"), row("one").on_double_click("twice"), row("one").on_right_press("menu")] {
         assert!(nodes(idle.into()).iter().all(|n| n.role() != Role::Button));

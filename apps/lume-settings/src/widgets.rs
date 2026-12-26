@@ -944,7 +944,7 @@ pub fn question<'a, M: Clone + 'static>(
 /// `on_away`, or nothing. Always the same widgets: a field in it keeps its
 /// state when the coming in ends.
 pub fn sheet<'a, M: Clone + 'static>(dialog: Dialog<'a, M>, on_away: Option<M>, shown: f32, look: &Look) -> Element<'a, M> {
-    widget::motion(scrim(dialog, on_away, look.palette)).opacity(shown.clamp(0.0, 1.0)).into()
+    widget::motion(scrim(dialog, on_away, look.palette)).opacity(shown.clamp(0.0, 1.0)).passing(shown < 0.999).into()
 }
 
 /// A button at a sheet's foot.

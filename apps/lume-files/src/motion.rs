@@ -117,12 +117,12 @@ fn cascade_end(start: Instant) -> Instant {
 
 /// `content` drawn at `opacity`, `rise` px below its place.
 pub fn fade_rise<'a>(content: impl Into<Element<'a, Message>>, opacity: f32, rise: f32) -> Element<'a, Message> {
-    cosmic::widget::motion(content.into()).opacity(opacity).offset(Vector::new(0.0, rise)).into()
+    cosmic::widget::motion(content.into()).opacity(opacity).passing(opacity < 0.999).offset(Vector::new(0.0, rise)).into()
 }
 
 /// `content` drawn at `opacity` and `scale` around its center.
 pub fn fade_scale<'a>(content: impl Into<Element<'a, Message>>, opacity: f32, scale: f32) -> Element<'a, Message> {
-    cosmic::widget::motion(content.into()).opacity(opacity).scale(scale).into()
+    cosmic::widget::motion(content.into()).opacity(opacity).passing(opacity < 0.999).scale(scale).into()
 }
 
 /// The view being left during the grid/list crossfade: drawn faded and

@@ -15,7 +15,7 @@ pub fn motion<'a, Message, Theme, E>(content: E) -> Motion<'a, Message, Theme, c
 where
     E: Into<Element<'a, Message, Theme, crate::Renderer>>,
 {
-    Motion { content: content.into(), opacity: 1.0, offset: Vector::ZERO, scale: 1.0, moving: false, leaving: false }
+    Motion { content: content.into(), opacity: 1.0, offset: Vector::ZERO, scale: 1.0, moving: false, leaving: false, passing: false }
 }
 
 #[allow(missing_debug_implementations)]
@@ -26,6 +26,7 @@ pub struct Motion<'a, Message, Theme, Renderer> {
     scale: f32,
     moving: bool,
     leaving: bool,
+    passing: bool,
 }
 
 impl<Message, Theme, Renderer> Motion<'_, Message, Theme, Renderer> {
@@ -68,9 +69,17 @@ impl<Message, Theme, Renderer> Motion<'_, Message, Theme, Renderer> {
         self
     }
 
+    /// Whether it is on its way in or out, by who does not know which: whoever
+    /// reads the window is not told of it, and is told that there is more.
+    #[must_use]
+    pub fn passing(mut self, passing: bool) -> Self {
+        self.passing = passing;
+        self
+    }
+
     #[cfg(feature = "a11y")]
     fn is_told(&self) -> bool {
-        self.opacity >= 0.5 && !self.leaving
+        self.opacity >= 0.5 && !self.leaving && !self.passing
     }
 }
 
@@ -217,7 +226,7 @@ where
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
         if !self.is_told() {
-            return iced_accessibility::A11yTree::default();
+            return iced_accessibility::A11yTree::default().in_part(self.passing);
         }
         self.content.as_widget().a11y_nodes(layout, state, cursor)
     }

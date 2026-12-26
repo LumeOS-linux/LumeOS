@@ -1967,7 +1967,7 @@ pub fn items<'a>(
         Some((_, _, p, _)) => (p.clamp(0.0, 1.0), 0.988 + 0.012 * p),
         None => (1.0, 1.0),
     };
-    widget::motion(shown).opacity(opacity).scale(scale).into()
+    widget::motion(shown).opacity(opacity).passing(opacity < 0.999).scale(scale).into()
 }
 
 /// The "Other Locations" overview: local volumes ("On This Computer"),

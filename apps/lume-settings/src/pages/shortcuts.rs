@@ -1785,6 +1785,7 @@ fn dialog_frame<'a>(
         let offset_y = (1.0 - t) * 8.0;
         widget::motion(card_shield)
             .opacity(t)
+            .passing(true)
             .scale(scale)
             .offset(Vector::new(0.0, offset_y))
             .into()
