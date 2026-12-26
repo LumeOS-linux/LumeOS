@@ -125,15 +125,22 @@ async fn nothing_but_a_click_on_that_button_with_nothing_running_lets_it() {
         assert!(peer.refusal(&ask).is_some(), "{peer:?}");
     }
     assert!(!dispatch_request(ask, &shared).await.ok);
-    let forged = r#"{"op":"update_config","config":{"let_act":{"machine":"x","told":1,"asks":"always_never_terminal"},"default_mode":"act"}}"#;
-    let forged: ClientRequest = serde_json::from_str(forged).unwrap();
-    assert!(saved(&file).get("default_mode").is_none());
-    assert!(asks_as(&shared, Peer::Hud, &forged).await.ok);
+    // As on the computer of somebody who let nothing. To act is refused whole, and what may be saved takes no word of the user along.
+    LET.set(false);
+    crate::onde::SHUT.set(vec![Lock::Brake, Lock::Mode, Lock::Kept]);
+    let forged = |mode: &str| -> ClientRequest {
+        let let_act = json!({ "machine": "x", "told": TOLD_OF_ACTS, "asks": "always_never_terminal" });
+        serde_json::from_value(json!({ "op": "update_config", "config": { "let_act": let_act, "default_mode": mode } })).unwrap()
+    };
+    let before = fs::read_to_string(&file).unwrap();
+    assert_eq!(asks_as(&shared, Peer::Hud, &forged("act")).await.error.as_deref(), Some(crate::onde::NOT_HERE));
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    let said = asks_as(&shared, Peer::Hud, &forged("guide")).await;
+    assert!(said.ok, "{:?}", said.error);
     let now = saved(&file);
-    assert!(now.get("default_mode").is_some(), "the settings were saved: {now}");
+    assert_eq!(now["default_mode"], "guide", "the settings were saved: {now}");
     assert_eq!(now.get(let_act::FIELD), None, "and what they said of this was not");
     assert_eq!(let_act::read(&file, HERE), Lets::No);
-    LET.set(false);
     crate::onde::SHUT.set(Vec::new());
     OF_THE_SERVICE.set(None);
 }
