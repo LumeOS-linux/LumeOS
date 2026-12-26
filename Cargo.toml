@@ -114,6 +114,9 @@ iced_widget = { path = "third_party/libcosmic/iced/widget" }
 iced_winit = { path = "third_party/libcosmic/iced/winit" }
 libcosmic = { path = "third_party/libcosmic" }
 
+[patch."https://github.com/wash2/accesskit"]
+accesskit_unix = { path = "third_party/accesskit_unix" }
+
 # Omit debuginfo in dev builds to keep the shared target directory small.
 [profile.dev]
 debug = 0

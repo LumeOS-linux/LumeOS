@@ -58,7 +58,8 @@ pub(crate) fn get_or_init_messages() -> Sender<Message> {
                     if let Ok(session_bus) = Builder::session() {
                         if let Ok(session_bus) = session_bus.internal_executor(false).build().await
                         {
-                            run_event_loop(&executor, session_bus, rx).await.unwrap();
+                            // lume: a bus that goes ends this, and is no news of the program.
+                            let _ = run_event_loop(&executor, session_bus, rx).await;
                         }
                     }
                 }))
@@ -151,7 +152,11 @@ async fn run_event_loop(
     );
 
     let status = StatusProxy::new(&session_bus).await?;
-    let changes = status.receive_screen_reader_enabled_changed().await.fuse();
+    // lume: at-spi2-core 2.62 has no ScreenReaderEnabled: with that alone
+    // nobody was ever answered. IsEnabled is what it has, and what Dive asks by.
+    let reader_changes = status.receive_screen_reader_enabled_changed().await.fuse();
+    pin!(reader_changes);
+    let changes = status.receive_is_enabled_changed().await.fuse();
     pin!(changes);
 
     #[cfg(not(feature = "tokio"))]
@@ -163,22 +168,15 @@ async fn run_event_loop(
     let mut atspi_bus = None;
     let mut adapters: Vec<AdapterEntry> = Vec::new();
 
+    follow(&status, &session_bus, executor, &mut atspi_bus, &mut adapters).await?;
+
     loop {
         select! {
-            change = changes.next() => {
-                atspi_bus = None;
-                if let Some(change) = change {
-                    if change.get().await? {
-                        atspi_bus = map_or_ignoring_broken_pipe(Bus::new(&session_bus, executor).await, None, Some)?;
-                    }
-                }
-                for entry in &mut adapters {
-                    if atspi_bus.is_some() {
-                        activate_adapter(entry);
-                    } else {
-                        deactivate_adapter(entry);
-                    }
-                }
+            _ = changes.next() => {
+                follow(&status, &session_bus, executor, &mut atspi_bus, &mut adapters).await?;
+            }
+            _ = reader_changes.next() => {
+                follow(&status, &session_bus, executor, &mut atspi_bus, &mut adapters).await?;
             }
             message = messages.next() => {
                 if let Some(message) = message {
@@ -187,6 +185,41 @@ async fn run_event_loop(
             }
         }
     }
+}
+
+/// lume: whether somebody asks. A property that is not there is not asked by.
+fn is_asked(is_enabled: Option<bool>, screen_reader: Option<bool>) -> bool {
+    is_enabled == Some(true) || screen_reader == Some(true)
+}
+
+/// Turns all windows on or off, if it is not as it was.
+async fn follow(
+    status: &StatusProxy<'_>,
+    session_bus: &Connection,
+    executor: &Executor<'_>,
+    atspi_bus: &mut Option<Bus>,
+    adapters: &mut [AdapterEntry],
+) -> zbus::Result<()> {
+    let asked = is_asked(
+        status.is_enabled().await.ok(),
+        status.screen_reader_enabled().await.ok(),
+    );
+    if asked == atspi_bus.is_some() {
+        return Ok(());
+    }
+    *atspi_bus = if asked {
+        map_or_ignoring_broken_pipe(Bus::new(session_bus, executor).await, None, Some)?
+    } else {
+        None
+    };
+    for entry in adapters {
+        if atspi_bus.is_some() {
+            activate_adapter(entry);
+        } else {
+            deactivate_adapter(entry);
+        }
+    }
+    Ok(())
 }
 
 async fn process_adapter_message(
@@ -257,4 +290,18 @@ async fn process_adapter_message(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_asked;
+
+    #[test]
+    fn either_property_asks_and_a_missing_one_does_not() {
+        assert!(is_asked(Some(true), None), "at-spi2-core 2.62");
+        assert!(is_asked(Some(false), Some(true)));
+        for nobody in [(None, None), (Some(false), None), (Some(false), Some(false))] {
+            assert!(!is_asked(nobody.0, nobody.1));
+        }
+    }
 }
