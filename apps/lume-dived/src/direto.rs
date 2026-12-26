@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lume_dive_core::config::DiveConfig;
-use lume_dive_core::safety::is_terminal;
+use lume_dive_core::safety::{default_blocked_app_ids, is_terminal};
 use lume_dive_lines::{Act, Button, Ending, Read, Reader};
 use lume_wm::drag::{Hold, Leash};
 use lume_wm::{DiveInputOp, DiveMouseButton, WmState, WmWindow};
@@ -682,12 +682,55 @@ pub(crate) async fn photo_now(shared: &Arc<Mutex<SharedState>>) -> Option<Captur
     Some(picture(shared).await.ok()?.0)
 }
 
+/// The names that the user put on the list of private windows themselves, and not the ones that it came with.
+fn of_the_user(config: &DiveConfig) -> Vec<String> {
+    let made_with = default_blocked_app_ids();
+    config.blocked_app_ids.iter().map(|name| name.trim().to_lowercase()).filter(|name| !name.is_empty() && !made_with.contains(name)).collect()
+}
+
+/// The program of a window that one of `names` is in, by what it calls itself, its title or the file that runs. Without a name nothing is
+/// looked at.
+fn private_of<'a>(names: &[String], mut windows: impl Iterator<Item = &'a WmWindow>) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let has = |text: &str| {
+        let text = text.to_lowercase();
+        names.iter().any(|name| text.contains(name))
+    };
+    let runs = |w: &WmWindow| std::fs::read_link(format!("/proc/{}/exe", w.pid)).ok()?.file_name().map(|name| name.to_string_lossy().into_owned());
+    let w = windows.find(|w| has(&w.app_id) || has(&w.title) || w.pid != 0 && runs(w).is_some_and(|program| has(&program)))?;
+    // Never the title, which may tell what is in there.
+    Some(w.app_id.rsplit('.').next().filter(|name| !name.is_empty()).unwrap_or("Um programa").to_string())
+}
+
+const PRIVATE: &str = "está na sua lista de janelas privadas. Minimize-a e peça de novo.";
+
+/// Why nothing of the screen goes to the model now, by the windows as they were told last: one of the user's private ones is in sight. One
+/// behind another counts too, for nobody tells here what is covered.
+async fn shows_nothing_private(shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+    let st = shared.lock().await;
+    let names = of_the_user(&st.config);
+    let wm = &st.wm_state;
+    let is_in_sight = |w: &&WmWindow| !w.minimized && (wm.workspaces.iter().all(|desktop| !desktop.active) || wm.workspaces.iter().any(|desktop| desktop.active && desktop.id == w.workspace_id));
+    match private_of(&names, wm.windows.iter().filter(is_in_sight)) {
+        Some(program) => Err(format!("\u{201c}{program}\u{201d} {PRIVATE}")),
+        None => Ok(()),
+    }
+}
+
+/// What the user reads when there is no picture for `err`.
+fn not_seen(err: &str) -> String {
+    if err.ends_with(PRIVATE) { err.into() } else { format!("Não consegui ver a tela: {err}") }
+}
+
 /// The picture, once it shows something else than `before` or after a few tries.
 async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) -> Result<Look, String> {
     let _time = times::part(shared, Part::Picture).await;
     let mut tries = 0;
     loop {
         refresh_windows(shared).await;
+        shows_nothing_private(shared).await?;
         let antes = trava::Antes::le(shared).await;
         let (frame, wm) = picture(shared).await?;
         tries += 1;
@@ -1284,7 +1327,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         shared.lock().await.visto = None;
         let mut look = match look(shared, seen.as_ref()).await {
             Ok(look) => look,
-            Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
+            Err(err) => return ended(false, &not_seen(&err)),
         };
         let is_full = { is_full_screen(&shared.lock().await.wm_state) } && cena.as_ref().is_none_or(|cena| !cena.began());
         if is_full && is_to_draw_now {
@@ -1298,14 +1341,14 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 gives_room(shared, &id, at).await;
                 look = match self::look(shared, None).await {
                     Ok(look) => look,
-                    Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
+                    Err(err) => return ended(false, &not_seen(&err)),
                 };
             }
         }
         if round == 1 && !is_full && is_to_draw(request) && Allowed::here().is_some() && crate::lapis::gives_the_lock_back(shared).await {
             look = match self::look(shared, None).await {
                 Ok(look) => look,
-                Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
+                Err(err) => return ended(false, &not_seen(&err)),
             };
         }
         if let Some(scene) = look.scene.take() {
@@ -1318,11 +1361,15 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             }
             look = match self::look(shared, None).await {
                 Ok(look) => look,
-                Err(err) => return ended(false, &format!("Não consegui ver a tela: {err}")),
+                Err(err) => return ended(false, &not_seen(&err)),
             };
             if let Some(scene) = look.scene.take() {
                 look.scene = Some(list_again(shared, &mut listed_before, scene).await);
             }
+        }
+        // One may have come up since, and the windows were read again just now.
+        if let Err(why) = shows_nothing_private(shared).await {
+            return ended(false, &not_seen(&why));
         }
         let picture_ms = looked.elapsed().as_millis() as u64;
         let scale = Scale::of(&look.frame);
@@ -2954,6 +3001,62 @@ pub(crate) mod tests {
         // On a place that takes nothing away it is dropped where it was brought.
         let (at, asked) = ends_with("move 60 155\nrelease mouse").await;
         assert!((at - 310.0).abs() < 1.0 && !asked.contains("needs the user's yes"), "{at}: {asked}");
+    }
+
+    fn private(app_id: &str, title: &str) -> WmWindow {
+        WmWindow { title: title.into(), ..daemon::tests::window("9", app_id, (900, 0, 300, 300), false) }
+    }
+
+    #[test]
+    fn a_window_is_private_by_the_names_that_the_user_put_there() {
+        let made_with = default_blocked_app_ids();
+        let config = |own: &[&str]| DiveConfig { blocked_app_ids: made_with.iter().cloned().chain(own.iter().map(|name| name.to_string())).collect(), ..DiveConfig::default() };
+        assert!(of_the_user(&config(&[])).is_empty() && of_the_user(&config(&["", "  "])).is_empty());
+        let names = of_the_user(&config(&[" Diario "]));
+        assert_eq!(names, ["diario"]);
+        for (app_id, title, wanted) in [("org.exemplo.Diario", "terça", Some("Diario")), ("firefox", "Meu diario", Some("firefox")), ("", "diario", Some("Um programa")), ("firefox", "Loja", None), ("org.keepassxc.KeePassXC", "senhas", None)] {
+            assert_eq!(private_of(&names, [private(app_id, title)].iter()).as_deref(), wanted, "{app_id} {title}");
+        }
+        // Without a list of their own not one window is looked at.
+        let window = private("org.exemplo.Diario", "terça");
+        assert_eq!(private_of(&of_the_user(&config(&[])), std::iter::from_fn(|| panic!("nothing to look for")).chain([&window])), None);
+    }
+
+    /// Nothing of the screen goes to the model with one in sight, whether it was there or comes up during the picture.
+    #[tokio::test]
+    async fn with_a_private_window_of_the_user_in_sight_nothing_goes_to_the_model() {
+        for (name, there, then, goes) in [("there", true, false, false), ("comes", false, true, false), ("away", true, false, true), ("another-desktop", true, false, true), ("none", false, false, true)] {
+            let name = format!("private-{name}");
+            let (cli, mind) = direct::tests::writes(&name, &[&["type \"oi\"\n"], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "escreve oi", mind).await;
+            let window = WmWindow { minimized: name.ends_with("away"), workspace_id: if name.ends_with("another-desktop") { 2 } else { 1 }, ..private("org.exemplo.Diario", "segredo de terça") };
+            {
+                let mut st = shared.lock().await;
+                st.config.blocked_app_ids.push("diario".into());
+                let desktop = |id: i32, active| lume_wm::WmWorkspace { id, active, ..Default::default() };
+                st.wm_state.workspaces = vec![desktop(1, true), desktop(2, false)];
+                st.wm_state.windows.iter_mut().for_each(|w| w.workspace_id = 1);
+                if there {
+                    st.wm_state.windows.push(window.clone());
+                }
+            }
+            let shots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (taken, later) = (Arc::clone(&shots), Arc::clone(&shared));
+            crate::capture::AFTER_SHOT.set(Some(Box::new(move || {
+                taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if then {
+                    later.try_lock().unwrap().wm_state.windows.push(window);
+                }
+            })));
+            let (_, ok, summary) = ends(&shared, task).await;
+            crate::capture::AFTER_SHOT.take();
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap_or_default();
+            assert_eq!((ok, asked.is_empty(), daemon::tests::inputs(&seen) > 0), (goes, !goes, goes), "{name}: {summary}: {asked}");
+            if !goes {
+                assert_eq!(summary, "\u{201c}Diario\u{201d} está na sua lista de janelas privadas. Minimize-a e peça de novo.", "{name}");
+                assert_eq!(shots.load(std::sync::atomic::Ordering::Relaxed), usize::from(then), "{name}: pictures");
+            }
+        }
     }
 
     #[test]
