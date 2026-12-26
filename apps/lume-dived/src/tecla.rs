@@ -616,6 +616,57 @@ pub(crate) mod tests {
         assert!(letters.is_none() && took < Duration::from_millis(400), "{letters:?} {took:?}");
     }
 
+    /// The connection breaks off once a message went. Another process goes on, and it sends the same again: not without a yes, also where the
+    /// user wants no questions.
+    #[tokio::test]
+    async fn nothing_is_sent_twice_without_a_yes_after_the_connection_broke_off() {
+        use crate::confirm;
+        use crate::direct::tests::{Does, does};
+        use lume_dive_core::config::Asks;
+        const SENDS: &[Does] = &[Does::Says("type \"oi\"\npress enter\n"), Does::Fails("API Error: Connection error.")];
+        for (name, asks, at_least) in [("asks", Asks::Always, 2), ("asks-never", Asks::Never, 1)] {
+            let name = format!("tecla-again-{name}");
+            let (cli, mind) = does(&name, &[SENDS]);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "manda oi", mind).await;
+            shared.lock().await.config.asks = asks;
+            capture::PICTURE.set(Some(drawn(&[])));
+            OLHAR.set(Some(Box::new(|id| Some(mostra(id, Some("https://chat.com/c/1"), Some(&campo()), &[])))));
+            crate::scene::tests::ADDRESS.set(Some("https://chat.com/c/1"));
+            let enters = |seen: &std::sync::Mutex<Vec<serde_json::Value>>| direct::tests::sent(seen).iter().filter(|op| op["keys"][0] == "Return").count();
+            let mut cards = confirm::tests::cards(&*shared.lock().await);
+            let (count, sent) = (std::cell::Cell::new(0), Arc::clone(&seen));
+            let answers = async {
+                while let Some((_, says)) = cards.recv().await {
+                    count.set(count.get() + 1);
+                    tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
+                    // Yes to the first message, and no to the same once more.
+                    let _ = says.send(asks == Asks::Always && count.get() == 1);
+                }
+                std::future::pending::<()>().await
+            };
+            // It is seen to go: that is no Enter without an effect.
+            let paints = async {
+                while enters(&sent) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                capture::PICTURE.set(Some(drawn(&[5, 6])));
+                std::future::pending::<()>().await
+            };
+            let (_, ok, summary) = tokio::select! {
+                end = direto::tests::ends(&shared, task) => end,
+                () = answers => unreachable!(),
+                () = paints => unreachable!(),
+            };
+            OLHAR.take();
+            crate::scene::tests::ADDRESS.set(None);
+            capture::PICTURE.set(None);
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert!(!ok && asked.lines().count() > 1, "{name}: it went on in another process: {summary}");
+            assert!(asked.lines().nth(1).unwrap().contains("Commands of this task that ran already") && asked.lines().nth(1).unwrap().contains("the screen as it is now"), "{name}: {asked}");
+            assert!(enters(&seen) == 1 && count.get() >= at_least, "{name}: {} went, {} questions: {summary}", enters(&seen), count.get());
+        }
+    }
+
     /// How long a password is stays with the user.
     #[tokio::test]
     async fn the_letters_of_a_password_are_not_counted() {

@@ -1484,6 +1484,8 @@ pub(crate) mod tests {
         Stops,
         /// The answer is over.
         Ends,
+        /// The same, and why there is none.
+        Fails(&'static str),
         Waits(u32),
         /// Nothing more comes.
         Hangs,
@@ -1501,6 +1503,7 @@ pub(crate) mod tests {
                     Does::Begins => event(json!({ "type": "message_start" })),
                     Does::Stops => event(json!({ "type": "message_stop" })),
                     Does::Ends => "printf '%s\\n' '{\"type\":\"result\",\"result\":\"\"}'\n".into(),
+                    Does::Fails(why) => format!("printf '%s\\n' '{}'\n", json!({ "type": "result", "is_error": true, "result": why })),
                     Does::Waits(ms) => format!("sleep {}.{:03}\n", ms / 1000, ms % 1000),
                     Does::Hangs => "exec sleep 60\n".into(),
                 });

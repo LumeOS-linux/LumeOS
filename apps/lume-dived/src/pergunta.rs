@@ -127,7 +127,7 @@ fn spoken(keys: &[&str]) -> String {
 pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc<Scene>>) -> Result<Resposta, String> {
     let (when, wm) = {
         let st = shared.lock().await;
-        (st.config.asks, st.wm_state.clone())
+        (st.asks_when(), st.wm_state.clone())
     };
     is_allowed(vai, &wm)?;
     if when == When::Never {
@@ -182,7 +182,7 @@ pub(crate) async fn is_on_the_board(shared: &Arc<Mutex<SharedState>>, id: &str) 
 /// Whether to drag from the first of `pontos` to the other would be asked about only because nobody tells what is there, as with a stroke on
 /// a board that this Dive does not know.
 pub(crate) async fn nao_se_sabe(shared: &Arc<Mutex<SharedState>>, pontos: ((f64, f64), (f64, f64)), janela: &str) -> bool {
-    let when = shared.lock().await.config.asks;
+    let when = shared.lock().await.asks_when();
     if when == When::Never {
         return false;
     }
@@ -193,7 +193,7 @@ pub(crate) async fn nao_se_sabe(shared: &Arc<Mutex<SharedState>>, pontos: ((f64,
 /// Before a drag that went out step by step lets go at `ponto`, where the button is still down and nobody can be asked: an `Err` says that
 /// it needs a yes. Then the porta sends Esc, lets go and refuses.
 pub(crate) async fn solta(shared: &Arc<Mutex<SharedState>>, ponto: (f64, f64), janela: &str) -> Result<(), String> {
-    let when = shared.lock().await.config.asks;
+    let when = shared.lock().await.asks_when();
     if when == When::Never {
         return Ok(());
     }
@@ -1362,7 +1362,7 @@ pub(crate) async fn remembers(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -
     }
     let (desk, front) = {
         let st = shared.lock().await;
-        if st.config.asks == When::Never {
+        if st.asks_when() == When::Never {
             return None;
         }
         (st.confirm.clone(), st.wm_state.windows.iter().find(|w| w.id == *id).cloned())

@@ -272,6 +272,8 @@ pub(crate) struct SharedState {
     pub(crate) vazio: Option<crate::tecla::Vazio>,
     /// What the Dive wrote in the field that has the keyboard.
     pub(crate) escrito: Option<crate::escrito::Escrito>,
+    /// The turn whose model was asked anew in another process: that one only read what was done, and may do it again.
+    pub(crate) begun_anew: Option<u64>,
     /// Whether the last part of the last text is in its field. `None`: the field does not tell.
     pub(crate) entrou: Option<bool>,
     /// See `direct::takers`.
@@ -514,6 +516,7 @@ impl SharedState {
             next_tecla: None,
             vazio: None,
             escrito: None,
+            begun_anew: None,
             entrou: None,
             stopped_by: None,
             newest_lease: 0,
@@ -1330,6 +1333,12 @@ impl SharedState {
             self.status.lease_active = active;
             self.broadcast_status();
         }
+    }
+
+    /// When the user is asked. What cannot be taken back is asked about whatever they set, once another process goes on with the request.
+    pub(crate) fn asks_when(&self) -> lume_dive_core::config::Asks {
+        use lume_dive_core::config::Asks;
+        if self.config.asks == Asks::Never && self.begun_anew == Some(self.turns) { Asks::Always } else { self.config.asks }
     }
 
     fn away(&self) -> crate::brake::Away {

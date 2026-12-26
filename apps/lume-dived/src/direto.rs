@@ -1575,10 +1575,16 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         }
         let mut now = match talk.take() {
             Some(talk) => talk,
-            None => match Talk::take(config).await {
-                Ok(talk) => talk,
-                Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty())),
-            },
+            None => {
+                if round > 1 {
+                    let mut st = shared.lock().await;
+                    st.begun_anew = Some(st.turns);
+                }
+                match Talk::take(config).await {
+                    Ok(talk) => talk,
+                    Err(err) => return ended(false, &daemon::long_failure(&err, !history.is_empty())),
+                }
+            }
         };
         // For the process that gets it: another one saw nothing yet.
         let question = |fresh: bool| {
