@@ -360,10 +360,15 @@ fn with_a_menu_open_every_button_told_is_the_one_that_answers() {
         let menu = cosmic::iced::widget::opaque(rows);
         widget::container(menu).padding([90, 0, 0, 150]).into()
     };
-    let (all, is_whole) = clicked(|| on_one_another(vec![four(), away(), menu()]), 0.0);
+    // As large as the window, and not as the list alone: the menu is beside it.
+    let window = |layers| -> Element<'static, &'static str> {
+        use cosmic::iced::Length::Fill;
+        cosmic::iced::widget::Stack::with_children(layers).width(Fill).height(Fill).into()
+    };
+    let (all, is_whole) = clicked(|| window(vec![four(), away(), menu()]), 0.0);
     assert_eq!((names(&all), is_whole), (vec!["copy", "paste"], false));
     // Without what shuts it, those beside it too.
-    let (all, _) = clicked(|| on_one_another(vec![four(), menu()]), 0.0);
+    let (all, _) = clicked(|| window(vec![four(), menu()]), 0.0);
     assert_eq!(all.len(), 6, "{all:?}");
 }
 
