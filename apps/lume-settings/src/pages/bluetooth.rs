@@ -1117,9 +1117,10 @@ impl Page {
                     })
                     .collect();
                 col = col.push(
-                    widget::container(widget::row::with_children(cells).spacing(8))
+                    // Read with how many are left, in one go, and not key by key.
+                    lume_ui::told::drawing(widget::container(widget::row::with_children(cells).spacing(8))
                         .center_x(Length::Fill)
-                        .padding([6, 0]),
+                        .padding([6, 0])),
                 );
 
                 let left = total.saturating_sub(entered);
@@ -1132,9 +1133,11 @@ impl Page {
                 } else {
                     format!("{left} keys left")
                 };
+                let keys = passkey.chars().map(String::from).collect::<Vec<_>>().join(" ");
+                let said = format!("{keys}. {caption}");
                 let cap_color = if entered > 0 && left == 0 { written(look, look.card_bg) } else { look.fg_subtle };
                 col = col.push(
-                    widget::container(text::<Msg>(caption, 11.0, cap_color, Weight::Semibold))
+                    widget::container(lume_ui::told::read_as(|| said, text::<Msg>(caption, 11.0, cap_color, Weight::Semibold)))
                         .center_x(Length::Fill),
                 );
             }

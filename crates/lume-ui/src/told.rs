@@ -75,6 +75,15 @@ pub fn drawing<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> 
     content.into()
 }
 
+/// `content`, words by a drawing of what has to be said too, is read as
+/// `words`, in one go: what is on the screen stays as it is.
+pub fn read_as<'a, M: 'a>(_words: impl FnOnce() -> String, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    #[cfg(feature = "a11y")]
+    return told(content, Said { words: Some(_words()), ..Said::default() });
+    #[cfg(not(feature = "a11y"))]
+    content.into()
+}
+
 /// What is said of a control besides what it says itself.
 #[cfg(feature = "a11y")]
 #[derive(Default)]
@@ -84,6 +93,7 @@ struct Said<'a> {
     ticked: Option<bool>,
     chosen: Option<bool>,
     of: Option<String>,
+    words: Option<String>,
     drawing: bool,
 }
 
@@ -220,6 +230,12 @@ mod called {
                 };
                 inside.root_mut().iter_mut().for_each(|n| name(n.node_mut()));
                 inside.children_mut().iter_mut().for_each(|n| name(n.node_mut()));
+                return inside;
+            }
+            if let Some(words) = &self.said.words {
+                if let Some(n) = inside.root_mut().iter_mut().find(|n| n.node().role() == Role::Label) {
+                    n.node_mut().set_value(words.as_str());
+                }
                 return inside;
             }
             for n in inside.root_mut().iter_mut().filter(|n| is_used(n.node())) {

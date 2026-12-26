@@ -2797,6 +2797,35 @@ mod told {
         assert!(said.iter().any(|w| w == "Hide"), "{said:?}");
     }
 
+    /// The same of the PIN a phone is paired by, which only the look of today
+    /// draws; the code is there too, and neither is told.
+    #[test]
+    fn a_pairing_pin_on_the_screen_is_not_told() {
+        let mut b = Bench::new(Section::Devices);
+        b.app.pages.stage(Section::Devices, "parear");
+        b.app.pages.allow_secret(true);
+        let update = b.told();
+        let said = words(&update, ROOT);
+        let digits = |w: &String| w.chars().filter(char::is_ascii_digit).collect::<String>();
+        assert!(!said.iter().any(|w| digits(w).contains("123456")), "{said:?}");
+        assert!(said.iter().any(|w| w == "Pair New Device"), "the sheet itself is: {said:?}");
+        if !crate::widgets::nevoa() {
+            assert!(b.app.pages.devices().unwrap().draws_secret(), "it is on the screen");
+        }
+    }
+
+    /// The code to be typed on a keyboard is for who does not see it too: once,
+    /// with how many keys are left, and not a word for each.
+    #[test]
+    fn a_code_to_type_is_read_in_one_go() {
+        let mut b = Bench::new(Section::Bluetooth);
+        b.app.pages.stage(Section::Bluetooth, "parear-mostra");
+        let update = b.told();
+        let said = words(&update, ROOT);
+        assert_eq!(said.iter().filter(|w| *w == "1 2 3 4 5 6. 4 keys left").count(), 1, "{said:?}");
+        assert!(!said.iter().any(|w| w.chars().count() == 1 && w.chars().all(|c| c.is_ascii_digit())), "{said:?}");
+    }
+
     /// The seconds go by beside them: who read the button before one went
     /// still presses that button.
     #[test]
