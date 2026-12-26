@@ -331,6 +331,12 @@ pub(crate) async fn leitura(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> 
     visto.lido.as_ref()?.em_cena(window).map(Arc::new)
 }
 
+/// The address of the page in the window `id`, as it was found right before the act that is about to go out.
+pub(crate) fn page_of(st: &SharedState, id: &str) -> Option<String> {
+    let visto = st.visto.as_ref().filter(|visto| visto.turn == st.turns && visto.janela.as_deref() == Some(id))?;
+    visto.lido.as_ref()?.address().map(String::from)
+}
+
 /// The same, with the controls in hand since then: to get them may have taken a while. Then it goes.
 pub(crate) async fn ainda(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>, since: Instant) -> Result<(), String> {
     if since.elapsed() > AT_ONCE {
@@ -582,6 +588,19 @@ pub(crate) mod tests {
 
     fn texto() -> [DiveInputOp; 1] {
         [DiveInputOp::TypeText { text: "oi".into() }]
+    }
+
+    /// The address that was read right before an act of a scene is the one that counts, and nobody is asked for it again.
+    #[tokio::test]
+    async fn a_scene_goes_by_the_address_that_was_just_read() {
+        for (address, asked_anew, goes) in [("https://excalidraw.com/", false, true), ("https://excalidraw.com.outro.net/", true, false)] {
+            let (shared, ..) = vista(&format!("address-{goes}"), Some(mostra("1", Some(address), Some(&campo()), &[]))).await;
+            shared.lock().await.config.asks = lume_dive_core::config::Asks::Always;
+            crate::scene::tests::ON_THE_BOARD.set(asked_anew);
+            let went = porta::passes(&shared, &Vai::Cena { janela: "1" }).await;
+            crate::scene::tests::ON_THE_BOARD.set(true);
+            assert_eq!(went.is_ok(), goes, "{address}");
+        }
     }
 
     /// Whether the screen changes at once, late or never, nothing goes out after an act that may change it.
@@ -1048,10 +1067,14 @@ pub(crate) mod tests {
             Some(mostra("1", if reads.get() == 1 { SITE } else { Some("https://site.com/b") }, Some(&campo()), &[]))
         })));
         let (x, y) = campo().rect.center();
-        // It opens a menu, and nobody is asked about that.
+        // It opens the menu of a field, and nobody is asked about that.
+        let mut there = Scene::empty(1, None, "");
+        (there.window_id, there.elements) = ("1".into(), vec![campo()]);
+        crate::actions::tests::describe_screen(Some(there));
         let ops = [DiveInputOp::PointerClick { x: Some(x), y: Some(y), button: lume_wm::DiveMouseButton::Right, count: 1 }];
         let went = porta::passes(&shared, &Vai::Entrada { ops: &ops, presas: &Presas::default(), janela: "1" }).await;
         crate::scene::tests::OLHAR.take();
+        crate::actions::tests::describe_screen(None);
         assert!(went.is_err_and(|why| why == Mudou::Pagina.says()));
     }
 

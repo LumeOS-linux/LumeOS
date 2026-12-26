@@ -882,7 +882,7 @@ fn asks_for_a_drawing(request: &str) -> bool {
 }
 
 /// Whether `request` is to make a drawing, and not only about one: «apaga o desenho» needs no room.
-fn is_to_draw(request: &str) -> bool {
+pub(crate) fn is_to_draw(request: &str) -> bool {
     const DRAWS: &[&str] = &["desenha", "desenhe", "desenhar", "desenhando", "ilustra", "ilustre", "ilustrar", "rabisca", "rabisque", "rabiscar", "draw", "sketch"];
     const MAKES: &[&str] = &["faz", "faca", "fazer", "cria", "crie", "criar", "monta", "monte", "montar", "make", "create"];
     let plain = normalize_pt(request);
@@ -1299,7 +1299,7 @@ impl Round {
             let known = wm.windows.iter().any(|w| w.id == window && crate::quadro::Board::is_titled(&w.title));
             (window, known)
         };
-        crate::pergunta::nao_se_sabe(shared, to, &window).await.then_some(known)
+        crate::pergunta::nao_se_sabe(shared, (from, to), &window).await.then_some(known)
     }
 
     /// The lines after this one are for what was opened since `at`, if anything was.
@@ -1896,6 +1896,8 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
             }
         }
     };
+    // Every other act there would come to the same.
+    this.cannot = went.as_ref().err().and_then(|why| crate::pergunta::nobody_can(why)).or(this.cannot);
     hands.loose();
     if let Some(tugs) = hands.leash.as_ref().and_then(Leash::tugs) {
         let _ = tugs.send(());
@@ -3264,6 +3266,25 @@ pub(crate) mod tests {
         assert!((at - 310.0).abs() < 1.0 && !asked.contains("needs the user's yes"), "{at}: {asked}");
     }
 
+    /// The paper of a document of Google takes nothing from the Dive: the first act there ends the request, and the model is not asked again.
+    #[tokio::test]
+    async fn the_first_act_on_a_document_of_google_ends_the_request() {
+        use crate::scene::{Site, Spot};
+        for (site, says) in [(Site::Docs, "Ainda não sei escrever no Google Docs."), (Site::Sheets, "Ainda não sei escrever nas Planilhas Google.")] {
+            let name = format!("google-{site:?}");
+            let (cli, mind) = direct::tests::writes(&name, &[&["type \"bom dia\"\n"], &["type \"bom dia\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "escreve bom dia na ata", mind).await;
+            shared.lock().await.config.asks = lume_dive_core::config::Asks::Always;
+            crate::scene::tests::SPOT.set(Spot::Drawing(site));
+            let (_, ok, summary) = ends(&shared, task).await;
+            crate::scene::tests::SPOT.set(Spot::Told);
+            assert_eq!((ok, summary.as_str()), (false, says));
+            assert!(!seen.lock().unwrap().iter().any(|r| r["op"] == "dive_input" && r["ops"].to_string().contains("type_text")), "{name}: nothing is written");
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!(asked.lines().filter(|line| !line.is_empty()).count(), 1, "{name}");
+        }
+    }
+
     /// Where a drawing by hand would be one question after another, nobody is asked, and no stroke begins that would be.
     #[tokio::test]
     async fn a_drawing_by_hand_where_nobody_tells_what_is_there_ends_before_its_first_stroke() {
@@ -3288,8 +3309,8 @@ pub(crate) mod tests {
             ("nameless", cat, "Pintura", PATH, on("", "item"), false, Some(NO_BOARD), 1, false),
             // The page is still loading: the model looks at it once more, and then it is over.
             ("loads", cat, BOARD, PATH, blank(), false, Some(NOT_READY), 2, false),
-            // The first one ends over a field, where that takes nothing away, and the second where nobody tells.
-            ("second", cat, "Pintura", "path 60 55 90 80 60 105\npath 60 55 200 50", on("Nome", "entry"), false, Some(STAYS), 1, true),
+            // The first one begins and ends over a field, where that takes nothing away, and the second ends where nobody tells.
+            ("second", cat, "Pintura", "path 60 105 90 80 60 105\npath 60 105 200 50", on("Nome", "entry"), false, Some(STAYS), 1, true),
             ("named", cat, "Pintura", PATH, on("Lixeira", "item"), false, None, 0, false),
             ("no-drawing", "arrasta a foto", "Pintura", PATH, blank(), false, None, 0, false),
             ("asks-never", cat, "Pintura", PATH, blank(), true, None, 0, true),

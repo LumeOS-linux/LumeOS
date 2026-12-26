@@ -284,6 +284,10 @@ impl Lapis {
     async fn seen_by(shared: &Arc<Mutex<SharedState>>, scene: Arc<Scene>, eyes: Eyes) -> Option<Self> {
         let board = Board::of(&scene)?;
         let window = daemon::in_front(&shared.lock().await.wm_state).filter(|w| scene.window_id.is_empty() || w.id == scene.window_id)?.id.clone();
+        // By its address too: another page may have the title and the tools.
+        if !crate::pergunta::is_on_the_board(shared, &window).await {
+            return None;
+        }
         Some(Self { board, window, scene, eyes, tool: None, fill: None, line: None, size: None, locked: false, is_solid: false, told: false, drew: 0, by_corners: false, unclosed: false, queue: Queue::new(), stuck: false })
     }
 
@@ -1769,6 +1773,19 @@ pub(crate) mod tests {
         let triangle = Shape::Polygon { points: vec![(400.0, 300.0), (500.0, 300.0), (450.0, 380.0)], paint: BLUE };
         daemon::as_task(&shared, lapis.draw(&shared, &triangle, &AREA)).await.unwrap();
         assert!(shared.lock().await.open_line.is_none());
+    }
+
+    /// The title and the tools of the board are there, and the address is another one.
+    #[tokio::test]
+    async fn a_page_with_another_address_takes_no_scene() {
+        let (shared, seen, _) = taken("other-address").await;
+        let sees = async || daemon::as_task(&shared, async { Lapis::sees(&shared, crate::actions::refresh_scene(&shared, "test").await).await }).await.is_some();
+        assert!(sees().await);
+        let from = ops(&seen).len();
+        crate::scene::tests::ON_THE_BOARD.set(false);
+        let there = sees().await;
+        crate::scene::tests::ON_THE_BOARD.set(true);
+        assert!(!there && told(&seen, from).is_empty());
     }
 
     /// The escape would close something of the user there, and the line would count as closed.

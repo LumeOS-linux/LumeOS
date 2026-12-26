@@ -22,6 +22,9 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
+mod desenho;
+pub(crate) use desenho::{Site, Spot};
+
 use crate::actions::is_browser;
 use crate::brake::Admitted;
 
@@ -2142,6 +2145,11 @@ struct Caixa {
 }
 
 impl Olhar {
+    /// The address of the page, in a browser.
+    pub(crate) fn address(&self) -> Option<&str> {
+        self.pagina.as_deref()
+    }
+
     /// The one thing of `win` that has the keyboard, as a list with nothing else in it. `None` when nothing has it, or several things: what
     /// that means is for a whole list to tell.
     pub(crate) fn em_cena(&self, win: &WmWindow) -> Option<Scene> {
@@ -3107,6 +3115,13 @@ pub(crate) mod tests {
     thread_local! {
         /// What the app of the test says that its window in front is: 16 is a dialog, 23 a common window, and whether it is modal.
         pub(crate) static ROLE: std::cell::Cell<Option<(u32, bool)>> = const { std::cell::Cell::new(None) };
+    }
+
+    thread_local! {
+        /// What is under the pointer and under the keyboard, where a test has no app to ask.
+        pub(crate) static SPOT: std::cell::Cell<super::Spot> = const { std::cell::Cell::new(super::Spot::Told) };
+        /// And whether its page is the drawing site.
+        pub(crate) static ON_THE_BOARD: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     }
 
     thread_local! {
