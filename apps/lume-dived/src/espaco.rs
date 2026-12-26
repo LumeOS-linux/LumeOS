@@ -37,11 +37,16 @@ const NAMESPACE: &str = "lume_launcher_rs";
 const COMES_IN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 1000 });
 /// How long lume-comp may take to say that it is there.
 const TOLD_IN: Duration = Duration::from_millis(100);
-/// How long a browser may take to tell of its bar: one that is slow is none without it.
-const BAR_IN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2000 });
+/// How long a browser may take to tell of its page or its bar: one that is slow is none without them.
+const BAR_IN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5000 });
 
 const NO_SPACE: &str = "não foi feito: in this app a space may press a button that comes up under the text, so a text with a space does not go there, in whole or in parts, and no key space into a field. Nothing was typed. \
      If the same service has a page, open that in the browser with open. If not, tell the user so with say, and stop. The app:";
+/// The same for a window of a browser that tells of no page: its own box, or one that was open before it could tell.
+const NO_PAGE: &str = "não foi feito: this window of the browser tells the Dive of no page and of no address bar, so a text with a space does not go there, in whole or in parts, and no key space into a field. Nothing was typed. \
+     In a box to open, save or print the user has to write the name. A browser that was open for long has to be closed and opened again. Tell the user so with say, and stop";
+/// What the user reads when the model insists on that.
+const SAYS_NO_PAGE: &str = "Não escrevi: esta janela do navegador não me mostra uma página. Se é a caixa de abrir, salvar ou imprimir, escreva você o nome. Se é uma página, feche o navegador por completo, abra-o e peça de novo.";
 pub(crate) const NO_LAUNCHER: &str = "não foi feito: no letter goes to the bar, the switcher or a launcher that the Dive did not open for this task. Nothing was typed there. To open an app write open \"Name\", or press super+space first";
 /// The shortcut closes one that is open, and a letter that was for it would go into the window behind it.
 const NOT_THERE: &str = "não foi feito: the launcher that was to take this did not come up, or it is closed, and nothing was chosen in it. Nothing was typed. Look at the new picture. To open an app write open \"Name\". To write in the window that is there, click in its field first";
@@ -57,6 +62,9 @@ pub(crate) fn says(why: &str) -> Option<String> {
     }
     if why.contains(NOT_THERE) {
         return Some(SAYS_NOT_THERE.into());
+    }
+    if why.contains(NO_PAGE) {
+        return Some(SAYS_NO_PAGE.into());
     }
     let (_, app) = why.split_once(NO_SPACE)?;
     Some(format!("Não escrevi nada em {}: ali um espaço pode apertar um botão que abra a meio. Escrevo frases no navegador, no Editor e no lançador; se houver o mesmo serviço numa página, peça para abri-la no navegador.", app.trim()))
@@ -93,15 +101,14 @@ pub(crate) async fn confere(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> 
     if takes(window) || runs_commands(window) && when == When::AlwaysNeverTerminal {
         return Ok(());
     }
-    if actions::is_browser(&window.app_id) {
-        if without_a_bar_takes() || !lacks_a_bar(&client, window, &wm).await {
-            return Ok(());
-        }
-    } else if is_a_key && client.olha(window, &wm).await.is_some_and(|olhar| olhar.campo().is_none()) {
+    if actions::is_browser(&window.app_id) && browses(&client, window, &wm).await {
+        return Ok(());
+    }
+    if is_a_key && client.olha(window, &wm).await.is_some_and(|olhar| olhar.campo().is_none()) {
         // It is told of no field, so this is a key like any other, and asked about as ever.
         return Ok(());
     }
-    Err(format!("{NO_SPACE} «{}»", called(window)))
+    Err(if actions::is_browser(&window.app_id) { NO_PAGE.into() } else { format!("{NO_SPACE} «{}»", called(window)) })
 }
 
 /// The key that `names` write, alone or with Shift.
@@ -139,16 +146,17 @@ fn without_a_bar_takes() -> bool {
     WITHOUT_A_BAR
 }
 
-/// Whether the window has no bar for the address, by what it tells right now. That it did not tell yet is no proof.
-async fn lacks_a_bar(client: &SceneClient, window: &WmWindow, wm: &WmState) -> bool {
+/// Whether this window of a browser tells right now of a page, or of a bar for the address. The box in which it asks for a file or prints has
+/// neither: that one is of GTK, where a space presses a button as it goes down. That it did not tell yet is no proof.
+async fn browses(client: &SceneClient, window: &WmWindow, wm: &WmState) -> bool {
     let began = Instant::now();
-    while client.has_a_bar(window, wm).await != Some(true) {
+    while !(without_a_bar_takes() && client.tells_of_its_page(window, wm).await || client.has_a_bar(window, wm).await == Some(true)) {
         if began.elapsed() >= BAR_IN {
-            return true;
+            return false;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    false
+    true
 }
 
 /// The Dive pressed what opens the launcher. It may have closed one that was open, and that is asked about in [`is_the_launcher`].
@@ -227,7 +235,7 @@ pub(crate) mod tests {
     use crate::confirm::tests::cards;
     use crate::daemon::tests::{inputs, window};
     use crate::direct::tests::{sent, turn_of, typed, writes};
-    use crate::scene::tests::{BAR, OLHAR, campo, mostra};
+    use crate::scene::tests::{BAR, OLHAR, PAGE_IN, campo, mostra};
 
     thread_local! {
         /// What stands for [`WITHOUT_A_BAR`].
@@ -260,11 +268,18 @@ pub(crate) mod tests {
             ("held", "org.gnome.Notes", "press shift+space\n", true, "", 0, true),
             ("editor", "test:lume-edit", "type \"bom dia\"\n", false, "bom dia", 0, false),
             ("browser", "firefox", "type \"bom dia\"\n", true, "bom dia", 0, false),
+            // It was open before it could tell, or it is a box of its own.
+            ("untold-browser", "google-chrome", "type \"bom dia\"\n", false, "", 0, true),
             ("word", "org.gnome.Notes", "type \"oi\"\n", true, "oi", 0, false),
             ("word-untold", "libreoffice-writer", "type \"oi\"\n", false, "", 1, false),
             ("click", "libreoffice-writer", "scroll 100 50 0 200\n", false, "", 0, false),
         ] {
             let name = format!("espaco-{name}");
+            let is_untold = name.ends_with("untold-browser");
+            if is_untold {
+                PAGE_IN.set(Some("none"));
+                BAR.set(Some(Box::new(|_| None)));
+            }
             let second = [if ends { reply } else { DONE }];
             let (cli, mind) = writes(&name, &[&[reply], &second, &[DONE], &[DONE], &[DONE]], false);
             let (shared, seen, task) = turn_of(&name, "escreve bom dia", mind).await;
@@ -294,14 +309,14 @@ pub(crate) mod tests {
                     }
                 }
             };
-            OLHAR.take();
+            (OLHAR.take(), BAR.take(), PAGE_IN.take());
             actions::tests::describe_screen(None);
             let heard = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
             let text: String = sent(&seen).iter().filter_map(typed).collect();
             assert_eq!((text.as_str(), questions), (types, asks), "{name}: {heard}");
-            assert_eq!(heard.contains("in this app a space may press a button"), ends, "{name}: {heard}");
+            assert_eq!((heard.contains("in this app a space may press a button"), heard.contains("tells the Dive of no page")), (ends && !is_untold, is_untold), "{name}: {heard}");
             assert!(!ends || inputs(&seen) == 0, "{name}");
-            assert_eq!(said.starts_with("Não escrevi nada em «"), ends, "{name}: {said}");
+            assert_eq!((said.starts_with("Não escrevi nada em «"), said == SAYS_NO_PAGE), (ends && !is_untold, is_untold), "{name}: {said}");
         }
     }
 
@@ -317,10 +332,43 @@ pub(crate) mod tests {
         for (takes, bar_after, goes) in [(true, None, true), (false, None, false), (false, Some(0), true), (false, Some(120), true)] {
             WITHOUT.set(Some(takes));
             let began = Instant::now();
-            BAR.set(Some(Box::new(move || Some(bar_after.is_some_and(|after| began.elapsed() >= Duration::from_millis(after))))));
+            BAR.set(Some(Box::new(move |_| Some(bar_after.is_some_and(|after| began.elapsed() >= Duration::from_millis(after))))));
             assert_eq!(confere(&shared, &vai).await.is_ok(), goes, "{takes} {bar_after:?}");
         }
         WITHOUT.set(None);
+        BAR.set(None);
+    }
+
+    /// The window that has the keyboard counts, and not the program: the box in which a browser asks for a file takes no space, also with a page
+    /// behind it. The one of LumeOS is a window of Files, whoever opens it.
+    #[tokio::test]
+    async fn a_box_of_a_browser_takes_no_space_and_its_pages_do() {
+        let free = crate::porta::Presas::default();
+        // Which window shows a page, and which one has a bar. "2" is a browser with both, behind the one that has the keyboard.
+        for (name, app, page_in, bar_in, goes) in [
+            ("page", "firefox", "1", "1", true),
+            // One that says nothing: its bar takes letters, and what goes into the page is for `muda` to turn down.
+            ("silent-page", "firefox", "none", "1", true),
+            ("installed", "chrome-outlook.office.com__-Default", "1", "none", true),
+            ("silent-installed", "chrome-web.whatsapp.com__-Default", "none", "none", false),
+            ("box", "google-chrome", "2", "2", false),
+            ("box-of-firefox", "firefox", "2", "2", false),
+            ("box-of-lumeos", "org.lumeos.Files.Chooser", "2", "2", false),
+        ] {
+            let (sock, _seen) = crate::daemon::tests::fake_comp(&format!("espaco-caixa-{name}"), "ok");
+            let shared = crate::daemon::tests::acting(&sock);
+            let windows = vec![window("1", app, (100, 100, 400, 300), true), window("2", "google-chrome", (0, 0, 800, 600), false)];
+            shared.lock().await.wm_state = WmState { focused_window: Some("1".into()), windows, ..WmState::default() };
+            PAGE_IN.set(Some(page_in));
+            BAR.set(Some(Box::new(move |id| Some(id == bar_in))));
+            let text = |tudo| Vai::Texto { tudo, presas: &free, janela: "1" };
+            let went = confere(&shared, &text("minha ata.pdf")).await;
+            assert_eq!(went.is_ok(), goes, "{name}: {went:?}");
+            let why = if actions::is_browser(app) { NO_PAGE } else { NO_SPACE };
+            assert!(goes || went.is_err_and(|went| went.contains(why)), "{name}");
+            assert_eq!(confere(&shared, &text("ata.pdf")).await, Ok(()), "{name}: without a space it is as ever");
+        }
+        PAGE_IN.set(None);
         BAR.set(None);
     }
 

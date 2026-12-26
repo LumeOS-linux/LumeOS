@@ -1497,7 +1497,7 @@ impl SceneClient {
     pub(crate) async fn tells_of_its_page(&self, win: &WmWindow, wm: &WmState) -> bool {
         #[cfg(test)]
         if !self.has_app().await {
-            return tests::TELLS.with_borrow(|tells| tells.as_ref().is_none_or(|tells| tells()));
+            return tests::PAGE_IN.get().is_none_or(|id| id == win.id) && tests::TELLS.with_borrow(|tells| tells.as_ref().is_none_or(|tells| tells()));
         }
         let look = async {
             let conn = self.connection().await.ok()?;
@@ -1516,13 +1516,14 @@ impl SceneClient {
     /// Whether the browser in `win` has a bar for the address, by what it tells right now. `None` when it tells nothing.
     pub(crate) async fn has_a_bar(&self, win: &WmWindow, wm: &WmState) -> Option<bool> {
         #[cfg(test)]
-        if let Some(said) = tests::BAR.with_borrow(|bar| bar.as_ref().map(|bar| bar())) {
+        if let Some(said) = tests::BAR.with_borrow(|bar| bar.as_ref().map(|bar| bar(&win.id))) {
             return said;
         }
         let look = async {
             let conn = self.connection().await.ok()?;
             let frame = find_frame(&conn, win, wm).await.ok()??;
-            Some(address_bar(&conn, &frame).await.is_some())
+            // A box may have a field for a search, and that is no bar.
+            Some(read_role(&conn, &frame).await == Some(ROLE_FRAME) && address_bar(&conn, &frame).await.is_some())
         };
         tokio::time::timeout(PAGES_IN, look).await.ok()?
     }
@@ -3678,8 +3679,10 @@ pub(crate) mod tests {
     thread_local! {
         /// Whether the page is told of in a test. Without it it is.
         pub(crate) static TELLS: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> = const { std::cell::RefCell::new(None) };
-        /// Whether the browser has a bar for the address in a test. Without it the bus is asked.
-        pub(crate) static BAR: std::cell::RefCell<Option<Box<dyn Fn() -> Option<bool>>>> = const { std::cell::RefCell::new(None) };
+        /// The one window that shows a page in a test. Without it each does.
+        pub(crate) static PAGE_IN: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+        /// Whether that window of a browser has a bar for the address in a test. Without it the bus is asked.
+        pub(crate) static BAR: std::cell::RefCell<Option<Box<dyn Fn(&str) -> Option<bool>>>> = const { std::cell::RefCell::new(None) };
         /// Whether what is listed is of the browser itself.
         pub(crate) static BESIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Whether the caret goes to the end of the field in a test. Without it the bus is asked.

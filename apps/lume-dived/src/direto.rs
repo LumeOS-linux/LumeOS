@@ -4199,6 +4199,8 @@ pub(crate) mod tests {
             ("more", TEXT, |typed: &str| Some(if typed.is_empty() { String::new() } else { format!("{typed}x") }), vec![REST], ("abcdef", 0), BOX_CAME),
             ("order", TEXT, |typed: &str| Some(typed.chars().rev().collect()), vec![REST], ("abcdef", 0), BOX_CAME),
             ("untold", TEXT, |_: &str| None, vec![REST], ("abcdef", 0), BOX_CAME),
+            // It said what it held before the text, and nothing since.
+            ("falls-silent", TEXT, |typed: &str| typed.is_empty().then(String::new), vec![REST], ("abcdef", 0), BOX_CAME),
             // It says that it is sent, and nothing was: the Enter stood in the text, or in the line after it.
             ("its-enter-done", "type \"abcdefghi\\n\"\n", all, vec!["type \"ghi\"\n"], ("abcdefghi", 0), ficou::NO_ENTER),
             ("enter-done", TEXT, all, vec!["type \"ghi\"\n"], ("abcdefghi", 0), ficou::NO_ENTER),
@@ -4837,7 +4839,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_page_that_its_browser_does_not_tell_of_takes_nothing() {
         use crate::muda::SAYS_MUTE;
-        use crate::scene::tests::{BESIDE, OLHAR, TELLS, campo, element, mostra, of_a_browser};
+        use crate::scene::tests::{BAR, BESIDE, OLHAR, TELLS, campo, element, mostra, of_a_browser};
         const DONE: &str = "done \"Feito.\"\n";
         const NEVER: u64 = u64::MAX;
         let mut wrong = Vec::new();
@@ -4879,6 +4881,7 @@ pub(crate) mod tests {
             (there.window_id, there.app_id, there.elements) = ("1".into(), app.into(), vec![element("Guia", 200.0, 100.0, false)]);
             crate::actions::tests::describe_screen(Some(there));
             BESIDE.set(beside);
+            BAR.set(Some(Box::new(move |_| Some(app == "firefox"))));
             let asked_first = std::rc::Rc::new(std::cell::Cell::new(None::<Instant>));
             let first = std::rc::Rc::clone(&asked_first);
             TELLS.set(Some(Box::new(move || {
@@ -4894,7 +4897,7 @@ pub(crate) mod tests {
                 Some(if app == "firefox" { of_a_browser(there) } else { there })
             })));
             let (_, ok, summary) = ends(&shared, task).await;
-            (OLHAR.take(), TELLS.take());
+            (OLHAR.take(), TELLS.take(), BAR.take());
             BESIDE.set(false);
             crate::actions::tests::describe_screen(None);
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
