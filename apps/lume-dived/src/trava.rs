@@ -39,6 +39,10 @@ pub(crate) struct Visto {
     olhar: Option<Olhar>,
     foto: Option<Arc<CapturedFrame>>,
     preso: Option<Preso>,
+    /// Something went out since the picture: from then on its list tells nothing of what the next act meets.
+    saiu: bool,
+    /// What the window said when the last act was compared.
+    lido: Option<Olhar>,
 }
 
 /// An act went out that may have changed the screen.
@@ -159,7 +163,7 @@ impl Visto {
     /// The picture that the model gets, what the window said right before it, and the list that was read with it.
     pub(crate) async fn de(shared: &Arc<Mutex<SharedState>>, antes: Antes, cena: Option<Arc<Scene>>, foto: Option<CapturedFrame>) {
         let mut st = shared.lock().await;
-        st.visto = Some(Self { turn: st.turns, janela: antes.janela, cena, olhar: antes.olhar, foto: foto.map(Arc::new), preso: None });
+        st.visto = Some(Self { turn: st.turns, janela: antes.janela, cena, olhar: antes.olhar, foto: foto.map(Arc::new), preso: None, saiu: false, lido: None });
     }
 }
 
@@ -185,6 +189,9 @@ pub(crate) fn esta_preso(st: &SharedState) -> bool {
 /// To call right before `vai` goes: from then on the screen may be another one.
 pub(crate) fn sai(st: &mut SharedState, vai: &Vai<'_>, de: De<'_>) {
     let turn = st.turns;
+    if let Some(visto) = st.visto.as_mut().filter(|visto| visto.turn == turn) {
+        visto.saiu |= !matches!(vai, Vai::Entrada { ops, presas, .. } if is_harmless(ops, presas));
+    }
     if matches!(de, De::Cena | De::TextoDaCena(_)) {
         // It looks at what it drew.
         return;
@@ -305,6 +312,25 @@ impl Visto {
     }
 }
 
+/// What is known already of the window that `vai` is for, so that nobody has to read it once more for the question. For a key or a text it is
+/// what has the keyboard, as [`deixa`] found it right before this. For the pointer it is the list of the picture, and only until something
+/// went out: a click gives the keyboard to another field, and may put another button in the same place.
+pub(crate) async fn leitura(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> Option<Arc<Scene>> {
+    let (janela, points) = match vai {
+        Vai::Entrada { ops, janela, .. } => (*janela, ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. }))),
+        Vai::Arrasto { janela, .. } => (*janela, true),
+        Vai::Texto { janela, .. } => (*janela, false),
+        _ => return None,
+    };
+    let st = shared.lock().await;
+    let visto = st.visto.as_ref().filter(|visto| visto.turn == st.turns && visto.janela.as_deref() == Some(janela))?;
+    if points {
+        return visto.cena.clone().filter(|_| !visto.saiu);
+    }
+    let window = st.wm_state.windows.iter().find(|w| w.id == janela)?;
+    visto.lido.as_ref()?.em_cena(window).map(Arc::new)
+}
+
 /// The same, with the controls in hand since then: to get them may have taken a while. Then it goes.
 pub(crate) async fn ainda(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>, since: Instant) -> Result<(), String> {
     if since.elapsed() > AT_ONCE {
@@ -353,12 +379,19 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) ->
     if is_scene && preso.is_some() {
         return Err(Mudou::Ato);
     }
+    let keeps = |st: &mut SharedState, now: &Option<Olhar>| {
+        if let Some(visto) = &mut st.visto {
+            visto.lido.clone_from(now);
+        }
+    };
+    keeps(&mut *shared.lock().await, &None);
     // Once the field is proved the rest is asked as ever: a click that comes next is on something else.
     let is_proved = preso.is_some();
     let (now, wm, client) = match preso {
         Some(preso) => prova(shared, &janela, olhar.as_ref(), &preso.campo.ok_or(Mudou::Ato)?).await?,
         None => agora(shared, &janela, olhar.as_ref()).await?,
     };
+    keeps(&mut *shared.lock().await, &now);
     if let (Some(was), Some(now), false) = (&olhar, &now, is_proved) {
         was.compara(now, is_scene)?;
         if at.is_none() && !is_scene && !was.same_keyboard(now) {

@@ -122,8 +122,8 @@ pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> R
     };
     if !matches!(vai, Vai::Entrada { ops, .. } if solta(ops)) {
         let began = Instant::now();
-        // Never the list of the picture: a click before this one gave the keyboard to another field.
-        match pergunta::antes(shared, vai, None).await? {
+        let lida = trava::leitura(shared, vai).await;
+        match pergunta::antes(shared, vai, lida).await? {
             // To find out that nobody has to be asked may take a while too.
             Resposta::Livre if began.elapsed() <= trava::AT_ONCE => {}
             Resposta::Livre => trava::deixa(shared, vai, de).await?,

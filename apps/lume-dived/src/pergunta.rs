@@ -81,8 +81,9 @@ fn spoken(keys: &[&str]) -> String {
     if keys.is_empty() { "uma tecla que não sei qual é".into() } else { keys.iter().map(called).collect::<Vec<_>>().join("+") }
 }
 
-/// To call right before `vai` goes out, and never with the gate of the lease held: the question waits for that one. `cena` is a reading of
-/// the window that was just made, if there is one; after a yes the window is read again.
+/// To call right before `vai` goes out, and never with the gate of the lease held: the question waits for that one. `cena` is what is known of
+/// the window already, see `trava::leitura`: it may only say that nobody has to be asked. What asks by it is read anew before the user reads
+/// the question, and once more after a yes.
 pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc<Scene>>) -> Result<Resposta, String> {
     let (when, wm) = {
         let st = shared.lock().await;
@@ -93,7 +94,12 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
         return Ok(Resposta::Livre);
     }
     let never = when == When::AlwaysNeverTerminal;
-    let Some(first) = weigh(shared, vai, cena, never).await? else {
+    let is_known = cena.is_some();
+    let mut first = weigh(shared, vai, cena, never).await?;
+    if is_known && first.is_some() {
+        first = weigh(shared, vai, None, never).await?;
+    }
+    let Some(first) = first else {
         remembers(shared, vai).await;
         return Ok(Resposta::Livre);
     };
