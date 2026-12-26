@@ -117,6 +117,8 @@ pub async fn drag(
     // Before the press: without someone who watches it nothing goes down.
     let held = Held::watch(&lease).map_err(Broke::Failed)?;
     let last = parts.len() - 1;
+    // For all of it, and not only for its first part.
+    let hand = lease.meant();
     let all = async {
         let mut rests = false;
         for (at, (part, corner)) in parts.into_iter().enumerate() {
@@ -124,6 +126,7 @@ pub async fn drag(
                 tokio::time::sleep(if at == last { pace.after } else if at == 1 { pace.before } else if rests { pace.rests } else { pace.every }).await;
             }
             rests = corner;
+            lease.only_after(hand);
             lease.send_input_to(part, window).await.map_err(|err| {
                 let only_moved = at == 0 && InputRefused::of(&err).is_some_and(|refused| refused.counted && refused.ops_done <= 1);
                 if only_moved { Broke::NotBegun(err) } else { Broke::Failed(err) }

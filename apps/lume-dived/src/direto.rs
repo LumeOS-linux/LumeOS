@@ -761,6 +761,9 @@ async fn shows_nothing_private(shared: &Arc<Mutex<SharedState>>) -> Result<(), S
 
 /// What the user reads when there is no picture for `err`.
 fn not_seen(err: &str) -> String {
+    if let Some(says) = crate::mao::ends_with(err) {
+        return says.into();
+    }
     if err.ends_with(PUT_AWAY) { err.into() } else { format!("Não consegui ver a tela: {err}") }
 }
 
@@ -794,7 +797,7 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
         refresh_when_nothing_fades(shared).await;
         shows_nothing_private(shared).await?;
         let antes = trava::Antes::le(shared).await;
-        crate::mao::olha(shared).await;
+        crate::mao::olha(shared).await?;
         let (frame, wm) = picture(shared).await?;
         // What lume-comp has not told yet is asked.
         refresh_windows(shared).await;
@@ -1970,7 +1973,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         only_that = this.ran.is_empty() && if this.no_scene { is_taken } else { only_that };
         let drawing = &mut cena;
         if let Some(cena) = drawing.as_mut().filter(|cena| cena.began()) {
-            let stops = |why: &str| format!("Parei no meio do desenho: {why}");
+            let stops = |why: &str| crate::mao::ends_with(why).map_or_else(|| format!("Parei no meio do desenho: {why}"), String::from);
             let ends = if let Some(why) = this.broken.take() { Err(why) } else { cena.ends(shared).await };
             let end = match (ends, failed) {
                 (Err(why), _) => (false, stops(&why)),

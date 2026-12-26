@@ -285,7 +285,6 @@ pub(crate) struct SharedState {
     /// The windows where the hand of the user ends what the Dive does.
     pub(crate) maos: Vec<crate::mao::Mao>,
     /// The window in front when the last picture was taken, with the count of then: turn, window, count.
-    pub(crate) mao_na_foto: Option<(u64, String, u64)>,
     /// The act that they were asked about sends a text that nobody could read: what they read when it went out.
     pub(crate) sem_ver: Option<String>,
     /// The text that has to be whole in its field before an Enter goes there.
@@ -550,7 +549,6 @@ impl SharedState {
             por_enviar: None,
             disse_sim: false,
             maos: Vec::new(),
-            mao_na_foto: None,
             sem_ver: None,
             primeiro: None,
             meio: None,
@@ -5326,9 +5324,19 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, mut ops: Vec<D
     trava::saiu_a_tecla(shared, &told, out_at).await;
     // The click went out, and what is turned down is the wait for the app. It may be that the click closed the window.
     let refused = sent.as_ref().err().and_then(InputRefused::of).filter(|refused| waits.is_some() && refused.counted && refused.ops_done >= told.len() as u64);
+    let hers = match &sent {
+        Err(err) => {
+            let is_in_part = InputRefused::of(err).is_some_and(|refused| refused.ops_done > 0 || refused.typed > 0);
+            let in_part = match de {
+                _ if !is_in_part => mao::Did::Nothing,
+                porta::De::Texto(_) => mao::Did::Wrote,
+                _ => mao::Did::Pressed,
+            };
+            mao::recusa(shared, &mut lease, err, id, hand, in_part).await
+        }
+        Ok(()) => None,
+    };
     let by_hand = refused.is_some_and(|refused| refused.error == HAND_IN_BETWEEN || refused.reason == Some(DiveReason::UserInWindow));
-    // Of a click that went out before that nobody says that it did not.
-    let by_the_user = refused.is_none() && sent.as_ref().is_err_and(is_by_the_user);
     let closed = refused.is_some() && !by_hand && refresh_windows(shared).await && !shared.lock().await.wm_state.windows.iter().any(|w| w.id == id);
     let unsure = refused.filter(|_| !closed).map(|_| if by_hand { TAKEN_UNCONFIRMED } else { UNANSWERED });
     if let (Some(UNANSWERED), Some(before)) = (unsure, waits) {
@@ -5349,13 +5357,12 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, mut ops: Vec<D
     // The user said yes to it, and it is not known that none of it was done.
     let may_be_out = passe.sim && unsure.is_none() && (matches!(de, porta::De::Ia) || crate::escrito::envia(&told)) && sent.as_ref().is_err_and(|err| went_down(err, &told));
     settle_lease(shared, lease, &sent).await;
-    if sent.is_ok() {
-        mao::foi(&mut *shared.lock().await, id, de);
+    if sent.is_ok() || unsure.is_some() {
+        mao::foi(&mut *shared.lock().await, id, de, crate::direct::presses(&told), passe.sim);
     }
-    if by_the_user {
-        let in_part = sent.as_ref().err().and_then(InputRefused::of).is_some_and(|refused| refused.ops_done > 0 || refused.typed > 0);
-        let why = mao::parou(shared, id, in_part).await;
-        return (Err(if may_be_out { crate::pergunta::talvez_saiu(shared, why).await } else { why }), false);
+    if let Some(why) = hers.filter(|_| !closed) {
+        // Of a click that went out before that nobody says that it did not.
+        return (Err(if may_be_out || passe.sim && unsure.is_some() { crate::pergunta::talvez_saiu(shared, why).await } else { why }), false);
     }
     match unsure {
         _ if closed => (Ok(()), false),
@@ -5371,11 +5378,6 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, mut ops: Vec<D
             (went, elsewhere)
         }
     }
-}
-
-/// Whether nothing more went out as the hand of the user was in the window.
-fn is_by_the_user(err: &io::Error) -> bool {
-    InputRefused::reason_of(err) == Some(DiveReason::UserInWindow)
 }
 
 /// Puts `text`, which is all of `ops`, in the field of `id` that has the keyboard, and reads there whether it came. Nothing of it goes on keys.
@@ -5401,7 +5403,8 @@ async fn deliver(shared: &Arc<Mutex<SharedState>>, mut lease: HeldLease, ops: &[
         let field = match lease.prepare_text(&to).await {
             Ok(field) => field,
             Err(err) => {
-                let why = if is_by_the_user(&err) { mao::parou(shared, id, false).await } else { como_texto::why(&err).map_or_else(|| err.to_string(), String::from) };
+                let hers = mao::recusa(shared, &mut lease, &err, id, hand, mao::Did::Nothing).await;
+                let why = hers.unwrap_or_else(|| como_texto::why(&err).map_or_else(|| err.to_string(), String::from));
                 settle_lease(shared, lease, &Err(err)).await;
                 return (Err(why), false);
             }
@@ -5439,15 +5442,18 @@ async fn deliver(shared: &Arc<Mutex<SharedState>>, mut lease: HeldLease, ops: &[
         if sent.is_ok() {
             times::mine(shared).await.acted(sent_at);
         }
+        let hers = match &sent {
+            Err(err) => mao::recusa(shared, &mut lease, err, id, hand, mao::Did::Nothing).await,
+            Ok(()) => None,
+        };
         let went = match &sent {
             Ok(()) => {
-                mao::foi(&mut *shared.lock().await, id, de);
+                mao::foi(&mut *shared.lock().await, id, de, true, false);
                 let there = before.holds(shared, text).await;
                 // The page may have gone on to another conversation by their hand before it showed this, and the field would say the same.
                 if lease.hand_in(id).await.is_ok_and(|now| Some(now) != hand) { Err(mao::no_meio()) } else { there }
             }
-            Err(err) if is_by_the_user(err) => Err(mao::parou(shared, id, false).await),
-            Err(err) => Err(como_texto::why(err).map_or_else(|| err.to_string(), String::from)),
+            Err(err) => Err(hers.unwrap_or_else(|| como_texto::why(err).map_or_else(|| err.to_string(), String::from))),
         };
         settle_lease(shared, lease, &sent).await;
         lands(shared, de, half || is_out && went.is_err()).await;
@@ -5542,7 +5548,7 @@ pub(crate) async fn drag_direct(
     let began = Instant::now();
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
-    let lease = match take_lease(shared).await {
+    let mut lease = match take_lease(shared).await {
         Ok(lease) => lease,
         Err(err) => return (Err(err.to_string()), false),
     };
@@ -5551,6 +5557,14 @@ pub(crate) async fn drag_direct(
         return_lease(shared, Some(lease)).await;
         return (Err(why), false);
     }
+    let hand = match mao::antes(shared, &mut lease, &[], id, de).await {
+        Ok(hand) => hand,
+        Err(why) => {
+            return_lease(shared, Some(lease)).await;
+            return (Err(why), false);
+        }
+    };
+    lease.only_after(hand);
     let (lease, _) = lease.into_client();
     let sent_at = Instant::now();
     let half = in_flight(shared, de).await;
@@ -5560,7 +5574,17 @@ pub(crate) async fn drag_direct(
     if went.is_ok() {
         times::mine(shared).await.acted(sent_at);
     }
+    // The lease is gone with it, and what else the hand of the user broke off shows in the next picture.
+    let is_hers = |err: &io::Error| InputRefused::reason_of(err) == Some(DiveReason::UserInWindow);
+    let hers = match &went {
+        Err(Broke::NotBegun(err)) if is_hers(err) => Some(mao::parou(shared, id, mao::Did::Nothing).await),
+        Err(Broke::Failed(err)) if is_hers(err) => Some(mao::parou(shared, id, mao::Did::Pressed).await),
+        _ => None,
+    };
     let mut st = shared.lock().await;
+    if went.is_ok() {
+        mao::foi(&mut st, id, de, true, passe.sim);
+    }
     st.presas.ponteiro = points.last().copied();
     st.presas.alt_so &= went.is_err();
     st.lent_to = None;
@@ -5582,7 +5606,7 @@ pub(crate) async fn drag_direct(
     let active = client.is_some();
     st.lease = client;
     st.set_lease_active(active);
-    (went, elsewhere)
+    (hers.map_or(went, Err), elsewhere)
 }
 
 /// Ends the lease of the direct Dive, and with it all that is held down. The next act takes another.

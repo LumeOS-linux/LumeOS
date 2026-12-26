@@ -308,6 +308,7 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
                         }
                         Box::pin(crate::mao::pergunta(shared, janela)).await?;
                         now.unread = Box::pin(crate::escrito::mostra(shared, janela)).await || now.kind == Kind::Send && risk::sends_what_is_shown(&now.name);
+                        Box::pin(crate::mao::ainda(shared, janela)).await?;
                         let st = shared.lock().await;
                         now.shows(|field| st.mostrado.as_ref().and_then(|shown| shown.says_of(field)));
                         drop(st);

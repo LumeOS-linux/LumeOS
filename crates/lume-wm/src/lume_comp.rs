@@ -1023,6 +1023,11 @@ impl DiveLeaseClient {
         self.hand = hand;
     }
 
+    /// The count that the next batch goes out for.
+    pub(crate) const fn meant(&self) -> Option<u64> {
+        self.hand
+    }
+
     /// Has the window say which of its fields takes a text, and gives back the number of that one. It is another one once the field, what it
     /// says of itself or the text around its caret is, so whoever asks looks at the window next, and then the text goes in.
     pub async fn prepare_text(&mut self, target_window_id: &str) -> io::Result<u64> {
