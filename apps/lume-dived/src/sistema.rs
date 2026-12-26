@@ -507,7 +507,7 @@ impl Hands<'_> {
             let with = if with.is_empty() { None } else { Some(file_or_site(with)?) };
             let config = self.shared.lock().await.config.clone();
             // What the user wrote for it comes before any name of the system.
-            if config.resolve_alias(said).is_some() {
+            if crate::open::alias_of(&config, said).is_some() {
                 let chosen = crate::open::plan(Some(said), None, &[], &config, &daemon::command_exists)?;
                 (chosen.bin, chosen.args, said.to_string(), Vec::new())
             } else {

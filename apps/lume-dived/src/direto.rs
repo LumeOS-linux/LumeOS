@@ -3453,6 +3453,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// The two ways to open an app know the same names of the user, also with an article.
+    #[tokio::test]
+    async fn both_ways_to_open_go_by_what_the_user_chose_for_the_name() {
+        for (name, line) in [("open", "open \"a Pr\u{f3}va\"\n"), ("system", "sys abrir \"a Pr\u{f3}va\"\n")] {
+            let name = format!("chose-{name}");
+            let dir = std::env::temp_dir().join(format!("lume-dived-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (bin, ran) = (dir.join("prova"), dir.join("ran"));
+            crate::model_cli::tests::script_at(&bin, &format!("#!/bin/sh\ntouch {}\nexec sleep 20\n", ran.display()));
+            let (_cli, mind) = direct::tests::writes(&name, &[&[line], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, _seen, task) = direct::tests::turn_of(&name, "abre isso", mind).await;
+            shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "prova".into(), command: bin.to_string_lossy().into_owned() }];
+            let (_, _, summary) = ends(&shared, task).await;
+            let runs = async {
+                while !ran.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            assert!(tokio::time::timeout(Duration::from_secs(5), runs).await.is_ok(), "{name}: {summary}");
+        }
+    }
+
     /// A box with a field comes up between two texts for a page. It is no part of what they are for.
     #[tokio::test]
     async fn a_box_that_comes_between_two_texts_gets_none() {

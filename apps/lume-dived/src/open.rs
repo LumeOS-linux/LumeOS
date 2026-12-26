@@ -98,9 +98,22 @@ fn web_address(url: &str) -> Result<String, String> {
     if host_ok && !url.chars().any(|c| c.is_whitespace() || c.is_control()) { Ok(url.to_string()) } else { Err(refused()) }
 }
 
+/// What the user chose for a name: by the way they wrote it, and then without accents and articles. What else is in a name stays: «C++» is not «C#».
+pub(crate) fn alias_of(config: &DiveConfig, name: &str) -> Option<String> {
+    let plain = |name: &str| {
+        let bare: String = name.chars().filter(|c| !('\u{300}'..='\u{36f}').contains(c)).collect();
+        without_article(&crate::router::fold_accents(&bare).split_whitespace().collect::<Vec<_>>().join(" ")).to_string()
+    };
+    config.resolve_alias(name).or_else(|| {
+        let wanted = plain(name);
+        let is_it = |spoken: &str| !wanted.is_empty() && plain(spoken) == wanted;
+        config.app_aliases.iter().find(|a| !a.command.trim().is_empty() && a.spoken.split(',').any(is_it)).map(|a| a.command.trim().to_string())
+    })
+}
+
 /// The user's alias, by what they say or by the command they wrote for it.
 fn alias_command(config: &DiveConfig, name: &str) -> Option<String> {
-    config.resolve_alias(name).or_else(|| {
+    alias_of(config, name).or_else(|| {
         let wanted = name.trim();
         config.app_aliases.iter().map(|a| a.command.trim()).find(|cmd| !cmd.is_empty() && *cmd == wanted).map(str::to_string)
     })
@@ -225,6 +238,32 @@ mod tests {
         // What the user calls something else goes first.
         let own = DiveConfig { app_aliases: vec![AppAlias { spoken: "calculadora".into(), command: "qalculate".into() }], ..DiveConfig::default() };
         assert_eq!(plan(Some("Calculadora"), None, &[], &own, &yes).unwrap().bin, "qalculate");
+    }
+
+    /// The model writes the name in its own way, and it is the same one.
+    #[test]
+    fn what_the_user_chose_for_a_name_goes_first_however_it_is_written() {
+        let alias = |spoken: &str, command: &str| AppAlias { spoken: spoken.into(), command: command.into() };
+        let cfg = DiveConfig {
+            app_aliases: vec![
+                alias("calculadora", "qalculate"), alias("Configurações, o painel", "painel"), alias("navegador", "vivaldi"), alias("preto", "ghostty"),
+                alias("arquivos", "nautilus"), alias("os arquivos", "dolphin"), alias("c++", "clion"), alias(" , ", "nada"),
+            ],
+            ..DiveConfig::default()
+        };
+        for (name, bin) in [
+            ("a calculadora", "qalculate"), ("A  Calculadora", "qalculate"), ("configuracoes", "painel"), ("as configurac\u{327}o\u{303}es", "painel"), ("painel", "painel"),
+            ("o navegador", "vivaldi"), ("Navegador", "vivaldi"), ("Arquivos", "nautilus"), ("os arquivos", "dolphin"), ("o C++", "clion"),
+        ] {
+            assert_eq!(plan(Some(name), None, &[], &cfg, &yes), Ok(Launch { bin: bin.into(), args: vec![] }), "{name}");
+        }
+        for black in ["preto", "o preto", "O Preto"] {
+            assert_eq!(plan(Some(black), None, &[], &cfg, &yes), Err(TERMINALS_OFF.to_string()), "{black}");
+        }
+        // Another name, and none at all.
+        for other in ["c#", "a calculadora nova", "\u{301}", "o "] {
+            assert_eq!(alias_of(&cfg, other), None, "{other:?}");
+        }
     }
 
     #[test]
