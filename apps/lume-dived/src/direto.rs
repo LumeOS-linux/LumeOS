@@ -790,6 +790,10 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
         shows_nothing_private(shared).await?;
         let antes = trava::Antes::le(shared).await;
         let (frame, wm) = picture(shared).await?;
+        if shared.lock().await.arrivals.fades().is_some() {
+            // It went away right before the picture, which goes to nobody.
+            continue;
+        }
         tries += 1;
         if tries < LOOKS && before.is_some_and(|before| before.base64 == frame.base64) {
             // Nobody waits for the list twice.

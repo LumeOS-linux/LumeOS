@@ -3,7 +3,7 @@
 //! the app for as long as one is open.
 
 use super::*;
-use crate::direct::tests::{STANDS_IN, writes};
+use crate::direct::tests::{Does, STANDS_IN, does, writes};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum How {
@@ -180,6 +180,22 @@ async fn a_direct_request_waits_for_a_private_window_with_nothing_held() {
         assert_eq!(is_shot.get(), goes_away && !stops, "{name}: no picture after it");
         AFTER_SHOT.set(None);
     }
+    // It goes away while the picture is taken: another one goes to the model.
+    let (sock, _seen) = fake_comp("direct-fades-meanwhile", "ok");
+    let shared = acting(&sock);
+    let (cli, _) = does("direct-fades-meanwhile", &[&[Does::Says("done \"Pronto.\"\n"), Does::Ends]]);
+    shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+    crate::capture::PICTURE.with_borrow_mut(|given| given.as_mut().unwrap().base64 = "dGhlIGZpcnN0".into());
+    let arrivals = shared.lock().await.arrivals.clone();
+    AFTER_SHOT.set(Some(Box::new(move || {
+        [true, false].into_iter().for_each(|is_in_sight| arrivals.private(is_in_sight));
+        crate::capture::PICTURE.with_borrow_mut(|given| given.as_mut().unwrap().base64 = "dGhlIG90aGVy".into());
+    })));
+    let mut events = shared.lock().await.events_tx.subscribe();
+    assert!(start_prompt_turn(&shared, "desenha uma caixa".into(), None, None).await.ok);
+    let ended = finished(&mut events).await;
+    let asked = fs::read_to_string(format!("{}.asked", cli.bin)).unwrap_or_default();
+    assert!(asked.contains("dGhlIG90aGVy") && !asked.contains("dGhlIGZpcnN0"), "{ended:?}");
     // The pictures that the Dive takes for itself, as to look at a drawing half way, wait for nobody.
     let (sock, _seen) = fake_comp("direct-fades-own", "ok");
     let shared = acting(&sock);
