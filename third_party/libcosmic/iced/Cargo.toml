@@ -191,7 +191,6 @@ members = [
     "wgpu",
     "widget",
     "winit",
-    "examples/*",
     "accessibility",
     "build_helpers",
 ]
@@ -338,3 +337,46 @@ broken_intra_doc_links = "forbid"
 
 [build-dependencies]
 build_helpers = { path = "./build_helpers" }
+
+# Test only: what the root workspace patches.
+[patch."https://github.com/pop-os/cosmic-files.git"]
+cosmic-files = { path = "../../cosmic-files" }
+
+[patch."https://github.com/wash2/iced_video_player.git"]
+iced_video_player = { path = "../../iced_video_player" }
+
+[patch.crates-io]
+cosmic-text = { path = "../../cosmic-text" }
+onig = { path = "../../onig" }
+wayland-backend = { path = "../../wayland-backend" }
+
+[patch."https://github.com/iced-rs/cryoglyph.git"]
+cryoglyph = { path = "../../cryoglyph" }
+
+[patch."https://github.com/pop-os/smithay-clipboard"]
+smithay-clipboard = { path = "../../smithay-clipboard" }
+
+[patch."https://github.com/pop-os/libcosmic.git"]
+build_helpers = { path = "../../libcosmic/iced/build_helpers" }
+cosmic-config = { path = "../../libcosmic/cosmic-config" }
+cosmic-config-derive = { path = "../../libcosmic/cosmic-config-derive" }
+cosmic-launch = { path = "../../libcosmic/cosmic-launch" }
+cosmic-theme = { path = "../../libcosmic/cosmic-theme" }
+iced = { path = "../../libcosmic/iced" }
+iced_accessibility = { path = "../../libcosmic/iced/accessibility" }
+iced_core = { path = "../../libcosmic/iced/core" }
+iced_debug = { path = "../../libcosmic/iced/debug" }
+iced_futures = { path = "../../libcosmic/iced/futures" }
+iced_graphics = { path = "../../libcosmic/iced/graphics" }
+iced_program = { path = "../../libcosmic/iced/program" }
+iced_renderer = { path = "../../libcosmic/iced/renderer" }
+iced_runtime = { path = "../../libcosmic/iced/runtime" }
+iced_tiny_skia = { path = "../../libcosmic/iced/tiny_skia" }
+iced_wgpu = { path = "../../libcosmic/iced/wgpu" }
+iced_widget = { path = "../../libcosmic/iced/widget" }
+iced_winit = { path = "../../libcosmic/iced/winit" }
+libcosmic = { path = "../../libcosmic" }
+
+[patch."https://github.com/wash2/accesskit"]
+accesskit_unix = { path = "../../accesskit_unix" }
+
