@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Where the Dive may do more than look. A machine that nobody let it act on is looked at and talked about, and nothing else, whatever
-//! the window, the settings, a program or a model ask for. No setting opens it: `dive.json` says what the user would like, and not what
-//! this machine allows.
+//! the window, the settings, a program or a model ask for. No setting opens it: what does is a click of the user, see `lume_dive_core::let_act`.
 
 use std::io;
 use std::path::Path;
@@ -9,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lume_dive_core::config::DiveConfig;
+use lume_dive_core::let_act::{self, Lets};
 use lume_dive_core::safety::{default_blocked_app_ids, is_window_blocked};
 use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend, Serves};
 use lume_wm::{DiveMode, WmState, WmWindow};
@@ -20,6 +20,8 @@ pub(crate) const ONLY_LOOKS: &str = "refused: on this computer Lume Dive only lo
      Tell the user what to do instead of doing it";
 /// The same for the user, who asked for something to be done.
 pub(crate) const ONLY_LOOKED: &str = "Neste computador o Dive só olha e conversa, então não fez nada na tela. Peça que ele explique como fazer.";
+/// The same, when it could not be told whether they let it act.
+pub(crate) const UNSURE: &str = "Não consegui conferir se este computador está liberado para o Dive agir, então não fiz nada na tela. Abra as configurações dele, na janela, e libere de novo.";
 /// The same, when a private window was in sight.
 pub(crate) const SENT_NOTHING: &str = "Há à vista uma janela que eu nunca envio (gerenciador de senhas, pedido de senha, ou a tela do celular ou do tablet), então não enviei nada: nem imagem, nem textos, nem títulos de janelas. Minimize-a e pergunte de novo.";
 /// The same for who asks to change it.
@@ -50,6 +52,8 @@ thread_local! {
     pub(crate) static SHUT: std::cell::RefCell<Vec<Lock>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The user let it act here: it may, and the machine is none of tests.
     pub(crate) static LET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the lume-comp of that machine can do what acts need.
+    pub(crate) static ABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// Another terminal is in sight, or the session is locked.
     pub(crate) static AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -60,18 +64,72 @@ pub(crate) fn lets(lock: Lock) -> bool {
     return !SHUT.with_borrow(|shut| shut.contains(&lock));
     #[cfg(not(test))]
     {
-        let _ = lock;
-        may_act()
+        // What is kept is what the user would like: a lume-comp that cannot do it yet takes nothing back.
+        if lock == Lock::Kept { is_for_tests() || is_let() } else { may_act() }
     }
 }
 
-/// Whether the Dive may act on this machine: only a virtual machine marked for it, for now. It says nothing of what may be sent, kept or
-/// heard, nor of who may ask for it: that is [`is_for_tests`].
+/// Whether the Dive may act on this machine: a virtual machine marked for it, or one where the user let it and whose lume-comp can do what
+/// that needs. It says nothing of what may be sent, kept or heard, nor of who may ask for it: that is [`is_for_tests`].
 pub(crate) fn may_act() -> bool {
     #[cfg(test)]
-    return SHUT.with_borrow(Vec::is_empty);
+    return SHUT.with_borrow(Vec::is_empty) && (!LET.get() || ABLE.get());
     #[cfg(not(test))]
-    is_for_tests()
+    {
+        is_for_tests() || is_let() && ABLE.load(Ordering::Acquire)
+    }
+}
+
+/// Whether the lume-comp that runs can do what acts need, as it said last. Until it does it cannot.
+#[cfg(not(test))]
+static ABLE: AtomicBool = AtomicBool::new(false);
+
+fn is_able(able: bool) {
+    #[cfg(test)]
+    ABLE.set(able);
+    #[cfg(not(test))]
+    ABLE.store(able, Ordering::Release);
+}
+
+/// After one no of the file it stays so until the user clicks again or the daemon starts again.
+#[cfg(not(test))]
+static LET_WAS_SHUT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the user lets it act here, by what the file says now.
+#[cfg(not(test))]
+fn is_let() -> bool {
+    !LET_WAS_SHUT.load(Ordering::Acquire) && stays(&LET_WAS_SHUT, let_now() == Lets::Yes)
+}
+
+fn let_now() -> Lets {
+    #[cfg(test)]
+    return if LET.get() { Lets::Yes } else { Lets::No };
+    #[cfg(not(test))]
+    let_act::read(&lume_dive_core::paths::config_path(), machine_id().as_deref())
+}
+
+fn machine_id() -> Option<String> {
+    std::fs::read_to_string("/etc/machine-id").ok()
+}
+
+/// The user let it act with a click, or took that back with one, and the file at `path` says so from here on. To take it back counts at once,
+/// also when the file cannot be written: then that is an error, for the next start would not know.
+pub(crate) fn lets_act(path: &Path, lets: bool) -> io::Result<()> {
+    #[cfg(not(test))]
+    LET_WAS_SHUT.store(true, Ordering::Release);
+    #[cfg(test)]
+    LET.set(false);
+    let_act::write(path, machine_id().as_deref(), lets)?;
+    #[cfg(not(test))]
+    LET_WAS_SHUT.store(!lets, Ordering::Release);
+    #[cfg(test)]
+    LET.set(lets);
+    Ok(())
+}
+
+/// What the user reads when they asked for something to be done, and it only looks: that nobody let it, or that this cannot be told.
+pub(crate) fn only_looked() -> &'static str {
+    if let_now() == Lets::Unsure { UNSURE } else { ONLY_LOOKED }
 }
 
 /// Whether the Dive of before the direct one may act: nowhere, whatever the machine. What it does goes by no lock of what is on the screen
@@ -92,7 +150,8 @@ pub(crate) fn is_for_tests() -> bool {
     #[cfg(not(test))]
     {
         static WAS_SHUT: AtomicBool = AtomicBool::new(false);
-        stays(&WAS_SHUT, crate::direct::Allowed::is_marked())
+        // Not read again: it is asked for at every act.
+        !WAS_SHUT.load(Ordering::Acquire) && stays(&WAS_SHUT, crate::direct::Allowed::is_marked())
     }
 }
 
@@ -104,12 +163,16 @@ fn stays(was_shut: &AtomicBool, now: bool) -> bool {
     now && !was_shut.load(Ordering::Acquire)
 }
 
-/// What `lume-comp` can do for the Dive. All that it needs is for acts: where it only looks, one of any age will do.
+/// What `lume-comp` can do for the Dive. All that it needs is for acts: where it only looks, one of any age will do, and on the computer of
+/// the user it goes on only looking until there is one that can.
 pub(crate) async fn serves(socket: &Path) -> io::Result<Serves> {
-    match DiveLeaseClient::serves_at(socket).await? {
-        Serves::TooOld if !may_act() => Ok(Serves::Listens),
-        serves => Ok(serves),
+    let serves = DiveLeaseClient::serves_at(socket).await?;
+    match serves {
+        Serves::Listens => is_able(true),
+        Serves::TooOld => is_able(false),
+        Serves::Off => {}
     }
+    Ok(if serves == Serves::TooOld && !is_for_tests() { Serves::Listens } else { serves })
 }
 
 /// Why the mode of now lets nothing out: `why`, or that there is no other mode here.

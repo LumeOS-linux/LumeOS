@@ -59,6 +59,10 @@ pub fn read(path: &Path, machine_id: Option<&str>) -> Lets {
     let Ok(said) = Let::deserialize(said) else { return Lets::Unsure };
     let Some(here) = machine_id.and_then(tag_of) else { return Lets::Unsure };
     let Terms::AlwaysNeverTerminal = said.asks;
+    // The setting that is in use now: nobody agreed to another one. Without it that is the one it is made with.
+    if file.get("asks").is_some_and(|asks| Terms::deserialize(asks).is_err()) {
+        return Lets::No;
+    }
     if said.machine == here && said.told == TOLD_OF_ACTS { Lets::Yes } else { Lets::No }
 }
 
@@ -169,6 +173,25 @@ mod tests {
         for id in [None, Some(""), Some("uninitialized\n")] {
             assert_eq!(read(&path, id), Lets::Unsure, "{id:?}");
         }
+    }
+
+    /// They agreed to one way of asking, and `dive.json` may say another: that one is no part of the yes.
+    #[test]
+    fn another_way_to_ask_is_not_what_the_user_let() {
+        let path = file("asks", Some("{}"));
+        write(&path, HERE, true).unwrap();
+        let good = on_disk(&path);
+        for (asks, says) in [(json!("always_never_terminal"), Lets::Yes), (json!("always"), Lets::No), (json!("never"), Lets::No), (json!("of_the_future"), Lets::No), (json!(3), Lets::No), (Value::Null, Lets::No)] {
+            let mut file = good.clone();
+            file["asks"] = asks.clone();
+            fs::write(&path, file.to_string()).unwrap();
+            assert_eq!(read(&path, HERE), says, "{asks}");
+        }
+        // What the settings say by themselves is that way.
+        let mut whole = good;
+        whole["asks"] = serde_json::to_value(DiveConfig::default().asks).unwrap();
+        fs::write(&path, whole.to_string()).unwrap();
+        assert_eq!(read(&path, HERE), Lets::Yes);
     }
 
     /// Settings are saved by an older reading of the file, and by one that knew of no yes.

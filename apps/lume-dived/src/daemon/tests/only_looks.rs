@@ -976,3 +976,23 @@ fn the_files_of_who_measures_count_in_a_machine_of_tests_alone() {
     super::HOME.set(None);
     fs::remove_dir_all(&home).unwrap();
 }
+
+/// The user let it, and the lume-comp that runs cannot do it yet: it only looks, it stays on, and nothing that they said is taken back.
+#[tokio::test]
+async fn with_an_older_lume_comp_a_dive_that_may_act_only_looks_until_there_is_a_new_one() {
+    use crate::onde::{LET, may_act, mode, serves};
+    LET.set(true);
+    let (old, _) = fake_comp("let-comp-old", "comp26");
+    assert_eq!(serves(&old).await.unwrap(), Serves::Listens, "nothing is turned off for it");
+    assert!(!may_act());
+    assert_eq!((mode(Lock::Kept, DiveMode::Act), mode(Lock::Mode, DiveMode::Act)), (DiveMode::Act, DiveMode::Guide));
+    let shared = acting(&old);
+    assert!(shared.lock().await.status.only_looks_here && !shared.lock().await.acts_on_windows());
+    assert_eq!(Brake::admit(&shared, &Action::Lease).await.map(|_| ()), Err(ONLY_LOOKS.into()));
+    // One that does not answer says nothing new.
+    assert!(serves(std::path::Path::new("/dev/null/no-comp")).await.is_err() && !may_act());
+    let (new, _) = fake_comp("let-comp-new", "ok");
+    assert_eq!(serves(&new).await.unwrap(), Serves::Listens);
+    assert!(may_act());
+    LET.set(false);
+}

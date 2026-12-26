@@ -1610,6 +1610,7 @@ async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: DiveHearer) {
                 None
             }
         };
+        let was_known = known;
         if event == Some(DiveStreamEvent::Disconnected) {
             (known, ask, off) = (false, None, None);
         } else if !known && (ask.is_some_and(|(at, _)| at <= Instant::now()) || ask.is_none() && event.is_some()) {
@@ -1642,6 +1643,14 @@ async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: DiveHearer) {
             st.deaf = true;
         } else if known {
             st.deaf = false;
+        }
+        if known && !was_known {
+            // What it said may let the Dive act here, or no longer.
+            let before = st.status.only_looks_here;
+            st.knows_where();
+            if st.status.only_looks_here != before {
+                st.broadcast_status();
+            }
         }
         st.tell_coming_on();
     }
@@ -7832,7 +7841,7 @@ async fn run_claude_skydive_loop(
             // A question is answered all the same, whatever the model planned with it.
             let answers = plan.say.as_deref().is_some_and(|say| !say.trim().is_empty()) && !crate::proof::asks_to_act(prompt);
             if !answers {
-                end = Some((false, if onde::may_act() { ONLY_LOOKED } else { onde::ONLY_LOOKED }.into()));
+                end = Some((false, if onde::may_act() { ONLY_LOOKED } else { onde::only_looked() }.into()));
                 break;
             }
         }
