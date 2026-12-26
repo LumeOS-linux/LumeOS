@@ -226,10 +226,14 @@ mod tests {
         }
     }
 
+    /// Far from what [`Id::new`] counts: in a program all of them are of that
+    /// one count, and no two are the same.
+    const PLACES: u64 = 1_000_000;
+
     /// Rows as a list with no names has them: numbered by their place.
     fn placed(rows: &[&str]) -> A11yTree {
         A11yTree::join(rows.iter().enumerate().flat_map(|(i, file)| {
-            let i = i as u64 * 2;
+            let i = PLACES + i as u64 * 2;
             [
                 node(Role::Label, file, Id::from(i + 1)),
                 node(Role::Button, "Delete", Id::from(i + 2)),
@@ -300,7 +304,7 @@ mod tests {
     fn a_name_keeps_what_is_in_it_apart_from_the_rest() {
         let mut w = Window::new();
         let before = w.say(named(&["a"]));
-        let status = || node(Role::Label, "1 file", Id::from(500u64));
+        let status = || node(Role::Label, "1 file", Id::from(PLACES + 500));
         let after = w.say(A11yTree::join([named(&["a"]), status()].into_iter()));
         assert_eq!(told(&before), told(&after));
         assert_ne!(told(&w.say(named(&["b"]))), told(&after));

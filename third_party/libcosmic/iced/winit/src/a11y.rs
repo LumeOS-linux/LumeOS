@@ -320,12 +320,16 @@ mod tests {
         }
         assert!(said.tell(id, &W, tree(&[2, 3])).is_some());
         assert!(said.tell(id, &OTHER, tree(&[2, 3])).is_some());
-        // Off and on: from the beginning, and the same window.
+        // Off and on: from the beginning, and the same window. The button has
+        // another number: there was another beside it since.
         said.turn(false);
         assert_eq!(said.tell(id, &W, tree(&[2])), None);
         said.turn(true);
         let again = said.tell(id, &W, tree(&[2])).expect("all of it");
-        assert_eq!(again.nodes[1..], first.nodes[1..]);
+        assert_eq!(again.nodes.len(), first.nodes.len());
+        assert_eq!(again.nodes[0].0, first.nodes[0].0);
+        assert_eq!(again.nodes[1].1, first.nodes[1].1);
+        assert_ne!(again.nodes[1].0, first.nodes[1].0);
         // Another reading, and it says so.
         let reading = |update: &TreeUpdate| {
             update.nodes[0].1.author_id().unwrap().to_string()

@@ -133,7 +133,7 @@ mod tests {
         // As Dive asks who has the keyboard: the 12th bit of the first word.
         let asked = joined(&[1 << 12, 0]);
         let has = |set: StateSet| u128::from(set.bits());
-        let focused = has(State::Focused | State::Enabled);
+        let focused = has(StateSet::new(State::Focused | State::Enabled));
         assert_eq!(fits(focused, asked, ALL), Some(true));
         assert_eq!(fits(has(State::Enabled.into()), asked, ALL), Some(false));
         assert_eq!(fits(focused, asked, NONE), Some(false));
