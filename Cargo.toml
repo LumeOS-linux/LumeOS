@@ -2,6 +2,7 @@
 resolver = "3"
 exclude = ["third_party"]
 members = [
+    "third_party/accesskit_unix",
     "crates/lume-ui",
     "crates/lume-tokens",
     "crates/lume-wm",
