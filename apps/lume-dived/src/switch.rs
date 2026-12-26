@@ -81,6 +81,7 @@ pub(crate) fn needs_dive_on(req: &ClientRequest) -> bool {
         | R::UpdateConfig { .. }
         | R::SetControl { .. }
         | R::Understood { .. }
+        | R::LetAct { .. }
         | R::GiveAccessibilityBack
         | R::SetMode { .. }
         | R::SetEngine { .. }

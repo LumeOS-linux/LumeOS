@@ -78,6 +78,12 @@ pub(crate) fn save_config(config: &DiveConfig, file: &Path) -> std::io::Result<(
     config.save_to(file)
 }
 
+/// Saves only whether the user lets the Dive act on this machine.
+pub(crate) fn save_let(lets: bool, machine_id: Option<&str>, file: &Path) -> std::io::Result<()> {
+    may_write(file)?;
+    lume_dive_core::let_act::write(file, machine_id, lets)
+}
+
 /// Saves only whether the Dive is on.
 pub(crate) fn save_switch(config: &DiveConfig, file: &Path) -> std::io::Result<()> {
     may_write(file)?;

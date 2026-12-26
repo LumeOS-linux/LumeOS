@@ -121,7 +121,7 @@ pub(crate) struct SharedState {
     /// `config.enabled`, for what runs: turned off, it ends.
     pub(crate) switch: Switch,
     /// Where `config` is saved.
-    settings_file: PathBuf,
+    pub(crate) settings_file: PathBuf,
     /// One at a time turns the accessibility of the session on or off.
     pub(crate) a11y_gate: Arc<Mutex<()>>,
     /// Accessibility that was asked for before there was any state.
@@ -394,6 +394,8 @@ impl SharedState {
             outside_shut: false,
             accessibility: None,
             only_looks_here: !onde::may_act(),
+            let_to_act: onde::is_let(),
+            may_be_let: onde::may_be_let(),
             has_to_tell: onde::has_to_tell(&config),
             turn: 0,
         };
@@ -581,7 +583,7 @@ impl SharedState {
     /// What the HUD lets the Dive do. When that is to act no more, what is under way loses the
     /// controls now, not at its next step, and its model stops: nobody waits for what it would say.
     /// A turn that only looks goes on, unless the Dive is turned off.
-    fn allow(&mut self, mode: DiveMode, enabled: bool) {
+    pub(crate) fn allow(&mut self, mode: DiveMode, enabled: bool) {
         let ends = self.turn_open && if enabled { self.acts_on_windows() } else { self.config.enabled };
         let mode = onde::mode(Lock::Kept, mode);
         self.status.mode = mode;
@@ -611,8 +613,9 @@ impl SharedState {
     }
 
     /// What the window has to know of this machine.
-    fn knows_where(&mut self) {
+    pub(crate) fn knows_where(&mut self) {
         (self.status.only_looks_here, self.status.has_to_tell) = (!onde::may_act(), onde::has_to_tell(&self.config));
+        (self.status.let_to_act, self.status.may_be_let) = (onde::is_let(), onde::may_be_let());
     }
 
     /// Where it stands what the accessibility of the session was like before the Dive.
@@ -634,7 +637,7 @@ impl SharedState {
     }
 
     /// Writes the settings down.
-    fn save_settings(&self) {
+    pub(crate) fn save_settings(&self) {
         let mut config = self.config.clone();
         if self.coming_on {
             // lume-comp reads there that it is to listen.
@@ -1646,9 +1649,9 @@ async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: DiveHearer) {
         }
         if known && !was_known {
             // What it said may let the Dive act here, or no longer.
-            let before = st.status.only_looks_here;
+            let before = (st.status.only_looks_here, st.status.may_be_let);
             st.knows_where();
-            if st.status.only_looks_here != before {
+            if (st.status.only_looks_here, st.status.may_be_let) != before {
                 st.broadcast_status();
             }
         }
@@ -2508,6 +2511,7 @@ fn takes_controls(req: &ClientRequest) -> bool {
         | R::UpdateConfig { .. }
         | R::SetControl { .. }
         | R::Understood { .. }
+        | R::LetAct { .. }
         | R::GiveAccessibilityBack
         | R::SetMode { .. }
         | R::SetEngine { .. }
@@ -2686,6 +2690,12 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
             continue;
         }
 
+        if let ClientRequest::LetAct { told: Some(told), at, since_ms } = req {
+            let reply = crate::letting::lets(&shared, pid, told, at, since_ms).await;
+            send_reply(&mut write_half, &reply).await?;
+            continue;
+        }
+
         if peer.lets_programs_act(&req) {
             shared.lock().await.shut_outside(false);
         }
@@ -2832,6 +2842,7 @@ fn begins_work(req: &ClientRequest, st: &SharedState) -> bool {
         | ClientRequest::UpdateConfig { .. }
         | ClientRequest::SetControl { .. }
         | ClientRequest::Understood { .. }
+        | ClientRequest::LetAct { .. }
         | ClientRequest::GiveAccessibilityBack
         | ClientRequest::SetMode { .. }
         | ClientRequest::SetEngine { .. }
@@ -3167,6 +3178,9 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         }
         ClientRequest::SetControl { on } => set_control(shared, on).await,
         ClientRequest::Understood { told } => understood(shared, told).await,
+        ClientRequest::LetAct { told: None, .. } => crate::letting::takes_back(shared).await,
+        // Taken in `serve`, which knows the process that shows the button.
+        ClientRequest::LetAct { .. } => DaemonReply::err(crate::peer::ONLY_THE_USER),
         ClientRequest::GiveAccessibilityBack => crate::a11y::give_back(shared).await,
         ClientRequest::SetMode { mode } => {
             let mut st = shared.lock().await;
@@ -9619,6 +9633,8 @@ pub(crate) mod tests {
     mod stop_button;
 
     mod yes_by_click;
+
+    mod letting;
 
     mod since_accepted;
 

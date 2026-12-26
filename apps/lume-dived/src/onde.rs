@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lume_dive_core::config::DiveConfig;
-use lume_dive_core::let_act::{self, Lets};
+#[cfg(not(test))]
+use lume_dive_core::let_act;
+use lume_dive_core::let_act::Lets;
 use lume_dive_core::safety::{default_blocked_app_ids, is_window_blocked};
 use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend, Serves};
 use lume_wm::{DiveMode, WmState, WmWindow};
@@ -96,9 +98,20 @@ fn is_able(able: bool) {
 static LET_WAS_SHUT: AtomicBool = AtomicBool::new(false);
 
 /// Whether the user lets it act here, by what the file says now.
-#[cfg(not(test))]
-fn is_let() -> bool {
+pub(crate) fn is_let() -> bool {
+    #[cfg(test)]
+    return LET.get();
+    #[cfg(not(test))]
     !LET_WAS_SHUT.load(Ordering::Acquire) && stays(&LET_WAS_SHUT, let_now() == Lets::Yes)
+}
+
+/// Whether the user may let it act here: not in a machine of tests, where it may already, and only once lume-comp said that it can do it.
+pub(crate) fn may_be_let() -> bool {
+    #[cfg(test)]
+    let able = ABLE.get();
+    #[cfg(not(test))]
+    let able = ABLE.load(Ordering::Acquire);
+    able && !is_for_tests()
 }
 
 fn let_now() -> Lets {
@@ -109,6 +122,9 @@ fn let_now() -> Lets {
 }
 
 fn machine_id() -> Option<String> {
+    #[cfg(test)]
+    return Some("0123456789abcdef0123456789abcdef".into());
+    #[cfg(not(test))]
     std::fs::read_to_string("/etc/machine-id").ok()
 }
 
@@ -119,7 +135,7 @@ pub(crate) fn lets_act(path: &Path, lets: bool) -> io::Result<()> {
     LET_WAS_SHUT.store(true, Ordering::Release);
     #[cfg(test)]
     LET.set(false);
-    let_act::write(path, machine_id().as_deref(), lets)?;
+    crate::session::save_let(lets, machine_id().as_deref(), path)?;
     #[cfg(not(test))]
     LET_WAS_SHUT.store(!lets, Ordering::Release);
     #[cfg(test)]

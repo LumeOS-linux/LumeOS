@@ -26,6 +26,7 @@ mod engine;
 mod glide;
 mod keyper;
 mod lapis;
+mod letting;
 mod look;
 mod lumeos_apps;
 mod mcp_server;

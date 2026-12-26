@@ -74,6 +74,12 @@ pub struct DiveStatus {
     /// The Dive may not act on this machine, whatever its settings say.
     #[serde(default)]
     pub only_looks_here: bool,
+    /// The user let it act on this computer. It may be so and the Dive only looks all the same, with an older lume-comp.
+    #[serde(default)]
+    pub let_to_act: bool,
+    /// They may let it: this is their own computer, and the lume-comp that runs can do what acts need.
+    #[serde(default)]
+    pub may_be_let: bool,
     /// The user still has to read what goes to the AI: until then the Dive does not come on.
     #[serde(default)]
     pub has_to_tell: bool,
@@ -172,6 +178,16 @@ pub enum ClientRequest {
     /// The user read in the window what goes to the AI, in the text of this number ([`crate::config::TOLD`]), and clicked that they
     /// understood. Before that the Dive does not come on.
     Understood { told: u32 },
+    /// The user read in the window what the Dive does when it acts, in the text of this number ([`crate::let_act::TOLD_OF_ACTS`]), and lets it act
+    /// on this computer. `None` takes that back, which always counts.
+    LetAct {
+        told: Option<u32>,
+        /// Where the button is on the surface that shows it, and since when it can be pressed, as [`crate::clock::now_ms`] tells.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Spot>,
+        #[serde(default)]
+        since_ms: u64,
+    },
     /// The user, with the Dive off: the accessibility that it turned on goes off again.
     GiveAccessibilityBack,
     /// Submit a user instruction to the active subscription AI backend (`agy` or `claude`).

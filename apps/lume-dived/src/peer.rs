@@ -52,6 +52,7 @@ pub fn is_for_all(req: &ClientRequest) -> bool {
         | R::UpdateConfig { .. }
         | R::SetControl { .. }
         | R::Understood { .. }
+        | R::LetAct { .. }
         | R::GiveAccessibilityBack
         | R::SetMode { .. }
         | R::SetEngine { .. }
@@ -91,6 +92,7 @@ pub fn acts(req: &ClientRequest) -> bool {
         | R::UpdateConfig { .. }
         | R::SetControl { .. }
         | R::Understood { .. }
+        | R::LetAct { .. }
         | R::GiveAccessibilityBack
         | R::SetMode { .. }
         | R::SetEngine { .. }
@@ -141,6 +143,10 @@ impl Peer {
     /// Why this peer may not ask for `req`, if it may not.
     pub fn refusal(self, req: &ClientRequest) -> Option<&'static str> {
         use ClientRequest as R;
+        if self == Self::NewHud && matches!(req, R::LetAct { told: None, .. }) {
+            // What the user takes back counts at once, by a window that is newer than this daemon too.
+            return None;
+        }
         if matches!(self, Self::Other | Self::NewHud) && !is_for_all(req) && !crate::onde::is_for_tests() {
             return Some(if self == Self::NewHud { RESTART } else { ONLY_ITS_WINDOW });
         }
@@ -163,6 +169,7 @@ impl Peer {
                 R::UpdateConfig { .. }
                 | R::SetControl { .. }
                 | R::Understood { .. }
+                | R::LetAct { told: Some(_), .. }
                 | R::GiveAccessibilityBack
                 | R::SetMode { .. }
                 | R::SetEngine { .. }
@@ -176,7 +183,7 @@ impl Peer {
                 Self::Other,
                 R::UpdateConfig { .. } | R::SetControl { .. } | R::GiveAccessibilityBack | R::SetMode { .. } | R::SetEngine { .. } | R::SetVoiceReply { .. },
             ) => Some(ONLY_THE_HUD),
-            (Self::Other, R::Answer { .. } | R::Understood { .. }) => Some(ONLY_THE_USER),
+            (Self::Other, R::Answer { .. } | R::Understood { .. } | R::LetAct { .. }) => Some(ONLY_THE_USER),
             _ => None,
         }
     }
