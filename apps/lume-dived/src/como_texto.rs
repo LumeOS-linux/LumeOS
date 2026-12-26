@@ -840,8 +840,10 @@ pub(crate) mod tests {
             assert!(without_super(&[name.to_string()]).is_err(), "{name}, held");
         }
         for ops in [combo(&["space"]), combo(&["ctrl", "c"]), click.clone()] {
-            if passes(&shared, &Vai::Entrada { ops: &ops, presas: &held, janela: "1" }).await.is_ok() {
-                wrong.push(format!("with super held: {ops:?}"));
+            // For this reason, and not only because nobody can be asked while a key is down.
+            let went = passes(&shared, &Vai::Entrada { ops: &ops, presas: &held, janela: "1" }).await.map(drop);
+            if went != Err(NO_SUPER.into()) || !cards.none_came() {
+                wrong.push(format!("with super held: {ops:?}: {went:?}"));
             }
         }
         let wm = shared.lock().await.wm_state.clone();
