@@ -2872,6 +2872,8 @@ mod told {
     /// What is asked of a switch and of a slider is what the pointer would do.
     #[test]
     fn a_switch_and_a_slider_do_as_they_are_asked() {
+        // The slider is that of the letters' size, which is every test's.
+        let _alone = own_letters();
         for (section, role) in [(Section::Dock, Role::Switch), (Section::Appearance, Role::Slider)] {
             // Today's slider is iced's, which says its value and is not asked for one.
             if role == Role::Slider && !widgets::nevoa() {
