@@ -264,13 +264,18 @@ pub(crate) fn may_show(wm: &WmState, config: &DiveConfig) -> Result<(), String> 
     if wm.windows.is_empty() && wm.outputs.is_empty() {
         return Err(NOBODY_TOLD.into());
     }
-    // Whether another window covers it is not asked: a window may be translucent.
-    let on_top: Vec<i32> = wm.workspaces.iter().filter(|desktop| desktop.active).map(|desktop| desktop.id).collect();
-    let is_shown = |w: &&WmWindow| !w.minimized && (on_top.is_empty() || on_top.contains(&w.workspace_id));
-    match wm.windows.iter().filter(is_shown).find(|w| is_private_window(w, config)) {
+    match private_in_sight(wm, config) {
         Some(w) => Err(format!("{PRIVATE_IN_SIGHT}: '{}'. The user has to minimize it first", w.app_id)),
         None => Ok(()),
     }
+}
+
+/// A private window that is not minimized, on a desktop that is shown. Whether another window covers it is not asked: a window may be
+/// translucent.
+pub(crate) fn private_in_sight<'a>(wm: &'a WmState, config: &DiveConfig) -> Option<&'a WmWindow> {
+    let on_top: Vec<i32> = wm.workspaces.iter().filter(|desktop| desktop.active).map(|desktop| desktop.id).collect();
+    let is_shown = |w: &&WmWindow| !w.minimized && (on_top.is_empty() || on_top.contains(&w.workspace_id));
+    wm.windows.iter().filter(is_shown).find(|w| is_private_window(w, config))
 }
 
 /// The windows that a model may hear of: a private one that is away is not told of either. In a machine of tests all of them are.

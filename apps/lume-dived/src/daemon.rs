@@ -1617,6 +1617,7 @@ pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
         .or_else(|| wm.windows.iter().find(|w| w.focused))
         .map(|w| w.title.clone());
     st.arrivals.note(&st.wm_state, &wm);
+    st.arrivals.private(onde::private_in_sight(&wm, &st.config).is_some());
     st.follow_the_front(&wm);
     if st.menu_met.is_some() && wm.popup_window.as_ref().and_then(Option::as_ref) != st.menu_met.as_ref() {
         (st.menu_met, st.menu_waited) = (None, false);
