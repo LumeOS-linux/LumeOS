@@ -1630,11 +1630,7 @@ impl Launchpad {
                 if self.window != Some(id) || std::mem::replace(&mut self.window_drawn, true) {
                     return Task::none();
                 }
-                let way_in = if self.animations_enabled { feel::now().open.time } else { Duration::ZERO };
-                cosmic::task::future(async move {
-                    tokio::time::sleep(way_in + AFTER_THE_WAY_IN).await;
-                    Message::Settled(id)
-                })
+                self.settle_after_the_way_in(id)
             }
 
             Message::SurfaceClosed(id) => {
@@ -2134,8 +2130,16 @@ impl Launchpad {
             } else {
                 Task::none()
             };
+            // It may have gone before it had settled, and has been drawn: nothing
+            // else would say that it has now.
+            let settle = if self.window_drawn && !self.settled {
+                self.settle_after_the_way_in(id)
+            } else {
+                Task::none()
+            };
             return Task::batch([
                 back,
+                settle,
                 set_input_zone(id, None),
                 set_keyboard_interactivity(id, KeyboardInteractivity::Exclusive),
             ]);
@@ -2312,6 +2316,15 @@ impl Launchpad {
                 Message::HideTimeout(epoch)
             }),
         ])
+    }
+
+    /// [`Message::Settled`], once `id` has come in.
+    fn settle_after_the_way_in(&self, id: window::Id) -> Task<Message> {
+        let way_in = if self.animations_enabled { feel::now().open.time } else { Duration::ZERO };
+        cosmic::task::future(async move {
+            tokio::time::sleep(way_in + AFTER_THE_WAY_IN).await;
+            Message::Settled(id)
+        })
     }
 
     /// Nothing is got ready ahead before the next way in is over.
