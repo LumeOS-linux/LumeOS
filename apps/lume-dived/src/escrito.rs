@@ -221,8 +221,8 @@ mod tests {
     use crate::{actions, confirm, direct, direto, porta, trava};
 
     /// How a task ends that writes, is asked about its Enter and gets a yes: `says` is what the field holds by what was typed so far and how
-    /// long the yes is ago. The end, and how many Enters went out.
-    async fn sends(name: &str, reply: &str, says: impl Fn(&str, Option<Duration>) -> Option<String> + 'static) -> (String, usize) {
+    /// long the yes is ago, and a box `opens` so long after it. The end, and how many Enters went out.
+    async fn sends(name: &str, reply: &str, opens: Option<Duration>, says: impl Fn(&str, Option<Duration>) -> Option<String> + 'static) -> (String, usize) {
         const SITE: &str = "https://conversa.com/a";
         let name = format!("escrito-{name}");
         let (_cli, mind) = direct::tests::writes(&name, &[&[reply], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"]], false);
@@ -239,9 +239,11 @@ mod tests {
             (cena.window_id, cena.app_id, cena.elements) = ("1".into(), "firefox".into(), vec![field()]);
             cena
         });
-        OLHAR.set(Some(Box::new(move |id| Some(mostra(id, Some(SITE), Some(&field()), &[])))));
-        crate::scene::tests::ADDRESS.set(Some(SITE));
         let yes = std::rc::Rc::new(std::cell::Cell::new(None::<Instant>));
+        let asked = std::rc::Rc::clone(&yes);
+        let is_open = move || opens.zip(asked.get()).is_some_and(|(after, yes)| yes.elapsed() >= after);
+        OLHAR.set(Some(Box::new(move |id| Some(mostra(id, Some(SITE), Some(&field()), if is_open() { &["/caixa"] } else { &[] })))));
+        crate::scene::tests::ADDRESS.set(Some(SITE));
         let (said, sent) = (std::rc::Rc::clone(&yes), Arc::clone(&seen));
         SAYS.set(Some(Box::new(move || {
             let typed: String = direct::tests::sent(&sent).iter().filter_map(direct::tests::typed).collect();
@@ -283,9 +285,20 @@ mod tests {
             ("a-key-since", "type \"o pagamento sai na sexta\"\npress backspace\npress enter\n", |typed, _| Some(typed.chars().take(4).collect()), 1),
         ];
         for (name, reply, says, enters) in cases {
-            let (summary, sent) = sends(name, reply, says).await;
+            let (summary, sent) = sends(name, reply, None, says).await;
             assert_eq!(sent, enters, "{name}: {summary}");
             assert_eq!(summary == NOT_SENT, enters == 0, "{name}: {summary}");
+        }
+    }
+
+    /// The field took its time, and a box came up meanwhile: the Enter would be for that one.
+    #[tokio::test]
+    async fn what_comes_up_while_the_field_is_read_gets_no_enter() {
+        const TEXT: &str = "type \"o pagamento sai na sexta\"\npress enter\n";
+        let says = |typed: &str, yes: Option<Duration>| Some(if yes.is_some_and(|yes| yes > Duration::from_millis(150)) { typed.into() } else { typed.chars().take(9).collect::<String>() });
+        for (name, opens, enters) in [("slow", None, 1), ("slow-and-a-box", Some(Duration::from_millis(80)), 0)] {
+            let (summary, sent) = sends(name, TEXT, opens, says).await;
+            assert_eq!(sent, enters, "{name}: {summary}");
         }
     }
 
@@ -293,11 +306,11 @@ mod tests {
     #[tokio::test]
     async fn the_enter_at_the_end_of_a_text_is_held_back_too() {
         const TEXT: &str = "type \"o pagamento sai na sexta\\n\"\n";
-        assert_eq!(sends("own-same", TEXT, |typed, _| Some(typed.into())).await.1, 1);
-        assert_eq!(sends("own-lost", TEXT, |typed, _| Some(typed.chars().take(12).collect())).await, (NOT_SENT.into(), 0));
+        assert_eq!(sends("own-same", TEXT, None, |typed, _| Some(typed.into())).await.1, 1);
+        assert_eq!(sends("own-lost", TEXT, None, |typed, _| Some(typed.chars().take(12).collect())).await, (NOT_SENT.into(), 0));
         // In a talk each line is sent by itself.
         const LINES: &str = "type \"primeiro isto aqui\\ndepois aquilo ali\\n\"\n";
-        assert_eq!(sends("own-lines", LINES, |typed, _| Some(typed.replace("primeiro isto aqui", ""))).await.1, 2);
+        assert_eq!(sends("own-lines", LINES, None, |typed, _| Some(typed.replace("primeiro isto aqui", ""))).await.1, 2);
     }
 
     #[test]

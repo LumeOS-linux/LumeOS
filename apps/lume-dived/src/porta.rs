@@ -146,7 +146,12 @@ pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> R
                 sim = true;
                 trava::volta(shared, vai, de).await?;
                 if matches!(vai, Vai::Entrada { ops, .. } if escrito::envia(ops)) {
+                    let began = Instant::now();
                     escrito::confere(shared).await?;
+                    // Something may have come up while the field was read.
+                    if began.elapsed() > trava::AT_ONCE {
+                        trava::volta(shared, vai, de).await?;
+                    }
                 }
             }
         }
