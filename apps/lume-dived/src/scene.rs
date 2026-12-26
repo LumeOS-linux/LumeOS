@@ -2495,6 +2495,10 @@ impl Olhar {
             && self.foco.iter().zip(&now.foco).all(|(was, now)| (&was.obj, was.role, &was.name) == (&now.obj, now.role, &now.name) && (was.rect == now.rect || was.rect.intersect(&now.rect).is_some()))
     }
 
+    pub(crate) fn is_a_password(&self) -> bool {
+        self.foco.iter().any(|has| has.role == ROLE_PASSWORD)
+    }
+
     pub(crate) fn has_a_keyboard(&self) -> bool {
         !self.foco.is_empty()
     }
