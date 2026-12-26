@@ -1043,11 +1043,13 @@ mod tests {
     }
 
     /// Whatever keeps it back after the yes ends the request, also what nobody knows yet: the model, which says that it sent it, is not asked again. What
-    /// surely did not go out is told so, and of what went out in part, or may have, nobody reads that it was not sent.
+    /// surely did not go out is told so, and of what went out in part, or may have, nobody reads that it was not sent. Without the controls of the screen every
+    /// request ends by itself, and what the user reads there says neither.
     #[tokio::test]
     async fn after_a_yes_whatever_keeps_it_back_ends_the_request() {
         use lume_wm::DiveReason as R;
         const SAME: Holds = |typed, _| Some(typed.into());
+        const NO_CONTROL: &str = "Parei: perdi o controle da tela. Talvez parte do pedido já tenha sido feita. Confira na tela antes de pedir de novo.";
         const ALL: [R; 17] = [
             R::TargetNotPinned, R::TargetGone, R::FocusElsewhere, R::PointerElsewhere, R::PointerGrabbed, R::WindowDragged, R::LeaseLost, R::SessionLocked, R::BatchRunning,
             R::KeyHeld, R::NotConfirmed, R::NoTextInput, R::FieldChanged, R::InputMethodInUse, R::UserInWindow, R::LinesInTerminal, R::Unknown,
@@ -1086,7 +1088,9 @@ mod tests {
             let name = format!("kept-back-{by:?}-{name}").replace(['(', ')', '"'], "-");
             crate::daemon::tests::refuses(&format!("mudou-{name}"), if by == By::Enter { "Return" } else { "pointer_click" }, answer);
             let (lines, acts, _, summary) = asked_of(&name, by, SAME, false).await;
-            let tells = if is_out { summary.contains("pode ter sido enviada") && !summary.contains("não fiz") } else { summary.contains("não fiz") };
+            let tells = if ["TargetNotPinned", "LeaseLost", "SessionLocked", "uncounted"].iter().any(|of| name.contains(of)) {
+                summary == NO_CONTROL
+            } else if is_out { summary.contains("pode ter sido enviada") && !summary.contains("não fiz") } else { summary.contains("não fiz") };
             if (lines.len(), acts) != (1, 1) || !summary.starts_with("Parei") || summary.contains("Enviei") || !tells {
                 wrong.push(format!("{name}: {lines:?}, {acts}: {summary}"));
             }
@@ -1096,7 +1100,8 @@ mod tests {
             flag.set(true);
             let (lines, acts, _, summary) = asked_of(&format!("kept-back-{name}"), by, SAME, false).await;
             flag.set(false);
-            if (lines.len(), acts) != (1, 0) || !summary.starts_with("Parei") || summary.contains("Enviei") || !summary.contains("não fiz este envio") {
+            let tells = if name == "no-lease" { summary == NO_CONTROL } else { summary.contains("não fiz este envio") };
+            if (lines.len(), acts) != (1, 0) || !summary.starts_with("Parei") || summary.contains("Enviei") || !tells {
                 wrong.push(format!("{name}: {lines:?}, {acts}: {summary}"));
             }
         }

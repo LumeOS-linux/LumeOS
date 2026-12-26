@@ -2574,7 +2574,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             crate::como_texto::without_super(std::slice::from_ref(&key))?;
             // Any other does something by itself as it goes down or comes up, and a held one comes up with nobody looking.
             if !trava::with_others(&key) {
-                return Err(format!("não foi feito: only shift, ctrl, alt and super are held, and {key} is not. To press it write press {key}"));
+                return Err(format!("não foi feito: only shift, ctrl and alt are held, and {key} is not. To press it write press {key}"));
             }
             if !hands.keys.contains(&key) {
                 hands.on_a_leash(shared).await?;
@@ -3248,7 +3248,7 @@ pub(crate) mod tests {
             let down = direct::tests::sent(&seen).iter().filter(|op| op["type"] == "key_sym" && op["pressed"] == true).count();
             assert_eq!(down, usize::from(goes), "{key}");
             let heard = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
-            assert_eq!(heard.contains("only shift, ctrl, alt and super are held"), !goes, "{key}: {heard}");
+            assert_eq!(heard.contains("only shift, ctrl and alt are held"), !goes, "{key}: {heard}");
         }
     }
 

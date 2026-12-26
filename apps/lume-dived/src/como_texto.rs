@@ -133,7 +133,7 @@ pub(crate) fn may_go(wm: &WmState, vai: &crate::porta::Vai<'_>) -> Result<(), St
 
 /// What the user reads when `why` ends the request, as no other act there would do.
 pub(crate) fn nobody_can(why: &str) -> Option<&'static str> {
-    [(NO_FIREFOX, SAYS_NO_FIREFOX), (NO_SUPER, SAYS_NO_SUPER), (NO_MOVIDESK, SAYS_NO_MOVIDESK)].into_iter().find(|(known, _)| why.contains(known)).map(|(_, says)| says)
+    [(NO_FIREFOX, SAYS_NO_FIREFOX), (NO_MOVIDESK, SAYS_NO_MOVIDESK)].into_iter().find(|(known, _)| why.contains(known)).map(|(_, says)| says)
 }
 
 const NO_MOVIDESK: &str = "não foi feito: the Dive does nothing in Movidesk yet: it only looks and scrolls there. Nothing was clicked, typed or pressed. Do not try it in another way. \
@@ -352,7 +352,7 @@ pub(crate) fn why(err: &std::io::Error) -> Option<&'static str> {
 
 /// What the user reads when the model insists on what was turned down for `why`.
 pub(crate) fn says(why: &str) -> Option<&'static str> {
-    [(TAKES_NONE, SAYS_TAKES_NONE), (TOO_OLD, SAYS_TOO_OLD), (IS_TAKEN, SAYS_IS_TAKEN), (HAS_BREAKS, SAYS_HAS_BREAKS), (NO_ENTER, SAYS_NO_ENTER), (SENDS_AT_ITS_END, SAYS_SENDS_AT_ITS_END), (NOT_STILL, SAYS_NOT_STILL)].into_iter().find(|(known, _)| why.contains(known)).map(|(_, says)| says)
+    [(TAKES_NONE, SAYS_TAKES_NONE), (TOO_OLD, SAYS_TOO_OLD), (IS_TAKEN, SAYS_IS_TAKEN), (HAS_BREAKS, SAYS_HAS_BREAKS), (NO_ENTER, SAYS_NO_ENTER), (SENDS_AT_ITS_END, SAYS_SENDS_AT_ITS_END), (NOT_STILL, SAYS_NOT_STILL), (NO_SUPER, SAYS_NO_SUPER)].into_iter().find(|(known, _)| why.contains(known)).map(|(_, says)| says)
 }
 
 /// What the user reads when `why` ends the task.
@@ -832,7 +832,7 @@ pub(crate) mod tests {
             for ops in [combo(&[name]), combo(&[name, "space"]), combo(&["ctrl", name, "q"]), sym(name, true), [combo(&["a"]), combo(&[name, "l"])].concat()] {
                 for janela in ["1", SCREEN] {
                     let went = passes(&shared, &Vai::Entrada { ops: &ops, presas: &free, janela }).await.map(drop);
-                    if !went.as_ref().is_err_and(|why| crate::pergunta::nobody_can(why) == Some(SAYS_NO_SUPER)) || !cards.none_came() {
+                    if !went.as_ref().is_err_and(|why| crate::pergunta::nobody_can(why).is_none() && crate::espaco::says(why).as_deref() == Some(SAYS_NO_SUPER)) || !cards.none_came() {
                         wrong.push(format!("{ops:?}: {went:?}"));
                     }
                 }
@@ -859,6 +859,26 @@ pub(crate) mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         // Nothing tells the model to press it.
         assert!([crate::espaco::NO_LAUNCHER, crate::pergunta::LINE_UNSEEN, NO_SUPER].iter().all(|why| !why.contains("super+") && why.contains("open \"Name\"")));
+    }
+
+    /// The first time the model hears of the other way, and may take it. The user reads why only of one that does it again.
+    #[tokio::test]
+    async fn a_model_that_presses_super_hears_how_to_open_an_app() {
+        SUPER_IS_OUT.set(true);
+        const DONE: &[&str] = &["done \"Feito.\"\n"];
+        let mut wrong = Vec::new();
+        for (name, then, ends, goes) in [("again", &["press super\n"][..], (false, SAYS_NO_SUPER), 0), ("holds-it", &["hold super\n"], (false, SAYS_NO_SUPER), 0), ("another-way", &["press ctrl+l\n"], (true, "Feito."), 1)] {
+            let name = format!("super-{name}");
+            let (cli, mind) = crate::direct::tests::writes(&name, &[&["press super+e\n"], then, DONE, DONE], false);
+            let (shared, seen, task) = crate::direct::tests::turn_of(&name, "abre os arquivos", mind).await;
+            let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+            let heard = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            if (ok, summary.as_str()) != ends || sent(&seen).len() != goes || !heard.contains("presses no shortcut with super") {
+                wrong.push(format!("{name}: {ok} {summary} {:?}", sent(&seen)));
+            }
+        }
+        SUPER_IS_OUT.set(false);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// The site by all of its name, and the title only where no address is told.

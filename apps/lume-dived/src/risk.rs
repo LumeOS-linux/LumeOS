@@ -2084,7 +2084,8 @@ pub fn always(press: Press, target: Option<&Target>, around: &Around) -> Verdict
     let name = plain(target.name);
     // "Seguir para o carrinho" leads somewhere, and "Curtidas" and "Seguindo: 120" are read.
     if target.in_page && starts(&name, REACHES_THE_CLIENT) {
-        return by("what a client gets from a ticket", Verdict::Ask(Kind::Send));
+        // The question about a payment, or about what is lost, says more, and stays.
+        return if matches!(found, Verdict::Free | Verdict::Ask(Kind::Other | Kind::Send)) { by("what a client gets from a ticket", Verdict::Ask(Kind::Send)) } else { found };
     }
     if found != Verdict::Free {
         return found;
@@ -3340,6 +3341,15 @@ mod tests {
                     }
                 }
             }
+        }
+        // What pays or erases is asked about as such, also where its name begins like one of those.
+        for name in ["Confirmar e enviar Pix", "Confirmar e enviar pagamento", "Confirmar e enviar a transferência", "Confirm and send payment", "Enviar resposta e pagar", "Enviar Pix", "Enviar pagamento", "Confirmar pagamento", "Confirmar Pix"] {
+            if !matches!(of(name, "button", "escreve no chamado", (false, false)), Verdict::Ask(Kind::Buy | Kind::Pay)) {
+                wrong.push(format!("{name:?} is no payment"));
+            }
+        }
+        if of("Confirmar e enviar para a lixeira", "button", "escreve no chamado", (false, false)) != Verdict::Ask(Kind::Erase) {
+            wrong.push("the trash is no trash".into());
         }
         for name in ["Escrever no Movidesk", "Ver a prévia", "Revisar e confirmar", "Editar"] {
             if of(name, "button", "escreve no chamado", (true, false)) != Verdict::Free {
