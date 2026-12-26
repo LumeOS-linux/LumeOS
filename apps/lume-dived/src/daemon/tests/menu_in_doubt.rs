@@ -69,8 +69,12 @@ async fn in_doubt(name: &str) -> (std::path::PathBuf, Arc<Mutex<SharedState>>, A
     (sock, shared, seen, request)
 }
 
-#[tokio::test]
-async fn nothing_but_escape_goes_to_a_window_whose_menu_may_be_anywhere() {
+#[test]
+fn nothing_but_escape_goes_to_a_window_whose_menu_may_be_anywhere() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menu_in_doubt::nothing_but_escape_goes_to_a_window_whose_menu_may_be_anywhere", nothing_but_escape_goes_to_a_window_whose_menu_may_be_anywhere_now);
+}
+
+async fn nothing_but_escape_goes_to_a_window_whose_menu_may_be_anywhere_now() {
     for (gesture, ops) in all_else() {
         for menu in [false, true] {
             let name = format!("doubt-{}-{menu}", gesture.replace(' ', "-"));
@@ -85,8 +89,12 @@ async fn nothing_but_escape_goes_to_a_window_whose_menu_may_be_anywhere() {
     assert_eq!(proof::fate_of_failure(MENU_IN_DOUBT, false), Fate::Refused, "nobody tries again");
 }
 
-#[tokio::test]
-async fn escape_goes_out_and_the_window_is_held_all_the_same_after_it() {
+#[test]
+fn escape_goes_out_and_the_window_is_held_all_the_same_after_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menu_in_doubt::escape_goes_out_and_the_window_is_held_all_the_same_after_it", escape_goes_out_and_the_window_is_held_all_the_same_after_it_now);
+}
+
+async fn escape_goes_out_and_the_window_is_held_all_the_same_after_it_now() {
     let (_sock, shared, seen, request) = in_doubt("doubt-escape").await;
     assert_eq!(in_task(request, dispatch_to(&shared, &escape(), &on(SLOW, &escape()))).await, Ok("lume-comp"));
     assert_eq!(inputs(&seen), 2);
@@ -95,8 +103,12 @@ async fn escape_goes_out_and_the_window_is_held_all_the_same_after_it() {
     assert_eq!((said, inputs(&seen)), (Err(MENU_IN_DOUBT.into()), 2));
 }
 
-#[tokio::test]
-async fn another_window_and_another_request_are_as_ever() {
+#[test]
+fn another_window_and_another_request_are_as_ever() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menu_in_doubt::another_window_and_another_request_are_as_ever", another_window_and_another_request_are_as_ever_now);
+}
+
+async fn another_window_and_another_request_are_as_ever_now() {
     let (_sock, shared, seen, request) = in_doubt("doubt-others").await;
     let beside = click(900.0, lume_wm::DiveMouseButton::Left);
     agrees_once(&shared, "2").await;
@@ -114,8 +126,12 @@ async fn another_window_and_another_request_are_as_ever() {
 }
 
 /// A right click that the app confirmed holds nothing back: the entry is chosen as ever.
-#[tokio::test]
-async fn after_a_right_click_that_was_confirmed_the_entry_is_chosen() {
+#[test]
+fn after_a_right_click_that_was_confirmed_the_entry_is_chosen() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menu_in_doubt::after_a_right_click_that_was_confirmed_the_entry_is_chosen", after_a_right_click_that_was_confirmed_the_entry_is_chosen_now);
+}
+
+async fn after_a_right_click_that_was_confirmed_the_entry_is_chosen_now() {
     let (sock, seen) = fake_comp_showing("doubt-none", "ok", vec![Some(alone("1", "gimp", PLACE))]);
     let shared = acting(&sock);
     let request = now_is(&shared).await;
@@ -127,8 +143,12 @@ async fn after_a_right_click_that_was_confirmed_the_entry_is_chosen() {
 
 /// lume-comp went away in the middle, says nothing and whoever waited is gone, or says what this version does not know:
 /// the menu may open all the same.
-#[tokio::test]
-async fn a_right_click_without_an_answer_that_tells_holds_the_window_as_well() {
+#[test]
+fn a_right_click_without_an_answer_that_tells_holds_the_window_as_well() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menu_in_doubt::a_right_click_without_an_answer_that_tells_holds_the_window_as_well", a_right_click_without_an_answer_that_tells_holds_the_window_as_well_now);
+}
+
+async fn a_right_click_without_an_answer_that_tells_holds_the_window_as_well_now() {
     for id in ["hangs-up", "silent", "from-the-future"] {
         let (sock, seen) = fake_comp_showing(&format!("doubt-{id}"), "ok", vec![Some(alone(id, "gimp", PLACE))]);
         let shared = acting(&sock);
@@ -148,8 +168,12 @@ async fn a_right_click_without_an_answer_that_tells_holds_the_window_as_well() {
 }
 
 /// Whatever comes to the brake: moved, looked at first, sent, or asked of the app itself through the accessibility tree.
-#[tokio::test]
-async fn no_way_to_the_window_goes_around_it() {
+#[test]
+fn no_way_to_the_window_goes_around_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menu_in_doubt::no_way_to_the_window_goes_around_it", no_way_to_the_window_goes_around_it_now);
+}
+
+async fn no_way_to_the_window_goes_around_it_now() {
     let (_sock, shared, seen, request) = in_doubt("doubt-ways").await;
     let looked = Seen::of(SLOW);
     let admitted = async |action: &Action<'_>| in_task(request, Brake::rules(&shared, action)).await.map(|_| ());
@@ -174,8 +198,12 @@ async fn no_way_to_the_window_goes_around_it() {
 }
 
 /// lume-comp says for sure that it did not go out: there is no menu to wait for, and it may be tried again.
-#[tokio::test]
-async fn a_right_click_that_was_turned_down_leaves_nothing_in_doubt() {
+#[test]
+fn a_right_click_that_was_turned_down_leaves_nothing_in_doubt() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menu_in_doubt::a_right_click_that_was_turned_down_leaves_nothing_in_doubt", a_right_click_that_was_turned_down_leaves_nothing_in_doubt_now);
+}
+
+async fn a_right_click_that_was_turned_down_leaves_nothing_in_doubt_now() {
     let (sock, seen) = fake_comp_showing("doubt-astray", "ok", vec![Some(alone("astray", "gimp", PLACE))]);
     let shared = acting(&sock);
     let request = now_is(&shared).await;
@@ -192,8 +220,12 @@ fn act(steps: Vec<Value>) -> ClientRequest {
 }
 
 /// The model with tools: each call is a task of its own, and all of them are of one request.
-#[tokio::test]
-async fn the_model_chooses_nothing_in_that_menu_whatever_way_it_asks() {
+#[test]
+fn the_model_chooses_nothing_in_that_menu_whatever_way_it_asks() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::menu_in_doubt::the_model_chooses_nothing_in_that_menu_whatever_way_it_asks", the_model_chooses_nothing_in_that_menu_whatever_way_it_asks_now);
+}
+
+async fn the_model_chooses_nothing_in_that_menu_whatever_way_it_asks_now() {
     let right = || json!({ "type": "click", "x": 200, "y": 200, "button": "right" });
     let entry = || json!({ "type": "click", "x": 260, "y": 200 });
     // in the same answer

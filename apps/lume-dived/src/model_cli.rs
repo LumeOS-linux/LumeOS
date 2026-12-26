@@ -330,8 +330,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn without_the_key_no_model_starts_and_the_next_one_uses_the_new_key() {
+    #[test]
+    fn without_the_key_no_model_starts_and_the_next_one_uses_the_new_key() {
+        crate::daemon::tests::stack::stays_within("model_cli::without_the_key_no_model_starts_and_the_next_one_uses_the_new_key", without_the_key_no_model_starts_and_the_next_one_uses_the_new_key_now);
+    }
+
+    async fn without_the_key_no_model_starts_and_the_next_one_uses_the_new_key_now() {
         let cli = FakeCli::new("key");
         let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
         let aimer = crate::aim::VisionAimer::new(crate::switch::Switch::new(true));
@@ -366,8 +370,12 @@ pub(crate) mod tests {
         assert!(ran.status.success() && said.contains("1 passed"), "{said}");
     }
 
-    #[tokio::test]
-    async fn no_model_gets_a_shell_files_web_or_the_users_setup() {
+    #[test]
+    fn no_model_gets_a_shell_files_web_or_the_users_setup() {
+        crate::daemon::tests::stack::stays_within("model_cli::no_model_gets_a_shell_files_web_or_the_users_setup", no_model_gets_a_shell_files_web_or_the_users_setup_now);
+    }
+
+    async fn no_model_gets_a_shell_files_web_or_the_users_setup_now() {
         let cli = |name: &str| {
             let cli = FakeCli::new(name);
             let config = DiveConfig { claude_bin: Some(cli.bin.clone()), agy_bin: Some(cli.bin.clone()), ..DiveConfig::default() };

@@ -1934,8 +1934,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn nothing_opens_a_terminal_not_even_with_a_yes() {
+    #[test]
+    fn nothing_opens_a_terminal_not_even_with_a_yes() {
+        crate::daemon::tests::stack::stays_within("named::nothing_opens_a_terminal_not_even_with_a_yes", nothing_opens_a_terminal_not_even_with_a_yes_now);
+    }
+
+    async fn nothing_opens_a_terminal_not_even_with_a_yes_now() {
         let home = Home::new("terminal");
         let entry = |name: &str, rest: &str| look(&home.put(&format!("Downloads/{name}.desktop"), format!("[Desktop Entry]\nName=x\n{rest}\n").as_bytes(), 1)).unwrap();
         for (n, rest) in ["Exec=vim\nTerminal=true", "Exec=foot", "Exec=/usr/bin/kitty -e sh", "Exec=sh -c 'foot'", "Exec=env \"lume-term\"", "Icon=x"].iter().enumerate() {
@@ -1982,8 +1986,12 @@ mod tests {
     }
 
     /// Only what the editor of LumeOS opens, by the rule that it has: `read_to_string` of the whole file, of any size.
-    #[tokio::test]
-    async fn the_editor_gets_only_what_it_reads() {
+    #[test]
+    fn the_editor_gets_only_what_it_reads() {
+        crate::daemon::tests::stack::stays_within("named::the_editor_gets_only_what_it_reads", the_editor_gets_only_what_it_reads_now);
+    }
+
+    async fn the_editor_gets_only_what_it_reads_now() {
         const NO_TEXT: &str = "só abre texto em UTF-8";
         let home = Home::new("reads");
         let late = Instant::now() + Duration::from_secs(60);
@@ -2044,8 +2052,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn why_a_file_did_not_open_is_told_with_its_name() {
+    #[test]
+    fn why_a_file_did_not_open_is_told_with_its_name() {
+        crate::daemon::tests::stack::stays_within("named::why_a_file_did_not_open_is_told_with_its_name", why_a_file_did_not_open_is_told_with_its_name_now);
+    }
+
+    async fn why_a_file_did_not_open_is_told_with_its_name_now() {
         let home = Home::new("told");
         let found = look(&home.put("Downloads/planta.dwg", b"x", 1)).unwrap();
         let why = way(&found).await.unwrap_err();

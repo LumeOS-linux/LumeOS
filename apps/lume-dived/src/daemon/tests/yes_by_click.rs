@@ -59,8 +59,12 @@ async fn answers(name: &str, go: bool, presses: &[&dyn Fn(u64) -> Value]) -> (Ve
     (told, done, closed)
 }
 
-#[tokio::test]
-async fn only_a_click_of_the_user_on_the_button_is_a_yes() {
+#[test]
+fn only_a_click_of_the_user_on_the_button_is_a_yes() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::yes_by_click::only_a_click_of_the_user_on_the_button_is_a_yes", only_a_click_of_the_user_on_the_button_is_a_yes_now);
+}
+
+async fn only_a_click_of_the_user_on_the_button_is_a_yes_now() {
     OF_THE_SERVICE.set(Some(true));
     let good: &dyn Fn(u64) -> Value = &|now| a_click(now, (120.0, 60.0));
     assert_eq!(answers("yes-good", true, &[good]).await, (vec![Ok(())], Ok(()), 1), "the witness");

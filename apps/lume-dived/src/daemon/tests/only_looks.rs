@@ -83,8 +83,12 @@ async fn asks_by(way: Way, locks: &[Lock]) -> Vec<Value> {
 }
 
 /// With every lock open each way acts, so that a way that does nothing proves nothing; and one lock alone holds each of them.
-#[tokio::test]
-async fn one_lock_is_enough_and_without_any_each_way_acts() {
+#[test]
+fn one_lock_is_enough_and_without_any_each_way_acts() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::one_lock_is_enough_and_without_any_each_way_acts", one_lock_is_enough_and_without_any_each_way_acts_now);
+}
+
+async fn one_lock_is_enough_and_without_any_each_way_acts_now() {
     for way in [Way::Steps, Way::Window, Way::Words, Way::Direct, Way::Planned] {
         assert!(!asks_by(way, &[]).await.is_empty(), "{way:?} acts where it may");
         for locks in [&[Lock::Brake][..], &[Lock::Mode], &[Lock::Kept], &ALL] {
@@ -94,8 +98,12 @@ async fn one_lock_is_enough_and_without_any_each_way_acts() {
     shut(&[]);
 }
 
-#[tokio::test]
-async fn neither_the_window_nor_the_file_nor_a_restart_turns_on_what_acts() {
+#[test]
+fn neither_the_window_nor_the_file_nor_a_restart_turns_on_what_acts() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::neither_the_window_nor_the_file_nor_a_restart_turns_on_what_acts", neither_the_window_nor_the_file_nor_a_restart_turns_on_what_acts_now);
+}
+
+async fn neither_the_window_nor_the_file_nor_a_restart_turns_on_what_acts_now() {
     shut(&ALL);
     let on = json!({ "enabled": true, "enabled_for": SAFETY_VERSION, "default_mode": "act", "told": TOLD, "acts_here": true }).to_string();
     let (shared, file) = started_with("only-looks-file", &on);
@@ -125,8 +133,12 @@ async fn neither_the_window_nor_the_file_nor_a_restart_turns_on_what_acts() {
 }
 
 /// The mark goes away with a button down: the next line of the model stays in, and lume-comp lets go of the button with the lease.
-#[tokio::test]
-async fn a_machine_that_shuts_in_the_middle_lets_go_of_what_is_held() {
+#[test]
+fn a_machine_that_shuts_in_the_middle_lets_go_of_what_is_held() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::a_machine_that_shuts_in_the_middle_lets_go_of_what_is_held", a_machine_that_shuts_in_the_middle_lets_go_of_what_is_held_now);
+}
+
+async fn a_machine_that_shuts_in_the_middle_lets_go_of_what_is_held_now() {
     let (sock, seen) = fake_comp("only-looks-held", "ok");
     let shared = acting(&sock);
     STANDS_IN.set(true);
@@ -162,8 +174,12 @@ async fn a_machine_that_shuts_in_the_middle_lets_go_of_what_is_held() {
     STANDS_IN.set(false);
 }
 
-#[tokio::test]
-async fn it_does_not_come_on_before_the_user_read_what_goes_to_the_ai() {
+#[test]
+fn it_does_not_come_on_before_the_user_read_what_goes_to_the_ai() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::it_does_not_come_on_before_the_user_read_what_goes_to_the_ai", it_does_not_come_on_before_the_user_read_what_goes_to_the_ai_now);
+}
+
+async fn it_does_not_come_on_before_the_user_read_what_goes_to_the_ai_now() {
     shut(&ALL);
     let on = json!({ "enabled": true, "enabled_for": SAFETY_VERSION, "default_mode": "guide" }).to_string();
     for (name, text) in [("on", on.as_str()), ("older-text", &on.replace('}', &format!(",\"told\":{}}}", TOLD + 1))), ("new", "{}")] {
@@ -201,8 +217,12 @@ async fn it_does_not_come_on_before_the_user_read_what_goes_to_the_ai() {
     shut(&[]);
 }
 
-#[tokio::test]
-async fn nothing_private_is_on_a_picture_where_it_only_looks() {
+#[test]
+fn nothing_private_is_on_a_picture_where_it_only_looks() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::nothing_private_is_on_a_picture_where_it_only_looks", nothing_private_is_on_a_picture_where_it_only_looks_now);
+}
+
+async fn nothing_private_is_on_a_picture_where_it_only_looks_now() {
     let config = DiveConfig { told: Some(TOLD), ..DiveConfig::default() };
     assert!(config.keep_pictures && crate::onde::keeps_pictures(&config));
     let mut wm = alone("1", "firefox", PLACE);
@@ -273,8 +293,12 @@ async fn nothing_private_is_on_a_picture_where_it_only_looks() {
 }
 
 /// The window says nothing of what it shows: the program that runs does. One that nobody can read of goes by what the window says.
-#[tokio::test]
-async fn a_window_with_another_title_is_told_by_its_program() {
+#[test]
+fn a_window_with_another_title_is_told_by_its_program() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::a_window_with_another_title_is_told_by_its_program", a_window_with_another_title_is_told_by_its_program_now);
+}
+
+async fn a_window_with_another_title_is_told_by_its_program_now() {
     let dir = std::env::temp_dir().join(format!("lume-dived-programs-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let config = DiveConfig { told: Some(TOLD), blocked_app_ids: Vec::new(), ..DiveConfig::default() };
@@ -302,8 +326,12 @@ async fn a_window_with_another_title_is_told_by_its_program() {
 }
 
 /// The lume-comp of the user is older than this Dive, and to look needs nothing of it.
-#[tokio::test]
-async fn an_older_lume_comp_is_enough_to_look() {
+#[test]
+fn an_older_lume_comp_is_enough_to_look() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::an_older_lume_comp_is_enough_to_look", an_older_lume_comp_is_enough_to_look_now);
+}
+
+async fn an_older_lume_comp_is_enough_to_look_now() {
     for (locks, on) in [(&ALL[..], true), (&[][..], false)] {
         shut(locks);
         for kind in ["comp25", "comp26"] {
@@ -335,8 +363,12 @@ async fn an_older_lume_comp_is_enough_to_look() {
 }
 
 /// The user lets it act on their own computer: that opens no more than what acts. All that a machine of tests is let off is held there.
-#[tokio::test]
-async fn where_the_user_lets_it_act_all_that_is_theirs_is_kept_as_before() {
+#[test]
+fn where_the_user_lets_it_act_all_that_is_theirs_is_kept_as_before() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::where_the_user_lets_it_act_all_that_is_theirs_is_kept_as_before", where_the_user_lets_it_act_all_that_is_theirs_is_kept_as_before_now);
+}
+
+async fn where_the_user_lets_it_act_all_that_is_theirs_is_kept_as_before_now() {
     use crate::onde::{LET, is_for_tests, may_act};
     assert!(may_act() && is_for_tests());
     LET.set(true);
@@ -373,8 +405,12 @@ async fn where_the_user_lets_it_act_all_that_is_theirs_is_kept_as_before() {
     assert!(Peer::Other.refusal(&ask).is_none());
 }
 
-#[tokio::test]
-async fn nobody_opens_the_microphone_where_it_only_looks() {
+#[test]
+fn nobody_opens_the_microphone_where_it_only_looks() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::nobody_opens_the_microphone_where_it_only_looks", nobody_opens_the_microphone_where_it_only_looks_now);
+}
+
+async fn nobody_opens_the_microphone_where_it_only_looks_now() {
     let (sock, _) = fake_comp("only-looks-voice", "ok");
     let shared = acting(&sock);
     assert!(crate::onde::may_hear().is_ok());
@@ -395,8 +431,12 @@ async fn nobody_opens_the_microphone_where_it_only_looks() {
 }
 
 /// Both ways to the model, with a vault behind the window in front, in sight or away: what it was asked is all that it got.
-#[tokio::test]
-async fn with_a_private_window_in_sight_nothing_goes_to_the_model() {
+#[test]
+fn with_a_private_window_in_sight_nothing_goes_to_the_model() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::with_a_private_window_in_sight_nothing_goes_to_the_model", with_a_private_window_in_sight_nothing_goes_to_the_model_now);
+}
+
+async fn with_a_private_window_in_sight_nothing_goes_to_the_model_now() {
     const TITLE: &str = "cofre-da-ana Bitwarden";
     const KEEPASS: &str = "org.keepassxc.KeePassXC";
     for (way, prompt) in [("short", "o que tem nessa tela?"), ("long", "compara os dois projetos")] {
@@ -443,8 +483,12 @@ async fn with_a_private_window_in_sight_nothing_goes_to_the_model() {
 }
 
 /// An answer about a screen that nobody saw would be a guess: nothing goes to the model, and the user reads why.
-#[tokio::test]
-async fn without_a_picture_nothing_is_asked() {
+#[test]
+fn without_a_picture_nothing_is_asked() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::without_a_picture_nothing_is_asked", without_a_picture_nothing_is_asked_now);
+}
+
+async fn without_a_picture_nothing_is_asked_now() {
     use crate::capture::{CAMERA_FAILS, PICTURE};
     const NO_GRIM: &str = "failed to spawn grim: No such file or directory (os error 2)";
     shut(&ALL);
@@ -475,8 +519,12 @@ async fn without_a_picture_nothing_is_asked() {
     shut(&[]);
 }
 
-#[tokio::test]
-async fn without_the_windows_of_before_and_after_there_is_no_picture() {
+#[test]
+fn without_the_windows_of_before_and_after_there_is_no_picture() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::without_the_windows_of_before_and_after_there_is_no_picture", without_the_windows_of_before_and_after_there_is_no_picture_now);
+}
+
+async fn without_the_windows_of_before_and_after_there_is_no_picture_now() {
     crate::capture::PICTURE.set(Some(taken()));
     let config = DiveConfig { told: Some(TOLD), ..DiveConfig::default() };
     let wm = alone("1", "firefox", PLACE);
@@ -491,8 +539,12 @@ async fn without_the_windows_of_before_and_after_there_is_no_picture() {
 }
 
 /// The name in the notice is of the one AI that answers.
-#[tokio::test]
-async fn it_does_not_come_on_for_another_ai() {
+#[test]
+fn it_does_not_come_on_for_another_ai() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::it_does_not_come_on_for_another_ai", it_does_not_come_on_for_another_ai_now);
+}
+
+async fn it_does_not_come_on_for_another_ai_now() {
     shut(&ALL);
     let on = json!({ "enabled": true, "enabled_for": SAFETY_VERSION, "told": TOLD, "engine": "gemini" }).to_string();
     let (shared, _) = started_with("only-looks-ai", &on);
@@ -511,8 +563,12 @@ async fn it_does_not_come_on_for_another_ai() {
 }
 
 /// The button of the window that changes the AI asks for this, with the settings as the window has them.
-#[tokio::test]
-async fn to_change_the_ai_turns_nothing_on_and_changes_nothing_else() {
+#[test]
+fn to_change_the_ai_turns_nothing_on_and_changes_nothing_else() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::to_change_the_ai_turns_nothing_on_and_changes_nothing_else", to_change_the_ai_turns_nothing_on_and_changes_nothing_else_now);
+}
+
+async fn to_change_the_ai_turns_nothing_on_and_changes_nothing_else_now() {
     shut(&ALL);
     let old = json!({ "engine": "gemini", "voice_language": "pt", "blocked_app_ids": ["meu-banco"], "keep_pictures": false }).to_string();
     let (shared, file) = started_with("only-looks-changes-ai", &old);
@@ -540,8 +596,12 @@ async fn to_change_the_ai_turns_nothing_on_and_changes_nothing_else() {
 }
 
 /// What the Dive turned on goes off with it, and what others need stays.
-#[tokio::test]
-async fn accessibility_goes_off_with_the_dive_that_turned_it_on() {
+#[test]
+fn accessibility_goes_off_with_the_dive_that_turned_it_on() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::accessibility_goes_off_with_the_dive_that_turned_it_on", accessibility_goes_off_with_the_dive_that_turned_it_on_now);
+}
+
+async fn accessibility_goes_off_with_the_dive_that_turned_it_on_now() {
     use crate::a11y::State;
     use crate::a11y::tests::{NOW, READER};
     let off = State { enabled: false, setting: Some(false) };
@@ -567,8 +627,12 @@ async fn accessibility_goes_off_with_the_dive_that_turned_it_on() {
 
 /// Killed with the Dive on, it left its note: the next start with the Dive off gives accessibility back, and no start in between takes what
 /// it finds on for what was there before.
-#[tokio::test]
-async fn accessibility_goes_off_at_the_next_start_after_a_crash() {
+#[test]
+fn accessibility_goes_off_at_the_next_start_after_a_crash() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::accessibility_goes_off_at_the_next_start_after_a_crash", accessibility_goes_off_at_the_next_start_after_a_crash_now);
+}
+
+async fn accessibility_goes_off_at_the_next_start_after_a_crash_now() {
     use crate::a11y::State;
     use crate::a11y::tests::{NOW, READER};
     let off = State { enabled: false, setting: Some(false) };
@@ -604,8 +668,12 @@ async fn accessibility_goes_off_at_the_next_start_after_a_crash() {
 }
 
 /// Locked, on another terminal, or with a vault brought up while the AI was waited for: the question stays in, short or long.
-#[tokio::test]
-async fn what_changes_while_the_ai_is_waited_for_holds_the_question_back() {
+#[test]
+fn what_changes_while_the_ai_is_waited_for_holds_the_question_back() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::what_changes_while_the_ai_is_waited_for_holds_the_question_back", what_changes_while_the_ai_is_waited_for_holds_the_question_back_now);
+}
+
+async fn what_changes_while_the_ai_is_waited_for_holds_the_question_back_now() {
     shut(&ALL);
     for (way, prompt) in [("short", "o que tem nessa tela?"), ("long", "compara os dois projetos")] {
         for what in ["nothing", "away", "vault"] {
@@ -641,8 +709,12 @@ async fn what_changes_while_the_ai_is_waited_for_holds_the_question_back() {
 }
 
 /// A model at work sends the whole conversation again with each answer of a tool. Locked in between, it gets none, and it ends.
-#[tokio::test]
-async fn a_long_request_ends_when_the_screen_is_locked_between_two_tools() {
+#[test]
+fn a_long_request_ends_when_the_screen_is_locked_between_two_tools() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::a_long_request_ends_when_the_screen_is_locked_between_two_tools", a_long_request_ends_when_the_screen_is_locked_between_two_tools_now);
+}
+
+async fn a_long_request_ends_when_the_screen_is_locked_between_two_tools_now() {
     shut(&ALL);
     let (sock, _) = fake_comp("only-looks-tools", "ok");
     let shared = acting(&sock);
@@ -709,8 +781,12 @@ async fn a_long_request_ends_when_the_screen_is_locked_between_two_tools() {
 
 /// Nothing acts, and Esc twice ends the answer all the same: lume-comp listens for as long as the request runs. One that does not know of
 /// turns hears nothing, and then the window does not say that it does.
-#[tokio::test]
-async fn esc_twice_ends_an_answer_where_it_only_looks() {
+#[test]
+fn esc_twice_ends_an_answer_where_it_only_looks() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::esc_twice_ends_an_answer_where_it_only_looks", esc_twice_ends_an_answer_where_it_only_looks_now);
+}
+
+async fn esc_twice_ends_an_answer_where_it_only_looks_now() {
     shut(&ALL);
     for (name, listens) in [("turn-only-looks-esc", true), ("only-looks-no-esc", false)] {
         let (sock, seen) = fake_comp(name, "ok");
@@ -765,8 +841,12 @@ async fn esc_twice_ends_an_answer_where_it_only_looks() {
 }
 
 /// The title of the window says nothing of the vault that is open in a tab of it: a tool tells neither the tab nor the rest.
-#[tokio::test]
-async fn a_private_tab_keeps_all_of_the_window_from_a_tool() {
+#[test]
+fn a_private_tab_keeps_all_of_the_window_from_a_tool() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::a_private_tab_keeps_all_of_the_window_from_a_tool", a_private_tab_keeps_all_of_the_window_from_a_tool_now);
+}
+
+async fn a_private_tab_keeps_all_of_the_window_from_a_tool_now() {
     const SELECTED: u64 = 1 << 23;
     for (tab, states, locks, goes) in
         [("Bitwarden", SELECTED, &ALL[..], false), ("Notícias", SELECTED, &ALL, true), ("Bitwarden", SELECTED, &[], true)]
@@ -790,8 +870,12 @@ async fn a_private_tab_keeps_all_of_the_window_from_a_tool() {
 }
 
 /// What was asked, what was answered, a title and a text, looked for in all that would be written down.
-#[tokio::test]
-async fn nothing_that_was_said_or_seen_is_written_down_where_it_only_looks() {
+#[test]
+fn nothing_that_was_said_or_seen_is_written_down_where_it_only_looks() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::nothing_that_was_said_or_seen_is_written_down_where_it_only_looks", nothing_that_was_said_or_seen_is_written_down_where_it_only_looks_now);
+}
+
+async fn nothing_that_was_said_or_seen_is_written_down_where_it_only_looks_now() {
     use crate::trace::tests::noted;
     const WORDS: [&str; 4] = ["abacaxi-do-pedido", "abacaxi-da-resposta", "abacaxi-do-titulo", "abacaxi-do-erro"];
     for (locks, clean) in [(&ALL[..], true), (&[][..], false)] {
@@ -833,8 +917,12 @@ async fn nothing_that_was_said_or_seen_is_written_down_where_it_only_looks() {
     shut(&[]);
 }
 
-#[tokio::test]
-async fn only_its_window_asks_or_reads_where_it_only_looks() {
+#[test]
+fn only_its_window_asks_or_reads_where_it_only_looks() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::only_its_window_asks_or_reads_where_it_only_looks", only_its_window_asks_or_reads_where_it_only_looks_now);
+}
+
+async fn only_its_window_asks_or_reads_where_it_only_looks_now() {
     let (sock, seen) = fake_comp("only-looks-outside", "ok");
     let shared = acting(&sock);
     shut(&ALL);
@@ -882,8 +970,12 @@ fn each_of_before<'a>(ops: &'a [DiveInputOp], only: &'a Pinned, seen: &'a crate:
 
 /// What the user lets act on their computer is the direct Dive. The one of before presses what a model asks for, and goes by no lock of what
 /// is on the screen and by no question: none of its ways goes out, at the brake itself and wherever it is asked for.
-#[tokio::test]
-async fn nothing_of_the_dive_of_before_goes_out_where_the_user_lets_it_act() {
+#[test]
+fn nothing_of_the_dive_of_before_goes_out_where_the_user_lets_it_act() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::nothing_of_the_dive_of_before_goes_out_where_the_user_lets_it_act", nothing_of_the_dive_of_before_goes_out_where_the_user_lets_it_act_now);
+}
+
+async fn nothing_of_the_dive_of_before_goes_out_where_the_user_lets_it_act_now() {
     use crate::brake::OLD_WAY;
     use crate::onde::LET;
     let (sock, seen) = fake_comp("one-way-brake", "ok");
@@ -927,8 +1019,12 @@ async fn nothing_of_the_dive_of_before_goes_out_where_the_user_lets_it_act() {
 }
 
 /// The picture of a Dive that acts goes as the screen is, and nothing else of the user loosens with it.
-#[tokio::test]
-async fn only_the_picture_of_the_direct_dive_shows_a_private_window() {
+#[test]
+fn only_the_picture_of_the_direct_dive_shows_a_private_window() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::only_the_picture_of_the_direct_dive_shows_a_private_window", only_the_picture_of_the_direct_dive_shows_a_private_window_now);
+}
+
+async fn only_the_picture_of_the_direct_dive_shows_a_private_window_now() {
     use crate::onde::{LET, is_private_window, told_of};
     let config = DiveConfig { told: Some(TOLD), ..DiveConfig::default() };
     let acts = crate::direct::open_eyed(&config);
@@ -979,8 +1075,12 @@ fn the_files_of_who_measures_count_in_a_machine_of_tests_alone() {
 }
 
 /// The user let it, and the lume-comp that runs cannot do it yet: it only looks, it stays on, and nothing that they said is taken back.
-#[tokio::test]
-async fn with_an_older_lume_comp_a_dive_that_may_act_only_looks_until_there_is_a_new_one() {
+#[test]
+fn with_an_older_lume_comp_a_dive_that_may_act_only_looks_until_there_is_a_new_one() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::with_an_older_lume_comp_a_dive_that_may_act_only_looks_until_there_is_a_new_one", with_an_older_lume_comp_a_dive_that_may_act_only_looks_until_there_is_a_new_one_now);
+}
+
+async fn with_an_older_lume_comp_a_dive_that_may_act_only_looks_until_there_is_a_new_one_now() {
     use crate::onde::{LET, may_act, mode, serves};
     LET.set(true);
     let (old, _) = fake_comp("let-comp-old", "comp26");
@@ -999,8 +1099,12 @@ async fn with_an_older_lume_comp_a_dive_that_may_act_only_looks_until_there_is_a
 }
 
 /// Where the user let it act such a window is sent as it acts, so no answer says that it never is.
-#[tokio::test]
-async fn where_it_may_act_no_answer_promises_what_is_so_only_where_it_looks() {
+#[test]
+fn where_it_may_act_no_answer_promises_what_is_so_only_where_it_looks() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::only_looks::where_it_may_act_no_answer_promises_what_is_so_only_where_it_looks", where_it_may_act_no_answer_promises_what_is_so_only_where_it_looks_now);
+}
+
+async fn where_it_may_act_no_answer_promises_what_is_so_only_where_it_looks_now() {
     use crate::onde::{LET, PRIVATE_IN_SIGHT, held_back};
     let says = || [not_done(PRIVATE_IN_SIGHT, None), held_back(PRIVATE_IN_SIGHT).unwrap().to_string()];
     assert!(says().iter().all(|said| said.contains("nunca envio")));

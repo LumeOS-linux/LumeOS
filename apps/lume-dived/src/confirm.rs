@@ -1495,8 +1495,12 @@ pub(crate) mod tests {
         daemon_window_action(shared, task_gen(shared).await, &action, by_user).await
     }
 
-    #[tokio::test]
-    async fn it_acts_once_and_only_after_the_click() {
+    #[test]
+    fn it_acts_once_and_only_after_the_click() {
+        crate::daemon::tests::stack::stays_within("confirm::it_acts_once_and_only_after_the_click", it_acts_once_and_only_after_the_click_now);
+    }
+
+    async fn it_acts_once_and_only_after_the_click_now() {
         let mut room = room("yes").await;
         let (shared, desk) = (Arc::clone(&room.shared), room.desk.clone());
         let user = async {
@@ -1514,8 +1518,12 @@ pub(crate) mod tests {
         assert_eq!(room.sent(), 2);
     }
 
-    #[tokio::test]
-    async fn the_brake_takes_a_yes_for_that_one_thing_and_no_other() {
+    #[test]
+    fn the_brake_takes_a_yes_for_that_one_thing_and_no_other() {
+        crate::daemon::tests::stack::stays_within("confirm::the_brake_takes_a_yes_for_that_one_thing_and_no_other", the_brake_takes_a_yes_for_that_one_thing_and_no_other_now);
+    }
+
+    async fn the_brake_takes_a_yes_for_that_one_thing_and_no_other_now() {
         let room = room("brake").await;
         let close = |id: &str| WmAction::CloseWindow { id: id.into() };
         let window = |st: &SharedState, by_user| closing(st, &close("1"), by_user).unwrap();
@@ -1561,8 +1569,12 @@ pub(crate) mod tests {
         assert!(shown.chars().count() <= TEXT_MAX && shown.ends_with(" letras)"), "{shown}");
     }
 
-    #[tokio::test]
-    async fn a_yes_that_is_not_the_users_is_refused() {
+    #[test]
+    fn a_yes_that_is_not_the_users_is_refused() {
+        crate::daemon::tests::stack::stays_within("confirm::a_yes_that_is_not_the_users_is_refused", a_yes_that_is_not_the_users_is_refused_now);
+    }
+
+    async fn a_yes_that_is_not_the_users_is_refused_now() {
         let mut room = room("forged").await;
         let (shared, desk) = (Arc::clone(&room.shared), room.desk.clone());
         let others = async {
@@ -1623,8 +1635,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn the_same_act_asked_again_spends_no_other_question() {
+    #[test]
+    fn the_same_act_asked_again_spends_no_other_question() {
+        crate::daemon::tests::stack::stays_within("confirm::the_same_act_asked_again_spends_no_other_question", the_same_act_asked_again_spends_no_other_question_now);
+    }
+
+    async fn the_same_act_asked_again_spends_no_other_question_now() {
         let mut room = room("again").await;
         let shared = Arc::clone(&room.shared);
         let photo = |name: &str, near: &str| Subject { name: name.into(), near: vec![near.into()], ..delete_album() };
@@ -1641,8 +1657,12 @@ pub(crate) mod tests {
         assert_eq!(act(&shared, vec![Some(photo("Excluir 3", "a"))]).await, Err(ENOUGH.into()));
     }
 
-    #[tokio::test]
-    async fn one_act_of_a_request_is_asked_again_and_no_more() {
+    #[test]
+    fn one_act_of_a_request_is_asked_again_and_no_more() {
+        crate::daemon::tests::stack::stays_within("confirm::one_act_of_a_request_is_asked_again_and_no_more", one_act_of_a_request_is_asked_again_and_no_more_now);
+    }
+
+    async fn one_act_of_a_request_is_asked_again_and_no_more_now() {
         let mut room = room("repeat").await;
         let shared = Arc::clone(&room.shared);
         let photo = |name: &str| ["a", "b"].map(|near| Some(Subject { name: name.into(), near: vec![near.into()], ..delete_album() })).to_vec();
@@ -1738,8 +1758,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn no_answer_is_a_no() {
+    #[test]
+    fn no_answer_is_a_no() {
+        crate::daemon::tests::stack::stays_within("confirm::no_answer_is_a_no", no_answer_is_a_no_now);
+    }
+
+    async fn no_answer_is_a_no_now() {
         let mut room = room("silent").await;
         let shared = Arc::clone(&room.shared);
         let user = async {
@@ -1754,8 +1778,12 @@ pub(crate) mod tests {
         assert_eq!(room.sent(), 0);
     }
 
-    #[tokio::test]
-    async fn a_click_that_was_on_its_way_is_no_yes() {
+    #[test]
+    fn a_click_that_was_on_its_way_is_no_yes() {
+        crate::daemon::tests::stack::stays_within("confirm::a_click_that_was_on_its_way_is_no_yes", a_click_that_was_on_its_way_is_no_yes_now);
+    }
+
+    async fn a_click_that_was_on_its_way_is_no_yes_now() {
         let mut room = room("soon").await;
         let shared = Arc::clone(&room.shared);
         let user = async { room.cards.recv().await.unwrap().1.send(true) };
@@ -1765,8 +1793,12 @@ pub(crate) mod tests {
         assert_eq!(room.sent(), 0);
     }
 
-    #[tokio::test]
-    async fn no_input_and_no_label_of_dive_comes_with_the_card_up() {
+    #[test]
+    fn no_input_and_no_label_of_dive_comes_with_the_card_up() {
+        crate::daemon::tests::stack::stays_within("confirm::no_input_and_no_label_of_dive_comes_with_the_card_up", no_input_and_no_label_of_dive_comes_with_the_card_up_now);
+    }
+
+    async fn no_input_and_no_label_of_dive_comes_with_the_card_up_now() {
         let mut room = room("injected").await;
         let shared = Arc::clone(&room.shared);
         let label = OverlayItem::ClickPulse { id: "x".into(), x: 1.0, y: 1.0, color: OverlayColor::Cyan, ttl_ms: 5000 };
@@ -1800,8 +1832,12 @@ pub(crate) mod tests {
         assert_eq!(as_task(&shared, dispatch_ops(&shared, &moves())).await, Ok("lume-comp"));
     }
 
-    #[tokio::test]
-    async fn what_changed_after_the_click_never_goes_out_with_the_old_yes() {
+    #[test]
+    fn what_changed_after_the_click_never_goes_out_with_the_old_yes() {
+        crate::daemon::tests::stack::stays_within("confirm::what_changed_after_the_click_never_goes_out_with_the_old_yes", what_changed_after_the_click_never_goes_out_with_the_old_yes_now);
+    }
+
+    async fn what_changed_after_the_click_never_goes_out_with_the_old_yes_now() {
         let first = Subject { object: Some(ObjRef::for_test(":1.9", "/row/1")), near: vec!["Ana".into()], ..delete_album() };
         let page = |address: &str| Page::from_addresses(&[address.into()]);
         let changes = [
@@ -1874,8 +1910,12 @@ pub(crate) mod tests {
         (done, room.sent())
     }
 
-    #[tokio::test]
-    async fn the_yes_to_an_app_that_tells_nothing_is_for_that_act_alone() {
+    #[test]
+    fn the_yes_to_an_app_that_tells_nothing_is_for_that_act_alone() {
+        crate::daemon::tests::stack::stays_within("confirm::the_yes_to_an_app_that_tells_nothing_is_for_that_act_alone", the_yes_to_an_app_that_tells_nothing_is_for_that_act_alone_now);
+    }
+
+    async fn the_yes_to_an_app_that_tells_nothing_is_for_that_act_alone_now() {
         let first = trash(&photo("(1) foto.jpg"));
         assert!(same_title("(1) foto.jpg", "(2) foto.jpg", false), "the title alone takes them for one");
         let app = first.app.clone().unwrap();
@@ -1925,8 +1965,12 @@ pub(crate) mod tests {
         assert!(still_stands(&chat, &more(&chat)), "one that is no app's still does");
     }
 
-    #[tokio::test]
-    async fn a_long_text_is_shown_with_its_cut_and_compared_whole() {
+    #[test]
+    fn a_long_text_is_shown_with_its_cut_and_compared_whole() {
+        crate::daemon::tests::stack::stays_within("confirm::a_long_text_is_shown_with_its_cut_and_compared_whole", a_long_text_is_shown_with_its_cut_and_compared_whole_now);
+    }
+
+    async fn a_long_text_is_shown_with_its_cut_and_compared_whole_now() {
         let writes = |end: &str| {
             let text = format!("{}{end}", "palavra ".repeat(60));
             let asks = Asks { does: Does::InApp(InApp::Write), what: "nota".into(), keys: None, text: Some(text) };
@@ -1962,8 +2006,12 @@ pub(crate) mod tests {
         assert!(still_stands(&all("nota"), &all("nota")) && !still_stands(&all("nota"), &all("\u{2022} nota")), "the text is another one now");
     }
 
-    #[tokio::test]
-    async fn a_program_opens_only_with_the_yes_to_that_file() {
+    #[test]
+    fn a_program_opens_only_with_the_yes_to_that_file() {
+        crate::daemon::tests::stack::stays_within("confirm::a_program_opens_only_with_the_yes_to_that_file", a_program_opens_only_with_the_yes_to_that_file_now);
+    }
+
+    async fn a_program_opens_only_with_the_yes_to_that_file_now() {
         let mut room = room("program").await;
         let shared = Arc::clone(&room.shared);
         let (asks, other) = (program("/home/a/Downloads/jogo.sh"), program("/home/a/Downloads/jogo.sh\u{200b}"));
@@ -1993,8 +2041,12 @@ pub(crate) mod tests {
         assert!(!program("/a").needs_front() && trash(&photo("a")).needs_front());
     }
 
-    #[tokio::test]
-    async fn everything_else_is_a_no() {
+    #[test]
+    fn everything_else_is_a_no() {
+        crate::daemon::tests::stack::stays_within("confirm::everything_else_is_a_no", everything_else_is_a_no_now);
+    }
+
+    async fn everything_else_is_a_no_now() {
         for case in ["stop", "esc", "lock", "off", "guide", "hidden", "closed", "prompt"] {
             let mut room = room(case).await;
             let (shared, desk) = (Arc::clone(&room.shared), room.desk.clone());
@@ -2035,8 +2087,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn without_a_hud_or_a_lease_there_is_no_question() {
+    #[test]
+    fn without_a_hud_or_a_lease_there_is_no_question() {
+        crate::daemon::tests::stack::stays_within("confirm::without_a_hud_or_a_lease_there_is_no_question", without_a_hud_or_a_lease_there_is_no_question_now);
+    }
+
+    async fn without_a_hud_or_a_lease_there_is_no_question_now() {
         let (sock, seen) = fake_comp("confirm-no-card", "ok");
         let shared = acting(&sock);
         assert_eq!(act(&shared, vec![Some(delete_album())]).await, Err(no_hud("erases something")));
@@ -2049,8 +2105,12 @@ pub(crate) mod tests {
         assert!(cards.none_came(), "nobody was asked");
     }
 
-    #[tokio::test]
-    async fn a_name_that_does_not_fit_is_refused_and_not_cut() {
+    #[test]
+    fn a_name_that_does_not_fit_is_refused_and_not_cut() {
+        crate::daemon::tests::stack::stays_within("confirm::a_name_that_does_not_fit_is_refused_and_not_cut", a_name_that_does_not_fit_is_refused_and_not_cut_now);
+    }
+
+    async fn a_name_that_does_not_fit_is_refused_and_not_cut_now() {
         let room = room("long").await;
         assert_eq!(can_ask(&room.shared, &delete_album()).await, Ok(()));
         let long = Subject { name: format!("{} Excluir álbum", "Confirmar leitura ".repeat(20)), ..delete_album() };
@@ -2065,8 +2125,12 @@ pub(crate) mod tests {
         assert_eq!(room.sent(), 0);
     }
 
-    #[tokio::test]
-    async fn a_no_holds_for_the_request_and_a_new_one_asks_again() {
+    #[test]
+    fn a_no_holds_for_the_request_and_a_new_one_asks_again() {
+        crate::daemon::tests::stack::stays_within("confirm::a_no_holds_for_the_request_and_a_new_one_asks_again", a_no_holds_for_the_request_and_a_new_one_asks_again_now);
+    }
+
+    async fn a_no_holds_for_the_request_and_a_new_one_asks_again_now() {
         let mut room = room("no").await;
         let shared = Arc::clone(&room.shared);
         for round in 0..2 {
@@ -2083,8 +2147,12 @@ pub(crate) mod tests {
         assert_eq!(room.sent(), 0);
     }
 
-    #[tokio::test]
-    async fn the_third_card_of_a_request_does_not_come() {
+    #[test]
+    fn the_third_card_of_a_request_does_not_come() {
+        crate::daemon::tests::stack::stays_within("confirm::the_third_card_of_a_request_does_not_come", the_third_card_of_a_request_does_not_come_now);
+    }
+
+    async fn the_third_card_of_a_request_does_not_come_now() {
         let mut room = room("many").await;
         let shared = Arc::clone(&room.shared);
         let photo = |name: &str| vec![Some(Subject { name: name.into(), ..delete_album() })];
@@ -2107,8 +2175,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn closing_a_window_is_asked_unless_the_user_said_just_that() {
+    #[test]
+    fn closing_a_window_is_asked_unless_the_user_said_just_that() {
+        crate::daemon::tests::stack::stays_within("confirm::closing_a_window_is_asked_unless_the_user_said_just_that", closing_a_window_is_asked_unless_the_user_said_just_that_now);
+    }
+
+    async fn closing_a_window_is_asked_unless_the_user_said_just_that_now() {
         let mut room = room("close").await;
         let shared = Arc::clone(&room.shared);
         let close = || WmAction::CloseWindow { id: "1".into() };
@@ -2179,8 +2251,12 @@ pub(crate) mod tests {
         seen.iter().filter(|r| r["action"]["type"] == "close_window").map(|r| r["action"]["id"].as_str().unwrap().to_string()).collect()
     }
 
-    #[tokio::test]
-    async fn a_window_without_a_title_is_asked_about_as_the_one_it_is() {
+    #[test]
+    fn a_window_without_a_title_is_asked_about_as_the_one_it_is() {
+        crate::daemon::tests::stack::stays_within("confirm::a_window_without_a_title_is_asked_about_as_the_one_it_is", a_window_without_a_title_is_asked_about_as_the_one_it_is_now);
+    }
+
+    async fn a_window_without_a_title_is_asked_about_as_the_one_it_is_now() {
         let mut room = room("close-untitled").await;
         let shared = Arc::clone(&room.shared);
         let close = |id: &str| WmAction::CloseWindow { id: id.into() };
@@ -2214,8 +2290,12 @@ pub(crate) mod tests {
         assert_eq!((done, closed(&room)), (Ok(()), vec!["2".to_string()]));
     }
 
-    #[tokio::test]
-    async fn windows_of_one_title_are_told_apart_by_where_they_are() {
+    #[test]
+    fn windows_of_one_title_are_told_apart_by_where_they_are() {
+        crate::daemon::tests::stack::stays_within("confirm::windows_of_one_title_are_told_apart_by_where_they_are", windows_of_one_title_are_told_apart_by_where_they_are_now);
+    }
+
+    async fn windows_of_one_title_are_told_apart_by_where_they_are_now() {
         let mut room = room("close-one-title").await;
         let shared = Arc::clone(&room.shared);
         untitled(&room, ["org.example.Reader", "org.example.Reader", "org.example.Editor"]).await;
@@ -2247,8 +2327,12 @@ pub(crate) mod tests {
         assert_eq!(line(&asks), "Fecho a janela «Notas»?");
     }
 
-    #[tokio::test]
-    async fn a_window_that_no_screen_shows_is_said_to_be_on_another_desktop() {
+    #[test]
+    fn a_window_that_no_screen_shows_is_said_to_be_on_another_desktop() {
+        crate::daemon::tests::stack::stays_within("confirm::a_window_that_no_screen_shows_is_said_to_be_on_another_desktop", a_window_that_no_screen_shows_is_said_to_be_on_another_desktop_now);
+    }
+
+    async fn a_window_that_no_screen_shows_is_said_to_be_on_another_desktop_now() {
         let mut room = room("close-desktops").await;
         let shared = Arc::clone(&room.shared);
         // the screen on the left shows its desktop 2, and the one on the right its desktop 1
@@ -2284,8 +2368,12 @@ pub(crate) mod tests {
 
     /// The refusal says to bring the right one to the front, and that has to be enough: with a title or without one, and
     /// with the keyboard on the HUD, where the request is written.
-    #[tokio::test]
-    async fn after_the_refusal_of_two_alike_the_one_brought_to_the_front_closes() {
+    #[test]
+    fn after_the_refusal_of_two_alike_the_one_brought_to_the_front_closes() {
+        crate::daemon::tests::stack::stays_within("confirm::after_the_refusal_of_two_alike_the_one_brought_to_the_front_closes", after_the_refusal_of_two_alike_the_one_brought_to_the_front_closes_now);
+    }
+
+    async fn after_the_refusal_of_two_alike_the_one_brought_to_the_front_closes_now() {
         for title in ["", "Contas"] {
             let mut room = room(if title.is_empty() { "close-twins-untitled" } else { "close-twins-titled" }).await;
             let shared = Arc::clone(&room.shared);
@@ -2313,8 +2401,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_yes_to_the_window_in_front_closes_no_other_that_came_there() {
+    #[test]
+    fn a_yes_to_the_window_in_front_closes_no_other_that_came_there() {
+        crate::daemon::tests::stack::stays_within("confirm::a_yes_to_the_window_in_front_closes_no_other_that_came_there", a_yes_to_the_window_in_front_closes_no_other_that_came_there_now);
+    }
+
+    async fn a_yes_to_the_window_in_front_closes_no_other_that_came_there_now() {
         let mut room = room("close-front-moves").await;
         let shared = Arc::clone(&room.shared);
         let close = || window_action(&shared, WmAction::CloseWindow { id: "1".into() }, false);
@@ -2354,8 +2446,12 @@ pub(crate) mod tests {
         assert!(room.cards.none_came());
     }
 
-    #[tokio::test]
-    async fn closing_what_is_not_saved_says_that_it_is_lost_and_one_yes_is_for_that_title_once() {
+    #[test]
+    fn closing_what_is_not_saved_says_that_it_is_lost_and_one_yes_is_for_that_title_once() {
+        crate::daemon::tests::stack::stays_within("confirm::closing_what_is_not_saved_says_that_it_is_lost_and_one_yes_is_for_that_title_once", closing_what_is_not_saved_says_that_it_is_lost_and_one_yes_is_for_that_title_once_now);
+    }
+
+    async fn closing_what_is_not_saved_says_that_it_is_lost_and_one_yes_is_for_that_title_once_now() {
         let mut room = room("close-unsaved").await;
         let shared = Arc::clone(&room.shared);
         let titled = async |title: &str| shared.lock().await.wm_state.windows[0].title = title.into();

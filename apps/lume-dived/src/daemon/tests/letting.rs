@@ -47,8 +47,12 @@ fn a_click() -> Value {
     json!({ "ok": true, "counts": true, "pressed": [now, 100.0, 320.0], "released": [now, 100.0, 320.0] })
 }
 
-#[tokio::test]
-async fn a_click_of_the_user_lets_it_act_and_another_takes_that_back() {
+#[test]
+fn a_click_of_the_user_lets_it_act_and_another_takes_that_back() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::letting::a_click_of_the_user_lets_it_act_and_another_takes_that_back", a_click_of_the_user_lets_it_act_and_another_takes_that_back_now);
+}
+
+async fn a_click_of_the_user_lets_it_act_and_another_takes_that_back_now() {
     use crate::onde::SHUT;
     OF_THE_SERVICE.set(Some(true));
     // Nobody let anything, and it is no machine of tests: the click finds it so.
@@ -85,8 +89,12 @@ async fn a_click_of_the_user_lets_it_act_and_another_takes_that_back() {
     OF_THE_SERVICE.set(None);
 }
 
-#[tokio::test]
-async fn nothing_but_a_click_on_that_button_with_nothing_running_lets_it() {
+#[test]
+fn nothing_but_a_click_on_that_button_with_nothing_running_lets_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::letting::nothing_but_a_click_on_that_button_with_nothing_running_lets_it", nothing_but_a_click_on_that_button_with_nothing_running_lets_it_now);
+}
+
+async fn nothing_but_a_click_on_that_button_with_nothing_running_lets_it_now() {
     OF_THE_SERVICE.set(Some(true));
     LET.set(true);
     ABLE.set(true);

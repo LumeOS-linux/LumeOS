@@ -510,8 +510,12 @@ pub async fn run_brain(shared: Arc<Mutex<SharedState>>, config: DiveConfig, mut 
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn words_heard_before_a_stop_are_not_carried_out() {
+    #[test]
+    fn words_heard_before_a_stop_are_not_carried_out() {
+        crate::daemon::tests::stack::stays_within("brain::words_heard_before_a_stop_are_not_carried_out", words_heard_before_a_stop_are_not_carried_out_now);
+    }
+
+    async fn words_heard_before_a_stop_are_not_carried_out_now() {
         // R2-B5b: Esc twice lands between hearing and the mind taking the words
         let (events_tx, _) = tokio::sync::broadcast::channel(4);
         let shared = Arc::new(Mutex::new(SharedState::new(DiveConfig::default(), events_tx)));

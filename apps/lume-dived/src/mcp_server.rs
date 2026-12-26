@@ -496,8 +496,12 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    #[tokio::test]
-    async fn mcp_initialize_and_tools_list() {
+    #[test]
+    fn mcp_initialize_and_tools_list() {
+        crate::daemon::tests::stack::stays_within("mcp_server::mcp_initialize_and_tools_list", mcp_initialize_and_tools_list_now);
+    }
+
+    async fn mcp_initialize_and_tools_list_now() {
         let sock = PathBuf::from("/tmp/nonexistent-lume-dive-test.sock");
         let init = handle_jsonrpc_message(
             &sock,

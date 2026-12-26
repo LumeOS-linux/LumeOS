@@ -765,8 +765,12 @@ pub(crate) mod tests {
     }
 
     /// Whether the screen changes at once, late or never, nothing goes out after an act that may change it.
-    #[tokio::test]
-    async fn nothing_follows_an_act_that_may_change_the_screen() {
+    #[test]
+    fn nothing_follows_an_act_that_may_change_the_screen() {
+        crate::daemon::tests::stack::stays_within("trava::nothing_follows_an_act_that_may_change_the_screen", nothing_follows_an_act_that_may_change_the_screen_now);
+    }
+
+    async fn nothing_follows_an_act_that_may_change_the_screen_now() {
         let still = || mostra("1", SITE, Some(&campo()), &[]);
         for (name, act) in [("click", click(&botao())), ("enter", tecla(&["Return"])), ("ctrl-l", tecla(&["ctrl", "l"])), ("ctrl-tab", tecla(&["ctrl", "Tab"])), ("save", tecla(&["ctrl", "s"])), ("paste", tecla(&["ctrl", "v"])), ("up", tecla(&["Up"]))] {
             for ms in [0, 50, 700] {
@@ -790,8 +794,12 @@ pub(crate) mod tests {
     }
 
     /// Super alone opens the launcher, and Alt alone a menu, and both of them do it as they go up.
-    #[tokio::test]
-    async fn a_key_that_opens_something_as_it_goes_up_holds_back_the_rest() {
+    #[test]
+    fn a_key_that_opens_something_as_it_goes_up_holds_back_the_rest() {
+        crate::daemon::tests::stack::stays_within("trava::a_key_that_opens_something_as_it_goes_up_holds_back_the_rest", a_key_that_opens_something_as_it_goes_up_holds_back_the_rest_now);
+    }
+
+    async fn a_key_that_opens_something_as_it_goes_up_holds_back_the_rest_now() {
         let key = |name: &str, pressed| DiveInputOp::KeySym { keysym: name.into(), pressed };
         let around = || DiveInputOp::PointerMoveAbs { x: 5.0, y: 5.0 };
         for (name, sends, goes) in [
@@ -832,8 +840,12 @@ pub(crate) mod tests {
     }
 
     /// The same from the lines of the model to lume-comp: the text was for the window, and the launcher would have got it.
-    #[tokio::test]
-    async fn a_line_that_lets_go_of_super_ends_what_the_reply_does() {
+    #[test]
+    fn a_line_that_lets_go_of_super_ends_what_the_reply_does() {
+        crate::daemon::tests::stack::stays_within("trava::a_line_that_lets_go_of_super_ends_what_the_reply_does", a_line_that_lets_go_of_super_ends_what_the_reply_does_now);
+    }
+
+    async fn a_line_that_lets_go_of_super_ends_what_the_reply_does_now() {
         for (name, wanted) in [("super", 2), ("alt", 2), ("shift", 3)] {
             let reply = format!("hold {name}\nrelease {name}\ntype \"oi\"\n");
             let name = format!("trava-solta-{name}");
@@ -848,8 +860,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_click_on_a_field_is_proved_by_the_keyboard_in_it() {
+    #[test]
+    fn a_click_on_a_field_is_proved_by_the_keyboard_in_it() {
+        crate::daemon::tests::stack::stays_within("trava::a_click_on_a_field_is_proved_by_the_keyboard_in_it", a_click_on_a_field_is_proved_by_the_keyboard_in_it_now);
+    }
+
+    async fn a_click_on_a_field_is_proved_by_the_keyboard_in_it_now() {
         let on = |campo: Option<&Element>, page: Option<&str>, caixas: &[&str]| Some(mostra("1", page, campo, caixas));
         let anew = Element { name: "Senha".into(), ..campo() };
         for (name, was, then, goes) in [
@@ -896,8 +912,12 @@ pub(crate) mod tests {
     }
 
     /// To select, to move and to erase in a field holds back nothing that goes on in the same one.
-    #[tokio::test]
-    async fn the_keys_that_edit_a_field_go_on_only_in_that_field() {
+    #[test]
+    fn the_keys_that_edit_a_field_go_on_only_in_that_field() {
+        crate::daemon::tests::stack::stays_within("trava::the_keys_that_edit_a_field_go_on_only_in_that_field", the_keys_that_edit_a_field_go_on_only_in_that_field_now);
+    }
+
+    async fn the_keys_that_edit_a_field_go_on_only_in_that_field_now() {
         let on = |campo: Option<&Element>, page: Option<&str>, caixas: &[&str]| Some(mostra("1", page, campo, caixas));
         let anew = Element { name: "Senha".into(), ..campo() };
         let was = || on(Some(&campo()), SITE, &[]);
@@ -936,8 +956,12 @@ pub(crate) mod tests {
 
     /// The way that keeps it fast, from the reply of the model to lume-comp: a click on a field, its text and the Enter in one go. The app gives
     /// the field the keyboard only after the click.
-    #[tokio::test]
-    async fn one_reply_clicks_on_a_field_and_writes_and_sends() {
+    #[test]
+    fn one_reply_clicks_on_a_field_and_writes_and_sends() {
+        crate::daemon::tests::stack::stays_within("trava::one_reply_clicks_on_a_field_and_writes_and_sends", one_reply_clicks_on_a_field_and_writes_and_sends_now);
+    }
+
+    async fn one_reply_clicks_on_a_field_and_writes_and_sends_now() {
         let (x, y) = campo().rect.center();
         for (name, first, takes, goes) in [
             ("place", format!("click {} {}\n", x / 2.0, y / 2.0), true, &["pointer_click", "type_text", "key_combo"][..]),
@@ -1037,8 +1061,12 @@ pub(crate) mod tests {
 
     /// A form in one reply, as the model is told to write it: each field gets the keyboard by the click on it. The key that ends it is of a
     /// task that says to send or to save.
-    #[tokio::test]
-    async fn one_reply_fills_in_a_form_field_after_field() {
+    #[test]
+    fn one_reply_fills_in_a_form_field_after_field() {
+        crate::daemon::tests::stack::stays_within("trava::one_reply_fills_in_a_form_field_after_field", one_reply_fills_in_a_form_field_after_field_now);
+    }
+
+    async fn one_reply_fills_in_a_form_field_after_field_now() {
         let other = Element { name: "Cidade".into(), role: "entry", states: campo().states, ..element("Cidade", 100.0, 300.0, false) };
         for (name, reply) in [
             ("click", "click #1\ntype \"Ana\"\nclick #2\ntype \"Recife\"\npress enter\n"),
@@ -1080,8 +1108,12 @@ pub(crate) mod tests {
 
     /// A talk that opens with the keyboard in its field. The model writes the same line until it ran, as it was held back and nothing on the
     /// picture tells it to write another one: without an end the request never did what it was for.
-    #[tokio::test]
-    async fn a_field_that_has_the_keyboard_already_is_written_in_at_once() {
+    #[test]
+    fn a_field_that_has_the_keyboard_already_is_written_in_at_once() {
+        crate::daemon::tests::stack::stays_within("trava::a_field_that_has_the_keyboard_already_is_written_in_at_once", a_field_that_has_the_keyboard_already_is_written_in_at_once_now);
+    }
+
+    async fn a_field_that_has_the_keyboard_already_is_written_in_at_once_now() {
         for (name, reply) in [("type", "type #1 \"oi\"\npress enter\n"), ("click", "click #1\ntype \"oi\"\npress enter\n")] {
             let name = format!("trava-pronto-{name}");
             let says = |text: &str| format!("printf '%s\\n' '{}'", serde_json::json!({ "type": "stream_event", "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": text } } }));
@@ -1108,8 +1140,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn an_act_goes_out_only_on_the_screen_of_the_picture() {
+    #[test]
+    fn an_act_goes_out_only_on_the_screen_of_the_picture() {
+        crate::daemon::tests::stack::stays_within("trava::an_act_goes_out_only_on_the_screen_of_the_picture", an_act_goes_out_only_on_the_screen_of_the_picture_now);
+    }
+
+    async fn an_act_goes_out_only_on_the_screen_of_the_picture_now() {
         let on = |campo: Option<&Element>, page: Option<&str>, caixas: &[&str]| Some(mostra("1", page, campo, caixas));
         let moved = Element { rect: crate::scene::Rect { x: 100.0, y: 60.0, w: 40.0, h: 60.0 }, ..campo() };
         let was = || on(Some(&campo()), SITE, &["/menu"]);
@@ -1201,8 +1237,12 @@ pub(crate) mod tests {
     }
 
     /// The page goes on in the middle of a text.
-    #[tokio::test]
-    async fn a_text_stops_where_the_screen_changes() {
+    #[test]
+    fn a_text_stops_where_the_screen_changes() {
+        crate::daemon::tests::stack::stays_within("trava::a_text_stops_where_the_screen_changes", a_text_stops_where_the_screen_changes_now);
+    }
+
+    async fn a_text_stops_where_the_screen_changes_now() {
         for (name, then) in [("page", Some(mostra("1", Some("https://site.com/b"), Some(&campo()), &[]))), ("keyboard", Some(mostra("1", SITE, None, &[]))), ("box", Some(mostra("1", SITE, Some(&campo()), &["/box"]))), ("silent", None)] {
             let (shared, tela, _sock, seen) = vista(&format!("text-{name}"), Some(mostra("1", SITE, Some(&campo()), &[]))).await;
             let sent = Arc::clone(&seen);
@@ -1219,8 +1259,12 @@ pub(crate) mod tests {
     }
 
     /// Where nothing is listed the picture tells, around the point that is meant.
-    #[tokio::test]
-    async fn a_click_beside_the_list_goes_by_the_picture() {
+    #[test]
+    fn a_click_beside_the_list_goes_by_the_picture() {
+        crate::daemon::tests::stack::stays_within("trava::a_click_beside_the_list_goes_by_the_picture", a_click_beside_the_list_goes_by_the_picture_now);
+    }
+
+    async fn a_click_beside_the_list_goes_by_the_picture_now() {
         for (name, now, goes) in [("same", Some("a"), true), ("unreadable", Some("b"), false), ("none", None, false)] {
             let (shared, ..) = vista(&format!("photo-{name}"), None).await;
             crate::capture::PICTURE.set(now.map(|now| CapturedFrame { base64: now.into(), ..CapturedFrame::default() }));
@@ -1230,8 +1274,12 @@ pub(crate) mod tests {
     }
 
     /// An app that tells nothing of itself: its picture has to be the one that a key is for.
-    #[tokio::test]
-    async fn a_key_for_an_app_that_tells_nothing_goes_by_the_picture() {
+    #[test]
+    fn a_key_for_an_app_that_tells_nothing_goes_by_the_picture() {
+        crate::daemon::tests::stack::stays_within("trava::a_key_for_an_app_that_tells_nothing_goes_by_the_picture", a_key_for_an_app_that_tells_nothing_goes_by_the_picture_now);
+    }
+
+    async fn a_key_for_an_app_that_tells_nothing_goes_by_the_picture_now() {
         for (name, now, goes) in [("same", Some("a"), true), ("unreadable", Some("b"), false), ("none", None, false)] {
             for (kind, act) in [("text", texto()), ("enter", tecla(&["Return"]))] {
                 let (shared, ..) = vista(&format!("untold-{name}-{kind}"), None).await;
@@ -1243,8 +1291,12 @@ pub(crate) mod tests {
     }
 
     /// To get the controls in hand may take a while, and the page goes on meanwhile.
-    #[tokio::test]
-    async fn what_was_asked_long_before_it_goes_is_asked_again() {
+    #[test]
+    fn what_was_asked_long_before_it_goes_is_asked_again() {
+        crate::daemon::tests::stack::stays_within("trava::what_was_asked_long_before_it_goes_is_asked_again", what_was_asked_long_before_it_goes_is_asked_again_now);
+    }
+
+    async fn what_was_asked_long_before_it_goes_is_asked_again_now() {
         for (name, ago, goes) in [("just-now", 0, true), ("long-ago", 500, false)] {
             let (shared, tela, ..) = vista(&format!("again-{name}"), Some(mostra("1", SITE, Some(&campo()), &[]))).await;
             let (ops, presas) = (texto(), Presas::default());
@@ -1257,8 +1309,12 @@ pub(crate) mod tests {
     }
 
     /// The list of the picture tells what a click meets until something went out, and from then on it is read anew.
-    #[tokio::test]
-    async fn the_question_about_a_click_goes_by_the_list_of_the_picture_until_something_went_out() {
+    #[test]
+    fn the_question_about_a_click_goes_by_the_list_of_the_picture_until_something_went_out() {
+        crate::daemon::tests::stack::stays_within("trava::the_question_about_a_click_goes_by_the_list_of_the_picture_until_something_went_out", the_question_about_a_click_goes_by_the_list_of_the_picture_until_something_went_out_now);
+    }
+
+    async fn the_question_about_a_click_goes_by_the_list_of_the_picture_until_something_went_out_now() {
         let (shared, ..) = vista("list-of-the-picture", Some(mostra("1", SITE, Some(&campo()), &[]))).await;
         let (press, around) = (click(&botao()), [DiveInputOp::PointerMoveAbs { x: 5.0, y: 5.0 }]);
         let presas = Presas::default();
@@ -1272,8 +1328,12 @@ pub(crate) mod tests {
     }
 
     /// To find out that nobody has to be asked took a while, and meanwhile the page went on.
-    #[tokio::test]
-    async fn what_was_weighed_for_long_is_compared_once_more() {
+    #[test]
+    fn what_was_weighed_for_long_is_compared_once_more() {
+        crate::daemon::tests::stack::stays_within("trava::what_was_weighed_for_long_is_compared_once_more", what_was_weighed_for_long_is_compared_once_more_now);
+    }
+
+    async fn what_was_weighed_for_long_is_compared_once_more_now() {
         let (shared, _, sock, _) = vista("weighed-for-long", Some(mostra("1", SITE, Some(&campo()), &[]))).await;
         {
             let mut st = shared.lock().await;
@@ -1300,8 +1360,12 @@ pub(crate) mod tests {
     }
 
     /// The page goes on right after the picture was taken: the model gets another picture, and what it writes is for that one.
-    #[tokio::test]
-    async fn a_page_that_goes_on_under_the_picture_is_pictured_again() {
+    #[test]
+    fn a_page_that_goes_on_under_the_picture_is_pictured_again() {
+        crate::daemon::tests::stack::stays_within("trava::a_page_that_goes_on_under_the_picture_is_pictured_again", a_page_that_goes_on_under_the_picture_is_pictured_again_now);
+    }
+
+    async fn a_page_that_goes_on_under_the_picture_is_pictured_again_now() {
         let name = "trava-foto-de-novo";
         let (cli, mind) = crate::direct::tests::writes(name, &[&["type \"oi\"\n"], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
         let (shared, seen, task) = crate::direct::tests::turn_of(name, "manda oi", mind).await;
@@ -1323,8 +1387,12 @@ pub(crate) mod tests {
     }
 
     /// The field is proved, and the button went somewhere else because of what was done in it: under the point is another one now.
-    #[tokio::test]
-    async fn what_a_click_lands_on_is_asked_after_a_field_was_proved_too() {
+    #[test]
+    fn what_a_click_lands_on_is_asked_after_a_field_was_proved_too() {
+        crate::daemon::tests::stack::stays_within("trava::what_a_click_lands_on_is_asked_after_a_field_was_proved_too", what_a_click_lands_on_is_asked_after_a_field_was_proved_too_now);
+    }
+
+    async fn what_a_click_lands_on_is_asked_after_a_field_was_proved_too_now() {
         let spot = Element { rect: crate::scene::Rect { x: 500.0, y: 400.0, w: 10.0, h: 10.0 }, ..botao() };
         for (name, first) in [("click", click(&campo())), ("select", tecla(&["ctrl", "a"]))] {
             for (now, goes) in [("a", true), ("b", false)] {
@@ -1340,8 +1408,12 @@ pub(crate) mod tests {
     }
 
     /// A letter with Ctrl held is a command, and closes the page.
-    #[tokio::test]
-    async fn no_text_goes_out_with_a_key_held_that_makes_commands() {
+    #[test]
+    fn no_text_goes_out_with_a_key_held_that_makes_commands() {
+        crate::daemon::tests::stack::stays_within("trava::no_text_goes_out_with_a_key_held_that_makes_commands", no_text_goes_out_with_a_key_held_that_makes_commands_now);
+    }
+
+    async fn no_text_goes_out_with_a_key_held_that_makes_commands_now() {
         for (held, goes) in [("Control_L", false), ("Alt_L", false), ("Super_L", false), ("Shift_L", true)] {
             let (shared, _tela, _sock, seen) = vista(&format!("held-{held}"), Some(mostra("1", SITE, Some(&campo()), &[]))).await;
             shared.lock().await.presas.teclas.push(held.into());
@@ -1350,8 +1422,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_line_break_ends_a_text_but_where_the_field_takes_more_lines() {
+    #[test]
+    fn a_line_break_ends_a_text_but_where_the_field_takes_more_lines() {
+        crate::daemon::tests::stack::stays_within("trava::a_line_break_ends_a_text_but_where_the_field_takes_more_lines", a_line_break_ends_a_text_but_where_the_field_takes_more_lines_now);
+    }
+
+    async fn a_line_break_ends_a_text_but_where_the_field_takes_more_lines_now() {
         let lines = Element { states: campo().states | 1 << crate::scene::STATE_MULTI_LINE, ..campo() };
         for (name, on, goes) in [("one-line", campo(), false), ("lines", lines, true)] {
             let (shared, _tela, _sock, seen) = vista(&format!("break-{name}"), Some(mostra("1", SITE, Some(&on), &[]))).await;
@@ -1361,8 +1437,12 @@ pub(crate) mod tests {
     }
 
     /// The page goes on between the picture and the list that comes after it.
-    #[tokio::test]
-    async fn what_the_window_said_before_the_picture_has_to_hold_after_it() {
+    #[test]
+    fn what_the_window_said_before_the_picture_has_to_hold_after_it() {
+        crate::daemon::tests::stack::stays_within("trava::what_the_window_said_before_the_picture_has_to_hold_after_it", what_the_window_said_before_the_picture_has_to_hold_after_it_now);
+    }
+
+    async fn what_the_window_said_before_the_picture_has_to_hold_after_it_now() {
         let was = || Some(mostra("1", SITE, Some(&campo()), &[]));
         for (name, then, holds) in [("same", was(), true), ("page", Some(mostra("1", Some("https://site.com/b"), Some(&campo()), &[])), false), ("box", Some(mostra("1", SITE, Some(&campo()), &["/box"])), false), ("silent", None, false)] {
             let (shared, tela, ..) = vista(&format!("before-{name}"), was()).await;

@@ -3373,8 +3373,12 @@ pub(crate) mod tests {
         FIELD.with_borrow_mut(|field| field.as_mut().map(|read| read()))
     }
 
-    #[tokio::test]
-    async fn a_page_that_sleeps_is_asked_again_and_not_for_long() {
+    #[test]
+    fn a_page_that_sleeps_is_asked_again_and_not_for_long() {
+        crate::daemon::tests::stack::stays_within("scene::a_page_that_sleeps_is_asked_again_and_not_for_long", a_page_that_sleeps_is_asked_again_and_not_for_long_now);
+    }
+
+    async fn a_page_that_sleeps_is_asked_again_and_not_for_long_now() {
         // each one is awake from this question on; 99 never is
         async fn asks(wakes_at: &[u32], up: bool) -> (usize, u32, Duration) {
             let (asked, began) = (std::cell::Cell::new(0), Instant::now());
@@ -3716,8 +3720,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn the_address_of_a_page_is_read_in_chromium_and_in_firefox() {
+    #[test]
+    fn the_address_of_a_page_is_read_in_chromium_and_in_firefox() {
+        crate::daemon::tests::stack::stays_within("scene::the_address_of_a_page_is_read_in_chromium_and_in_firefox", the_address_of_a_page_is_read_in_chromium_and_in_firefox_now);
+    }
+
+    async fn the_address_of_a_page_is_read_in_chromium_and_in_firefox_now() {
         for (known_as, expected) in [("URI", Some("http://app.test/a")), ("DocURL", Some("http://app.test/a")), ("Other", None)] {
             // Two ends of a private socket: no bus of the session is involved.
             // Of std, whose way in is there with and without the "tokio" that the other programs give zbus.

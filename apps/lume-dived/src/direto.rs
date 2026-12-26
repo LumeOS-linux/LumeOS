@@ -2223,8 +2223,12 @@ pub(crate) mod tests {
     use super::*;
 
     /// A drag that finds no window never had the lease, and what a line held went on being down.
-    #[tokio::test]
-    async fn a_drag_that_never_began_lets_go_of_what_was_held() {
+    #[test]
+    fn a_drag_that_never_began_lets_go_of_what_was_held() {
+        crate::daemon::tests::stack::stays_within("direto::a_drag_that_never_began_lets_go_of_what_was_held", a_drag_that_never_began_lets_go_of_what_was_held_now);
+    }
+
+    async fn a_drag_that_never_began_lets_go_of_what_was_held_now() {
         let (sock, _seen) = daemon::tests::fake_comp_showing("direto-no-window", "ok", vec![Some(lume_wm::WmState::default())]);
         let shared = daemon::tests::acting(&sock);
         daemon::arm_kill_switch(&shared).await.unwrap();
@@ -2242,8 +2246,12 @@ pub(crate) mod tests {
     }
 
     /// A line that a stop left open would take whatever comes next as one more corner.
-    #[tokio::test]
-    async fn no_act_goes_out_while_a_line_of_the_drawing_before_does_not_close() {
+    #[test]
+    fn no_act_goes_out_while_a_line_of_the_drawing_before_does_not_close() {
+        crate::daemon::tests::stack::stays_within("direto::no_act_goes_out_while_a_line_of_the_drawing_before_does_not_close", no_act_goes_out_while_a_line_of_the_drawing_before_does_not_close_now);
+    }
+
+    async fn no_act_goes_out_while_a_line_of_the_drawing_before_does_not_close_now() {
         for (id, title, goes) in [("half", "Excalidraw", vec!["Escape"]), ("1", "Excalidraw", vec!["Escape", "b"]), ("1", "Planilha", vec!["b"])] {
             let (sock, seen) = daemon::tests::fake_comp(&format!("direto-open-line-{id}-{title}"), "ok");
             let shared = daemon::tests::acting(&sock);
@@ -2267,8 +2275,12 @@ pub(crate) mod tests {
     }
 
     /// Whatever way a line fails, the keys and the button that a line before it held are up at once, and not once the model is done.
-    #[tokio::test]
-    async fn a_line_that_fails_lets_go_at_once_whatever_the_reason() {
+    #[test]
+    fn a_line_that_fails_lets_go_at_once_whatever_the_reason() {
+        crate::daemon::tests::stack::stays_within("direto::a_line_that_fails_lets_go_at_once_whatever_the_reason", a_line_that_fails_lets_go_at_once_whatever_the_reason_now);
+    }
+
+    async fn a_line_that_fails_lets_go_at_once_whatever_the_reason_now() {
         let act = |act| Read::Act(lume_dive_lines::Line { act, said: "a line".into(), index: 0 });
         for (name, id, read, why) in [
             // told of the board first, for that is the same at the next picture
@@ -2339,8 +2351,12 @@ pub(crate) mod tests {
     const LIA: &str = "https://chat.com/c/2";
 
     /// The page that was there may be a talk with somebody. The one of [`LIA`] is asked for.
-    #[tokio::test]
-    async fn what_is_for_a_page_never_goes_to_the_one_that_was_there() {
+    #[test]
+    fn what_is_for_a_page_never_goes_to_the_one_that_was_there() {
+        crate::daemon::tests::stack::stays_within("direto::what_is_for_a_page_never_goes_to_the_one_that_was_there", what_is_for_a_page_never_goes_to_the_one_that_was_there_now);
+    }
+
+    async fn what_is_for_a_page_never_goes_to_the_one_that_was_there_now() {
         // What is there one after the other, and why nothing goes out, when nothing does.
         let cases: [(&str, &[Shown], Option<&str>); 20] = [
             ("comes", &[&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, false)]], None),
@@ -2399,8 +2415,12 @@ pub(crate) mod tests {
 
     /// Nobody saw the page that came up in a window of the picture: it gets a text, and no click and no Enter by itself. In a browser that
     /// had no window it gets nothing before the next picture.
-    #[tokio::test]
-    async fn a_page_that_opened_gets_a_text_and_no_click() {
+    #[test]
+    fn a_page_that_opened_gets_a_text_and_no_click() {
+        crate::daemon::tests::stack::stays_within("direto::a_page_that_opened_gets_a_text_and_no_click", a_page_that_opened_gets_a_text_and_no_click_now);
+    }
+
+    async fn a_page_that_opened_gets_a_text_and_no_click_now() {
         const WRITES: &str = "type \"oi\"\npress enter\n";
         let (paper, chat): (Shown, Shown) = (&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, false)]);
         let (text, first): (Shown, Shown) = (&[("text", "Texto", "", false)], &[("1", "Chat", LIA, false), ("text", "Texto", "", false)]);
@@ -2447,8 +2467,12 @@ pub(crate) mod tests {
     }
 
     /// Half of a command may do something else, and half of a message may go out: the model looks at the text before anything takes it.
-    #[tokio::test]
-    async fn the_reply_that_opens_a_page_or_a_terminal_writes_and_presses_nothing() {
+    #[test]
+    fn the_reply_that_opens_a_page_or_a_terminal_writes_and_presses_nothing() {
+        crate::daemon::tests::stack::stays_within("direto::the_reply_that_opens_a_page_or_a_terminal_writes_and_presses_nothing", the_reply_that_opens_a_page_or_a_terminal_writes_and_presses_nothing_now);
+    }
+
+    async fn the_reply_that_opens_a_page_or_a_terminal_writes_and_presses_nothing_now() {
         const LS: &str = "type \"ls\"\n";
         let (text, one): (Shown, Shown) = (&[("text", "Texto", "", false)], &[("term", "sh", "", false), ("text", "Texto", "", false)]);
         let two: Shown = &[("term2", "sh", "", false), ("term", "sh", "", false), ("text", "Texto", "", false)];
@@ -2527,8 +2551,12 @@ pub(crate) mod tests {
     }
 
     /// The second text goes to the field that took the first one, or nowhere.
-    #[tokio::test]
-    async fn each_text_for_a_page_asks_for_its_field_anew() {
+    #[test]
+    fn each_text_for_a_page_asks_for_its_field_anew() {
+        crate::daemon::tests::stack::stays_within("direto::each_text_for_a_page_asks_for_its_field_anew", each_text_for_a_page_asks_for_its_field_anew_now);
+    }
+
+    async fn each_text_for_a_page_asks_for_its_field_anew_now() {
         let (paper, chat): (Shown, Shown) = (&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, false)]);
         let cases: [(&str, Shown, Option<&str>); 4] = [
             ("stays", chat, None),
@@ -2563,8 +2591,12 @@ pub(crate) mod tests {
     }
 
     /// A box with a field comes up between two texts for a page. It is no part of what they are for.
-    #[tokio::test]
-    async fn a_box_that_comes_between_two_texts_gets_none() {
+    #[test]
+    fn a_box_that_comes_between_two_texts_gets_none() {
+        crate::daemon::tests::stack::stays_within("direto::a_box_that_comes_between_two_texts_gets_none", a_box_that_comes_between_two_texts_gets_none_now);
+    }
+
+    async fn a_box_that_comes_between_two_texts_gets_none_now() {
         let (paper, chat): (Shown, Shown) = (&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, false)]);
         for (name, boxes) in [("none", &[][..]), ("box", &["/box"][..])] {
             let (sock, seen) = daemon::tests::fake_comp(&format!("between-{name}"), "ok");
@@ -2591,8 +2623,12 @@ pub(crate) mod tests {
     }
 
     /// A program that began just now may open a terminal yet. One of ours does not, and the first key waits for nothing.
-    #[tokio::test]
-    async fn the_first_key_waits_only_where_a_terminal_may_come_yet() {
+    #[test]
+    fn the_first_key_waits_only_where_a_terminal_may_come_yet() {
+        crate::daemon::tests::stack::stays_within("direto::the_first_key_waits_only_where_a_terminal_may_come_yet", the_first_key_waits_only_where_a_terminal_may_come_yet_now);
+    }
+
+    async fn the_first_key_waits_only_where_a_terminal_may_come_yet_now() {
         let (sock, _seen) = daemon::tests::fake_comp("held-known", "ok");
         let shared = daemon::tests::acting(&sock);
         for (bin, app_id, waits) in [("lume-edit", "lume-edit", false), ("caderno", "caderno", true), ("lume-edit", "caderno", true)] {
@@ -2615,8 +2651,12 @@ pub(crate) mod tests {
 
     /// An app of the system may be no more than an address for the browser, which the model did not write. It comes to the front with the talk
     /// that it had.
-    #[tokio::test]
-    async fn an_app_that_is_an_address_waits_for_the_page_too() {
+    #[test]
+    fn an_app_that_is_an_address_waits_for_the_page_too() {
+        crate::daemon::tests::stack::stays_within("direto::an_app_that_is_an_address_waits_for_the_page_too", an_app_that_is_an_address_waits_for_the_page_too_now);
+    }
+
+    async fn an_app_that_is_an_address_waits_for_the_page_too_now() {
         let before: Shown = &[("text", "Texto", "", false), ("1", "Ana", ANA, false)];
         let (raised, comes): (Shown, Shown) = (&[("1", "Ana", ANA, false), ("text", "Texto", "", false)], &[("1", "Lia", LIA, false), ("text", "Texto", "", false)]);
         for (name, exec, then, goes) in [("raised", LIA, raised, 0), ("raised-app", "--app=", raised, 0), ("comes", LIA, comes, 1), ("comes-app", "--app=", comes, 1)] {
@@ -2648,8 +2688,12 @@ pub(crate) mod tests {
     }
 
     /// Without a question to any app, by the windows that are read before each act anyway. `Excluir` is the click at 100 50.
-    #[tokio::test]
-    async fn a_window_that_is_on_no_picture_gets_only_what_was_written_for_it() {
+    #[test]
+    fn a_window_that_is_on_no_picture_gets_only_what_was_written_for_it() {
+        crate::daemon::tests::stack::stays_within("direto::a_window_that_is_on_no_picture_gets_only_what_was_written_for_it", a_window_that_is_on_no_picture_gets_only_what_was_written_for_it_now);
+    }
+
+    async fn a_window_that_is_on_no_picture_gets_only_what_was_written_for_it_now() {
         let window = |id: &str, pid: u32, front: bool| lume_wm::WmWindow { pid, ..daemon::tests::window(id, "firefox", (0, 0, 800, 600), front) };
         let shows = |all: Vec<lume_wm::WmWindow>| lume_wm::WmState { focused_window: all.iter().find(|w| w.focused).map(|w| w.id.clone()), windows: all, ..lume_wm::WmState::default() };
         // The program of the first window opens a box, and a stranger or nobody known does.
@@ -2718,8 +2762,12 @@ pub(crate) mod tests {
 
     /// The box opens after the windows were read and before the act goes out. lume-comp turns down the window that has not the keyboard any
     /// more, and the screen as well: that is the bar and the launcher, and never a window.
-    #[tokio::test]
-    async fn a_box_that_opens_right_before_the_act_gets_nothing_by_the_way_of_the_screen() {
+    #[test]
+    fn a_box_that_opens_right_before_the_act_gets_nothing_by_the_way_of_the_screen() {
+        crate::daemon::tests::stack::stays_within("direto::a_box_that_opens_right_before_the_act_gets_nothing_by_the_way_of_the_screen", a_box_that_opens_right_before_the_act_gets_nothing_by_the_way_of_the_screen_now);
+    }
+
+    async fn a_box_that_opens_right_before_the_act_gets_nothing_by_the_way_of_the_screen_now() {
         for (name, act) in [("astray-screen-refuses-click", "click 100 50\n"), ("astray-screen-refuses-drag", "drag 100 50 200 100\n")] {
             let (_cli, mind) = direct::tests::writes(name, &[&[act], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
             let (shared, seen, task) = direct::tests::turn_of(name, "salva", mind).await;
@@ -2734,8 +2782,12 @@ pub(crate) mod tests {
     }
 
     /// It said that the window was there, and what came next went to the one in front. It waits for a picture, and that window is on it.
-    #[tokio::test]
-    async fn what_comes_after_a_restore_goes_to_that_window_or_nowhere() {
+    #[test]
+    fn what_comes_after_a_restore_goes_to_that_window_or_nowhere() {
+        crate::daemon::tests::stack::stays_within("direto::what_comes_after_a_restore_goes_to_that_window_or_nowhere", what_comes_after_a_restore_goes_to_that_window_or_nowhere_now);
+    }
+
+    async fn what_comes_after_a_restore_goes_to_that_window_or_nowhere_now() {
         // The window in front, and those of the app: whether each is minimized.
         let shows = |front: &str, all: &[(&str, &str, bool)]| {
             let window = |&(id, app, minimized): &(&str, &str, bool)| lume_wm::WmWindow { minimized, ..daemon::tests::window(id, app, (0, 0, 800, 600), id == front) };
@@ -2777,8 +2829,12 @@ pub(crate) mod tests {
     }
 
     /// To open an app only starts it. What came next in the same reply went to the window that was in front, with its Enter.
-    #[tokio::test]
-    async fn what_comes_after_an_open_waits_for_the_window_of_that_app() {
+    #[test]
+    fn what_comes_after_an_open_waits_for_the_window_of_that_app() {
+        crate::daemon::tests::stack::stays_within("direto::what_comes_after_an_open_waits_for_the_window_of_that_app", what_comes_after_an_open_waits_for_the_window_of_that_app_now);
+    }
+
+    async fn what_comes_after_an_open_waits_for_the_window_of_that_app_now() {
         let shows = |all: &[(&str, &str)]| {
             let windows: Vec<_> = all.iter().enumerate().map(|(i, (id, app))| daemon::tests::window(id, app, (0, 0, 800, 600), i == 0)).collect();
             lume_wm::WmState { focused_window: windows.first().map(|w| w.id.clone()), windows, ..lume_wm::WmState::default() }
@@ -2925,8 +2981,12 @@ pub(crate) mod tests {
         assert!(scene.contains("A task that says how to draw") && scene.contains("or that asks for boxes"));
     }
 
-    #[tokio::test]
-    async fn how_much_it_thinks_is_told_to_the_process_of_the_lines_too() {
+    #[test]
+    fn how_much_it_thinks_is_told_to_the_process_of_the_lines_too() {
+        crate::daemon::tests::stack::stays_within("direto::how_much_it_thinks_is_told_to_the_process_of_the_lines_too", how_much_it_thinks_is_told_to_the_process_of_the_lines_too_now);
+    }
+
+    async fn how_much_it_thinks_is_told_to_the_process_of_the_lines_too_now() {
         for (word, told) in [("", None), ("ligado", None), ("limitado\n", Some("MAX_THINKING_TOKENS=1024")), ("desligado", Some("MAX_THINKING_TOKENS=0"))] {
             let env = std::env::temp_dir().join(format!("lume-dived-lines-think-{}-{}", std::process::id(), word.trim()));
             let _ = std::fs::remove_file(&env);
@@ -2963,8 +3023,12 @@ pub(crate) mod tests {
     }
 
     /// The process that takes over saw none of the pictures, and once not the plan of the drawing either.
-    #[tokio::test]
-    async fn a_conversation_that_begins_anew_has_the_notes_of_the_one_before() {
+    #[test]
+    fn a_conversation_that_begins_anew_has_the_notes_of_the_one_before() {
+        crate::daemon::tests::stack::stays_within("direto::a_conversation_that_begins_anew_has_the_notes_of_the_one_before", a_conversation_that_begins_anew_has_the_notes_of_the_one_before_now);
+    }
+
+    async fn a_conversation_that_begins_anew_has_the_notes_of_the_one_before_now() {
         let text = |text: &str| event(json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": text } }));
         let end = r#"printf '%s\n' '{"type":"result","result":""}'"#;
         let script = format!(
@@ -3027,8 +3091,12 @@ pub(crate) mod tests {
         format!("printf '%s\\n' '{}'", json!({ "type": "stream_event", "event": event }))
     }
 
-    #[tokio::test]
-    async fn a_model_that_is_mute_is_asked_once_more_and_what_it_says_late_counts_for_nothing() {
+    #[test]
+    fn a_model_that_is_mute_is_asked_once_more_and_what_it_says_late_counts_for_nothing() {
+        crate::daemon::tests::stack::stays_within("direto::a_model_that_is_mute_is_asked_once_more_and_what_it_says_late_counts_for_nothing", a_model_that_is_mute_is_asked_once_more_and_what_it_says_late_counts_for_nothing_now);
+    }
+
+    async fn a_model_that_is_mute_is_asked_once_more_and_what_it_says_late_counts_for_nothing_now() {
         // nothing at all; it began a line and never ended it; only the connection lives
         let half = event(json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": "click 5" } }));
         let pings = format!("for i in 1 2 3 4 5 6 7 8; do {}; sleep 0.2; done", event(json!({ "type": "ping" })));
@@ -3069,8 +3137,12 @@ pub(crate) mod tests {
         assert_eq!(untouched("São 19h20.", "que horas são?", true), "São 19h20.");
     }
 
-    #[tokio::test]
-    async fn a_request_that_did_nothing_does_not_end_as_done() {
+    #[test]
+    fn a_request_that_did_nothing_does_not_end_as_done() {
+        crate::daemon::tests::stack::stays_within("direto::a_request_that_did_nothing_does_not_end_as_done", a_request_that_did_nothing_does_not_end_as_done_now);
+    }
+
+    async fn a_request_that_did_nothing_does_not_end_as_done_now() {
         for (name, first, reads) in [("nothing-done", "done \"Pronto.\"", NOTHING_DONE), ("nothing-moved", "move 100 50", ONLY_MOVED), ("nothing-said", "say \"Pronto.\"", NOTHING_DONE)] {
             let (ok, summary, _) = ends_after(name, "1", first, Some("done \"Pronto.\""), false).await;
             assert_eq!((ok, summary.as_str()), (true, reads), "{name}");
@@ -3112,8 +3184,12 @@ pub(crate) mod tests {
     }
 
     /// Whoever asks for it again might send it twice.
-    #[tokio::test]
-    async fn after_half_a_step_every_end_that_is_no_success_says_so_once() {
+    #[test]
+    fn after_half_a_step_every_end_that_is_no_success_says_so_once() {
+        crate::daemon::tests::stack::stays_within("direto::after_half_a_step_every_end_that_is_no_success_says_so_once", after_half_a_step_every_end_that_is_no_success_says_so_once_now);
+    }
+
+    async fn after_half_a_step_every_end_that_is_no_success_says_so_once_now() {
         for (name, then, is_blind) in [
             ("half-insists", Some("done \"Pronto.\""), false),
             ("half-says", Some("say \"Não consegui.\""), false),
@@ -3189,8 +3265,12 @@ pub(crate) mod tests {
     }
 
     /// The compositor counted that nothing went out, or the Dive itself turned it down.
-    #[tokio::test]
-    async fn after_a_step_that_surely_did_not_go_out_no_end_says_that_it_may_have() {
+    #[test]
+    fn after_a_step_that_surely_did_not_go_out_no_end_says_that_it_may_have() {
+        crate::daemon::tests::stack::stays_within("direto::after_a_step_that_surely_did_not_go_out_no_end_says_that_it_may_have", after_a_step_that_surely_did_not_go_out_no_end_says_that_it_may_have_now);
+    }
+
+    async fn after_a_step_that_surely_did_not_go_out_no_end_says_that_it_may_have_now() {
         for (name, id, first, then, reads) in [
             ("none-insists", "grabbed", "click 100 50", "done \"Pronto.\"", "Não terminei: o último passo não saiu."),
             ("none-empty", "grabbed", "click 100 50", "note \"nada\"", "Parei: não achei o próximo passo."),
@@ -3205,15 +3285,23 @@ pub(crate) mod tests {
     }
 
     /// lume-comp gets it and never answers: it may have gone out, and it goes out once.
-    #[tokio::test]
-    async fn an_enter_without_an_answer_is_told_as_one_that_may_have_gone_out() {
+    #[test]
+    fn an_enter_without_an_answer_is_told_as_one_that_may_have_gone_out() {
+        crate::daemon::tests::stack::stays_within("direto::an_enter_without_an_answer_is_told_as_one_that_may_have_gone_out", an_enter_without_an_answer_is_told_as_one_that_may_have_gone_out_now);
+    }
+
+    async fn an_enter_without_an_answer_is_told_as_one_that_may_have_gone_out_now() {
         let (ok, summary, sent) = ends_after("lost-enter", "silent", "press enter", Some("press enter"), false).await;
         assert_eq!((ok, sent), (false, 1), "{summary}");
         assert_eq!(summary, "Parei: perdi o controle da tela. Talvez parte do pedido já tenha sido feita. Confira na tela antes de pedir de novo.");
     }
 
-    #[tokio::test]
-    async fn a_drag_counts_as_sent_once() {
+    #[test]
+    fn a_drag_counts_as_sent_once() {
+        crate::daemon::tests::stack::stays_within("direto::a_drag_counts_as_sent_once", a_drag_counts_as_sent_once_now);
+    }
+
+    async fn a_drag_counts_as_sent_once_now() {
         let (sock, _seen) = daemon::tests::fake_comp("direto-drag-counts", "ok");
         let shared = daemon::tests::acting(&sock);
         daemon::arm_kill_switch(&shared).await.unwrap();
@@ -3310,8 +3398,12 @@ pub(crate) mod tests {
     }
 
     /// It grows in steps, and the page puts its things in place after that: only what stays goes to the model.
-    #[tokio::test]
-    async fn a_window_that_grows_is_waited_for_until_it_rests() {
+    #[test]
+    fn a_window_that_grows_is_waited_for_until_it_rests() {
+        crate::daemon::tests::stack::stays_within("direto::a_window_that_grows_is_waited_for_until_it_rests", a_window_that_grows_is_waited_for_until_it_rests_now);
+    }
+
+    async fn a_window_that_grows_is_waited_for_until_it_rests_now() {
         let (wm, _) = browser_at((503, 200, 913, 774), 32);
         let step = |i: i32| {
             let mut wm = wm.clone();
@@ -3336,8 +3428,12 @@ pub(crate) mod tests {
     }
 
     /// The window grows before the model is asked anything. Whether it does or not, there is no second try: that would take it back.
-    #[tokio::test]
-    async fn a_small_browser_gets_room_once_before_a_drawing() {
+    #[test]
+    fn a_small_browser_gets_room_once_before_a_drawing() {
+        crate::daemon::tests::stack::stays_within("direto::a_small_browser_gets_room_once_before_a_drawing", a_small_browser_gets_room_once_before_a_drawing_now);
+    }
+
+    async fn a_small_browser_gets_room_once_before_a_drawing_now() {
         for (name, request, grows, presses) in [("room-grows", "desenha um quadrado", true, 1), ("room-stays", "desenha um quadrado", false, 1), ("room-not-asked", "abre o menu", true, 0)] {
             let (wm, scene) = browser_at((503, 200, 913, 774), 32);
             crate::actions::tests::describe_screen(Some(scene));
@@ -3360,8 +3456,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn one_that_did_something_or_thinks_is_not_asked_again() {
+    #[test]
+    fn one_that_did_something_or_thinks_is_not_asked_again() {
+        crate::daemon::tests::stack::stays_within("direto::one_that_did_something_or_thinks_is_not_asked_again", one_that_did_something_or_thinks_is_not_asked_again_now);
+    }
+
+    async fn one_that_did_something_or_thinks_is_not_asked_again_now() {
         let acts = event(json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": "click 9 9\nclick 5" } }));
         let holds = event(json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": "hold ctrl\nclick 5" } }));
         let thinks = event(json!({ "type": "content_block_start", "content_block": { "type": "thinking" } }));
@@ -3380,8 +3480,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn when_the_other_is_mute_too_the_user_reads_why() {
+    #[test]
+    fn when_the_other_is_mute_too_the_user_reads_why() {
+        crate::daemon::tests::stack::stays_within("direto::when_the_other_is_mute_too_the_user_reads_why", when_the_other_is_mute_too_the_user_reads_why_now);
+    }
+
+    async fn when_the_other_is_mute_too_the_user_reads_why_now() {
         let cli = crate::model_cli::tests::FakeCli::saying("mute-both", "exec sleep 60");
         let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
         let (shared, seen, task) = direct::tests::turn_of("mute-both", "desenha", direct::Mind::Lines { config }).await;
@@ -3392,8 +3496,12 @@ pub(crate) mod tests {
     }
 
     /// A drag by steps ends in the trash with a line that fails as well as with the one that lets go.
-    #[tokio::test]
-    async fn what_is_dragged_by_steps_is_not_dropped_where_that_needs_a_yes() {
+    #[test]
+    fn what_is_dragged_by_steps_is_not_dropped_where_that_needs_a_yes() {
+        crate::daemon::tests::stack::stays_within("direto::what_is_dragged_by_steps_is_not_dropped_where_that_needs_a_yes", what_is_dragged_by_steps_is_not_dropped_where_that_needs_a_yes_now);
+    }
+
+    async fn what_is_dragged_by_steps_is_not_dropped_where_that_needs_a_yes_now() {
         use crate::scene::tests::element;
         let ends_with = |last: &'static str| async move {
             let name = format!("drops-{}", last.len());
@@ -3441,8 +3549,12 @@ pub(crate) mod tests {
     }
 
     /// Where a drawing by hand would be one question after another, nobody is asked, and no stroke begins that would be.
-    #[tokio::test]
-    async fn a_drawing_by_hand_where_nobody_tells_what_is_there_ends_before_its_first_stroke() {
+    #[test]
+    fn a_drawing_by_hand_where_nobody_tells_what_is_there_ends_before_its_first_stroke() {
+        crate::daemon::tests::stack::stays_within("direto::a_drawing_by_hand_where_nobody_tells_what_is_there_ends_before_its_first_stroke", a_drawing_by_hand_where_nobody_tells_what_is_there_ends_before_its_first_stroke_now);
+    }
+
+    async fn a_drawing_by_hand_where_nobody_tells_what_is_there_ends_before_its_first_stroke_now() {
         use crate::scene::{Element, tests::element};
         const PATH: &str = "path 60 55 90 80 60 105";
         const STEPS: &str = "move 60 55\nhold mouse\nmove 60 105\nrelease mouse";
@@ -3543,8 +3655,12 @@ pub(crate) mod tests {
     }
 
     /// Nothing of the screen goes to the model with one in sight, whether it was there or comes up during the picture.
-    #[tokio::test]
-    async fn with_a_private_window_of_the_user_in_sight_nothing_goes_to_the_model() {
+    #[test]
+    fn with_a_private_window_of_the_user_in_sight_nothing_goes_to_the_model() {
+        crate::daemon::tests::stack::stays_within("direto::with_a_private_window_of_the_user_in_sight_nothing_goes_to_the_model", with_a_private_window_of_the_user_in_sight_nothing_goes_to_the_model_now);
+    }
+
+    async fn with_a_private_window_of_the_user_in_sight_nothing_goes_to_the_model_now() {
         for (name, there, then, goes) in [("there", true, false, false), ("comes", false, true, false), ("away", true, false, true), ("another-desktop", true, false, true), ("none", false, false, true)] {
             let name = format!("private-{name}");
             let (cli, mind) = direct::tests::writes(&name, &[&["type \"oi\"\n"], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
@@ -3606,8 +3722,12 @@ pub(crate) mod tests {
     }
 
     /// A video in an app that tells nothing of itself: each picture is another one.
-    #[tokio::test]
-    async fn an_app_that_never_rests_gets_no_letter_and_the_user_hears_why() {
+    #[test]
+    fn an_app_that_never_rests_gets_no_letter_and_the_user_hears_why() {
+        crate::daemon::tests::stack::stays_within("direto::an_app_that_never_rests_gets_no_letter_and_the_user_hears_why", an_app_that_never_rests_gets_no_letter_and_the_user_hears_why_now);
+    }
+
+    async fn an_app_that_never_rests_gets_no_letter_and_the_user_hears_why_now() {
         fn goes_on(at: usize) {
             crate::capture::AFTER_SHOT.set(Some(Box::new(move || {
                 crate::capture::PICTURE.with_borrow_mut(|now| now.as_mut().unwrap().base64 = format!("shot {at}"));
@@ -3636,8 +3756,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn without_keyper_the_user_reads_so_at_once() {
+    #[test]
+    fn without_keyper_the_user_reads_so_at_once() {
+        crate::daemon::tests::stack::stays_within("direto::without_keyper_the_user_reads_so_at_once", without_keyper_the_user_reads_so_at_once_now);
+    }
+
+    async fn without_keyper_the_user_reads_so_at_once_now() {
         // it stays out, and it comes back in a moment
         for (name, misses, fine) in [("cut-off", usize::MAX, false), ("cut-short", 3, true)] {
             crate::session::KEYPER_MISSES.set(misses);

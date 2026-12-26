@@ -355,8 +355,12 @@ mod tests {
         assert!(url(&config).contains("audio_format=pcm_24000"));
     }
 
-    #[tokio::test]
-    async fn a_test_never_calls_the_voice_service() {
+    #[test]
+    fn a_test_never_calls_the_voice_service() {
+        crate::daemon::tests::stack::stays_within("scribe::a_test_never_calls_the_voice_service", a_test_never_calls_the_voice_service_now);
+    }
+
+    async fn a_test_never_calls_the_voice_service_now() {
         let refused = open("wss://localhost/".into(), "key".into()).await;
         assert_eq!(refused.err().as_deref(), Some("no voice service in tests"));
     }

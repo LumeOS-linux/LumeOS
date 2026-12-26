@@ -1273,8 +1273,12 @@ pub(crate) mod tests {
     }
 
     /// No browser of a user tells which button is down.
-    #[tokio::test]
-    async fn a_browser_that_never_tells_of_a_pressed_button_is_drawn_in_all_the_same() {
+    #[test]
+    fn a_browser_that_never_tells_of_a_pressed_button_is_drawn_in_all_the_same() {
+        crate::daemon::tests::stack::stays_within("lapis::a_browser_that_never_tells_of_a_pressed_button_is_drawn_in_all_the_same", a_browser_that_never_tells_of_a_pressed_button_is_drawn_in_all_the_same_now);
+    }
+
+    async fn a_browser_that_never_tells_of_a_pressed_button_is_drawn_in_all_the_same_now() {
         let (at, ink, red) = (Rect { x: 400.0, y: 300.0, w: 200.0, h: 150.0 }, Color::new(Hue::Black, 3), Color::new(Hue::Red, 3));
         let ends = || vec![(400.0, 300.0), (600.0, 300.0), (500.0, 420.0)];
         // Without its first `q` the tools do not stay, and nobody can know.
@@ -1323,8 +1327,12 @@ pub(crate) mod tests {
     }
 
     /// The panels of the rectangle and of the line are the same, and the one of the ellipse has only less than both.
-    #[tokio::test]
-    async fn with_a_key_lost_on_the_way_no_shape_comes_out_as_another() {
+    #[test]
+    fn with_a_key_lost_on_the_way_no_shape_comes_out_as_another() {
+        crate::daemon::tests::stack::stays_within("lapis::with_a_key_lost_on_the_way_no_shape_comes_out_as_another", with_a_key_lost_on_the_way_no_shape_comes_out_as_another_now);
+    }
+
+    async fn with_a_key_lost_on_the_way_no_shape_comes_out_as_another_now() {
         let at = Rect { x: 400.0, y: 300.0, w: 200.0, h: 150.0 };
         let red = Paint::plain(Color::new(Hue::Red, 3));
         let of = |key: &str, paint: Paint| match key {
@@ -1374,8 +1382,12 @@ pub(crate) mod tests {
     }
 
     /// With the tools that do not stay, a shape that is chosen still would get the colour of the next one.
-    #[tokio::test]
-    async fn one_reading_that_came_in_part_does_not_tell_that_nothing_is_chosen() {
+    #[test]
+    fn one_reading_that_came_in_part_does_not_tell_that_nothing_is_chosen() {
+        crate::daemon::tests::stack::stays_within("lapis::one_reading_that_came_in_part_does_not_tell_that_nothing_is_chosen", one_reading_that_came_in_part_does_not_tell_that_nothing_is_chosen_now);
+    }
+
+    async fn one_reading_that_came_in_part_does_not_tell_that_nothing_is_chosen_now() {
         let (sock, seen) = daemon::tests::fake_comp("lapis-in-part", "ok");
         let shared = daemon::tests::acting(&sock);
         let app = Browser::default();
@@ -1406,8 +1418,12 @@ pub(crate) mod tests {
         assert_eq!(told(&seen, from), ["r"], "no colour and no stroke");
     }
 
-    #[tokio::test]
-    async fn a_button_that_did_not_take_the_click_gets_one_more_and_without_it_nothing_is_drawn() {
+    #[test]
+    fn a_button_that_did_not_take_the_click_gets_one_more_and_without_it_nothing_is_drawn() {
+        crate::daemon::tests::stack::stays_within("lapis::a_button_that_did_not_take_the_click_gets_one_more_and_without_it_nothing_is_drawn", a_button_that_did_not_take_the_click_gets_one_more_and_without_it_nothing_is_drawn_now);
+    }
+
+    async fn a_button_that_did_not_take_the_click_gets_one_more_and_without_it_nothing_is_drawn_now() {
         for (lost, name) in [(0, "Architect"), (1, "Sharp")] {
             let (sock, seen) = daemon::tests::fake_comp(&format!("lapis-click-{lost}"), "ok");
             let shared = daemon::tests::acting(&sock);
@@ -1447,8 +1463,12 @@ pub(crate) mod tests {
     }
 
     /// Whatever the page takes for a click, what waits there is less than a stop has.
-    #[tokio::test]
-    async fn no_more_waits_in_the_page_than_a_stop_has_time_for() {
+    #[test]
+    fn no_more_waits_in_the_page_than_a_stop_has_time_for() {
+        crate::daemon::tests::stack::stays_within("lapis::no_more_waits_in_the_page_than_a_stop_has_time_for", no_more_waits_in_the_page_than_a_stop_has_time_for_now);
+    }
+
+    async fn no_more_waits_in_the_page_than_a_stop_has_time_for_now() {
         for (ms, most) in [(3, 200), (10, 200), (14, 200), (20, 200)] {
             let (shared, seen, app, mut lapis) = slow(&format!("queue-{ms}"), ms).await;
             let mut first = 0;
@@ -1471,8 +1491,12 @@ pub(crate) mod tests {
     }
 
     /// It is at 25 clicks for 75 ms, less than what may wait: they go out as fast as they can.
-    #[tokio::test]
-    async fn a_fast_page_is_not_held_back() {
+    #[test]
+    fn a_fast_page_is_not_held_back() {
+        crate::daemon::tests::stack::stays_within("lapis::a_fast_page_is_not_held_back", a_fast_page_is_not_held_back_now);
+    }
+
+    async fn a_fast_page_is_not_held_back_now() {
         let (shared, seen, _app, mut lapis) = slow("fast", 3).await;
         daemon::as_task(&shared, async {
             for _ in 0..4 {
@@ -1487,8 +1511,12 @@ pub(crate) mod tests {
         .await;
     }
 
-    #[tokio::test]
-    async fn a_page_that_gets_slower_is_known_after_the_next_sign() {
+    #[test]
+    fn a_page_that_gets_slower_is_known_after_the_next_sign() {
+        crate::daemon::tests::stack::stays_within("lapis::a_page_that_gets_slower_is_known_after_the_next_sign", a_page_that_gets_slower_is_known_after_the_next_sign_now);
+    }
+
+    async fn a_page_that_gets_slower_is_known_after_the_next_sign_now() {
         let (shared, seen, app, mut lapis) = slow("slower", 6).await;
         let page = Arc::clone(app.page.as_ref().unwrap());
         daemon::as_task(&shared, async {
@@ -1508,8 +1536,12 @@ pub(crate) mod tests {
     }
 
     /// The tree tells of the tool before for as long as the page is at the corners of the polygons.
-    #[tokio::test]
-    async fn on_a_page_that_is_behind_each_shape_comes_once_and_all_is_left_as_it_was() {
+    #[test]
+    fn on_a_page_that_is_behind_each_shape_comes_once_and_all_is_left_as_it_was() {
+        crate::daemon::tests::stack::stays_within("lapis::on_a_page_that_is_behind_each_shape_comes_once_and_all_is_left_as_it_was", on_a_page_that_is_behind_each_shape_comes_once_and_all_is_left_as_it_was_now);
+    }
+
+    async fn on_a_page_that_is_behind_each_shape_comes_once_and_all_is_left_as_it_was_now() {
         let (shared, seen, app, mut lapis) = slow("behind", 15).await;
         let (at, ink) = (Rect { x: 400.0, y: 300.0, w: 200.0, h: 150.0 }, Color::new(Hue::Black, 3));
         let wave = || (0..30).map(|i| (400.0 + 6.0 * f64::from(i), 300.0 + 20.0 * f64::from(i % 5))).collect();
@@ -1542,8 +1574,12 @@ pub(crate) mod tests {
 
     /// The button has the keyboard from the sign before until the page takes a click on the board. Read then, it told of a sign 1 ms after
     /// the click, with up to 20 corners left (70 of 70, 25/12/2026).
-    #[tokio::test]
-    async fn a_sign_of_before_is_not_taken_for_a_new_one() {
+    #[test]
+    fn a_sign_of_before_is_not_taken_for_a_new_one() {
+        crate::daemon::tests::stack::stays_within("lapis::a_sign_of_before_is_not_taken_for_a_new_one", a_sign_of_before_is_not_taken_for_a_new_one_now);
+    }
+
+    async fn a_sign_of_before_is_not_taken_for_a_new_one_now() {
         let (shared, seen, app, mut lapis) = slow("old-sign", 5).await;
         let page = Arc::clone(app.page.as_ref().unwrap());
         let triangle = Shape::Polygon { points: vec![(400.0, 300.0), (500.0, 300.0), (450.0, 380.0)], paint: BLUE };
@@ -1565,8 +1601,12 @@ pub(crate) mod tests {
         assert_eq!(app.now(&seen).drew, ["l"; 5]);
     }
 
-    #[tokio::test]
-    async fn a_sign_that_was_lost_on_the_way_is_asked_for_again_and_teaches_nothing() {
+    #[test]
+    fn a_sign_that_was_lost_on_the_way_is_asked_for_again_and_teaches_nothing() {
+        crate::daemon::tests::stack::stays_within("lapis::a_sign_that_was_lost_on_the_way_is_asked_for_again_and_teaches_nothing", a_sign_that_was_lost_on_the_way_is_asked_for_again_and_teaches_nothing_now);
+    }
+
+    async fn a_sign_that_was_lost_on_the_way_is_asked_for_again_and_teaches_nothing_now() {
         let (shared, seen, app, mut lapis) = slow("lost-sign", 10).await;
         lapis.queue.cost = 10.0;
         daemon::as_task(&shared, async {
@@ -1580,8 +1620,12 @@ pub(crate) mod tests {
     }
 
     /// The colours are open for a moment, and what goes on the board then would only close them.
-    #[tokio::test]
-    async fn the_pencil_and_the_text_tell_by_the_colours_which_are_closed_after_it() {
+    #[test]
+    fn the_pencil_and_the_text_tell_by_the_colours_which_are_closed_after_it() {
+        crate::daemon::tests::stack::stays_within("lapis::the_pencil_and_the_text_tell_by_the_colours_which_are_closed_after_it", the_pencil_and_the_text_tell_by_the_colours_which_are_closed_after_it_now);
+    }
+
+    async fn the_pencil_and_the_text_tell_by_the_colours_which_are_closed_after_it_now() {
         let ink = Color::new(Hue::Black, 3);
         for (name, shape, tool) in [
             ("p", Shape::Line { points: (0..30).map(|i| (400.0 + 6.0 * f64::from(i), 300.0 + 20.0 * f64::from(i % 5))).collect(), color: ink, smooth: true }, Tool::Pencil),
@@ -1611,8 +1655,12 @@ pub(crate) mod tests {
     }
 
     /// The next shape would become corners of the line, and an escape would end it as something else.
-    #[tokio::test]
-    async fn a_lost_click_that_was_to_close_a_line_stops_the_drawing() {
+    #[test]
+    fn a_lost_click_that_was_to_close_a_line_stops_the_drawing() {
+        crate::daemon::tests::stack::stays_within("lapis::a_lost_click_that_was_to_close_a_line_stops_the_drawing", a_lost_click_that_was_to_close_a_line_stops_the_drawing_now);
+    }
+
+    async fn a_lost_click_that_was_to_close_a_line_stops_the_drawing_now() {
         let triangle = Shape::Polygon { points: vec![(400.0, 300.0), (500.0, 300.0), (450.0, 380.0)], paint: BLUE };
         let (at, red) = (Rect { x: 400.0, y: 300.0, w: 200.0, h: 150.0 }, Paint::plain(Color::new(Hue::Red, 3)));
         for (n, (first, lost, then)) in [(round(), 24, None), (triangle.clone(), 3, Some(Shape::Ellipse { at, paint: BLUE })), (triangle, 3, Some(Shape::Polygon { points: vec![(300.0, 300.0), (380.0, 300.0), (350.0, 380.0)], paint: red }))].into_iter().enumerate() {
@@ -1639,8 +1687,12 @@ pub(crate) mod tests {
     }
 
     /// The panel is the one of a chosen shape, which a line that is open may have as well: only the words are left to tell.
-    #[tokio::test]
-    async fn one_reading_without_the_words_does_not_tell_that_a_line_is_closed() {
+    #[test]
+    fn one_reading_without_the_words_does_not_tell_that_a_line_is_closed() {
+        crate::daemon::tests::stack::stays_within("lapis::one_reading_without_the_words_does_not_tell_that_a_line_is_closed", one_reading_without_the_words_does_not_tell_that_a_line_is_closed_now);
+    }
+
+    async fn one_reading_without_the_words_does_not_tell_that_a_line_is_closed_now() {
         for (name, without, closed) in [("open", 1, false), ("closed", usize::MAX, true)] {
             let (shared, _seen, mut lapis) = taken(&format!("words-{name}")).await;
             let read = std::sync::atomic::AtomicUsize::new(0);
@@ -1651,8 +1703,12 @@ pub(crate) mod tests {
     }
 
     /// The wait for the sign is long, and a stop does not wait for its end.
-    #[tokio::test]
-    async fn a_stop_while_the_page_is_silent_ends_it_at_once_and_nothing_goes_out_after_it() {
+    #[test]
+    fn a_stop_while_the_page_is_silent_ends_it_at_once_and_nothing_goes_out_after_it() {
+        crate::daemon::tests::stack::stays_within("lapis::a_stop_while_the_page_is_silent_ends_it_at_once_and_nothing_goes_out_after_it", a_stop_while_the_page_is_silent_ends_it_at_once_and_nothing_goes_out_after_it_now);
+    }
+
+    async fn a_stop_while_the_page_is_silent_ends_it_at_once_and_nothing_goes_out_after_it_now() {
         let (shared, seen, app, mut lapis) = slow("silent", 5).await;
         daemon::as_task(&shared, async {
             lapis.draw(&shared, &box_at(300.0, BLUE), &AREA).await.unwrap();
@@ -1669,8 +1725,12 @@ pub(crate) mod tests {
         .await;
     }
 
-    #[tokio::test]
-    async fn a_stop_in_the_middle_of_the_corners_leaves_less_in_the_page_than_it_has_time_for() {
+    #[test]
+    fn a_stop_in_the_middle_of_the_corners_leaves_less_in_the_page_than_it_has_time_for() {
+        crate::daemon::tests::stack::stays_within("lapis::a_stop_in_the_middle_of_the_corners_leaves_less_in_the_page_than_it_has_time_for", a_stop_in_the_middle_of_the_corners_leaves_less_in_the_page_than_it_has_time_for_now);
+    }
+
+    async fn a_stop_in_the_middle_of_the_corners_leaves_less_in_the_page_than_it_has_time_for_now() {
         let (shared, seen, app, mut lapis) = slow("stop-queue", 14).await;
         let page = Arc::clone(app.page.as_ref().unwrap());
         daemon::as_task(&shared, lapis.draw(&shared, &round(), &AREA)).await.unwrap();
@@ -1693,8 +1753,12 @@ pub(crate) mod tests {
     }
 
     /// The panel of the tool before stays, and nothing says that it is an old one.
-    #[tokio::test]
-    async fn a_page_that_takes_no_more_keys_gets_no_shape() {
+    #[test]
+    fn a_page_that_takes_no_more_keys_gets_no_shape() {
+        crate::daemon::tests::stack::stays_within("lapis::a_page_that_takes_no_more_keys_gets_no_shape", a_page_that_takes_no_more_keys_gets_no_shape_now);
+    }
+
+    async fn a_page_that_takes_no_more_keys_gets_no_shape_now() {
         for (first, then) in [("r", "o"), ("o", "r")] {
             let (shared, seen, mut lapis) = taken(&format!("deaf-{first}")).await;
             let at = Rect { x: 400.0, y: 300.0, w: 200.0, h: 150.0 };
@@ -1727,8 +1791,12 @@ pub(crate) mod tests {
         ops(seen)[from..].iter().map(short).collect()
     }
 
-    #[tokio::test]
-    async fn a_colour_and_a_tool_are_chosen_once_and_a_form_goes_through_its_two_points() {
+    #[test]
+    fn a_colour_and_a_tool_are_chosen_once_and_a_form_goes_through_its_two_points() {
+        crate::daemon::tests::stack::stays_within("lapis::a_colour_and_a_tool_are_chosen_once_and_a_form_goes_through_its_two_points", a_colour_and_a_tool_are_chosen_once_and_a_form_goes_through_its_two_points_now);
+    }
+
+    async fn a_colour_and_a_tool_are_chosen_once_and_a_form_goes_through_its_two_points_now() {
         let (shared, seen, mut lapis) = taken("once").await;
         let from = ops(&seen).len();
         daemon::as_task(&shared, lapis.draw(&shared, &box_at(300.0, BLUE), &AREA)).await.unwrap();
@@ -1754,8 +1822,12 @@ pub(crate) mod tests {
     }
 
     /// The board is not empty after a stop, so the next request draws with the lines of the model and never makes the app ready.
-    #[tokio::test]
-    async fn the_first_act_after_a_stop_closes_the_line_once_and_only_in_its_window() {
+    #[test]
+    fn the_first_act_after_a_stop_closes_the_line_once_and_only_in_its_window() {
+        crate::daemon::tests::stack::stays_within("lapis::the_first_act_after_a_stop_closes_the_line_once_and_only_in_its_window", the_first_act_after_a_stop_closes_the_line_once_and_only_in_its_window_now);
+    }
+
+    async fn the_first_act_after_a_stop_closes_the_line_once_and_only_in_its_window_now() {
         let (shared, seen, lapis) = taken("left-open").await;
         let closes = || daemon::as_task(&shared, closes_what_was_left(&shared));
         let from = ops(&seen).len();
@@ -1789,8 +1861,12 @@ pub(crate) mod tests {
     }
 
     /// The escape would close something of the user there, and the line would count as closed.
-    #[tokio::test]
-    async fn another_page_of_the_same_window_gets_no_escape_and_the_line_is_still_known() {
+    #[test]
+    fn another_page_of_the_same_window_gets_no_escape_and_the_line_is_still_known() {
+        crate::daemon::tests::stack::stays_within("lapis::another_page_of_the_same_window_gets_no_escape_and_the_line_is_still_known", another_page_of_the_same_window_gets_no_escape_and_the_line_is_still_known_now);
+    }
+
+    async fn another_page_of_the_same_window_gets_no_escape_and_the_line_is_still_known_now() {
         let (shared, seen, lapis) = taken("other-page").await;
         let closes = || daemon::as_task(&shared, closes_what_was_left(&shared));
         let calls = async |title: &str| shared.lock().await.wm_state.windows[0].title = title.into();
@@ -1808,8 +1884,12 @@ pub(crate) mod tests {
         assert!(shared.lock().await.open_line.is_none());
     }
 
-    #[tokio::test]
-    async fn nothing_is_drawn_while_the_line_before_does_not_close() {
+    #[test]
+    fn nothing_is_drawn_while_the_line_before_does_not_close() {
+        crate::daemon::tests::stack::stays_within("lapis::nothing_is_drawn_while_the_line_before_does_not_close", nothing_is_drawn_while_the_line_before_does_not_close_now);
+    }
+
+    async fn nothing_is_drawn_while_the_line_before_does_not_close_now() {
         let (shared, seen, mut lapis) = taken("does-not-close").await;
         {
             // this one turns down all that is sent to it
@@ -1828,8 +1908,12 @@ pub(crate) mod tests {
     }
 
     /// Its corners are undone one by one, and the rest of it would stay on the board.
-    #[tokio::test]
-    async fn a_shape_by_corners_is_not_taken_back_and_neither_is_what_is_under_it() {
+    #[test]
+    fn a_shape_by_corners_is_not_taken_back_and_neither_is_what_is_under_it() {
+        crate::daemon::tests::stack::stays_within("lapis::a_shape_by_corners_is_not_taken_back_and_neither_is_what_is_under_it", a_shape_by_corners_is_not_taken_back_and_neither_is_what_is_under_it_now);
+    }
+
+    async fn a_shape_by_corners_is_not_taken_back_and_neither_is_what_is_under_it_now() {
         let (shared, seen, mut lapis) = taken("corners").await;
         let triangle = Shape::Polygon { points: vec![(400.0, 300.0), (500.0, 300.0), (450.0, 380.0)], paint: BLUE };
         for (shape, left) in [(&box_at(300.0, BLUE), 1), (&triangle, 0), (&box_at(300.0, BLUE), 1)] {
@@ -1843,8 +1927,12 @@ pub(crate) mod tests {
     }
 
     /// What the user has out of sight is not seen before a scene, and would come under it if the view went on.
-    #[tokio::test]
-    async fn no_shape_scrolls_zooms_or_moves_the_board() {
+    #[test]
+    fn no_shape_scrolls_zooms_or_moves_the_board() {
+        crate::daemon::tests::stack::stays_within("lapis::no_shape_scrolls_zooms_or_moves_the_board", no_shape_scrolls_zooms_or_moves_the_board_now);
+    }
+
+    async fn no_shape_scrolls_zooms_or_moves_the_board_now() {
         let (shared, seen, mut lapis) = taken("view").await;
         let (at, ink) = (Rect { x: 400.0, y: 300.0, w: 200.0, h: 150.0 }, Color::new(Hue::Black, 3));
         let ends = || vec![(400.0, 300.0), (600.0, 300.0), (500.0, 420.0)];
@@ -1884,8 +1972,12 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn the_lock_is_taken_off_once_and_only_when_it_is_ours() {
+    #[test]
+    fn the_lock_is_taken_off_once_and_only_when_it_is_ours() {
+        crate::daemon::tests::stack::stays_within("lapis::the_lock_is_taken_off_once_and_only_when_it_is_ours", the_lock_is_taken_off_once_and_only_when_it_is_ours_now);
+    }
+
+    async fn the_lock_is_taken_off_once_and_only_when_it_is_ours_now() {
         let locks = |seen: &Shut<Vec<Value>>| told(seen, 0).iter().filter(|key| *key == "q").count();
         let (shared, seen, mut lapis) = taken("lock").await;
         assert_eq!(locks(&seen), 1);
@@ -1908,8 +2000,12 @@ pub(crate) mod tests {
     }
 
     /// The next drawing takes it off at its end, and does not take it for the wish of the user.
-    #[tokio::test]
-    async fn the_lock_that_a_stop_left_goes_with_the_next_drawing_and_that_of_the_user_stays() {
+    #[test]
+    fn the_lock_that_a_stop_left_goes_with_the_next_drawing_and_that_of_the_user_stays() {
+        crate::daemon::tests::stack::stays_within("lapis::the_lock_that_a_stop_left_goes_with_the_next_drawing_and_that_of_the_user_stays", the_lock_that_a_stop_left_goes_with_the_next_drawing_and_that_of_the_user_stays_now);
+    }
+
+    async fn the_lock_that_a_stop_left_goes_with_the_next_drawing_and_that_of_the_user_stays_now() {
         for (name, ours) in [("ours", true), ("theirs", false)] {
             let (sock, seen) = daemon::tests::fake_comp(&format!("lapis-left-locked-{name}"), "ok");
             let shared = daemon::tests::acting(&sock);
@@ -1933,8 +2029,12 @@ pub(crate) mod tests {
     }
 
     /// Between two requests: once the one before gave it back, it is theirs alone. And one that they took off after a stop stays off.
-    #[tokio::test]
-    async fn a_lock_that_the_user_turns_on_or_off_between_two_requests_is_left_as_they_have_it() {
+    #[test]
+    fn a_lock_that_the_user_turns_on_or_off_between_two_requests_is_left_as_they_have_it() {
+        crate::daemon::tests::stack::stays_within("lapis::a_lock_that_the_user_turns_on_or_off_between_two_requests_is_left_as_they_have_it", a_lock_that_the_user_turns_on_or_off_between_two_requests_is_left_as_they_have_it_now);
+    }
+
+    async fn a_lock_that_the_user_turns_on_or_off_between_two_requests_is_left_as_they_have_it_now() {
         for (name, stopped, locked) in [("on-after-an-end", false, true), ("off-after-a-stop", true, false)] {
             let (shared, seen, mut lapis) = taken(&format!("between-{name}")).await;
             let app = Browser::default();
@@ -1964,8 +2064,12 @@ pub(crate) mod tests {
     }
 
     /// The board has the half of a drawing on it, so the next request works with the pointer and makes nothing ready.
-    #[tokio::test]
-    async fn the_first_act_after_a_stop_puts_the_lock_back_once_and_never_over_what_is_chosen() {
+    #[test]
+    fn the_first_act_after_a_stop_puts_the_lock_back_once_and_never_over_what_is_chosen() {
+        crate::daemon::tests::stack::stays_within("lapis::the_first_act_after_a_stop_puts_the_lock_back_once_and_never_over_what_is_chosen", the_first_act_after_a_stop_puts_the_lock_back_once_and_never_over_what_is_chosen_now);
+    }
+
+    async fn the_first_act_after_a_stop_puts_the_lock_back_once_and_never_over_what_is_chosen_now() {
         let (shared, seen, lapis) = taken("lock-back").await;
         drop(lapis);
         let app = Browser::default();
@@ -1994,8 +2098,12 @@ pub(crate) mod tests {
     }
 
     /// The model works with the tool that it chose, or that the picture showed it in hand: nothing takes that away between two of its acts.
-    #[tokio::test]
-    async fn the_lock_that_a_stop_left_goes_before_the_model_sees_the_board_and_never_between_its_acts() {
+    #[test]
+    fn the_lock_that_a_stop_left_goes_before_the_model_sees_the_board_and_never_between_its_acts() {
+        crate::daemon::tests::stack::stays_within("lapis::the_lock_that_a_stop_left_goes_before_the_model_sees_the_board_and_never_between_its_acts", the_lock_that_a_stop_left_goes_before_the_model_sees_the_board_and_never_between_its_acts_now);
+    }
+
+    async fn the_lock_that_a_stop_left_goes_before_the_model_sees_the_board_and_never_between_its_acts_now() {
         const R: &str = "press r\n";
         const DRAG: &str = "drag 200 100 300 200\n";
         const DONE: &[&str] = &["done \"Feito.\"\n"];
@@ -2033,8 +2141,12 @@ pub(crate) mod tests {
     }
 
     /// With another tool the stroke would drag away what the user drew.
-    #[tokio::test]
-    async fn without_a_sign_of_the_tool_nothing_is_drawn() {
+    #[test]
+    fn without_a_sign_of_the_tool_nothing_is_drawn() {
+        crate::daemon::tests::stack::stays_within("lapis::without_a_sign_of_the_tool_nothing_is_drawn", without_a_sign_of_the_tool_nothing_is_drawn_now);
+    }
+
+    async fn without_a_sign_of_the_tool_nothing_is_drawn_now() {
         let (shared, seen, mut lapis) = taken("no-sign").await;
         let mut rests = Light { tool: "v".into(), ..Light::default() }.scene();
         describe_screen(Some(rests.clone()));
@@ -2047,8 +2159,12 @@ pub(crate) mod tests {
         assert!(other.is_none(), "another app");
     }
 
-    #[tokio::test]
-    async fn a_polygon_is_closed_and_a_small_curve_is_for_the_pencil() {
+    #[test]
+    fn a_polygon_is_closed_and_a_small_curve_is_for_the_pencil() {
+        crate::daemon::tests::stack::stays_within("lapis::a_polygon_is_closed_and_a_small_curve_is_for_the_pencil", a_polygon_is_closed_and_a_small_curve_is_for_the_pencil_now);
+    }
+
+    async fn a_polygon_is_closed_and_a_small_curve_is_for_the_pencil_now() {
         let (shared, seen, mut lapis) = taken("polygon").await;
         let from = ops(&seen).len();
         let points = vec![(400.0, 300.0), (500.0, 300.0), (450.0, 380.0)];
@@ -2063,8 +2179,12 @@ pub(crate) mod tests {
         assert!(sent[0].starts_with("click 120") && sent[1..3] == ["escape", "p"] && sent.iter().filter(|what| *what == "down").count() == 1 && sent.iter().filter(|what| what.starts_with("click")).count() == 1, "{sent:?}");
     }
 
-    #[tokio::test]
-    async fn a_text_is_written_only_in_a_field_and_the_field_is_closed() {
+    #[test]
+    fn a_text_is_written_only_in_a_field_and_the_field_is_closed() {
+        crate::daemon::tests::stack::stays_within("lapis::a_text_is_written_only_in_a_field_and_the_field_is_closed", a_text_is_written_only_in_a_field_and_the_field_is_closed_now);
+    }
+
+    async fn a_text_is_written_only_in_a_field_and_the_field_is_closed_now() {
         let (shared, seen, mut lapis) = taken("text").await;
         let text = Shape::Text { at: (600.0, 400.0), text: "chuva".into(), color: Color::new(Hue::Black, 3), size: Size::Name };
         daemon::as_task(&shared, lapis.draw(&shared, &text, &AREA)).await.unwrap();
@@ -2079,8 +2199,12 @@ pub(crate) mod tests {
     }
 
     /// Esc drops what draws, with all that was still to come.
-    #[tokio::test]
-    async fn a_stop_leaves_nothing_of_a_long_drawing_to_come() {
+    #[test]
+    fn a_stop_leaves_nothing_of_a_long_drawing_to_come() {
+        crate::daemon::tests::stack::stays_within("lapis::a_stop_leaves_nothing_of_a_long_drawing_to_come", a_stop_leaves_nothing_of_a_long_drawing_to_come_now);
+    }
+
+    async fn a_stop_leaves_nothing_of_a_long_drawing_to_come_now() {
         let (shared, seen, mut lapis) = taken("stop").await;
         let all = async {
             for n in 0..200 {
@@ -2096,8 +2220,12 @@ pub(crate) mod tests {
     }
 
     /// Nothing goes out after a stop, not even to tidy up: the line stays open in the app, and the next drawing must not go on with it.
-    #[tokio::test]
-    async fn a_drawing_after_a_stop_in_a_polygon_closes_what_was_left_open_first() {
+    #[test]
+    fn a_drawing_after_a_stop_in_a_polygon_closes_what_was_left_open_first() {
+        crate::daemon::tests::stack::stays_within("lapis::a_drawing_after_a_stop_in_a_polygon_closes_what_was_left_open_first", a_drawing_after_a_stop_in_a_polygon_closes_what_was_left_open_first_now);
+    }
+
+    async fn a_drawing_after_a_stop_in_a_polygon_closes_what_was_left_open_first_now() {
         let (shared, seen, mut lapis) = taken("open-line").await;
         let clicks = |from: usize| told(&seen, from).iter().filter(|what| what.starts_with("click")).count();
         let round = (0..24).map(|i| f64::from(i) * std::f64::consts::TAU / 24.0).map(|a| (500.0 + 200.0 * a.cos(), 300.0 + 200.0 * a.sin())).collect();
