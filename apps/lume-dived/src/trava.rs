@@ -1277,45 +1277,55 @@ pub(crate) mod tests {
         }
     }
 
-    /// A box may keep the keyboard on its one button, whatever Tab does. Then the page takes it, and the space comes up in good time whatever
-    /// becomes of that. With it the task ends.
+    /// A box may keep the keyboard on its one button, whatever Tab does. Then the page takes it, or the address bar, and the space comes up once
+    /// that is seen: whoever is asked says yes before it is so. With it the task ends.
     #[tokio::test]
-    async fn a_button_that_keeps_the_keyboard_loses_it_to_the_page() {
-        use crate::scene::tests::{LETTERS, LOOKS_FOR, TAKES};
-        use std::cell::Cell;
+    async fn a_button_that_keeps_the_keyboard_loses_it_before_the_space_comes_up() {
+        use crate::scene::Exit::{self, Bar, Page};
+        use crate::scene::tests::{HAS, LETTERS, LOOKS_FOR, TAKES, Takes};
+        use std::cell::RefCell;
         use std::rc::Rc;
         let ops = |seen: &std::sync::Mutex<Vec<serde_json::Value>>| -> Vec<String> {
             crate::direct::tests::sent(seen).iter().map(|op| op["text"].as_str().or(op["keys"][0].as_str()).map_or_else(|| format!("{} {}", op["keysym"].as_str().unwrap(), op["pressed"]), String::from)).collect()
         };
         const TAB: &str = "Tab";
-        for (name, on_tab, answers, on_page, asked) in [
-            ("tab", true, Some(true), true, 0),
-            ("page", false, Some(true), true, 1),
-            ("page-says-no", false, Some(false), false, 1),
-            ("page-is-mute", false, None, false, 1),
-            // Each look takes a while, as those of a real app do.
-            ("page-of-a-slow-one", false, Some(true), true, 1),
-            ("nothing-helps", false, Some(true), false, 1),
+        const NEVER: u64 = u64::MAX;
+        /// It says so all along.
+        const BEFORE: u64 = u64::MAX - 1;
+        // Whether the Tab does it; what the page and the bar say, and how long after that they have it; whether it is seen, and in how long.
+        for (name, on_tab, page, bar, is_seen, from, to) in [
+            ("tab", true, (Takes::Yes, 0), (Takes::Yes, 0), true, 0, 100),
+            ("page", false, (Takes::Yes, 0), (Takes::Yes, 0), true, 0, 200),
+            ("page-10-late", false, (Takes::Yes, 10), (Takes::Yes, 0), true, 10, 200),
+            ("page-300-late", false, (Takes::Yes, 300), (Takes::NotThere, 0), true, 300, 500),
+            ("bar", false, (Takes::Yes, NEVER), (Takes::Yes, 10), true, 60, 300),
+            ("bar-page-is-mute", false, (Takes::Mute, 0), (Takes::Yes, 10), true, 60, 300),
+            ("bar-page-says-no", false, (Takes::No, 0), (Takes::Yes, 10), true, 10, 200),
+            ("page-had-it", false, (Takes::Yes, BEFORE), (Takes::Yes, 10), true, 10, 200),
+            ("page-had-it-no-bar", false, (Takes::Yes, BEFORE), (Takes::NotThere, 0), false, 550, 800),
+            ("both-say-no", false, (Takes::No, 0), (Takes::No, 0), false, 550, 800),
+            ("nothing-helps", false, (Takes::Yes, NEVER), (Takes::Yes, NEVER), false, 550, 800),
         ] {
             let field = || Some(mostra("1", SITE, Some(&campo()), &[]));
             let (shared, tela, _sock, seen) = vista(&format!("keeps-{name}"), field()).await;
             let button = |has: bool| Some(mostra("1", SITE, Some(&botao()).filter(|_| has), &["/caixa"]));
             LETTERS.set(Some(Box::new(|| Some(2))));
-            LOOKS_FOR.set(name.contains("slow").then_some(Duration::from_millis(7)));
-            let (asks, sent, takes) = (Rc::new(Cell::new(0)), Arc::clone(&seen), Arc::clone(&tela));
-            let count = Rc::clone(&asks);
-            TAKES.set(Some(Box::new(move || {
-                count.set(count.get() + 1);
+            let at: Rc<RefCell<std::collections::HashMap<Exit, Instant>>> = Rc::default();
+            let (asked, sent) = (Rc::clone(&at), Arc::clone(&seen));
+            let of = move |exit: Exit| if exit == Page { page } else { bar };
+            TAKES.set(Some(Box::new(move |exit| {
                 assert_eq!(ops(&sent).last().map(String::as_str), Some(TAB), "the space is down still");
-                if on_page {
-                    *takes.lock().unwrap() = button(false);
-                }
-                answers
+                asked.borrow_mut().entry(exit).or_insert_with(Instant::now);
+                of(exit).0
             })));
+            let asked = Rc::clone(&at);
+            let has = move |exit: Exit| asked.borrow().get(&exit).is_some_and(|at| at.elapsed().as_millis() as u64 >= of(exit).1) || of(exit).1 == BEFORE;
+            let is_off = has.clone();
+            HAS.set(Some(Box::new(has)));
             let sent = Arc::clone(&seen);
-            let times = tokio::spawn(async move {
-                let (mut down, mut up) = (None, None);
-                while up.is_none() {
+            let times = async move {
+                let mut down = None;
+                loop {
                     let now = ops(&sent);
                     let has = |what: &str| now.iter().any(|op| op == what);
                     if down.is_none() && has("space true") {
@@ -1325,17 +1335,21 @@ pub(crate) mod tests {
                     if on_tab && has(TAB) {
                         *tela.lock().unwrap() = button(false);
                     }
-                    up = has("space false").then(Instant::now);
+                    if has("space false") {
+                        return down.unwrap().elapsed();
+                    }
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-                up.unwrap() - down.unwrap()
-            });
-            let went = daemon::as_task(&shared, crate::direct::write(&shared, "bo dia", None, false)).await;
-            let down = times.await.unwrap();
-            (LETTERS.take(), TAKES.take(), LOOKS_FOR.take());
-            assert_eq!((ops(&seen), asks.get()), (["bo", "space true", TAB, "space false"].map(String::from).to_vec(), asked), "{name}: {went:?}");
-            assert!(went.as_ref().is_err_and(|why| crate::direct::ends_with(why).is_some()), "{name}: {went:?}");
-            assert!(down < Duration::from_millis(230), "{name}: {down:?}");
+            };
+            let (went, down) = tokio::join!(daemon::as_task(&shared, crate::direct::write(&shared, "bo dia", None, false)), times);
+            let off = is_off(Page) && page.0 == Takes::Yes && page.1 != BEFORE || is_off(Bar) && bar.0 == Takes::Yes;
+            (LETTERS.take(), TAKES.take(), HAS.take(), LOOKS_FOR.take());
+            assert_eq!(ops(&seen), ["bo", "space true", TAB, "space false"], "{name}: {went:?}");
+            assert_eq!(at.borrow().is_empty(), on_tab, "{name}: the Tab did it");
+            assert!(on_tab || off == is_seen, "{name}: it is up once the button has it no more");
+            let says = crate::direct::ends_with(went.as_ref().unwrap_err()).unwrap();
+            assert_eq!(says.contains("não consegui tirar o teclado do aviso"), !is_seen, "{name}: {says}");
+            assert!(down.as_millis() >= from && down.as_millis() < to, "{name}: {down:?}");
         }
     }
 

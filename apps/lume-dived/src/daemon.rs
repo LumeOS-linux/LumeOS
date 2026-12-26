@@ -264,6 +264,10 @@ pub(crate) struct SharedState {
     space_in: Option<String>,
     /// See [`crate::brake::Away`].
     leaving: Arc<Mutex<()>>,
+    /// This state, for what goes on once a request is over. Empty until the first lease.
+    me: std::sync::Weak<Mutex<SharedState>>,
+    /// See [`SharedState::says_late`].
+    late: Option<(u64, &'static str)>,
     /// The screen that the model of the direct Dive writes for.
     pub(crate) visto: Option<crate::trava::Visto>,
     /// The last key that went out, and the one that is about to: a question may come first, and a no. See `tecla.rs`.
@@ -501,6 +505,8 @@ impl SharedState {
             presas: porta::Presas::default(),
             space_in: None,
             leaving: Arc::new(Mutex::new(())),
+            me: std::sync::Weak::new(),
+            late: None,
             visto: None,
             pictured: None,
             left_locked: None,
@@ -1342,7 +1348,27 @@ impl SharedState {
     }
 
     fn away(&self) -> crate::brake::Away {
-        crate::brake::Away { scene: self.scene_client.clone(), wm: self.wm_state.clone(), leaving: Arc::clone(&self.leaving), turn: self.comp_turn.as_ref().map(|turn| Arc::downgrade(&turn.held)) }
+        crate::brake::Away {
+            scene: self.scene_client.clone(),
+            wm: self.wm_state.clone(),
+            leaving: Arc::clone(&self.leaving),
+            turn: self.comp_turn.as_ref().map(|turn| Arc::downgrade(&turn.held)),
+            of: self.leased_turn.unwrap_or(self.turns),
+            shared: self.me.clone(),
+        }
+    }
+
+    /// What became of the last key of the request `of`, which ended before that was known. It goes after the words that ended it, and if the
+    /// next request is on its way, before the words that end that one: what the user reads of that one is not cut short.
+    pub(crate) fn says_late(&mut self, of: u64, says: &'static str) {
+        if self.turn_open {
+            self.late = Some((of, says));
+            return;
+        }
+        let text = in_one_text(self.status.last_message.as_deref().unwrap_or_default(), says);
+        self.status.last_message = Some(text.clone());
+        self.broadcast_status();
+        let _ = self.events_tx.send(DaemonEvent::Aborted { reason: text });
     }
 
     /// Lets go of the controls. Dropping `DiveLeaseClient` closes the lease socket, causing `lume-comp` to revoke the lease and release
@@ -4440,6 +4466,8 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
         format!("{said}{} {MAYBE_DONE}", if said.is_empty() || said.ends_with(['.', '!', '?']) { "" } else { "." })
     });
     let summary = warned.as_deref().unwrap_or(summary);
+    let late = st.late.take().map(|(of, says)| if of == turn { in_one_text(summary, says) } else { in_one_text(&of_before(says), summary) });
+    let summary = late.as_deref().unwrap_or(summary);
     let way = std::mem::take(&mut st.way);
     let did = if st.direct == Some(turn) { way.line(in_front(&st.wm_state).map(|w| (w.app_id.as_str(), w.title.as_str()))) } else { st.proof.line().unwrap_or_default() };
     let asked = st.asked.clone();
@@ -4466,6 +4494,17 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
         trace::end_turn(if ok { "completed" } else { "failed" });
     }
     Some(ok)
+}
+
+fn in_one_text(first: &str, then: &str) -> String {
+    [first.trim(), then.trim()].into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// `says` as it reads in front of the words of the next request.
+fn of_before(says: &str) -> String {
+    let says = says.strip_prefix("Mas ").unwrap_or(says);
+    let mut signs = says.chars();
+    format!("No pedido anterior, {}{}", signs.next().map(|sign| sign.to_lowercase().to_string()).unwrap_or_default(), signs.as_str())
 }
 
 /// What the questions of a request begin with until a model has answered one: see `SharedState::unsettled`. Nothing
@@ -8534,10 +8573,11 @@ pub(crate) async fn arm_kill_switch(shared: &Arc<Mutex<SharedState>>) -> Result<
     let Ok(door) = Brake::rules(shared, &Action::Lease).await else { return Ok(()) };
     ensure_heard(shared, epoch).await?;
     let (socket, leaving, loan, lost, turn) = {
-        let st = shared.lock().await;
+        let mut st = shared.lock().await;
         if st.lease.is_some() || !st.may_act(epoch) || !st.config.enabled {
             return Ok(());
         }
+        st.me = Arc::downgrade(shared);
         (st.comp.socket_path().to_path_buf(), Arc::clone(&st.leaving), Loan::new(shared, &door.brake), st.lost_its_lease(), st.lease_turn())
     };
     if lost {
@@ -8606,6 +8646,7 @@ pub(crate) async fn take_lease(shared: &Arc<Mutex<SharedState>>) -> io::Result<H
         if !st.may_act(epoch) {
             return Err(io::Error::other(STOPPED));
         }
+        st.me = Arc::downgrade(shared);
         let lost = st.lost_its_lease();
         let held = st.lease.take();
         st.lent_to = held.as_ref().map(|lease| (lease.lease_id(), epoch));

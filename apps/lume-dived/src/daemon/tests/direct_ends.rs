@@ -241,57 +241,140 @@ async fn a_stop_with_the_space_down_presses_no_button() {
     }
 }
 
-/// A box may keep the keyboard on its one button. So a stop has the page take it in between, and a page that does not answer holds up neither
-/// the key nor, for long, the next request. With no space down no page is asked.
+/// A box may keep the keyboard on its one button. So a stop has the page take it, or the address bar, and the space comes up once that is seen, and
+/// not when it is only said. The next request waits for it. Where neither is seen to have it the key comes up all the same, and the user reads
+/// what may have come of that. With no space down nothing is asked.
 #[tokio::test]
-async fn a_stop_with_the_space_down_has_the_page_take_the_keyboard() {
-    use crate::scene::tests::TAKES;
+async fn a_stop_with_the_space_down_sees_the_keyboard_leave_the_button() {
+    use crate::brake::{KEPT, MAY_HAVE};
+    use crate::scene::Exit::{self, Page};
+    use crate::scene::tests::{HAS, TAKES, Takes};
+    use std::cell::RefCell;
+    use std::rc::Rc;
     stands_in();
-    for (name, is_down, answers) in [("answers", true, true), ("mute", true, false), ("up", false, true)] {
-        let name = format!("turn-stop-page-{name}");
-        let (sock, seen) = fake_comp(&name, "ok");
-        let shared = acting(&sock);
-        {
-            let mut st = shared.lock().await;
-            (st.wm_state.windows[0].id, st.wm_state.windows[0].app_id) = ("slow-space".into(), "chromium".into());
-            st.wm_state.focused_window = Some("slow-space".into());
-        }
-        let ops = |seen: &std::sync::Mutex<Vec<Value>>| -> Vec<Value> { seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap()).collect() };
-        let (asks, sent) = (std::rc::Rc::new(std::cell::Cell::new(0)), Arc::clone(&seen));
-        let count = std::rc::Rc::clone(&asks);
-        TAKES.set(Some(Box::new(move || {
-            count.set(count.get() + 1);
-            assert!(ops(&sent).last().is_some_and(|op| op["keys"] == json!(["Tab"])), "after the Tab, and with the space down");
-            answers.then_some(true)
-        })));
-        let text = if is_down { "type \"a b c d e f g h i j k l m n o p\"\n" } else { "type \"a b\"\n" };
-        let cli = writes(&name, &[&[text]], true).0;
-        shared.lock().await.config.claude_bin = Some(cli.bin.clone());
-        assert!(start_prompt_turn(&shared, "escreve isso".into(), None, None).await.ok);
-        let ready = async {
-            loop {
-                let st = shared.lock().await;
-                if st.lease.is_some() && if is_down { st.space_in.is_some() } else { ops(&seen).last().is_some_and(|op| op["text"] == "b") } {
-                    return st;
-                }
-                drop(st);
-                tokio::time::sleep(Duration::from_millis(1)).await;
+    const NEVER: u64 = u64::MAX;
+    /// It says so all along.
+    const BEFORE: u64 = u64::MAX - 1;
+    const YES: (Takes, u64) = (Takes::Yes, 0);
+    const NO: (Takes, u64) = (Takes::No, 0);
+    // The program and whether the space is down; what the page and the bar say, and how long after that they have it; where the keyboard is seen, and
+    // in how long; what the user reads.
+    for (name, app, is_down, page, bar, seen_at, from, to, late) in [
+        ("answers", "chromium", true, YES, YES, "page", 0, 60, None),
+        ("page-10-late", "chromium", true, (Takes::Yes, 10), YES, "page", 10, 60, None),
+        ("page-300-late", "chromium", true, (Takes::Yes, 300), (Takes::NotThere, 0), "page", 300, 500, None),
+        ("bar", "chromium", true, (Takes::Yes, NEVER), (Takes::Yes, 10), "bar", 60, 300, None),
+        ("bar-page-is-mute", "chromium", true, (Takes::Mute, 0), YES, "bar", 60, 300, None),
+        ("page-had-it", "chromium", true, (Takes::Yes, BEFORE), (Takes::Yes, 10), "bar", 10, 100, None),
+        ("page-had-it-no-bar", "chromium", true, (Takes::Yes, BEFORE), (Takes::NotThere, 0), "unseen", 600, 800, Some(KEPT)),
+        ("nothing-helps", "chromium", true, (Takes::Yes, NEVER), (Takes::Yes, NEVER), "unseen", 600, 800, Some(KEPT)),
+        ("both-say-no", "chromium", true, NO, NO, "refused", 600, 800, Some(KEPT)),
+        ("another-program", "caderno", true, YES, YES, "not_browser", 0, 60, Some(MAY_HAVE)),
+        ("up", "chromium", false, YES, YES, "", 0, 60, None),
+    ] {
+        // The next one comes right away, or once the user reads the end of this one.
+        for goes_on in [true, false] {
+            let what = format!("{name}, {goes_on}");
+            let name = format!("turn-stop-page-{name}-{goes_on}");
+            let (sock, seen) = fake_comp(&name, "ok");
+            let shared = acting(&sock);
+            {
+                let mut st = shared.lock().await;
+                (st.wm_state.windows[0].id, st.wm_state.windows[0].app_id) = ("slow-space".into(), app.into());
+                st.wm_state.focused_window = Some("slow-space".into());
             }
-        };
-        let mut st = tokio::time::timeout(Duration::from_secs(20), ready).await.unwrap_or_else(|_| panic!("{name}"));
-        let before = seen.lock().unwrap().len();
-        st.cancel_turn_and_drop_lease(DivePhase::Idle, None);
-        drop(st);
-        let began = Instant::now();
-        // Whoever asks for the controls right away gets them once the space is up.
-        assert!(start_prompt_turn(&shared, "outra coisa".into(), None, None).await.ok);
-        has_the_controls(&shared).await;
-        let took = began.elapsed();
-        let after: Vec<String> = seen.lock().unwrap()[before..].iter().filter(|r| ["dive_input", "dive_acquire"].iter().any(|op| r["op"] == *op)).flat_map(|r| r["ops"].as_array().map_or_else(|| vec!["controls".into()], |ops| ops.iter().map(|op| op["keys"][0].as_str().or(op["keysym"].as_str()).unwrap_or("text").to_string()).collect())).collect();
-        shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, None);
-        TAKES.take();
-        assert_eq!((after.iter().map(String::as_str).collect::<Vec<_>>(), asks.get()), if is_down { (vec!["Tab", "space", "controls"], 1) } else { (vec!["controls"], 0) }, "{name}");
-        assert!(took < Duration::from_millis(400), "{name}: {took:?}");
+            let ops = |seen: &std::sync::Mutex<Vec<Value>>| -> Vec<Value> { seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap()).collect() };
+            let at: Rc<RefCell<HashMap<Exit, Instant>>> = Rc::default();
+            let (asked, sent) = (Rc::clone(&at), Arc::clone(&seen));
+            let of = move |exit: Exit| if exit == Page { page } else { bar };
+            TAKES.set(Some(Box::new(move |exit| {
+                assert!(ops(&sent).last().is_some_and(|op| op["keys"] == json!(["Tab"])), "after the Tab, and with the space down");
+                asked.borrow_mut().entry(exit).or_insert_with(Instant::now);
+                of(exit).0
+            })));
+            let asked = Rc::clone(&at);
+            HAS.set(Some(Box::new(move |exit| asked.borrow().get(&exit).is_some_and(|at| at.elapsed().as_millis() as u64 >= of(exit).1) || of(exit).1 == BEFORE)));
+            let text = if is_down { "type \"a b c d e f g h i j k l m n o p\"\n" } else { "type \"a b\"\n" };
+            let cli = writes(&name, &[&[text]], true).0;
+            let next = writes(&format!("{name}-next"), &[&["done \"São 19h20.\"\n"]], false).0;
+            shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+            assert!(start_prompt_turn(&shared, "escreve isso".into(), None, None).await.ok);
+            let ready = async {
+                loop {
+                    let mut st = shared.lock().await;
+                    if st.lease.is_some() && if is_down { st.space_in.is_some() } else { ops(&seen).last().is_some_and(|op| op["text"] == "b") } {
+                        st.config.claude_bin = Some(next.bin.clone());
+                        st.stopped_by = Some(ASKED);
+                        st.cancel_turn_and_drop_lease(DivePhase::Idle, Some(ASKED.into()));
+                        return (seen.lock().unwrap().len(), st.events_tx.subscribe());
+                    }
+                    drop(st);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let (before, mut events) = tokio::time::timeout(Duration::from_secs(20), ready).await.unwrap_or_else(|_| panic!("{what}"));
+            let began = Instant::now();
+            let trailed = || -> Vec<String> {
+                let of = |r: &Value| r["ops"].as_array().map_or_else(|| vec!["controls".into()], |ops| ops.iter().map(|op| op["keys"][0].as_str().or(op["keysym"].as_str()).unwrap_or("text").to_string()).collect());
+                seen.lock().unwrap()[before..].iter().filter(|r| ["dive_input", "dive_acquire"].iter().any(|op| r["op"] == *op)).flat_map(of).collect()
+            };
+            let (keys, reads): (&[&str], _) = if goes_on {
+                // Whoever asks for the controls right away gets them once the space is up.
+                assert!(start_prompt_turn(&shared, "que horas são?".into(), None, None).await.ok);
+                let has_them = async {
+                    while trailed().last().is_none_or(|last| last != "controls") {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), has_them).await.unwrap_or_else(|_| panic!("{what}: {:?}", trailed()));
+                (if is_down { &["Tab", "space", "controls"] } else { &["controls"] }, None)
+            } else {
+                let all = async {
+                    loop {
+                        let st = shared.lock().await;
+                        if !st.turn_open && st.leaving.try_lock().is_ok() && st.status.last_message.as_deref().is_some_and(|told| late.is_none_or(|late| told.ends_with(late))) {
+                            return st.status.last_message.clone().unwrap();
+                        }
+                        drop(st);
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                let told = tokio::time::timeout(Duration::from_secs(5), all).await.unwrap_or_else(|_| panic!("{what}: it is not told"));
+                (if is_down { &["Tab", "space"] } else { &[] }, Some(told))
+            };
+            let took = began.elapsed();
+            assert_eq!(trailed(), keys, "{what}");
+            assert!(took.as_millis() >= from && took.as_millis() < to + 250, "{what}: {took:?}");
+            if let Some(told) = reads {
+                assert_eq!(told, late.map_or(ASKED.to_string(), |late| format!("{ASKED} {late}")), "{what}");
+                // The pill shows the last of these until the next request or Esc.
+                let mut last = String::new();
+                while let Ok(event) = events.try_recv() {
+                    match event {
+                        DaemonEvent::TurnFinished { summary, .. } => last = summary,
+                        DaemonEvent::Aborted { reason } => last = reason,
+                        _ => {}
+                    }
+                }
+                assert_eq!(last, told, "{what}");
+            } else {
+                let mut end = finished(&mut events).await.1;
+                if end.starts_with(ASKED) {
+                    end = finished(&mut events).await.1;
+                }
+                let first = late.map(of_before).map(|late| format!("{late} "));
+                assert!(end.starts_with(first.as_deref().unwrap_or("São 19h20.")) && end.contains("São 19h20."), "{what}: {end}");
+            }
+            let is_asked = is_down && app == "chromium";
+            assert_eq!(!at.borrow().is_empty(), is_asked, "{what}");
+            let left: Vec<Value> = crate::trace::tests::noted().iter().map(|line| serde_json::from_str::<Value>(line).unwrap()).filter(|line| line["ev"] == "space.left").collect();
+            assert_eq!(left.len(), usize::from(is_down), "{what}: {left:?}");
+            if let Some(left) = left.first() {
+                assert_eq!(left["fields"]["to"].as_str().or(left["fields"]["by"].as_str()), Some(seen_at), "{what}: {left}");
+            }
+            (TAKES.take(), HAS.take());
+            shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, None);
+        }
     }
 }
 
@@ -361,9 +444,11 @@ async fn the_request_after_one_that_ended_with_a_key_down_writes() {
         let before = seen.lock().unwrap().len();
         let mut events = shared.lock().await.events_tx.subscribe();
         assert!(start_prompt_turn(&shared, "escreve oi".into(), None, None).await.ok, "{what}");
-        let end = finished(&mut events).await;
+        let (ok, end) = finished(&mut events).await;
+        // The browser of this test tells nothing, so where the space was is not known.
+        let end = end.replace(&format!("{} ", of_before(crate::brake::MAY_HAVE)), "");
         let typed: String = seen.lock().unwrap()[before..].iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap()).filter_map(|op| op["text"].as_str().map(String::from)).collect();
-        assert_eq!((end, typed.as_str()), ((true, "Escrevi.".to_string()), "oi"), "{what}");
+        assert_eq!((ok, end.as_str(), typed.as_str()), (true, "Escrevi.", "oi"), "{what}");
     }
     crate::actions::tests::describe_screen(None);
 }

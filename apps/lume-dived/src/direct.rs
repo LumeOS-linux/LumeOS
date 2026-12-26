@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use crate::capture::{CapturedFrame, capture_screen};
 use crate::daemon::{self, SharedState, in_front, refresh_windows};
 use crate::porta::{De, Passe, Vai};
-use crate::brake::{Action, Brake};
+use crate::brake::{self, Action, Brake, LEAVES_WITHIN, Off};
 use crate::scene::{Element, Olhar, SceneClient};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
@@ -821,12 +821,8 @@ fn space(pressed: bool) -> DiveInputOp {
 
 /// A key that is down longer types itself again: after 400 ms on this system, and never before 200 in any that is known.
 const DOWN_FOR: Duration = Duration::from_millis(150);
-/// And with what takes the keyboard off a button that keeps it.
-const DOWN_AT_MOST: Duration = Duration::from_millis(200);
 /// How long after a Tab the button may still say that it has the keyboard.
 const GOES_ON_IN: Duration = Duration::from_millis(30);
-/// And after the page was asked to take it: the app and the button.
-pub(crate) const PAGE_TAKES_IN: Duration = Duration::from_millis(60);
 const TOO_SLOW: &str = "the window did not say in time what it shows now";
 
 /// Off what may have got a space, before the key comes up.
@@ -834,43 +830,25 @@ pub(crate) fn off_the_space() -> [DiveInputOp; 2] {
     [DiveInputOp::KeyCombo { keys: vec!["Tab".into()] }, space(false)]
 }
 
-/// After the Tab of [`off_the_space`]: a box may keep the keyboard on its one button, and then the page itself takes it, which no box holds back.
-/// Only where the button is seen to have it still. Whatever is not told in time is left as it is.
-async fn off_the_button(shared: &Arc<Mutex<SharedState>>, id: &str, was: &Olhar) -> &'static str {
+/// After the Tab of [`off_the_space`]: whether the button that had the keyboard, as in `was`, is seen without it. A box may keep it there, and
+/// then the page or the bar takes it, see [`crate::brake::off_the_button`]. `None`: the Tab did.
+async fn off_the_button(shared: &Arc<Mutex<SharedState>>, id: &str, was: Option<&Olhar>) -> Option<Off> {
     let (client, wm) = {
         let st = shared.lock().await;
         (st.scene_client.clone(), st.wm_state.clone())
     };
-    let keeps_it = async |most: Duration| {
-        let (by, mut last) = (Instant::now() + most, None);
-        // The time is over in the middle of a look, and then it is what the one before told.
-        while let Ok(Some(now)) = tokio::time::timeout_at(by.into(), client.olha_de_novo(was)).await {
-            last = Some(was.keeps_the_keyboard(&now));
-            if last == Some(false) || Instant::now() >= by {
-                break;
+    let by = Instant::now() + LEAVES_WITHIN;
+    if let Some(was) = was {
+        let went = async {
+            while !client.olha_de_novo(was).await.is_some_and(|now| !was.keeps_the_keyboard(&now)) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+        };
+        if tokio::time::timeout(GOES_ON_IN, went).await.is_ok() {
+            return None;
         }
-        last
-    };
-    match keeps_it(GOES_ON_IN).await {
-        Some(true) => {}
-        Some(false) => return "went",
-        None => return "untold",
     }
-    let Some(window) = wm.windows.iter().find(|w| w.id == id) else { return "no_window" };
-    let by = Instant::now() + PAGE_TAKES_IN;
-    let asks = async {
-        let way = Brake::admit(shared, &Action::Lease).await?;
-        client.page_takes_the_keyboard(window, &wm, way.clear()).await
-    };
-    match tokio::time::timeout_at(by.into(), asks).await {
-        Ok(Ok(Some(true))) => {}
-        Ok(Ok(_)) => return "no_page",
-        Ok(Err(_)) => return "stopped",
-        Err(_) => return "too_slow",
-    }
-    if keeps_it(by.saturating_duration_since(Instant::now())).await == Some(false) { "page" } else { "stays" }
+    Some(brake::off_the_button(&client, &wm, id, by, Some(shared)).await)
 }
 
 /// Whether the space is down after `ops`, when they are about it.
@@ -898,21 +876,25 @@ async fn lets_go_of_the_space(shared: &Arc<Mutex<SharedState>>, passe: &Passe, i
     };
     let goes = async |ops: Vec<DiveInputOp>| first_of(shared, ops, vec![id.to_string()], De::Larga(passe)).await;
     let [tab, up] = off_the_space();
+    let mut is_kept = false;
     let went = match &stands {
         Ok(()) => goes(vec![up]).await,
-        Err(_) => match trava::o_que_ficou_com_ele(shared, id).await {
-            None => goes(vec![tab, up]).await,
-            Some(was) => {
-                let began = Instant::now();
-                let tabbed = goes(vec![tab]).await;
-                let off = if tabbed.is_err() { "no_tab" } else { tokio::time::timeout_at((sent + DOWN_AT_MOST).into(), off_the_button(shared, id, &was)).await.unwrap_or("too_slow") };
-                let went = goes(vec![up]).await;
-                trace::emit("direct.off_the_button", json!({ "by": off, "ms": began.elapsed().as_millis() as u64, "down_ms": sent.elapsed().as_millis() as u64 }));
-                tabbed.and(went)
-            }
-        },
+        Err(_) if !shared.lock().await.wm_state.windows.iter().any(|w| w.id == id && crate::actions::is_browser(&w.app_id)) => goes(vec![tab, up]).await,
+        Err(_) => {
+            let was = trava::o_que_ficou_com_ele(shared, id).await;
+            let began = Instant::now();
+            let tabbed = goes(vec![tab]).await;
+            let off = if tabbed.is_err() { Some(Off::Stopped) } else { off_the_button(shared, id, was.as_ref()).await };
+            let went = goes(vec![up]).await;
+            is_kept = off.is_some_and(Off::is_kept);
+            trace::emit(
+                "direct.off_the_button",
+                json!({ "by": off.map_or("tab", Off::name), "to": off.and_then(Off::to), "ms": began.elapsed().as_millis() as u64, "down_ms": sent.elapsed().as_millis() as u64 }),
+            );
+            tabbed.and(went)
+        }
     };
-    stands.map_err(|why| format!("{SPACE_AWAY}: {why}"))?;
+    stands.map_err(|why| format!("{SPACE_AWAY}{}: {why}", if is_kept { SPACE_KEPT } else { "" }))?;
     went.map(|_| ())
 }
 
@@ -920,9 +902,14 @@ async fn lets_go_of_the_space(shared: &Arc<Mutex<SharedState>>, passe: &Passe, i
 /// with that is on no picture any more.
 const SPACE_AWAY: &str = "a space did not come to its field and may have pressed a button";
 
+/// And nobody saw the keyboard leave it.
+const SPACE_KEPT: &str = ", which kept the keyboard";
+
 /// What the user reads when `why` ends the task.
 pub(crate) fn ends_with(why: &str) -> Option<&'static str> {
-    why.contains(SPACE_AWAY).then_some(if why.contains(TOO_SLOW) {
+    why.contains(SPACE_AWAY).then_some(if why.contains(SPACE_KEPT) {
+        "Parei, mas não consegui tirar o teclado do aviso que abriu; ele pode ter sido aceito. Confira na tela."
+    } else if why.contains(TOO_SLOW) {
         "Parei: a janela demorou a responder enquanto eu escrevia, e não sei onde caíram as últimas letras. Confira na tela."
     } else {
         "Parei: abriu um aviso ou outra janela enquanto eu escrevia, e ele pode ter sido aceito. Algumas letras podem ter caído nele. Confira na tela."

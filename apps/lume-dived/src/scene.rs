@@ -1357,22 +1357,20 @@ impl SceneClient {
         Ok(reply.is_some_and(|r| r.body().deserialize::<bool>().unwrap_or(false)))
     }
 
-    /// The page that `win` shows, looked for right now, takes the keyboard from whatever is in it, and nothing in it has it then. Whether the
-    /// app says that it did. `None`: it was not asked. Only in Chromium, where it was measured (26/12/2026).
-    pub(crate) async fn page_takes_the_keyboard(&self, win: &WmWindow, wm: &WmState, clear: impl Future<Output = Result<Clear, String>>) -> Result<Option<bool>, String> {
+    /// What may take the keyboard from a button in the page that `win` shows, looked for right now.
+    pub(crate) async fn exits(&self, win: &WmWindow, wm: &WmState) -> Result<Exits, NoExit> {
         #[cfg(test)]
-        if let Some(takes) = tests::TAKES.with_borrow(|takes| takes.as_ref().map(|takes| takes())) {
-            return if let Some(takes) = takes { Ok(Some(takes)) } else { std::future::pending().await };
+        if tests::TAKES.with_borrow(Option::is_some) {
+            return Ok(Exits { window: None, bar: tokio::sync::OnceCell::new() });
         }
-        let page = async {
-            let conn = self.connection().await.ok()?;
-            let frame = find_frame(&conn, win, wm).await.ok()??;
-            let (toolkit, page) = tokio::join!(toolkit(&conn, &frame), outer_page(&conn, &frame));
-            page.filter(|_| toolkit.as_deref() == Some("Chromium")).map(|page| (conn, page))
-        };
-        let Some((conn, page)) = page.await else { return Ok(None) };
-        let reply = clear.await?.touch(call(&conn, &page, COMPONENT, "GrabFocus", &())).await?;
-        Ok(Some(reply.is_some_and(|r| r.body().deserialize::<bool>().unwrap_or(false))))
+        let conn = self.connection().await.map_err(|_| NoExit::NotThere)?;
+        let frame = find_frame(&conn, win, wm).await.ok().flatten().ok_or(NoExit::NotThere)?;
+        let (toolkit, page) = tokio::join!(toolkit(&conn, &frame), outer_page(&conn, &frame));
+        match toolkit.as_deref() {
+            Some("Chromium") => Ok(Exits { window: Some((conn, frame, page.ok_or(NoExit::NotThere)?)), bar: tokio::sync::OnceCell::new() }),
+            Some(name) if !name.is_empty() => Err(NoExit::Another),
+            _ => Err(NoExit::NotThere),
+        }
     }
 
     /// Whether what a button opens is open.
@@ -2132,6 +2130,97 @@ async fn read_states(conn: &zbus::Connection, obj: &ObjRef) -> Option<u64> {
     let reply = call(conn, obj, ACCESSIBLE, "GetState", &()).await?;
     let words: Vec<u32> = reply.body().deserialize().ok()?;
     Some(u64::from(words.first().copied()?) | u64::from(words.get(1).copied().unwrap_or(0)) << 32)
+}
+
+/// What takes the keyboard from a button that keeps it, whatever Tab does. No box of a page holds back either of the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Exit {
+    /// The page itself, and nothing in it has the keyboard then.
+    Page,
+    /// The address bar. It is of the browser, which gives it the keyboard also while the page is busy.
+    Bar,
+}
+
+impl Exit {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::Bar => "bar",
+        }
+    }
+}
+
+/// Why nothing may be asked to take it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoExit {
+    /// The app is not told of, or it shows no page: a moment later that may be another matter.
+    NotThere,
+    /// No Chromium, and nowhere else was it measured (26/12/2026).
+    Another,
+}
+
+/// One window with both of them.
+pub(crate) struct Exits {
+    /// The window and its page. `None` in a test that has its own.
+    window: Option<(zbus::Connection, ObjRef, ObjRef)>,
+    /// Looked for only when the page did not take it, and once.
+    bar: tokio::sync::OnceCell<Option<ObjRef>>,
+}
+
+impl Exits {
+    async fn of(&self, exit: Exit) -> Option<(&zbus::Connection, ObjRef)> {
+        let (conn, frame, page) = self.window.as_ref()?;
+        let to = match exit {
+            Exit::Page => page.clone(),
+            Exit::Bar => self.bar.get_or_init(|| address_bar(conn, frame)).await.clone()?,
+        };
+        Some((conn, to))
+    }
+
+    /// Asks `exit` to take the keyboard. Whether the app says that it will, for the keyboard goes there a moment later. `None`: there is no
+    /// such thing in the window.
+    pub(crate) async fn takes(&self, exit: Exit, clear: Clear) -> Result<Option<bool>, String> {
+        #[cfg(test)]
+        if let Some(takes) = tests::TAKES.with_borrow(|takes| takes.as_ref().map(|takes| takes(exit))) {
+            return if takes == tests::Takes::Mute { std::future::pending().await } else { Ok(takes.says()) };
+        }
+        let Some((conn, to)) = self.of(exit).await else { return Ok(None) };
+        let reply = clear.touch(call(conn, &to, COMPONENT, "GrabFocus", &())).await?;
+        Ok(Some(reply.is_some_and(|r| r.body().deserialize::<bool>().unwrap_or(false))))
+    }
+
+    /// Whether `exit` has it now, and with that no button does.
+    pub(crate) async fn has(&self, exit: Exit) -> bool {
+        #[cfg(test)]
+        if let Some(has) = tests::HAS.with_borrow(|has| has.as_ref().map(|has| has(exit))) {
+            return has;
+        }
+        let Some((conn, to)) = self.of(exit).await else { return false };
+        read_states(conn, &to).await.is_some_and(|states| states >> STATE_FOCUSED & 1 == 1)
+    }
+}
+
+/// The field for the address in `frame`: the one that is in no page. A window of an installed page has none.
+async fn address_bar(conn: &zbus::Connection, frame: &ObjRef) -> Option<ObjRef> {
+    const ENTRY: u32 = 79;
+    const MOST: usize = 64;
+    let fields = matches(conn, frame, [ENTRY].into_iter(), STATE_SHOWING).await?;
+    let of_the_browser = |field: ObjRef| async move {
+        let mut at = field.clone();
+        for _ in 0..MOST_UP {
+            at = parent(conn, &at).await?;
+            if at == *frame {
+                return Some(field);
+            }
+            if read_role(conn, &at).await.is_none_or(|role| DOCUMENT_ROLES.contains(&role)) {
+                return None;
+            }
+        }
+        None
+    };
+    // The one of the browser is not deep in, and whoever is found first ends it.
+    let mut found = std::pin::pin!(stream::iter(fields.into_iter().take(MOST)).map(of_the_browser).buffer_unordered(MOST).filter_map(std::future::ready));
+    found.next().await
 }
 
 /// The address of a document. Firefox calls it `DocURL`, Chromium `URI`.
@@ -3461,14 +3550,36 @@ pub(crate) mod tests {
         pub(crate) static LETTERS: std::cell::RefCell<Option<Box<dyn Fn() -> Option<i32>>>> = const { std::cell::RefCell::new(None) };
     }
 
+    /// What is said to whoever asks it to take the keyboard.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Takes {
+        Yes,
+        No,
+        NotThere,
+        /// No answer comes.
+        Mute,
+    }
+
+    impl Takes {
+        pub(super) fn says(self) -> Option<bool> {
+            match self {
+                Self::Yes => Some(true),
+                Self::No => Some(false),
+                Self::NotThere | Self::Mute => None,
+            }
+        }
+    }
+
     thread_local! {
         /// How long an app of a test takes to say once more what it shows.
         pub(crate) static LOOKS_FOR: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     }
 
     thread_local! {
-        /// Asks the page of a test to take the keyboard. `None`: it does not answer.
-        pub(crate) static TAKES: std::cell::RefCell<Option<Box<dyn Fn() -> Option<bool>>>> = const { std::cell::RefCell::new(None) };
+        /// Asks the page of a test, or its address bar, to take the keyboard.
+        pub(crate) static TAKES: std::cell::RefCell<Option<Box<dyn Fn(super::Exit) -> Takes>>> = const { std::cell::RefCell::new(None) };
+        /// Whether that one has it.
+        pub(crate) static HAS: std::cell::RefCell<Option<Box<dyn Fn(super::Exit) -> bool>>> = const { std::cell::RefCell::new(None) };
     }
 
     thread_local! {

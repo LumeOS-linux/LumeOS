@@ -16,8 +16,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use lume_dive_core::safety::is_window_blocked;
-use lume_wm::lume_comp::{DiveFailure, DiveLeaseClient, DiveTurnClient, LumeCompBackend, classify_dive_error};
-use lume_wm::{DiveInputOp, WmAction, WmState, WmWindow};
+use lume_wm::lume_comp::{DiveFailure, DiveLeaseClient, DiveTurnClient, InputRefused, LumeCompBackend, classify_dive_error};
+use lume_wm::{DiveInputOp, DiveReason, WmAction, WmState, WmWindow};
 use serde_json::json;
 use tokio::sync::Mutex;
 
@@ -33,7 +33,7 @@ use crate::glide::Halt;
 use crate::lumeos_apps::{is_same_picture, keeps_the_text};
 use crate::porta::Passe;
 use crate::risk::is_window_asked_for;
-use crate::scene::{Element, SceneClient};
+use crate::scene::{Element, Exit, NoExit, SceneClient};
 use crate::terminals;
 use crate::trace;
 
@@ -202,7 +202,7 @@ pub(crate) struct Clear {
 }
 
 impl Clear {
-    /// For what [`leaves_the_space`] does once the task is over, and for nothing else: it takes the keyboard off a button.
+    /// For what [`off_the_button`] does once the task is over, and for nothing else.
     pub(crate) fn to_leave() -> Self {
         Self { brake: None, at: Instant::now() }
     }
@@ -764,8 +764,121 @@ impl Drop for Loan {
     }
 }
 
-/// How long the last keys may take. After it the connection closes, and lume-comp lets go of what is down.
-const AWAY_WITHIN: Duration = Duration::from_millis(100);
+/// How long a key that may be on a button is held for want of a place where the keyboard is seen to be instead. It does not repeat meanwhile:
+/// a program repeats the last key that went down, and that is the Tab of [`crate::direct::off_the_space`], which goes out right before. In
+/// Chromium a space that was down for that long came 10 times without the Tab, and never with it (26/12/2026, 30 times).
+pub(crate) const LEAVES_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 1000 });
+/// What lume-comp may take on top of it, for the keys themselves. After that the connection closes, and it lets go of what is down.
+const KEYS_WITHIN: Duration = Duration::from_millis(100);
+/// How long one that said yes has before the other is asked. Chromium told of it 18 ms after it was asked, at the most (26/12/2026, 60 times).
+const EACH_WITHIN: Duration = Duration::from_millis(60);
+/// How long a window that nobody finds is looked for: its title may change just now.
+const FOUND_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 100 });
+
+/// Where the keyboard is, when a key that may be on a button comes up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Off {
+    /// It was seen there, and so on no button.
+    At(Exit),
+    /// Nobody saw it leave the button in time.
+    Unseen,
+    /// The same, and all that was asked said no.
+    Refused,
+    /// The window or its page was not found.
+    NoPage,
+    /// Nothing can be asked in this program.
+    NotBrowser,
+    /// Whoever asked was stopped, or has no controls any more.
+    Stopped,
+}
+
+impl Off {
+    /// For the trace: where it was seen is told apart from that.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::At(_) => "seen",
+            Self::Unseen => "unseen",
+            Self::Refused => "refused",
+            Self::NoPage => "no_page",
+            Self::NotBrowser => "not_browser",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub(crate) fn to(self) -> Option<&'static str> {
+        if let Self::At(exit) = self { Some(exit.name()) } else { None }
+    }
+
+    /// Whether something was asked to take it, and it was not seen to.
+    pub(crate) fn is_kept(self) -> bool {
+        matches!(self, Self::Unseen | Self::Refused)
+    }
+
+    /// What the user reads after the words that ended the request.
+    fn says(self) -> Option<&'static str> {
+        match self {
+            Self::At(_) | Self::Stopped => None,
+            Self::Unseen | Self::Refused => Some(KEPT),
+            Self::NoPage | Self::NotBrowser => Some(MAY_HAVE),
+        }
+    }
+}
+
+pub(crate) const KEPT: &str = "Mas não consegui tirar o teclado do aviso que abriu; ele pode ter sido aceito. Confira na tela.";
+/// Of a program that cannot be asked: that a box came up is not known either.
+pub(crate) const MAY_HAVE: &str = "O Espaço estava em baixo: se um aviso tinha acabado de abrir, ele pode ter sido aceito. Confira na tela.";
+
+/// The page in the window `id` takes the keyboard from the button that may have it, and where it does not, the address bar. Whoever is asked
+/// says yes before it is so, and the key would still press the button then: only the one that is seen to have it counts. Until `by`.
+/// `task`: whose turn has to go on for it, and `None` once that one is over.
+pub(crate) async fn off_the_button(client: &SceneClient, wm: &WmState, id: &str, by: Instant, task: Option<&Arc<Mutex<SharedState>>>) -> Off {
+    let Some(window) = wm.windows.iter().find(|w| w.id == id).filter(|w| is_browser(&w.app_id)) else { return Off::NotBrowser };
+    let found_by = by.min(Instant::now() + FOUND_WITHIN);
+    let exits = loop {
+        match tokio::time::timeout_at(found_by.into(), client.exits(window, wm)).await {
+            Ok(Ok(exits)) => break exits,
+            Ok(Err(NoExit::Another)) => return Off::NotBrowser,
+            Ok(Err(NoExit::NotThere)) if Instant::now() < found_by => tokio::time::sleep(LOOKS_AGAIN).await,
+            Ok(Err(NoExit::NotThere)) | Err(_) => return Off::NoPage,
+        }
+    };
+    let mut only_no = true;
+    // Whoever said to have it before it was asked says nothing of the button by that: what the app tells comes a while after what it does.
+    let mut had = [None; 2];
+    while Instant::now() < by {
+        for (exit, had) in [Exit::Page, Exit::Bar].into_iter().zip(&mut had) {
+            // To find the bar may take longer than to ask it.
+            if had.is_none() {
+                *had = tokio::time::timeout_at(by.into(), exits.has(exit)).await.ok();
+            }
+            if *had != Some(false) {
+                only_no = false;
+                continue;
+            }
+            let takes = async {
+                let clear = match task {
+                    Some(shared) => Brake::admit(shared, &Action::Lease).await?.clear().await?,
+                    None => Clear::to_leave(),
+                };
+                let said = exits.takes(exit, clear).await?;
+                while said == Some(true) && !exits.has(exit).await {
+                    tokio::time::sleep(LOOKS_AGAIN).await;
+                }
+                Ok::<_, String>(said)
+            };
+            match tokio::time::timeout_at(by.min(Instant::now() + EACH_WITHIN).into(), takes).await {
+                Ok(Ok(Some(true))) => return Off::At(exit),
+                Ok(Ok(Some(false) | None)) => {}
+                Ok(Err(_)) => return Off::Stopped,
+                Err(_) => only_no = false,
+            }
+        }
+        tokio::time::sleep(LOOKS_AGAIN).await;
+    }
+    if only_no { Off::Refused } else { Off::Unseen }
+}
+
+const LOOKS_AGAIN: Duration = Duration::from_millis(2);
 
 /// What [`leaves_the_space`] needs of the state, from when the controls were taken.
 #[derive(Clone)]
@@ -776,12 +889,15 @@ pub(crate) struct Away {
     pub(crate) leaving: Arc<Mutex<()>>,
     /// The turn that the controls are for. It stays open for as long as this has it at hand, see [`HeldLease::turn`].
     pub(crate) turn: Option<Weak<Listens>>,
+    /// Its number, for what the user reads.
+    pub(crate) of: u64,
+    pub(crate) shared: Weak<Mutex<SharedState>>,
 }
 
-/// The last of a lease that ends with a space down in `window`: the keyboard goes on to the next thing, and to the page itself, for a box may
-/// keep it on its button. Then the key comes up, and nothing more goes out. Nothing is read first, and what fails or takes too long is left
-/// out. The answer may be the one to the space itself, for whoever sent it was stopped, so the lease is given back before the connection closes.
-fn leaves_the_space(mut lease: DiveLeaseClient, window: String, turn: Option<Arc<Listens>>, Away { scene, wm, leaving, .. }: Away) -> impl Future<Output = ()> + Send + 'static {
+/// The last of a lease that ends with a space down in `window`: the keyboard goes on to the next thing, and then off every button, for a box may
+/// keep it on its own. Only then the key comes up, and nothing more goes out. The answer may be the one to the space itself, for whoever sent
+/// it was stopped, so the lease is given back before the connection closes.
+fn leaves_the_space(mut lease: DiveLeaseClient, window: String, turn: Option<Arc<Listens>>, Away { scene, wm, leaving, of, shared, .. }: Away) -> impl Future<Output = ()> + Send + 'static {
     // From now on, and not once somebody comes to run it.
     let first = Arc::clone(&leaving).try_lock_owned();
     async move {
@@ -791,17 +907,30 @@ fn leaves_the_space(mut lease: DiveLeaseClient, window: String, turn: Option<Arc
         };
         // The request is over, and lume-comp turns down what comes after it was told so: that is once this ends.
         let _open = turn;
-        let [tab, up] = crate::direct::off_the_space();
+        let (began, [tab, up]) = (Instant::now(), crate::direct::off_the_space());
         let away = async {
-            let _ = lease.send_input_to(vec![tab], &window).await;
-            if let Some(window) = wm.windows.iter().find(|w| w.id == window).filter(|w| is_browser(&w.app_id)) {
-                let page = scene.page_takes_the_keyboard(window, &wm, async { Ok(Clear::to_leave()) });
-                let _ = tokio::time::timeout(crate::direct::PAGE_TAKES_IN, page).await;
-            }
+            let tabbed = lease.send_input_to(vec![tab], &window).await;
+            // Whoever took the controls away let go of the key too.
+            let is_gone = tabbed.is_err_and(|err| InputRefused::of(&err).is_none_or(|no| no.reason == Some(DiveReason::LeaseLost)));
+            let off = if is_gone {
+                Off::Stopped
+            } else {
+                // The title of the window may be another one since.
+                let now = match shared.upgrade() {
+                    Some(shared) => shared.lock().await.wm_state.clone(),
+                    None => wm,
+                };
+                off_the_button(&scene, &now, &window, began + LEAVES_WITHIN, None).await
+            };
             let _ = lease.send_input_to(vec![up], &window).await;
+            trace::emit("space.left", json!({ "by": off.name(), "to": off.to(), "ms": began.elapsed().as_millis() as u64 }));
             let _ = lease.release().await;
+            off
         };
-        let _ = tokio::time::timeout(AWAY_WITHIN, away).await;
+        let off = tokio::time::timeout(LEAVES_WITHIN + KEYS_WITHIN, away).await.unwrap_or(Off::Unseen);
+        if let (Some(says), Some(shared)) = (off.says(), shared.upgrade()) {
+            shared.lock().await.says_late(of, says);
+        }
     }
 }
 

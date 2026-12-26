@@ -617,21 +617,53 @@ async fn a_page_that_changes_is_no_other_line_for_a_button_beside_it() {
 /// What was asked to take the keyboard, of all tests.
 static GRABBED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// The page takes the keyboard, and no other one that the window has. Only Chromium is asked.
+/// The page takes the keyboard, and no other one that the window has, or the address bar does, and no field of the page. Only Chromium is asked,
+/// and what it says of the one is not said of the other.
 #[tokio::test]
-async fn the_page_is_asked_to_take_the_keyboard() {
-    for (name, toolkit, asked) in [("chromium", "Chromium", true), ("firefox", "Gecko", false), ("untold", "", false)] {
-        let path = format!("/{name}_page");
-        let app = Thing { up: "/".into(), ..thing("/app", 75, toolkit, WHOLE) };
-        let all = vec![app, page(&path, "https://padaria.test/", WHOLE), Thing { name: "Omnibox Popup".into(), ..page("/lista", "chrome://omnibox-popup.top-chrome/", WHOLE) }, focused(thing(&format!("{path}/ok"), 43, "Aceitar", (100, 100, 80, 20)))];
+async fn the_page_or_the_bar_is_asked_to_take_the_keyboard() {
+    use crate::scene::{Exit, NoExit};
+    let clear = crate::brake::Clear::to_leave;
+    for (name, toolkit, has, no) in [
+        ("chromium", "Chromium", None, None),
+        ("chromium_page", "Chromium", Some(Exit::Page), None),
+        ("chromium_bar", "Chromium", Some(Exit::Bar), None),
+        ("chromium_app", "Chromium", None, None),
+        ("firefox", "Gecko", None, Some(NoExit::Another)),
+        ("untold", "", None, Some(NoExit::NotThere)),
+    ] {
+        let (path, bar, field) = (format!("/{name}/page"), format!("/{name}/tools/bar"), format!("/{name}/page/campo"));
+        let on = |thing: Thing, exit: Exit| if has == Some(exit) { focused(thing) } else { thing };
+        let mut all = vec![
+            Thing { up: "/".into(), ..thing("/app", 75, toolkit, WHOLE) },
+            thing(&format!("/{name}"), 39, "", (0, 0, 800, 600)),
+            on(page(&path, "https://padaria.test/", WHOLE), Exit::Page),
+            Thing { name: "Omnibox Popup".into(), ..page("/lista", "chrome://omnibox-popup.top-chrome/", WHOLE) },
+            thing(&field, ENTRY, "Mensagem", (100, 300, 400, 40)),
+            thing(&format!("{path}/ok"), 43, "Aceitar", (100, 100, 80, 20)),
+        ];
+        let is_an_app = name == "chromium_app";
+        if !is_an_app {
+            all.extend([thing(&format!("/{name}/tools"), 63, "", (0, 0, 800, 40)), on(thing(&bar, ENTRY, "Address and search bar", (100, 5, 400, 30)), Exit::Bar)]);
+        }
         let shared = browser("", "Padaria", all).await;
         let (client, wm) = {
             let st = shared.lock().await;
             (st.scene_client.clone(), st.wm_state.clone())
         };
-        let says = client.page_takes_the_keyboard(&wm.windows[0], &wm, async { Ok(crate::brake::Clear::to_leave()) }).await;
-        assert_eq!(says, Ok(asked.then_some(true)), "{name}");
-        assert_eq!(GRABBED.lock().unwrap().iter().filter(|grabbed| grabbed.starts_with(&format!("/{name}")) || *grabbed == "/lista").count(), usize::from(asked), "{name}");
+        let exits = client.exits(&wm.windows[0], &wm).await;
+        let mut wanted = Vec::new();
+        match (&exits, no) {
+            (Err(why), Some(no)) => assert_eq!(*why, no, "{name}"),
+            (Ok(exits), None) => {
+                assert_eq!((exits.has(Exit::Page).await, exits.has(Exit::Bar).await), (has == Some(Exit::Page), has == Some(Exit::Bar)), "{name}");
+                assert_eq!(exits.takes(Exit::Page, clear()).await, Ok(Some(true)), "{name}");
+                assert_eq!(exits.takes(Exit::Bar, clear()).await, Ok((!is_an_app).then_some(true)), "{name}");
+                wanted = if is_an_app { vec![path.clone()] } else { vec![path.clone(), bar] };
+            }
+            _ => panic!("{name}: {:?}", exits.err()),
+        }
+        let grabbed: Vec<String> = GRABBED.lock().unwrap().iter().filter(|grabbed| grabbed.starts_with(&format!("/{name}/")) || *grabbed == "/lista").cloned().collect();
+        assert_eq!(grabbed, wanted, "{name}");
     }
 }
 
