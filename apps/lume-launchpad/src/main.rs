@@ -45,6 +45,9 @@ static CAME_UNDER: Mutex<Option<Point>> = Mutex::new(None);
 
 /// A second toggle this soon is the first one's double click.
 const TOGGLE_ONCE: Duration = Duration::from_millis(150);
+
+/// Left to the way in to have its last frame shown, before anything else.
+const AFTER_THE_WAY_IN: Duration = Duration::from_millis(80);
 /// So is a press on the empty space, where the Dock was clicked. A press of
 /// 400 ms after that one is still to be found in time.
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
@@ -426,6 +429,10 @@ pub enum Message {
     /// The strip of pages is on another page, or has come to one the view did
     /// not hold.
     PagesTurned,
+    /// The slide is over, and a page a turn away is not in the view.
+    PagesRested,
+    /// This window has been drawn, and its way in is over.
+    Settled(window::Id),
     Pinch(f32),
     Key(keyboard::Key, keyboard::Modifiers, event::Status),
     /// Any button, before what it says to what is under it.
@@ -481,6 +488,10 @@ struct Launchpad {
     core: Core,
     window: Option<window::Id>,
     window_drawn: bool,
+    /// Its way in is over: what comes next can be got ready.
+    settled: bool,
+    /// The pages held beyond those in sight, for the next slide.
+    ready_pages: Vec<usize>,
     warm: Option<window::Id>,
     open_at_boot: bool,
     backend: Option<BackendTx>,
@@ -587,6 +598,8 @@ impl Application for Launchpad {
             core,
             window: None,
             window_drawn: false,
+            settled: false,
+            ready_pages: Vec::new(),
             warm: None,
             open_at_boot,
             backend: None,
@@ -942,19 +955,29 @@ impl Launchpad {
                     if resp.q != self.query {
                         return Task::none();
                     }
+                    // The first is what Enter opens, unless the arrows went on
+                    // to another meanwhile: that one stays chosen.
+                    let chosen = (self.search_selected > 0)
+                        .then(|| self.search_rows.get(self.search_selected))
+                        .flatten()
+                        .map(|a| a.app_id().to_string());
                     self.search_rows = app_rows
                         .into_iter()
                         .filter(|a| !self.store.is_hidden(a.app_id()))
                         .collect();
-                    self.search_selected = 0;
+                    self.search_selected = chosen
+                        .and_then(|id| self.search_rows.iter().position(|a| a.app_id() == id))
+                        .unwrap_or(0);
                     return Self::decode_missing_icons(&mut self.icons, &self.search_rows);
                 }
                 Task::none()
             }
 
             Message::IconsDecoded(batch) => {
+                let here = batch.side == self.icons.side();
                 self.icons.insert_batch(batch);
-                Task::none()
+                // Those of the display it is on first, then the other one's.
+                if here { self.decode_for_the_other_display() } else { Task::none() }
             }
 
             Message::IconsChanged => {
@@ -1033,6 +1056,23 @@ impl Launchpad {
 
             // Seen by the view that follows.
             Message::PagesTurned => Task::none(),
+
+            Message::PagesRested => {
+                self.ready_pages = self.pager.beside(self.cached_pages.len());
+                Task::none()
+            }
+
+            Message::Settled(id) => {
+                if self.window != Some(id) || self.entrance.is_closing() {
+                    return Task::none();
+                }
+                self.settled = true;
+                // What the way in had no time for.
+                if self.apps_are_stale() {
+                    self.request_all_apps();
+                }
+                Task::none()
+            }
 
             Message::Scroll(delta) => {
                 if !self.pages_scroll() {
@@ -1587,10 +1627,14 @@ impl Launchpad {
             },
 
             Message::WindowDrawn(id) => {
-                if self.window == Some(id) {
-                    self.window_drawn = true;
+                if self.window != Some(id) || std::mem::replace(&mut self.window_drawn, true) {
+                    return Task::none();
                 }
-                Task::none()
+                let way_in = if self.animations_enabled { feel::now().open.time } else { Duration::ZERO };
+                cosmic::task::future(async move {
+                    tokio::time::sleep(way_in + AFTER_THE_WAY_IN).await;
+                    Message::Settled(id)
+                })
             }
 
             Message::SurfaceClosed(id) => {
@@ -1974,6 +2018,10 @@ impl Launchpad {
         self.refresh_glass()
     }
 
+    fn apps_are_stale(&self) -> bool {
+        self.last_apps_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+    }
+
     fn request_all_apps(&mut self) {
         let Some(tx) = &self.backend else { return };
         let id = self.next_id;
@@ -2007,6 +2055,11 @@ impl Launchpad {
     }
 
     fn decode_missing_icons(icons: &mut IconCache, rows: &[AppRow]) -> Task<Message> {
+        let side = icons.side();
+        Self::decode_missing_icons_at(icons, rows, side)
+    }
+
+    fn decode_missing_icons_at(icons: &mut IconCache, rows: &[AppRow], side: u32) -> Task<Message> {
         // Skip raster PNG decode for apps rendered with bespoke LumeOS SVG icons.
         let paths = rows.iter().filter_map(|a| {
             if bespoke_svg(a.app_id(), &a.wm_class, &a.name).is_some() {
@@ -2014,12 +2067,24 @@ impl Launchpad {
             }
             a.icon_file.as_deref()
         });
-        let missing = icons.claim_missing(paths);
+        let missing = icons.claim_missing_at(side, paths);
         if missing.is_empty() {
             return Task::none();
         }
-        let side = icons.side();
         cosmic::task::future(async move { Message::IconsDecoded(icons::decode_batch(missing, side).await) })
+    }
+
+    /// Has the icons decoded for another display too, before it opens there:
+    /// the first time on it is then like any other.
+    fn decode_for_the_other_display(&mut self) -> Task<Message> {
+        let here = self.icons.side();
+        let other = self.monitors.iter().map(|m| {
+            let metrics = GridMetrics::compute(m.width, m.height, m.scale, self.config.density);
+            IconCache::side_for(metrics.icon_sz * m.scale)
+        });
+        // The largest: it is where the most is to be done.
+        let Some(side) = other.filter(|side| *side != here).max() else { return Task::none() };
+        Self::decode_missing_icons_at(&mut self.icons, &self.all_apps, side)
     }
 
     /// Has the icons decoded in the size the tiles are now, all of them: the
@@ -2094,11 +2159,9 @@ impl Launchpad {
 
         // Avoid redundant full-catalog IPC round-trips on warm reopen (sync at
         // most once per 30 s unless catalog is empty or explicitly reloaded).
-        let stale_apps = self.all_apps.is_empty()
-            || self
-                .last_apps_sync
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
-        if stale_apps {
+        // With something to show, that waits until it has come in: see
+        // `Message::Settled`.
+        if self.all_apps.is_empty() {
             self.request_all_apps();
         }
 
@@ -2124,6 +2187,7 @@ impl Launchpad {
         let id = window::Id::unique();
         self.window = Some(id);
         self.window_drawn = false;
+        self.unsettle();
         let big = Limits::NONE
             .min_width(1.0)
             .min_height(1.0)
@@ -2250,11 +2314,18 @@ impl Launchpad {
         ])
     }
 
+    /// Nothing is got ready ahead before the next way in is over.
+    fn unsettle(&mut self) {
+        self.settled = false;
+        self.ready_pages.clear();
+    }
+
     fn finish_hide(&mut self) -> Task<Message> {
         let Some(id) = self.window.take() else {
             return Task::none();
         };
         self.window_drawn = false;
+        self.unsettle();
         self.query.clear();
         self.search_rows.clear();
         self.drag = None;
@@ -2791,9 +2862,15 @@ impl Launchpad {
         let stride = self.page_stride();
         let m = self.metrics;
         let count = self.cached_pages.len();
-        let pages = self
-            .pager
-            .near_pages(count, stride)
+        let mut held = self.pager.near_pages(count, stride);
+        let near = held.len();
+        held.extend(self.ready_pages.iter().filter(|index| **index < count));
+        // Each once, in their order.
+        if held.len() > near {
+            held.sort_unstable();
+            held.dedup();
+        }
+        let pages = held
             .into_iter()
             .map(|index| {
                 let items = self.cached_pages.get(index).map(Vec::as_slice).unwrap_or(&[]);
@@ -2808,6 +2885,7 @@ impl Launchpad {
         PageStrip::new(pages, self.pager.clone(), count, stride, m.side_pad)
             .animate(self.animations_enabled)
             .scrolls(self.pages_scroll())
+            .ahead(self.settled)
             .into()
     }
 

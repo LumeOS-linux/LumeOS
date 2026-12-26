@@ -5,6 +5,7 @@
 //! Like the tiles, these move only what is drawn and drive their own frames;
 //! the app hears from them once, when something is gone for good.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -794,12 +795,13 @@ pub struct PageStrip<'a> {
     pad: f32,
     animate: bool,
     scrolls: bool,
+    ahead: bool,
 }
 
 impl<'a> PageStrip<'a> {
-    /// `pages` are the pager's `near_pages`.
+    /// `pages` are the pager's `near_pages`, and those got ready ahead.
     pub fn new(pages: Vec<Page<'a>>, pager: Pager, page_count: usize, stride: f32, pad: f32) -> Self {
-        Self { pages, pager, page_count, stride, pad, animate: true, scrolls: true }
+        Self { pages, pager, page_count, stride, pad, animate: true, scrolls: true, ahead: false }
     }
 
     pub fn animate(mut self, animate: bool) -> Self {
@@ -811,6 +813,19 @@ impl<'a> PageStrip<'a> {
     pub fn scrolls(mut self, scrolls: bool) -> Self {
         self.scrolls = scrolls;
         self
+    }
+
+    /// Whether, at rest, the pages a turn away are got ready: the app is asked
+    /// for them, and their pictures are sent to the GPU before they show. The
+    /// first frame of a slide has then nothing left to do but to slide.
+    pub fn ahead(mut self, ahead: bool) -> Self {
+        self.ahead = ahead;
+        self
+    }
+
+    /// The slide is over, and the time is there to get the next one ready.
+    fn is_idle(&self) -> bool {
+        self.ahead && self.pager.next_tick(self.stride).is_none()
     }
 
     /// From the origin to the grid of a page, for a strip laid out at `strip`.
@@ -842,6 +857,9 @@ impl<'a> PageStrip<'a> {
 struct Strip {
     shown: Vec<usize>,
     nodes: Vec<layout::Node>,
+    /// The pages that have been drawn, in sight or not: what they show is on
+    /// the GPU.
+    drawn: RefCell<Vec<usize>>,
 }
 
 impl Widget<Message, cosmic::Theme, cosmic::Renderer> for PageStrip<'_> {
@@ -850,7 +868,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for PageStrip<'_> {
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(Strip { shown: self.pages.iter().map(|p| p.index).collect(), nodes: Vec::new() })
+        tree::State::new(Strip {
+            shown: self.pages.iter().map(|p| p.index).collect(),
+            nodes: Vec::new(),
+            drawn: RefCell::default(),
+        })
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -860,6 +882,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for PageStrip<'_> {
     fn diff(&mut self, tree: &mut Tree) {
         let strip = tree.state.downcast_mut::<Strip>();
         let before = std::mem::replace(&mut strip.shown, self.pages.iter().map(|p| p.index).collect());
+        strip.drawn.get_mut().retain(|index| strip.shown.contains(index));
         let mut old: Vec<(usize, Tree)> = before.into_iter().zip(tree.children.drain(..)).collect();
         for page in &mut self.pages {
             let mut child = match old.iter().position(|(index, _)| *index == page.index) {
@@ -898,6 +921,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for PageStrip<'_> {
         let place = self.places(layout);
         let nodes = &tree.state.downcast_ref::<Strip>().nodes;
         for ((page, tree), node) in self.pages.iter_mut().zip(&mut tree.children).zip(nodes) {
+            // One got ready ahead is not there for the keyboard yet.
+            if page.index != self.pager.page() && self.pager.page_x(page.index, self.stride).abs() >= self.stride {
+                continue;
+            }
             let by = place(page.index);
             page.content
                 .as_widget_mut()
@@ -918,6 +945,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for PageStrip<'_> {
     ) {
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             self.turn(shell, |pager| pager.tick(self.page_count, self.stride, self.animate, *now));
+            let held = |index: &usize| self.pages.iter().any(|p| p.index == *index);
+            if self.is_idle() && !self.pager.beside(self.page_count).iter().all(held) {
+                shell.publish(Message::PagesRested);
+            }
         }
         // Tiles running past a still pointer would light up one after another.
         let passing = matches!(
@@ -981,11 +1012,18 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for PageStrip<'_> {
         viewport: &Rectangle,
     ) {
         let place = self.places(layout);
-        let nodes = &tree.state.downcast_ref::<Strip>().nodes;
+        let Strip { nodes, drawn, .. } = tree.state.downcast_ref::<Strip>();
+        let idle = self.is_idle();
         for ((page, tree), node) in self.pages.iter().zip(&tree.children).zip(nodes) {
             let x = self.pager.page_x(page.index, self.stride);
-            if x.abs() >= self.stride {
+            let is_new = !drawn.borrow().contains(&page.index);
+            // Out of sight, a page is drawn once: nothing of it shows, and what
+            // it needs is there when it comes.
+            if x.abs() >= self.stride && !(idle && is_new) {
                 continue;
+            }
+            if is_new {
+                drawn.borrow_mut().push(page.index);
             }
             let layout = Layout::with_offset(place(page.index), node);
             page.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);

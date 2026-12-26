@@ -395,6 +395,11 @@ impl PagerState {
         near
     }
 
+    /// The page it is on and the ones a turn away from it.
+    pub fn beside(&self, page_count: usize) -> Vec<usize> {
+        (self.page.saturating_sub(1)..page_count.min(self.page + 2)).collect()
+    }
+
     /// The tiles are running past: under the finger, or not yet next to where
     /// they will stop.
     pub fn is_passing(&self, stride: f32) -> bool {
@@ -471,6 +476,10 @@ impl Pager {
 
     pub fn near_pages(&self, page_count: usize, stride: f32) -> Vec<usize> {
         self.0.borrow().near_pages(page_count, stride)
+    }
+
+    pub fn beside(&self, page_count: usize) -> Vec<usize> {
+        self.0.borrow().beside(page_count)
     }
 
     pub fn visible_pages(&self, page_count: usize, stride: f32) -> Vec<usize> {

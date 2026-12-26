@@ -147,6 +147,9 @@ impl Bench {
     /// The way in is over, and all that is done at rest is done.
     fn rest(&mut self) {
         self.settle();
+        let id = self.app.window.expect("a window");
+        let _ = self.app.update(Message::Settled(id));
+        self.settle();
     }
 
     /// One event through the view; the messages it sent (already handled by
@@ -839,6 +842,71 @@ fn a_page_turn_needs_no_message_and_goes_quiet() {
     assert_eq!(b.app.pager.page_x(1, W), 0.0);
     assert!(b.sent.is_empty(), "both pages were there from the start: {:?}", b.sent);
     assert!(!b.frame(16));
+}
+
+/// A bench of `pages` pages, on the first, its way in over.
+fn a_bench_of_pages(pages: usize) -> Bench {
+    let mut b = Bench::new(Some("tiny-skia"));
+    let page = b.app.store.pages[1].clone();
+    b.app.store.pages.resize(pages, page);
+    b.app.rebuild_pages();
+    b.settle();
+    let id = b.app.window.expect("a window");
+    let _ = b.app.update(Message::Settled(id));
+    b
+}
+
+#[test]
+fn the_pages_a_turn_away_are_there_before_the_turn() {
+    let mut b = a_bench_of_pages(4);
+    assert!(b.app.ready_pages.is_empty(), "nothing before the frame that finds it at rest");
+    b.sent.clear();
+    b.settle();
+    assert!(matches!(b.sent.as_slice(), [Message::PagesRested]), "asked for once: {:?}", b.sent);
+    assert_eq!(b.app.ready_pages, [0, 1]);
+
+    // The slide takes one it has; the next one comes when it is over.
+    let _ = b.app.update(Message::StepPage(1));
+    b.sent.clear();
+    for _ in 0..4 {
+        assert!(b.frame(16));
+        assert!(b.sent.is_empty(), "nothing to be told on the way: {:?}", b.sent);
+    }
+    b.settle();
+    assert!(matches!(b.sent.as_slice(), [Message::PagesRested]), "{:?}", b.sent);
+    assert_eq!(b.app.ready_pages, [0, 1, 2]);
+    assert!(!b.frame(16), "and it is quiet again");
+
+    // Opened again, none of it is in the way in.
+    let _ = b.app.begin_hide(Reason::Asked);
+    let _ = b.app.update(Message::Hidden);
+    assert!(b.app.ready_pages.is_empty() && !b.app.settled);
+}
+
+#[test]
+fn a_page_got_ready_is_not_for_the_keyboard_nor_the_pointer() {
+    let mut plain = a_bench_of_pages(1);
+    let mut ready = a_bench_of_pages(3);
+    plain.settle();
+    ready.settle();
+    assert_eq!(ready.app.ready_pages, [0, 1]);
+    // As many stops for Tab as with one page.
+    let stops = |b: &mut Bench| {
+        use cosmic::iced::core::widget::operation::{self, Operation, Outcome};
+        let id = b.app.window.expect("a window");
+        let cache = std::mem::take(&mut b.cache);
+        let mut ui = UserInterface::build(b.app.view_window(id), b.size, cache, &mut b.renderer);
+        let mut count = operation::focusable::count();
+        ui.operate(&b.renderer, &mut operation::black_box(&mut count));
+        let found = match count.finish() {
+            Outcome::Some(found) => found.total,
+            _ => panic!("it counts"),
+        };
+        b.cache = ui.into_cache();
+        found
+    };
+    let dots = stops(&mut ready) as isize - stops(&mut plain) as isize;
+    assert!((0..=5).contains(&dots), "the dots and the arrows at most, not a page of tiles: {dots}");
 }
 
 #[test]

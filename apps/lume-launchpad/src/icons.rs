@@ -33,8 +33,8 @@ pub struct IconCache {
     /// An icon's copies, the one asked for last at the end.
     handles: HashMap<String, Vec<(u32, Handle)>>,
     order: VecDeque<String>,
-    /// Being decoded, at `side`.
-    pending: HashSet<String>,
+    /// Being decoded, by side.
+    pending: HashMap<u32, HashSet<String>>,
     side: u32,
 }
 
@@ -48,13 +48,17 @@ impl IconCache {
 
     /// Tiles are `side` pixels wide from now on; `true` when that is new.
     pub fn fit(&mut self, side: f32) -> bool {
-        let side = (side.round() as u32).clamp(*SIDES.start(), *SIDES.end());
+        let side = Self::side_for(side);
         if side == self.side {
             return false;
         }
         self.side = side;
-        self.pending.clear();
         true
+    }
+
+    /// The side a tile `side` pixels wide has its icon decoded in.
+    pub fn side_for(side: f32) -> u32 {
+        (side.round() as u32).clamp(*SIDES.start(), *SIDES.end())
     }
 
     /// The size to decode in.
@@ -64,15 +68,22 @@ impl IconCache {
 
     /// Marks paths not yet cached or pending and returns the batch to decode.
     /// Allocates zero strings for paths that are already warm or in-flight.
+    #[cfg(test)]
     pub fn claim_missing<'a>(&mut self, paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        self.claim_missing_at(self.side, paths)
+    }
+
+    /// The same for tiles `side` pixels wide, those of another display.
+    pub fn claim_missing_at<'a>(&mut self, side: u32, paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         let mut batch = Vec::new();
+        let pending = self.pending.entry(side).or_default();
         for p in paths {
-            let held = self.handles.get(p).is_some_and(|copies| copies.iter().any(|(side, _)| *side == self.side));
-            if p.is_empty() || held || self.pending.contains(p) {
+            let held = self.handles.get(p).is_some_and(|copies| copies.iter().any(|(held, _)| *held == side));
+            if p.is_empty() || held || pending.contains(p) {
                 continue;
             }
             let owned = p.to_string();
-            self.pending.insert(owned.clone());
+            pending.insert(owned.clone());
             batch.push(owned);
         }
         batch
@@ -81,8 +92,8 @@ impl IconCache {
     /// Inserts freshly decoded handles, evicting the oldest entries if over budget.
     pub fn insert_batch(&mut self, Decoded { side, icons }: Decoded) {
         for (path, handle) in icons {
-            if side == self.side {
-                self.pending.remove(&path);
+            if let Some(pending) = self.pending.get_mut(&side) {
+                pending.remove(&path);
             }
             if !self.handles.contains_key(&path) {
                 self.order.push_back(path.clone());
@@ -91,7 +102,9 @@ impl IconCache {
             copies.retain(|(held, _)| *held != side);
             copies.push((side, handle));
             if copies.len() > MAX_SIDES {
-                copies.remove(0);
+                // Never the one that is shown now.
+                let oldest = copies.iter().position(|(held, _)| *held != self.side).unwrap_or(0);
+                copies.remove(oldest);
             }
             while self.handles.len() > MAX_CACHED_ICONS {
                 if let Some(evict) = self.order.pop_front() {
@@ -197,5 +210,23 @@ mod tests {
         assert!(cache.fit(144.0));
         assert_eq!(cache.get("/a.png"), Some(&large));
         assert!(cache.claim_missing(["/a.png"]).is_empty());
+    }
+
+    #[test]
+    fn the_other_display_s_icons_never_push_out_those_shown() {
+        let of = |side: u32| Decoded { side, icons: vec![("/a.png".into(), Handle::from_rgba(1, 1, vec![side as u8; 4]))] };
+        let mut cache = IconCache::default();
+        assert!(cache.fit(96.0));
+        cache.insert_batch(of(96));
+        assert_eq!(cache.claim_missing_at(144, ["/a.png"]), ["/a.png"]);
+        assert!(cache.claim_missing_at(144, ["/a.png"]).is_empty(), "asked for once");
+        cache.insert_batch(of(144));
+        let shown = cache.get("/a.png").cloned();
+        cache.insert_batch(of(200));
+        assert_eq!(cache.get("/a.png").cloned(), shown);
+        assert!(cache.claim_missing(["/a.png"]).is_empty(), "still there in its own size");
+        // On the other display there is nothing to wait for.
+        cache.insert_batch(of(144));
+        assert!(cache.fit(144.0) && cache.claim_missing(["/a.png"]).is_empty());
     }
 }
