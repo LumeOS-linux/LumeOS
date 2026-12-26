@@ -3091,8 +3091,6 @@ async fn is_outside(conn: &zbus::Connection, obj: &ObjRef) -> bool {
 async fn terminal_at(conn: &zbus::Connection, obj: &ObjRef) -> Terminal {
     // The box stands two levels below the terminal; browsers leave some out.
     const LEVELS: usize = 4;
-    /// Smaller than this nobody reads what they type.
-    const UNSEEN: i32 = 30;
     let is_marked = |of: &HashMap<String, String>| {
         let marks = ["class", "id"].iter().filter_map(|key| of.get(*key)).flat_map(|value| value.split_whitespace());
         marks.into_iter().any(|mark| mark == "terminal" || mark.starts_with("xterm") || mark.starts_with("hterm"))
@@ -3126,11 +3124,17 @@ async fn terminal_at(conn: &zbus::Connection, obj: &ObjRef) -> Terminal {
         at = up;
     }
     let Some(about) = about else { return Terminal::Untold };
-    match only_catches_keys(about.get("tag").map(String::as_str), area.map(|(_, _, w, _)| w < UNSEEN)) {
+    match only_catches_keys(about.get("tag").map(String::as_str), is_small(area.map(|(_, _, w, _)| w))) {
         Some(true) => Terminal::Yes,
         Some(false) if told => Terminal::No,
         _ => Terminal::Untold,
     }
+}
+
+/// Whether nobody could read what they type in a box that is so wide. An app that gives no width, or none that a box can have, did not tell.
+fn is_small(width: Option<i32>) -> Option<bool> {
+    const UNSEEN: i32 = 30;
+    width.filter(|width| *width > 0).map(|width| width < UNSEEN)
 }
 
 /// Whether a box is one for many lines where nobody can see one, which only catches keys. A browser may keep the `tag` to itself, and then a box that
@@ -4033,6 +4037,10 @@ pub(crate) mod tests {
             (None, Some(true), Some(true)), (None, Some(false), Some(false)), (None, None, None),
         ] {
             assert_eq!(only_catches_keys(tag, is_small), is, "{tag:?} {is_small:?}");
+        }
+        // As browsers tell it: -1 is no width.
+        for (width, is) in [(Some(-1), None), (Some(0), None), (None, None), (Some(1), Some(true)), (Some(9), Some(true)), (Some(29), Some(true)), (Some(30), Some(false)), (Some(720), Some(false))] {
+            assert_eq!(only_catches_keys(None, is_small(width)), is, "{width:?}");
         }
     }
 

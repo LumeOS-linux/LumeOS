@@ -1325,7 +1325,7 @@ pub(crate) fn takers(st: &mut SharedState, ops: &[DiveInputOp], at: Option<(f64,
 }
 
 /// Whether anything of `ops` presses or types. A key or a button that goes up always goes out, and to move or to scroll does no harm.
-fn presses(ops: &[DiveInputOp]) -> bool {
+pub(crate) fn presses(ops: &[DiveInputOp]) -> bool {
     !ops.iter().all(|op| {
         matches!(
             op,

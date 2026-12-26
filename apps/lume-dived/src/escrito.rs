@@ -1016,6 +1016,14 @@ mod tests {
         if lines.len() != 1 || !summary.starts_with("Parei: a tela mudou enquanto eu esperava a sua resposta, e eu não fiz este envio") {
             wrong.push(format!("turned down: {lines:?}: {summary}"));
         }
+        // It went out, and then lume-comp turned it down: they would send it twice if they read that it was not sent.
+        LEAVES.set(true);
+        STAYS_THERE.set(true);
+        let name = format!("gone-{}", crate::daemon::tests::TURNS_DOWN_LATE);
+        let (lines, acts, _, summary) = asked_of(&name, By::Click("Enviar"), SAME, false).await;
+        if (lines.len(), acts) != (1, 1) || !summary.contains("pode ter sido enviada") || summary.contains("não fiz este envio") || summary.contains("Enviei") {
+            wrong.push(format!("turned down late: {lines:?}, {acts}: {summary}"));
+        }
         LEAVES.set(false);
         STAYS_THERE.set(false);
         HAS_LEFT.set(false);

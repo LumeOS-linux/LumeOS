@@ -146,6 +146,7 @@ async fn depois_do_sim(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'
 /// First what the screen shows, then the question, and what the screen shows once more when somebody had to answer it.
 pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> Result<Passe, String> {
     let de = if matches!(vai, Vai::Cena { .. }) { De::Cena } else { De::Ia };
+    crate::como_texto::may_go(&shared.lock().await.wm_state, vai)?;
     espaco::confere(shared, vai).await?;
     muda::confere(shared, vai).await?;
     trava::deixa(shared, vai, de).await?;

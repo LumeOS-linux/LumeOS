@@ -59,6 +59,66 @@ const SENDS_AT_ITS_END: &str = "não foi feito: the Enter at the end of this tex
      Write the text without the line break at its end, look at the new picture, and then click what sends it or press enter";
 const SAYS_SENDS_AT_ITS_END: &str = "Não escrevi: primeiro ponho o texto no campo, e só depois pergunto se envio. Peça de novo.";
 
+const NO_FIREFOX: &str = "não foi feito: the Dive does not write in Firefox yet, nor in the browsers made from it, and presses no key there: it only looks, clicks and scrolls. Nothing was typed or pressed. \
+     Tell the user so with say, and stop";
+/// It ends the request, so no model says that it wrote there.
+const SAYS_NO_FIREFOX: &str = "Ainda não escrevo nem aperto teclas no Firefox, nem nos navegadores feitos a partir dele. Peça no Chrome.";
+
+/// The names that Firefox and the browsers made from it go by. With what may come behind it, as in "firefox-esr".
+const OF_FIREFOX: [&str; 11] = ["firefox", "librewolf", "waterfox", "floorp", "icecat", "palemoon", "seamonkey", "torbrowser", "mullvadbrowser", "zenbrowser", "ffpwa"];
+/// The ones that are names of other things too, where nothing says that it is the browser.
+const MAY_BE_OF_FIREFOX: [&str; 3] = ["zen", "mullvad", "tor"];
+
+/// Whether a window goes by the name of Firefox or of a browser made from it: `app_id` or one part of it between two dots begins with that name.
+fn is_of_firefox(app_id: &str) -> bool {
+    let name = app_id.to_lowercase();
+    let is_the_browser = |rest: &str| rest.strip_prefix(['-', '_', ' ']).is_some_and(|rest| rest.starts_with("browser"));
+    name.split('.').any(|part| part == "zen" || OF_FIREFOX.iter().any(|of| part.starts_with(of)) || MAY_BE_OF_FIREFOX.iter().filter_map(|of| part.strip_prefix(of)).any(is_the_browser))
+}
+
+/// Whether `op` types something or presses a key. To let go of one is neither.
+fn is_of_the_keyboard(op: &DiveInputOp) -> bool {
+    matches!(op, DiveInputOp::TypeText { .. } | DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { pressed: true, .. })
+}
+
+/// Of Firefox: neither a letter nor a key goes to `id`. A scene presses keys too.
+pub(crate) fn may_type(wm: &WmState, id: &str, ops: &[DiveInputOp]) -> Result<(), String> {
+    if firefox_is_out() && ops.iter().any(is_of_the_keyboard) { may_have_keys(wm, id) } else { Ok(()) }
+}
+
+fn may_have_keys(wm: &WmState, id: &str) -> Result<(), String> {
+    let is_so = firefox_is_out() && wm.windows.iter().any(|w| w.id == id && is_of_firefox(&w.app_id));
+    if is_so { Err(NO_FIREFOX.into()) } else { Ok(()) }
+}
+
+/// The same for all of `vai`, before anything is asked about it.
+pub(crate) fn may_go(wm: &WmState, vai: &crate::porta::Vai<'_>) -> Result<(), String> {
+    use crate::porta::Vai;
+    match vai {
+        Vai::Entrada { ops, janela, .. } => may_type(wm, janela, ops),
+        Vai::Texto { janela, .. } | Vai::Cena { janela } => may_have_keys(wm, janela),
+        // One that holds a key while it lasts.
+        Vai::Arrasto { presas, janela, .. } if !presas.teclas.is_empty() => may_have_keys(wm, janela),
+        _ => Ok(()),
+    }
+}
+
+/// What the user reads when `why` ends the request, as no other act there would do.
+pub(crate) fn nobody_can(why: &str) -> Option<&'static str> {
+    why.contains(NO_FIREFOX).then_some(SAYS_NO_FIREFOX)
+}
+
+#[cfg(not(test))]
+const fn firefox_is_out() -> bool {
+    true
+}
+
+/// Most tests have a window of Firefox for any browser, so it is out only in those that say so.
+#[cfg(test)]
+fn firefox_is_out() -> bool {
+    tests::FIREFOX_IS_OUT.get()
+}
+
 /// Why a text that would send itself does not go out: the yes to it would be for a text that is not there yet.
 pub(crate) const FIRST_THE_TEXT: &str = SENDS_AT_ITS_END;
 
@@ -345,6 +405,7 @@ pub(crate) mod tests {
     thread_local! {
         pub(crate) static IS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(crate) static PAGES_TAKE_BREAKS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        pub(crate) static FIREFOX_IS_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     const SITE: Option<&str> = Some("https://chat.com/c/1");
@@ -593,6 +654,85 @@ pub(crate) mod tests {
             assert!(may_break(&shell, "1", Some(&area), "ls\nrm -r fotos").is_err(), "{on}");
         }
         PAGES_TAKE_BREAKS.set(false);
+    }
+
+    /// Each browser of that family, also one that takes no line breaks, and no program that has the name only in the middle of its own.
+    #[test]
+    fn firefox_is_known_by_all_its_names() {
+        for name in [
+            "firefox", "Firefox", "org.mozilla.firefox", "firefox-esr", "firefox-developer-edition", "firefoxdeveloperedition", "firefox-nightly", "librewolf", "io.gitlab.librewolf-community",
+            "zen", "zen-browser", "app.zen_browser.zen", "waterfox", "net.waterfox.waterfox", "floorp", "one.ablaze.floorp", "Mullvad Browser", "mullvad-browser", "net.mullvad.MullvadBrowser",
+            "Tor Browser", "org.torproject.torbrowser-launcher", "FFPWA-01H7Q2",
+        ] {
+            assert!(is_of_firefox(name), "{name}");
+        }
+        // All of the list of the line breaks is of one family or of the other.
+        assert_eq!(BROWSERS.iter().filter(|name| is_of_firefox(name)).count(), 10);
+        for name in ["", "google-chrome", "chromium", "brave-browser", "microsoft-edge", "vivaldi-stable", "chrome-web.whatsapp.com__-Default", "my-firefox", "com.example.sync-firefox-tabs", "zenity", "zenmap", "mullvad-vpn", "torrent", "tor-monitor", "org.lumeos.Edit", "foot"] {
+            assert!(!is_of_firefox(name), "{name}");
+        }
+    }
+
+    /// No letter, no key and no scene, and nobody is asked. What the pointer does there goes on.
+    #[tokio::test]
+    async fn nothing_of_the_keyboard_goes_to_firefox() {
+        use crate::porta::{Presas, Vai, passes};
+        FIREFOX_IS_OUT.set(true);
+        let combo = |keys: &[&str]| vec![DiveInputOp::KeyCombo { keys: keys.iter().map(|key| key.to_string()).collect() }];
+        let click = vec![DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+        let goes_up = vec![DiveInputOp::KeySym { keysym: "Control_L".into(), pressed: false }];
+        let keyboard = [
+            combo(&["Return"]), combo(&["ctrl", "Return"]), combo(&["ctrl", "v"]), combo(&["Delete"]), combo(&["ctrl", "l"]), combo(&["Tab"]), combo(&["Page_Down"]),
+            vec![DiveInputOp::TypeText { text: "a".into() }], vec![DiveInputOp::KeySym { keysym: "Control_L".into(), pressed: true }], [click.clone(), combo(&["a"])].concat(),
+        ];
+        let mut wrong = Vec::new();
+        for (app, is_out) in [("firefox", true), ("net.waterfox.waterfox", true), ("google-chrome", false)] {
+            let (shared, _tela, _sock, seen) = vista_de(app, &format!("no-firefox-{app}"), Some(mostra("1", SITE, Some(&area()), &[]))).await;
+            let mut cards = {
+                let mut st = shared.lock().await;
+                st.config.asks = lume_dive_core::config::Asks::Always;
+                crate::confirm::tests::cards(&st)
+            };
+            let (free, held) = (Presas::default(), Presas { teclas: vec!["Shift".into()], ..Presas::default() });
+            let mut all: Vec<Vai<'_>> = keyboard.iter().map(|ops| Vai::Entrada { ops, presas: &free, janela: "1" }).collect();
+            all.push(Vai::Texto { tudo: "oi", presas: &free, janela: "1" });
+            all.push(Vai::Cena { janela: "1" });
+            all.push(Vai::Arrasto { pontos: &[(5.0, 5.0), (9.0, 9.0)], presas: &held, janela: "1" });
+            for (at, vai) in all.iter().enumerate() {
+                if !is_out {
+                    let wm = shared.lock().await.wm_state.clone();
+                    if may_go(&wm, vai).is_err() {
+                        wrong.push(format!("{app} {at}: turned down"));
+                    }
+                    continue;
+                }
+                let went = tokio::time::timeout(Duration::from_secs(5), passes(&shared, vai)).await.map(|went| went.map(drop));
+                if !matches!(&went, Ok(Err(why)) if crate::pergunta::nobody_can(why) == Some(SAYS_NO_FIREFOX)) || !cards.none_came() {
+                    wrong.push(format!("{app} {at}: {went:?}"));
+                }
+            }
+            let wm = shared.lock().await.wm_state.clone();
+            let of_the_pointer = [Vai::Entrada { ops: &click, presas: &free, janela: "1" }, Vai::Entrada { ops: &goes_up, presas: &free, janela: "1" }, Vai::Arrasto { pontos: &[(5.0, 5.0), (9.0, 9.0)], presas: &free, janela: "1" }];
+            if of_the_pointer.iter().any(|vai| may_go(&wm, vai).is_err()) {
+                wrong.push(format!("{app}: the pointer is turned down"));
+            }
+            if !sent(&seen).is_empty() {
+                wrong.push(format!("{app}: {:?}", sent(&seen)));
+            }
+        }
+        // Nor by a way that nobody asked at.
+        let (shared, _tela, _sock, seen) = vista_de("firefox", "no-firefox-last", Some(mostra("1", SITE, Some(&area()), &[]))).await;
+        let passe = passes(&shared, &Vai::Brilho).await.unwrap();
+        let (went, _) = daemon::as_task(&shared, daemon::send_direct(&shared, combo(&["Escape"]), "1", &passe, De::Cena)).await;
+        if went != Err(NO_FIREFOX.into()) || !sent(&seen).is_empty() {
+            wrong.push(format!("last: {went:?}"));
+        }
+        let (went, ways) = writes("no-firefox-text", "firefox", "", "bom dia", Does::Takes, None).await;
+        if !went.as_ref().is_err_and(|why| nobody_can(why).is_some()) || !ways.is_empty() {
+            wrong.push(format!("text: {went:?} {ways:?}"));
+        }
+        FIREFOX_IS_OUT.set(false);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// By all of its name, and never by a part of it.

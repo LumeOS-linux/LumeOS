@@ -5267,6 +5267,9 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, mut ops: Vec<D
     if !passe.serve(id) {
         return (Err(NOT_FOR_THIS.into()), false);
     }
+    if let Err(why) = como_texto::may_type(&shared.lock().await.wm_state, id, &ops) {
+        return (Err(why), false);
+    }
     let began = Instant::now();
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
@@ -5329,7 +5332,7 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, mut ops: Vec<D
         Box::pin(crate::tecla::clicked(shared, before)).await;
     }
     // Only its own numbers say that nothing of it went out.
-    let nothing = |err: &io::Error| unsure.is_none() && is_elsewhere(err, id) || InputRefused::of(err).is_some_and(|refused| refused.counted && refused.ops_done == 0 && refused.typed == 0);
+    let nothing = |err: &io::Error| unsure.is_none() && is_elsewhere(err, id, &told) || InputRefused::of(err).is_some_and(|refused| refused.counted && refused.ops_done == 0 && refused.typed == 0);
     lands(shared, de, half || !closed && sent.as_ref().is_err_and(|err| !nothing(err))).await;
     if sent.is_ok() || closed {
         shared.lock().await.presas.follows(&told);
@@ -5339,20 +5342,31 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, mut ops: Vec<D
         }
         times::mine(shared).await.acted(sent_at);
     }
-    let elsewhere = sent.as_ref().err().is_some_and(|err| is_elsewhere(err, id));
+    let elsewhere = sent.as_ref().err().is_some_and(|err| is_elsewhere(err, id, &told));
+    // The user said yes to it, and it is not known that none of it was done.
+    let may_be_out = passe.sim && unsure.is_none() && (matches!(de, porta::De::Ia) || crate::escrito::envia(&told)) && sent.as_ref().is_err_and(|err| went_down(err, &told));
     settle_lease(shared, lease, &sent).await;
     if sent.is_ok() {
         mao::foi(&mut *shared.lock().await, id, de);
     }
     if by_the_user {
         let in_part = sent.as_ref().err().and_then(InputRefused::of).is_some_and(|refused| refused.ops_done > 0 || refused.typed > 0);
-        return (Err(mao::parou(shared, id, in_part).await), false);
+        let why = mao::parou(shared, id, in_part).await;
+        return (Err(if may_be_out { crate::pergunta::talvez_saiu(shared, why).await } else { why }), false);
     }
     match unsure {
         _ if closed => (Ok(()), false),
         // For no other window: it would be a second click.
         Some(why) => (Err(why.into()), false),
-        None => (sent.map_err(|err| why_not(&err, id, elsewhere)), elsewhere),
+        None => {
+            let mut went = sent.map_err(|err| why_not(&err, id, elsewhere));
+            if let Err(why) = &mut went
+                && may_be_out
+            {
+                *why = crate::pergunta::talvez_saiu(shared, std::mem::take(why)).await;
+            }
+            (went, elsewhere)
+        }
     }
 }
 
@@ -5469,11 +5483,24 @@ async fn lands(shared: &Arc<Mutex<SharedState>>, de: porta::De<'_>, half: bool) 
     }
 }
 
-/// Whether what was turned down for `id` may be for something else that is there. Of keys only when none went out.
-fn is_elsewhere(err: &io::Error, id: &str) -> bool {
+/// Whether some of `ops`, which broke off with `err`, may have pressed or typed something. lume-comp asks before each of them, so the first of two
+/// clicks may be out when it turns the second one down.
+fn went_down(err: &io::Error, ops: &[DiveInputOp]) -> bool {
+    let presses = crate::direct::presses;
+    match InputRefused::of(err) {
+        Some(refused) if refused.counted => refused.typed > 0 || presses(&ops[..ops.len().min(usize::try_from(refused.ops_done).unwrap_or(usize::MAX))]),
+        // It does not say which one it was. The last one that presses did not go out, and any before it may have.
+        Some(refused) if refused.reason == Some(DiveReason::PointerElsewhere) => ops.iter().rposition(|op| presses(std::slice::from_ref(op))).is_some_and(|last| presses(&ops[..last])),
+        _ => presses(ops),
+    }
+}
+
+/// Whether what was turned down for `id`, all of `ops`, may be for something else that is there. Only when nothing was pressed by then: it would be
+/// done twice.
+fn is_elsewhere(err: &io::Error, id: &str, ops: &[DiveInputOp]) -> bool {
     let Some(refused) = InputRefused::of(err) else { return false };
     match refused.reason {
-        Some(DiveReason::PointerElsewhere) => true,
+        Some(DiveReason::PointerElsewhere) => !went_down(err, ops),
         Some(DiveReason::FocusElsewhere) => refused.counted && refused.ops_done == 0 && refused.typed == 0,
         // This lume-comp has windows and nothing else.
         Some(DiveReason::TargetGone) => id == crate::direct::SCREEN,
@@ -5538,7 +5565,7 @@ pub(crate) async fn drag_direct(
         Ok(client) => (Some(client).filter(|_| st.may_act(epoch)), Ok(()), false),
         Err(broke) => {
             st.leased_turn = None;
-            let elsewhere = matches!(&broke, Broke::NotBegun(err) if is_elsewhere(err, id));
+            let elsewhere = matches!(&broke, Broke::NotBegun(err) if is_elsewhere(err, id, &[]));
             let why = match broke {
                 Broke::Nowhere => "the points are too close to each other for a drag".into(),
                 Broke::Stopped => STOPPED.into(),
@@ -10113,6 +10140,8 @@ pub(crate) mod tests {
 
     /// The part of the name of a fake where every click would land on another window.
     pub(crate) const TURNS_DOWN_CLICKS: &str = "turns-down-clicks";
+    /// The same, once the click went out.
+    pub(crate) const TURNS_DOWN_LATE: &str = "turns-down-late";
     /// The part of the name of a fake that counts the hand of the user.
     pub(crate) const COUNTS_HANDS: &str = "counts-hands";
 
@@ -10323,6 +10352,9 @@ pub(crate) mod tests {
                             } => json!({ "ok": false, "error": "refused: the turn is over", "ops_done": 0, "typed": 0 }),
                             Some("dive_input") if req["target_window_id"] == "half" => {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere", "ops_done": 1, "typed": 0 })
+                            }
+                            Some("dive_input") if socket.to_string_lossy().contains(TURNS_DOWN_LATE) && req["ops"].to_string().contains("pointer_click") => {
+                                json!({ "ok": false, "error": "refused: the pointer is not on the target window", "reason": "pointer_elsewhere", "ops_done": 1, "typed": 0 })
                             }
                             Some("dive_input") if socket.to_string_lossy().contains(TURNS_DOWN_CLICKS) && req["ops"].to_string().contains("pointer_click") => {
                                 json!({ "ok": false, "error": "refused: the pointer is not on the target window", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
@@ -11640,6 +11672,28 @@ pub(crate) mod tests {
         let said = tokio::time::timeout(Duration::from_millis(300), act).await.expect("at once").unwrap();
         assert_eq!((said, inputs(&seen)), (Err(STOPPED.into()), 0));
         assert!(shared.lock().await.lease_gate.try_lock().is_ok());
+    }
+
+    /// What another window may still get is only what pressed nothing: the first of two clicks would go out twice.
+    #[test]
+    fn what_went_out_in_part_is_for_no_other_window() {
+        let click = || DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 };
+        let goes = || DiveInputOp::PointerMoveAbs { x: 5.0, y: 5.0 };
+        let refused = |reason, counted, ops_done| io::Error::other(InputRefused { reason: Some(reason), error: "refused: no".into(), ops_done, typed: 0, counted });
+        for (name, ops, reason, counted, done, is_free) in [
+            ("none", vec![click(), click()], DiveReason::PointerElsewhere, true, 0, true),
+            ("the-first", vec![click(), click()], DiveReason::PointerElsewhere, true, 1, false),
+            ("only-the-way", vec![goes(), click()], DiveReason::PointerElsewhere, true, 1, true),
+            ("more-than-there-were", vec![click()], DiveReason::PointerElsewhere, true, 9, false),
+            ("one-uncounted", vec![goes(), click()], DiveReason::PointerElsewhere, false, 0, true),
+            ("two-uncounted", vec![click(), click()], DiveReason::PointerElsewhere, false, 0, false),
+        ] {
+            let err = refused(reason, counted, done);
+            assert_eq!((is_elsewhere(&err, "1", &ops), went_down(&err, &ops)), (is_free, !is_free), "{name}");
+        }
+        // Nobody answered, or it says nothing of how far it came.
+        assert!(went_down(&io::Error::other("closed"), &[click()]) && !went_down(&io::Error::other("closed"), &[goes()]));
+        assert!(went_down(&refused(DiveReason::NotConfirmed, false, 0), &[click()]) && !went_down(&refused(DiveReason::NotConfirmed, true, 0), &[click()]));
     }
 
     #[tokio::test]

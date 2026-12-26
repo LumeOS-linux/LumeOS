@@ -68,7 +68,7 @@ const HAS_CONTROLS: &str = "refused: the text has signs that are keys and not le
 
 /// What the user reads when an act was turned down by `why` and no other act would do: the request ends with it.
 pub(crate) fn nobody_can(why: &str) -> Option<&'static str> {
-    [(NO_DOCS, "Ainda não sei escrever no Google Docs."), (NO_SHEETS, "Ainda não sei escrever nas Planilhas Google.")].into_iter().find(|(known, _)| why.contains(known)).map(|(_, says)| says)
+    [(NO_DOCS, "Ainda não sei escrever no Google Docs."), (NO_SHEETS, "Ainda não sei escrever nas Planilhas Google.")].into_iter().find(|(known, _)| why.contains(known)).map(|(_, says)| says).or_else(|| crate::como_texto::nobody_can(why))
 }
 
 /// What sends something was asked about, or an Enter that does something else, and the user did not say yes.
@@ -139,8 +139,20 @@ pub(crate) async fn nao_saiu(shared: &Arc<Mutex<SharedState>>, why: String) -> S
     with_what_is_left(left, why)
 }
 
+/// Of something that the user said yes to, when a click or a key of it went out before it broke off, or nobody knows. It begins otherwise than what surely did nothing.
+const MAY_BE_SENT: &str = "a part of what the user said yes to went out, so it may be sent. Nothing is tried again, and the request ends here: ";
+const SAYS_MAY_BE_SENT: &str = "Parei: comecei a fazer o que você confirmou, e não sei se chegou ao fim. A mensagem pode ter sido enviada. Não tentei outra vez: confira na tela antes de pedir de novo.";
+
+/// To call for `why` when something that the user said yes to went out in part. To say that it was not sent would have them send it twice.
+pub(crate) async fn talvez_saiu(shared: &Arc<Mutex<SharedState>>, why: String) -> String {
+    if shared.lock().await.por_enviar.is_some() { format!("{MAY_BE_SENT}{why}") } else { why }
+}
+
 /// What the user reads then. It tells only of what the Dive did.
 pub(crate) fn ends_without_a_yes(why: &str) -> Option<&'static str> {
+    if why.contains(MAY_BE_SENT) {
+        return Some(SAYS_MAY_BE_SENT);
+    }
     let said_no = why.contains(confirm::SAID_NO);
     let is_gone = !said_no && GONE_WITH_IT.iter().any(|gone| why.contains(gone));
     match () {
