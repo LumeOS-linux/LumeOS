@@ -1603,7 +1603,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let mut listed_before = HashSet::new();
     let mut notes: Vec<String> = Vec::new();
     let earlier = shared.lock().await.before.tells();
-    told.push_str(&crate::continua::tells(shared, request).await);
+    told.push_str(&crate::continua::tells(shared).await);
     // The windows that got room for the drawing, or were to get it.
     let mut enlarged: Vec<String> = Vec::new();
     // An act of this request of which nobody knows whether it went out: from then on no question is asked twice.
