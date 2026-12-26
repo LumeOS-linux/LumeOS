@@ -1208,3 +1208,153 @@ fn veil_costs() {
         }
     }
 }
+
+/// What the launcher is told was opened, as the app tells it.
+fn told_opened(told: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<String> {
+    std::iter::from_fn(|| told.try_recv().ok())
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+        .filter(|said| said["op"] == "opened")
+        .filter_map(|said| said["key"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn enter_opens_what_the_arrows_chose_however_late_the_launcher_answers() {
+    for case in 0..20usize {
+        let mut b = Bench::new(Some("tiny-skia"));
+        b.fill(2);
+        let (say, mut told) = tokio::sync::mpsc::unbounded_channel();
+        b.app.backend = Some(crate::backend::BackendTx(say));
+        b.settle();
+        b.tab();
+        let _ = b.app.update(Message::SearchInput("photos".into()));
+        b.settle();
+        let found = b.app.search_rows.clone();
+        assert!(found.len() > 8, "enough to go through: {}", found.len());
+
+        // One to seven steps on, by either arrow.
+        let arrow = if case % 4 == 3 { Named::ArrowDown } else { Named::ArrowRight };
+        for _ in 0..=case % 7 {
+            b.key(keyboard::Key::Named(arrow));
+        }
+        let chosen = b.app.search_rows[b.app.search_selected].app_id().to_string();
+        assert!(b.app.search_selected > 0, "case {case}: the arrows went on");
+
+        // The answer: the same apps by how much they are used, not by name.
+        let mut rows = found;
+        rows.rotate_left(case % 5 + 1);
+        if case % 2 == 1 {
+            rows.reverse();
+        }
+        let answer = crate::backend::Response {
+            id: b.app.search_req_id,
+            event: None,
+            q: "photos".into(),
+            rows,
+            ms: 0.0,
+        };
+        let _ = b.app.update(Message::AppsLoaded(std::sync::Arc::new(answer)));
+        b.frame(16);
+        b.key(enter());
+        assert_eq!(told_opened(&mut told), [chosen], "case {case}");
+    }
+}
+
+#[test]
+fn without_the_arrows_enter_opens_the_launcher_s_first() {
+    let mut b = Bench::new(Some("tiny-skia"));
+    b.fill(2);
+    let (say, mut told) = tokio::sync::mpsc::unbounded_channel();
+    b.app.backend = Some(crate::backend::BackendTx(say));
+    b.settle();
+    b.tab();
+    let _ = b.app.update(Message::SearchInput("photos".into()));
+    let mut rows = b.app.search_rows.clone();
+    rows.reverse();
+    let first = rows[0].app_id().to_string();
+    let answer = crate::backend::Response { id: b.app.search_req_id, event: None, q: "photos".into(), rows, ms: 0.0 };
+    let _ = b.app.update(Message::AppsLoaded(std::sync::Arc::new(answer)));
+    b.key(enter());
+    assert_eq!(told_opened(&mut told), [first]);
+}
+
+/// The picture as it is, to compare one with another.
+fn picture(b: &mut Bench) -> Vec<u8> {
+    let (pixels, ground) = (b.pixels(), b.ground());
+    b.renderer.screenshot(pixels, b.scale, ground)
+}
+
+#[test]
+fn a_page_changed_while_it_was_ready_comes_as_it_is_now() {
+    type Change = fn(&mut Launchpad);
+    let changes: [(&str, Change); 4] = [
+        ("an app gone", |app| drop(app.store.pages[1].remove(3))),
+        ("an app come", |app| {
+            let one = app.store.pages[0].pop().expect("a full page");
+            app.store.pages[1].pop();
+            app.store.pages[1].insert(0, one);
+        }),
+        ("two in another order", |app| app.store.pages[1].swap(2, 9)),
+        ("a folder made of two", |app| {
+            let ids = vec!["test.app40".to_string(), "test.app41".to_string()];
+            app.store.pages[1].drain(5..7);
+            app.store.pages[1].insert(5, LaunchpadItem::folder("f9", "Made now", ids));
+        }),
+    ];
+    for (name, change) in changes {
+        let shown = |ready: bool| {
+            let mut b = Bench::new(Some("tiny-skia"));
+            b.fill(3);
+            b.settle();
+            if ready {
+                b.rest();
+                assert_eq!(b.app.ready_pages, [0, 1]);
+            }
+            change(&mut b.app);
+            b.app.rebuild_pages();
+            b.settle();
+            let _ = b.app.update(Message::StepPage(1));
+            b.settle();
+            picture(&mut b)
+        };
+        assert!(shown(true) == shown(false), "{name}: not what a page never got ready shows");
+    }
+}
+
+#[test]
+fn pages_that_are_no_more_are_not_kept_ready() {
+    let mut b = Bench::new(Some("tiny-skia"));
+    b.fill(4);
+    b.rest();
+    let _ = b.app.update(Message::GoToPage(3));
+    b.settle();
+    assert_eq!(b.app.ready_pages.last(), Some(&3));
+    b.app.store.pages.truncate(1);
+    b.app.all_apps.truncate(b.app.metrics.capacity());
+    b.app.by_id = b.app.all_apps.iter().map(|a| (a.app_id().to_string(), a.clone())).collect();
+    b.app.rebuild_pages();
+    let (count, stride) = (b.app.cached_pages.len(), b.app.page_stride());
+    b.app.pager.clamp_to(count, stride);
+    b.settle();
+    assert!(b.app.pager.page() < count);
+    assert!(!b.frame(16), "and it is quiet");
+}
+
+#[test]
+fn at_rest_nothing_is_drawn_and_a_late_word_of_a_closed_window_does_nothing() {
+    let mut b = Bench::new(Some("tiny-skia"));
+    b.fill(3);
+    b.rest();
+    for _ in 0..20 {
+        assert!(!b.frame(16), "no frame is asked for at rest");
+    }
+    // Closed and opened again before the timer of the first way in is over.
+    let old = b.app.window.expect("a window");
+    let _ = b.app.begin_hide(Reason::Asked);
+    let _ = b.app.update(Message::Hidden);
+    let _ = b.app.update(Message::Settled(old));
+    assert!(!b.app.settled);
+    let _ = b.app.show();
+    let _ = b.app.update(Message::Settled(old));
+    assert!(!b.app.settled && b.app.ready_pages.is_empty(), "that was another way in");
+}
