@@ -33,14 +33,18 @@ const WITHOUT_A_BAR: bool = true;
 
 /// The layer of the launcher, see `lume-launcher-ui`.
 const NAMESPACE: &str = "lume_launcher_rs";
+/// How long the launcher may take to come up.
+const COMES_IN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 1000 });
 /// How long lume-comp may take to say that it is there.
 const TOLD_IN: Duration = Duration::from_millis(100);
 /// How long a browser may take to tell of its bar: one that is slow is none without it.
 const BAR_IN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2000 });
 
-const NO_SPACE: &str = "refused: in this app a space may press a button that comes up under the text, so a text with a space does not go there, in whole or in parts, and no key space into a field. Nothing was typed. \
+const NO_SPACE: &str = "não foi feito: in this app a space may press a button that comes up under the text, so a text with a space does not go there, in whole or in parts, and no key space into a field. Nothing was typed. \
      If the same service has a page, open that in the browser with open. If not, tell the user so with say, and stop. The app:";
-pub(crate) const NO_LAUNCHER: &str = "refused: no letter goes to the bar, the switcher or a launcher that the Dive did not open for this task. Nothing was typed there. To open an app write open \"Name\", or press super+space first";
+pub(crate) const NO_LAUNCHER: &str = "não foi feito: no letter goes to the bar, the switcher or a launcher that the Dive did not open for this task. Nothing was typed there. To open an app write open \"Name\", or press super+space first";
+/// The shortcut closes one that is open.
+const NOT_THERE: &str = "não foi feito: the launcher did not come up after super+space, so nothing was typed. Look at the new picture. To open an app write open \"Name\"";
 /// What the user reads when the model insists.
 const SAYS_NO_LAUNCHER: &str = "Parei: não escrevo na barra, na troca de janelas nem no lançador que não fui eu a abrir. Peça-me para abrir o programa pelo nome.";
 
@@ -143,6 +147,7 @@ async fn lacks_a_bar(client: &SceneClient, window: &WmWindow, wm: &WmState) -> b
 pub(crate) fn opened(st: &mut SharedState, keys: &[String]) {
     if keys::combo(keys).is_some_and(|names| matches!(&names[..], [key, "space"] if keys::is_super(key))) {
         st.lancador = Some(st.turns);
+        st.lancador_vem = true;
     }
 }
 
@@ -167,14 +172,29 @@ pub(crate) async fn is_the_launcher(shared: &Arc<Mutex<SharedState>>) -> bool {
     }
 }
 
-/// The same before the first letter, where the window in front is not to be asked about instead.
-pub(crate) async fn goes_to_the_launcher(shared: &Arc<Mutex<SharedState>>) -> bool {
-    let st = shared.lock().await;
-    if st.lancador != Some(st.turns) {
-        return false;
+/// The same before the first letter, where the window in front is not to be asked about instead. The first text after the shortcut is for the
+/// launcher, and never for that window: it waits until it is there.
+pub(crate) async fn goes_to_the_launcher(shared: &Arc<Mutex<SharedState>>) -> Result<bool, String> {
+    let is_next = {
+        let mut st = shared.lock().await;
+        if st.lancador != Some(st.turns) {
+            return Ok(false);
+        }
+        std::mem::take(&mut st.lancador_vem)
+    };
+    let began = Instant::now();
+    loop {
+        if is_the_launcher(shared).await {
+            return Ok(true);
+        }
+        if !is_next {
+            return Ok(false);
+        }
+        if began.elapsed() >= COMES_IN {
+            return Err(NOT_THERE.into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    drop(st);
-    is_the_launcher(shared).await
 }
 
 #[cfg(test)]
@@ -308,23 +328,33 @@ pub(crate) mod tests {
             ("ours", vec![OPENS, "type \"bom q\"\n"], usize::MAX, "bom q", None),
             ("of-the-user", vec!["type \"bom q\"\n", "type \"qm\"\n"], usize::MAX, "", Some(SAYS_NO_LAUNCHER)),
             ("a-letter", vec!["press q\n", "press m\n"], usize::MAX, "", Some(SAYS_NO_LAUNCHER)),
-            ("closed-by-it", vec![OPENS, "type \"qm\"\n", "type \"qm\"\n"], 0, "", Some(SAYS_NO_LAUNCHER)),
+            ("closed-by-it", vec![OPENS, "type \"qm\"\n", "type \"qm\"\n"], 0, "", None),
             ("closes", vec![OPENS, "type \"bomq\"\n"], 2, "bo", None),
+            // A window is in front, and the launcher takes a moment, or never comes.
+            ("late", vec![OPENS, "type \"bom q\"\n"], usize::MAX, "bom q", None),
+            ("never", vec![OPENS, "type \"bom q\"\n"], usize::MAX, "", None),
         ] {
             let name = format!("lancador-{name}");
             let next: Vec<[&str; 1]> = replies.into_iter().map(|one| [one]).collect();
             let replies: Vec<&[&str]> = next.iter().map(|one| &one[..]).chain([&[DONE][..], &[DONE], &[DONE]]).collect();
             let (cli, mind) = writes(&name, &replies, false);
             let (shared, seen, task) = turn_of(&name, "escreve", mind).await;
-            // No window has the keyboard.
-            shared.lock().await.wm_state = WmState::default();
-            let counts = Arc::clone(&seen);
-            LAYER.set(Some(Box::new(move || inputs(&counts) < lasts)));
+            let (is_late, never) = (name.ends_with("late"), name.ends_with("never"));
+            // In the others no window has the keyboard.
+            shared.lock().await.wm_state = if is_late || never { WmState { focused_window: Some("1".into()), windows: vec![window("1", "test:lume-edit", (0, 0, 800, 600), true)], ..WmState::default() } } else { WmState::default() };
+            let (counts, first) = (Arc::clone(&seen), std::cell::Cell::new(None::<Instant>));
+            LAYER.set(Some(Box::new(move || {
+                let asked = first.get().unwrap_or_else(Instant::now);
+                first.set(Some(asked));
+                !never && (!is_late || asked.elapsed() >= Duration::from_millis(100)) && inputs(&counts) < lasts
+            })));
             let (_, _, said) = crate::direto::tests::ends(&shared, task).await;
             LAYER.set(None);
             let heard = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
             let text: String = sent(&seen).iter().filter_map(typed).collect();
             assert_eq!(text, types, "{name}: {heard}");
+            let to_a_window = seen.lock().unwrap().iter().any(|r| r["op"] == "dive_input" && r["target_window_id"] != SCREEN && r["ops"].to_string().contains("type_text"));
+            assert!(!to_a_window, "{name}");
             assert!(reads.is_none_or(|reads| said == reads), "{name}: {said}");
         }
     }

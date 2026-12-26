@@ -731,7 +731,12 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
             None => {
                 refresh_windows(shared).await;
                 // It lies over the window in front, which would be asked about first.
-                if !is_of_a_scene && espaco::goes_to_the_launcher(shared).await { Ok(vec![SCREEN.into()]) } else { takers(&mut *shared.lock().await, &ops, None) }
+                let of_the_launcher = if is_of_a_scene { Ok(false) } else { espaco::goes_to_the_launcher(shared).await };
+                match of_the_launcher {
+                    Ok(true) => Ok(vec![SCREEN.into()]),
+                    Ok(false) => takers(&mut *shared.lock().await, &ops, None),
+                    Err(why) => Err(why),
+                }
             }
         };
         let went = match to {
@@ -873,7 +878,9 @@ async fn lets_go_of_the_space(shared: &Arc<Mutex<SharedState>>, passe: &Passe, i
     let stands = if is_in {
         Ok(())
     } else {
-        tokio::time::sleep_until((sent + SHOWS_UP_LATE).into()).await;
+        // An app that tells nothing of itself says so no better later on.
+        let tells = shared.lock().await.visto.as_ref().and_then(trava::Visto::olhar).is_some();
+        tokio::time::sleep_until((sent + if tells { SHOWS_UP_LATE } else { SHOWS_UP }).into()).await;
         let presas = shared.lock().await.presas.clone();
         let vai = Vai::Entrada { ops: &[DiveInputOp::TypeText { text: " ".into() }], presas: &presas, janela: id };
         tokio::time::timeout_at((sent + DOWN_FOR).into(), trava::deixa(shared, &vai, De::Texto(passe))).await.unwrap_or_else(|_| Err(TOO_SLOW.into()))
