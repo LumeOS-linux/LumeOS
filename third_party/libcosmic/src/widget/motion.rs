@@ -226,6 +226,7 @@ where
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
         if !self.is_told() {
+            eprintln!("CALADO motion passando");
             return iced_accessibility::A11yTree::default().in_part(self.passing);
         }
         self.content.as_widget().a11y_nodes(layout, state, cursor)

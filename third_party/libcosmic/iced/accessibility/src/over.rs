@@ -100,6 +100,7 @@ impl A11yTree {
     /// that is, and is not itself, is then in what that one was in.
     #[must_use]
     pub(crate) fn uncovered(self) -> Self {
+        eprintln!("CALADO já em parte antes do coberto: {}", self.is_partial());
         if self.overs.is_empty() {
             return self;
         }
@@ -114,7 +115,11 @@ impl A11yTree {
                 .filter(|o| o.z > n.z && o.at.contains(middle))
                 .peekable();
             if over.peek().is_some() {
-                is_partial |= !over.any(Over::is_taken);
+                let under: Vec<_> = over.clone().copied().collect();
+                if !over.any(Over::is_taken) {
+                    is_partial = true;
+                    eprintln!("CALADO por baixo do pintado: {:?} em {under:?}", n.node());
+                }
                 let _ = gone.insert(number(n.id()));
             }
         }
