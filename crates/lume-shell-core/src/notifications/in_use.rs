@@ -376,7 +376,7 @@ pub fn folders(run: &Path) -> [PathBuf; 3] {
 pub fn watch(run: &Path, touch: &tokio::sync::mpsc::UnboundedSender<()>) {
     use std::os::unix::fs::DirBuilderExt;
     for dir in folders(run) {
-        if let Err(err) = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
+        if let Err(err) = std::fs::DirBuilder::new().recursive(true).mode(0o777).create(&dir) {
             log::warn!("in use: {}: {err}", dir.display());
         }
         tokio::spawn(crate::file_watch::watch_dir_to_channel("in use", dir, touch.clone(), || ()));
