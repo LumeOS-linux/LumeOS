@@ -912,10 +912,9 @@ impl Page {
                 }
             })));
 
-        Stack::with_children(vec![bg, crate::widgets::decorative_overlay(overlay, rim.into())])
-            .width(width)
-            .height(Length::Fixed(height))
-            .into()
+        let picture = Stack::with_children(vec![bg, crate::widgets::decorative_overlay(overlay, rim.into())]);
+        // What it is a picture of is written by it.
+        lume_ui::told::drawing(picture.width(width).height(Length::Fixed(height)))
     }
 
     fn preview_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
