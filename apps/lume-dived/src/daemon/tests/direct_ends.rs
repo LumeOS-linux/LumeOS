@@ -61,7 +61,8 @@ async fn however_a_direct_request_ends_the_next_esc_is_for_the_app() {
             How::Asks | How::HasAsked => writes(&name, &[&["say \"Qual dos dois?\"\n"]], false).0,
             // A drawing is done once something went out.
             How::Done => writes(&name, &[&["press a\n"], &["done \"Pronto.\"\n"]], false).0,
-            _ => writes(&name, &[&["done \"Pronto.\"\n"]], hangs).0,
+            // With a done in it the request would be over two milliseconds after it has the controls.
+            _ => writes(&name, &[&["say \"Já vou\"\n"]], hangs).0,
         };
         shared.lock().await.config.claude_bin = Some(cli.bin.clone());
         let mut events = shared.lock().await.events_tx.subscribe();
