@@ -692,4 +692,98 @@ mod tests {
         }
         assert_eq!(Size::Normal.measures(&set("nevoa")).height, 30.0);
     }
+
+    /// What a batch asks of `content`: each event, and where the pointer was at
+    /// it if it is a click; `end` is where it is once all of them happened.
+    fn asked(
+        content: Element<'_, u8>,
+        cache: cosmic::iced::runtime::user_interface::Cache,
+        batch: Vec<(cosmic::iced::Event, Option<cosmic::iced::Point>)>,
+        end: cosmic::iced::mouse::Cursor,
+    ) -> (Vec<u8>, cosmic::iced::runtime::user_interface::Cache) {
+        use cosmic::iced::advanced::{clipboard, renderer::Headless};
+        use cosmic::iced::{mouse::Cursor, runtime::user_interface::UserInterface};
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+        let mut ui = UserInterface::build(content, cosmic::iced::Size::new(400.0, 300.0), cache, &mut renderer);
+        let (events, at): (Vec<_>, Vec<_>) = batch.into_iter().map(|(event, at)| (event, at.map(Cursor::Available))).unzip();
+        let mut messages = Vec::new();
+        let (_, statuses) = ui.update_at(&events, &at, end, &mut renderer, &mut clipboard::Null, &mut messages);
+        assert_eq!(statuses.len(), events.len());
+        (messages, ui.into_cache())
+    }
+
+    /// Two buttons, the first in the corner and the second at (200, 200).
+    fn two_buttons<'a>() -> Element<'a, u8> {
+        use cosmic::iced::widget::{pin, stack};
+        let set = set("nevoa");
+        let p = Palette::of(&set, true, accent(&set, true), 1.0, false);
+        let one = |n: u8| button("Press", p).on_press(n).view();
+        stack![one(1), pin(one(2)).x(200).y(200)].into()
+    }
+
+    /// A click is of the button it was made on, with the pointer gone from it,
+    /// or from the window, by the end of the batch.
+    #[test]
+    fn a_click_is_where_it_was_made_with_the_pointer_gone_after_it() {
+        use cosmic::iced::{Event, Point, mouse};
+        use mouse::Cursor::{Available, Unavailable};
+        use mouse::Event::{ButtonPressed, ButtonReleased, CursorEntered, CursorLeft, CursorMoved};
+        let (one, two, off) = (Point::new(20.0, 15.0), Point::new(220.0, 215.0), Point::new(380.0, 20.0));
+        let said = |e| (Event::Mouse(e), None);
+        let down = |at| (Event::Mouse(ButtonPressed(mouse::Button::Left)), Some(at));
+        let up = |at| (Event::Mouse(ButtonReleased(mouse::Button::Left)), Some(at));
+        let to = |position| said(CursorMoved { position });
+        let of = |batch: Vec<_>, end| asked(two_buttons(), Default::default(), batch, end).0;
+
+        assert_eq!(of(vec![to(one), down(one), up(one)], Available(one)), [1], "it stays");
+        assert_eq!(of(vec![said(CursorEntered), to(one), down(one), up(one), to(off)], Available(off)), [1], "out of it");
+        assert_eq!(of(vec![to(one), down(one), up(one), to(two)], Available(two)), [1], "on to the other");
+        let gone = vec![said(CursorEntered), to(one), down(one), up(one), said(CursorLeft)];
+        assert_eq!(of(gone.clone(), Unavailable), [1], "out of the window");
+        // As it was, with where the pointer is at the end for all of them.
+        let before = gone.into_iter().map(|(event, _)| (event, None)).collect();
+        assert!(of(before, Unavailable).is_empty(), "and it was lost");
+        // Two in one batch, whatever the first of them asks for.
+        assert_eq!(of(vec![to(one), down(one), up(one), to(two), down(two), up(two), said(CursorLeft)], Unavailable), [1, 2]);
+        // Let go elsewhere, or pressed elsewhere: of nobody.
+        for (a, b) in [(one, off), (off, one), (one, two), (two, one)] {
+            assert!(of(vec![to(a), down(a), to(b), up(b), said(CursorLeft)], Unavailable).is_empty(), "{a:?} to {b:?}");
+        }
+    }
+
+    /// One finger, and two of which the second is let go first: what it was not
+    /// on is never pressed by it. (The first is then of nobody, as always: a
+    /// button does not know its finger.)
+    #[test]
+    fn a_touch_is_where_it_was_made() {
+        use cosmic::iced::{Event, Point, mouse::Cursor::Available, touch};
+        let (one, two) = (Point::new(20.0, 15.0), Point::new(220.0, 215.0));
+        let down = |n, position| (Event::Touch(touch::Event::FingerPressed { id: touch::Finger(n), position }), Some(position));
+        let up = |n, position| (Event::Touch(touch::Event::FingerLifted { id: touch::Finger(n), position }), Some(position));
+        let of = |batch: Vec<_>, end| asked(two_buttons(), Default::default(), batch, Available(end)).0;
+        assert_eq!(of(vec![down(0, one), up(0, one), down(0, two), up(0, two)], two), [1, 2]);
+        assert_eq!(of(vec![down(0, one), down(1, two), up(1, two), up(0, one)], one), [2]);
+    }
+
+    /// The first click opens a list and the second, in the same batch, is where
+    /// it came to be: nobody saw it yet, and nothing is picked. In the next
+    /// batch the same click picks.
+    #[test]
+    fn a_click_picks_nothing_of_what_the_one_before_it_opened() {
+        use cosmic::iced::{Event, Point, mouse, widget::pick_list};
+        let list = || -> Element<'_, u8> { pick_list([7u8, 8, 9], None::<u8>, |n| n).padding(5).into() };
+        let (on, below) = (Point::new(20.0, 15.0), Point::new(20.0, 50.0));
+        let click = |at| {
+            [mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)].map(|e| (Event::Mouse(e), Some(at)))
+        };
+        let moved = |position| (Event::Mouse(mouse::Event::CursorMoved { position }), None);
+        let both = [vec![moved(on)], click(on).into(), vec![moved(below)], click(below).into()].concat();
+        let end = mouse::Cursor::Available(below);
+        let (messages, _) = asked(list(), Default::default(), both, end);
+        assert!(messages.is_empty(), "{messages:?}");
+        let (_, open) = asked(list(), Default::default(), click(on).into(), mouse::Cursor::Available(on));
+        let (messages, _) = asked(list(), open, [vec![moved(below)], click(below).into()].concat(), end);
+        assert_eq!(messages.len(), 1, "it is there: {messages:?}");
+    }
 }

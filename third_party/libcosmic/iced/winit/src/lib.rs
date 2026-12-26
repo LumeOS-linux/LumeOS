@@ -793,7 +793,7 @@ async fn run_instance<P>(
     let mut is_window_opening = !is_daemon;
 
     let mut compositor = None;
-    let mut events = Vec::new();
+    let mut events: Vec<Told> = Vec::new();
     let mut messages = Vec::new();
     let mut actions = 0;
 
@@ -1064,7 +1064,7 @@ async fn run_instance<P>(
                         position: window.position(),
                         size: window.logical_size(),
                     }),
-                ));
+                ).into());
 
                 if clipboard.window_id().is_none()
                     && !(cfg!(wayland_platform)
@@ -1591,7 +1591,9 @@ async fn run_instance<P>(
                         window.state.modifiers(),
                         window.raw.as_ref(),
                     ) {
-                        events.push((Some(id), event));
+                        let at = user_interface::is_click(&event)
+                            .then(|| window.state.cursor());
+                        events.push(Told { id: Some(id), event, at });
                     }
                 }
             }
@@ -1616,16 +1618,20 @@ async fn run_instance<P>(
                         continue;
                     }
                     if asleep.contains_key(&id) {
-                        if !events.iter().any(|(to, _)| *to == Some(id)) {
+                        if !events.iter().any(|told| told.id == Some(id)) {
                             continue;
                         }
                         wake!(id, window);
                     }
                     let mut window_events = vec![];
+                    // Where the pointer was at each: the two are told apart
+                    // only here, one beside the other.
+                    let mut at = vec![];
 
-                    events.retain(|(window_id, event)| {
-                        if *window_id == Some(id) {
-                            window_events.push(event.clone());
+                    events.retain(|told| {
+                        if told.id == Some(id) {
+                            window_events.push(told.event.clone());
+                            at.push(told.at);
                             false
                         } else {
                             true
@@ -1651,8 +1657,9 @@ async fn run_instance<P>(
                     let (ui_state, statuses) = user_interfaces
                         .get_mut(&id)
                         .expect("Get user interface")
-                        .update(
+                        .update_at(
                             &window_events,
+                            &at,
                             window.state.cursor(),
                             &mut window.renderer,
                             &mut clipboard,
@@ -1752,7 +1759,7 @@ async fn run_instance<P>(
                     interact_span.finish();
                 }
 
-                for (id, event) in events.drain(..) {
+                for Told { id, event, .. } in events.drain(..) {
                     if id.is_none()
                         && matches!(
                             event,
@@ -1860,7 +1867,7 @@ async fn run_instance<P>(
 
                 match &e {
                     dnd::DndEvent::Offer(_, dnd::OfferEvent::Leave) => {
-                        events.push((cur_dnd_surface, core::Event::Dnd(e)));
+                        events.push((cur_dnd_surface, core::Event::Dnd(e)).into());
                         // XXX can't clear the dnd surface on leave because
                         // the data event comes after
                         // cur_dnd_surface = None;
@@ -1887,10 +1894,10 @@ async fn run_instance<P>(
                             },
                         );
                         cur_dnd_surface = window_id;
-                        events.push((cur_dnd_surface, core::Event::Dnd(e)));
+                        events.push((cur_dnd_surface, core::Event::Dnd(e)).into());
                     }
                     dnd::DndEvent::Offer(..) => {
-                        events.push((cur_dnd_surface, core::Event::Dnd(e)));
+                        events.push((cur_dnd_surface, core::Event::Dnd(e)).into());
                     }
                     dnd::DndEvent::Source(evt) => {
                         match evt {
@@ -1902,7 +1909,7 @@ async fn run_instance<P>(
                             _ => {}
                         }
                         for w in window_manager.ids() {
-                            events.push((Some(w), core::Event::Dnd(e.clone())));
+                            events.push((Some(w), core::Event::Dnd(e.clone())).into());
                         }
                     }
                 };
@@ -1915,16 +1922,17 @@ async fn run_instance<P>(
                     }
                     _ => {}
                 }
-                events.push((Some(id), conversion::a11y(action_request)));
+                events.push((Some(id), conversion::a11y(action_request)).into());
             }
             #[cfg(feature = "a11y")]
             Event::AccessibilityEnabled(enabled) => {
                 a11y_enabled = enabled;
             }
             Event::PlatformSpecific(e) => {
+                let mut told = Vec::new();
                 crate::platform_specific::handle_event(
                     e,
-                    &mut events,
+                    &mut told,
                     &mut platform_specific_handler,
                     &program,
                     &mut compositor,
@@ -1940,6 +1948,13 @@ async fn run_instance<P>(
                     },
                 )
                 .await;
+                events.extend(told.into_iter().map(|(id, event)| {
+                    let at = id
+                        .filter(|_| user_interface::is_click(&event))
+                        .and_then(|id| window_manager.get_mut(id))
+                        .map(|window| window.state.cursor());
+                    Told { id, event, at }
+                }));
                 // What it built is new.
                 asleep.retain(|id, _| !user_interfaces.contains_key(id));
             }
@@ -2364,12 +2379,26 @@ fn needs_interfaces<Message>(action: &Action<Message>) -> bool {
     )
 }
 
+/// lume: what happened to a window, still to be told. A click has where the
+/// pointer was then: by the end of the batch it may be elsewhere.
+struct Told {
+    id: Option<window::Id>,
+    event: core::Event,
+    at: Option<mouse::Cursor>,
+}
+
+impl From<(Option<window::Id>, core::Event)> for Told {
+    fn from((id, event): (Option<window::Id>, core::Event)) -> Self {
+        Self { id, event, at: None }
+    }
+}
+
 fn run_action<'a, P, C>(
     action: Action<P::Message>,
     program: &'a program::Instance<P>,
     runtime: &mut Runtime<P::Executor, Proxy<P::Message>, Action<P::Message>>,
     compositor: &mut Option<C>,
-    events: &mut Vec<(Option<window::Id>, core::Event)>,
+    events: &mut Vec<Told>,
     messages: &mut Vec<P::Message>,
     clipboard: &mut Clipboard,
     control_sender: &mut mpsc::UnboundedSender<Control>,
@@ -2482,7 +2511,7 @@ where
                     events.push((
                         Some(id),
                         core::Event::Window(core::window::Event::Closed),
-                    ));
+                    ).into());
                 }
 
                 if window_manager.is_empty() && !is_daemon {

@@ -202,6 +202,26 @@ where
         clipboard: &mut dyn Clipboard,
         messages: &mut Vec<Message>,
     ) -> (State, Vec<event::Status>) {
+        self.update_at(events, &[], cursor, renderer, clipboard, messages)
+    }
+
+    /// lume: as [`update`](Self::update), with the event of the same place in
+    /// `at` given with the cursor it has there ([`is_click`]), and any other
+    /// with `cursor`, where the pointer is at the end of the batch. A click
+    /// was else of nothing with the pointer gone right after it, or of what it
+    /// was on by then. What a click opens does not hear the rest of its batch:
+    /// nobody saw it yet.
+    pub fn update_at(
+        &mut self,
+        events: &[Event],
+        at: &[Option<mouse::Cursor>],
+        cursor: mouse::Cursor,
+        renderer: &mut Renderer,
+        clipboard: &mut dyn Clipboard,
+        messages: &mut Vec<Message>,
+    ) -> (State, Vec<event::Status>) {
+        let mut at = at.to_vec();
+        at.resize(events.len(), None);
         let mut outdated = false;
         let mut redraw_request = window::RedrawRequest::Wait;
         let mut input_method = InputMethod::Disabled;
@@ -228,7 +248,8 @@ where
                 let mut layout = overlay.layout(renderer, bounds);
                 let mut event_statuses = Vec::new();
 
-                for event in events {
+                for (event, at) in events.iter().zip(&at) {
+                    let cursor = at.unwrap_or(cursor);
                     let mut shell = Shell::new(messages);
 
                     overlay.update(
@@ -282,6 +303,22 @@ where
                     }
                 }
 
+                // As below, for each that has its own: what is under what is
+                // over the window does not hear of it.
+                if let Some(overlay) = maybe_overlay.as_mut() {
+                    for own in at.iter_mut().flatten() {
+                        if own.position().is_some()
+                            && overlay.mouse_interaction(
+                                Layout::new(&layout),
+                                *own,
+                                renderer,
+                            ) != mouse::Interaction::None
+                        {
+                            *own = mouse::Cursor::Unavailable;
+                        }
+                    }
+                }
+
                 let (base_cursor, interaction) =
                     if let Some(overlay) = maybe_overlay.as_mut() {
                         let interaction = cursor
@@ -322,8 +359,9 @@ where
 
         let event_statuses = events
             .iter()
+            .zip(at)
             .zip(overlay_statuses)
-            .map(|(event, overlay_status)| {
+            .map(|((event, at), overlay_status)| {
                 if matches!(overlay_status, event::Status::Captured) {
                     return overlay_status;
                 }
@@ -334,7 +372,7 @@ where
                     &mut self.state,
                     event,
                     Layout::new(&self.base),
-                    base_cursor,
+                    at.unwrap_or(base_cursor),
                     renderer,
                     clipboard,
                     &mut shell,
@@ -679,6 +717,20 @@ pub enum State {
         /// Whether the layout of the [`UserInterface`] has changed.
         has_layout_changed: bool,
     },
+}
+
+/// lume: whether `event` is of a button or a finger that goes down or up.
+pub fn is_click(event: &Event) -> bool {
+    use crate::core::touch;
+    matches!(
+        event,
+        Event::Mouse(
+            mouse::Event::ButtonPressed(_) | mouse::Event::ButtonReleased(_)
+        ) | Event::Touch(
+            touch::Event::FingerPressed { .. }
+                | touch::Event::FingerLifted { .. }
+        )
+    )
 }
 
 impl State {
