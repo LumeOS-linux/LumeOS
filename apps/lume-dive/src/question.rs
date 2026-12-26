@@ -3,7 +3,8 @@
 //!
 //! A yes is a press and a release on its button, some time after the question came up: a click that was on its way is none. Whether it
 //! was the user is for the daemon to say, which asks `lume-comp`; if it was not, the question is there again and says why. The keyboard
-//! never says yes, as any program can type. It says no, and other words are a new request.
+//! never says yes, as any program can type. There is nothing to write in: lume-comp gives the card no keyboard before a click on it, and what
+//! the user typed into a field here went to the window behind it, where a no and an Enter may send a message.
 
 use std::time::{Duration, Instant};
 
@@ -11,9 +12,9 @@ use cosmic::Element;
 use cosmic::iced::widget::{column, container, row, text};
 use cosmic::iced::advanced::text::{Ellipsize, LineHeight, Paragraph, Renderer, Shaping, Text, Wrapping};
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Size, Vector, alignment, mouse};
-use cosmic::widget::{Id, mouse_area, text_input};
+use cosmic::widget::mouse_area;
 use lume_dive_core::protocol::Spot;
-use lume_dive_core::question::{Question, pt, typed_answer};
+use lume_dive_core::question::{Question, pt};
 
 /// Nobody but the user presses "Sim". With `a11y` of libcosmic the buttons of the HUD would be on the accessibility bus,
 /// where any program can press them, and another package of the same build can turn it on. The build ends here then:
@@ -32,6 +33,8 @@ pub const ARMS_AFTER: Duration = Duration::from_millis(700);
 pub const WIDTH: f32 = 420.0;
 pub(crate) const PAD: f32 = 12.0;
 const FOOT_H: f32 = 32.0;
+/// How to answer. Where the letters go is for lume-comp to say, and nobody told the Dive.
+const HOW: &str = "Clique em Sim ou Não. O que você digitar não chega aqui e pode ir para a janela de trás.";
 /// Fixed, so that the bench knows where to click.
 const BUTTON_W: f32 = 64.0;
 const GAP: f32 = 8.0;
@@ -44,16 +47,12 @@ pub enum Touch {
     Release(bool),
     Leave,
     Armed,
-    Typed(String),
-    Enter,
 }
 
 /// What the user did about the question.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Said {
     Answer(bool),
-    /// Other words: a new request, which ends the question with a no.
-    Request(String),
 }
 
 #[derive(Debug, Clone)]
@@ -61,9 +60,10 @@ pub struct Asked {
     question: Question,
     /// Height of the line, as the card draws it.
     line_h: f32,
+    /// And of [`HOW`].
+    how_h: f32,
     since: Instant,
     pressed: Option<bool>,
-    typed: String,
     /// Why the last yes was none.
     note: Option<&'static str>,
     note_h: f32,
@@ -72,15 +72,11 @@ pub struct Asked {
 impl Asked {
     pub fn new(question: Question) -> Self {
         let line_h = drawn(&question.line()).height;
-        Self { question, line_h, since: Instant::now(), pressed: None, typed: String::new(), note: None, note_h: 0.0 }
+        Self { question, line_h, how_h: drawn(HOW).height, since: Instant::now(), pressed: None, note: None, note_h: 0.0 }
     }
 
     pub fn id(&self) -> u64 {
         self.question.id
-    }
-
-    pub fn field() -> Id {
-        Id::new("dive-answer")
     }
 
     /// It stays open, and the user reads why.
@@ -100,26 +96,12 @@ impl Asked {
             Touch::Release(go) => return self.pressed.take().filter(|pressed| *pressed == go).map(Said::Answer),
             Touch::Leave => self.pressed = None,
             Touch::Armed => {}
-            // What was being typed somewhere else when the question took the keyboard is not for it.
-            Touch::Typed(words) if self.armed() => self.typed = words,
-            Touch::Typed(_) => {}
-            Touch::Enter => {
-                let words = self.typed.trim();
-                if words.is_empty() || !self.armed() {
-                    return None;
-                }
-                match typed_answer(words) {
-                    Some(true) => self.stays(pt::ONLY_BY_A_CLICK),
-                    Some(false) => return Some(Said::Answer(false)),
-                    None => return Some(Said::Request(words.to_string())),
-                }
-            }
         }
         None
     }
 
     pub fn height(&self) -> f32 {
-        2.0 * PAD + self.line_h + self.note_h + GAP + FOOT_H
+        2.0 * PAD + self.line_h + self.note_h + GAP + self.how_h + GAP + FOOT_H
     }
 
     /// Centres of "Sim" and "Não", from the top centre of the card.
@@ -149,24 +131,17 @@ impl Asked {
         };
         let line = said(self.question.line(), Color::from_rgb(0.95, 0.97, 1.0));
         let note = self.note.map(|why| said(why.into(), Color::from_rgb(1.0, 0.80, 0.52)));
-        let field = text_input(pt::FIELD, &self.typed)
-            .id(Self::field())
-            .on_input(move |words| on(Touch::Typed(words)))
-            .on_submit(move |_| on(Touch::Enter))
-            .style(crate::glass_input_style())
-            .padding([6, 10])
-            .size(13.0)
-            .width(Length::Fill);
+        let how = said(HOW.into(), Color::from_rgb(0.72, 0.78, 0.86));
         let go = if self.armed() { 0.95 } else { 0.40 };
         let foot = row![
-            field,
+            cosmic::iced::widget::space::horizontal(),
             button(pt::YES, Color::from_rgba(1.0, 1.0, 1.0, 0.12), go, true, on),
             button(pt::NO, Color::from_rgb(0.173, 0.451, 0.671), 1.0, false, on),
         ]
         .spacing(GAP)
         .height(Length::Fixed(FOOT_H))
         .align_y(Alignment::Center);
-        let words = column![line].push_maybe(note).spacing(GAP);
+        let words = column![line].push_maybe(note).push(how).spacing(GAP);
         container(column![words, cosmic::iced::widget::space::vertical(), foot])
             .width(Length::Fixed(WIDTH))
             .height(Length::Fixed(self.height()))
@@ -284,26 +259,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_keyboard_says_no_and_never_yes() {
+    fn why_a_yes_was_none_has_its_own_room() {
         let mut asked = Asked::new(question(7));
-        // the user was typing in another app
-        asked.touch(Touch::Typed("sim".into()));
-        assert_eq!(asked.touch(Touch::Enter), None);
-        asked.arm();
-        assert_eq!(asked.touch(Touch::Enter), None);
         let before = asked.height();
-        for words in ["sim", "Yes!", "ok", "pode"] {
-            asked.touch(Touch::Typed(words.into()));
-            assert_eq!((asked.touch(Touch::Enter), asked.note), (None, Some(pt::ONLY_BY_A_CLICK)), "{words}");
-        }
-        assert!(asked.height() >= before + LINE_H && asked.buttons()[0].1 > before - PAD - FOOT_H, "the note has its own room");
-        for (words, said) in [
-            ("Não", Said::Answer(false)),
-            (" abre o firefox ", Said::Request("abre o firefox".into())),
-        ] {
-            asked.touch(Touch::Typed(words.into()));
-            assert_eq!(asked.touch(Touch::Enter), Some(said));
-        }
+        asked.stays(pt::not_counted("program"));
+        assert!(asked.height() >= before + LINE_H && asked.buttons()[0].1 > before - PAD - FOOT_H);
     }
 
     #[test]
@@ -316,7 +276,9 @@ pub(crate) mod tests {
             let line = drawn(&long.question.line());
             assert!(line.width <= room && line.height >= 5.0 * LINE_H, "{line:?}");
             // the site stands in the last rows: the line has all the room it takes, above the buttons
-            assert!(long.buttons()[0].1 - FOOT_H * 0.5 >= PAD + line.height + GAP);
+            let how = drawn(HOW);
+            assert!(how.width <= room && how.height >= LINE_H, "{how:?}");
+            assert!(long.buttons()[0].1 - FOOT_H * 0.5 >= PAD + line.height + GAP + how.height + GAP);
             assert!(long.height() > short);
         }
         // letters that the font draws wide need more rows than as many narrow ones

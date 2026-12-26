@@ -1303,8 +1303,8 @@ impl DiveApp {
         ])
     }
 
-    /// Whether the HUD has a field to type in now. While the Dive works only its question has one: what it types is for the
-    /// window in front.
+    /// Whether the HUD may have the keyboard now: for its field, or once the user clicks on a question, where Esc is a no. While the Dive works
+    /// what it types is for the window in front.
     fn takes_keyboard(&self) -> bool {
         self.hud_visible && (self.offers_field() && !self.stays_out || self.question.is_some())
     }
@@ -1832,7 +1832,6 @@ impl Application for DiveApp {
                     }
                     return Task::batch([
                         self.sync_panel(),
-                        text_input::focus(question::Asked::field()),
                         after(question::ARMS_AFTER, Msg::Question(question::Touch::Armed)),
                     ]);
                 }
@@ -2243,11 +2242,6 @@ impl Application for DiveApp {
             Msg::RequestResult(Ok(())) => {}
             Msg::Question(touch) => match self.question.as_mut().and_then(|asked| asked.touch(touch)) {
                 Some(question::Said::Answer(go)) => return self.answer(go),
-                Some(question::Said::Request(words)) => {
-                    // The new prompt ends the turn that asked, and its question with it.
-                    self.question = None;
-                    return self.submit(words);
-                }
                 // It may have more to say than before.
                 None if self.question.is_some() => return self.sync_panel(),
                 None => {}
@@ -2261,7 +2255,7 @@ impl Application for DiveApp {
                         asked.stays(pt::not_counted(why.trim_start_matches(NOT_COUNTED)));
                         self.question = Some(asked);
                         self.settings_open = false;
-                        return Task::batch([self.sync_panel(), text_input::focus(question::Asked::field())]);
+                        return self.sync_panel();
                     }
                     Err(why) => return self.update(Msg::RequestResult(Err(why))),
                 }
@@ -2441,8 +2435,9 @@ impl DiveApp {
         self.focused = has;
         if has {
             self.grabs = false;
-            let field = if self.question.is_some() { question::Asked::field() } else { Self::field() };
-            return Task::batch([self.sync_panel(), text_input::focus(field)]);
+            // A question has no field.
+            let field = if self.question.is_some() { Task::none() } else { text_input::focus(Self::field()) };
+            return Task::batch([self.sync_panel(), field]);
         }
         if let Some(gone) = self.lets_go_of.take() {
             gone.send_replace(true);
@@ -3035,16 +3030,27 @@ mod tests {
         let _ = hud.update(asked(5));
         let _ = hud.on_escape();
         assert!(hud.question.is_none());
-        // a no on the keyboard ends it, and other words are a new request
-        for (words, task) in [("não", None), ("abre o firefox", Some("abre o firefox"))] {
-            hud.active_task = None;
-            let _ = hud.update(asked(6));
-            hud.question.as_mut().unwrap().arm();
-            let _ = hud.update(Msg::Question(question::Touch::Typed(words.into())));
-            let _ = hud.update(Msg::Question(question::Touch::Enter));
-            assert!(hud.question.is_none() && !hud.takes_keyboard());
-            assert_eq!(hud.active_task.as_deref(), task);
+    }
+
+    /// What is typed while a question is open goes to the window behind it. So nothing there looks as if it took letters, also when the user
+    /// clicked on the card, or a yes was none and the question is back.
+    #[test]
+    fn a_question_has_no_field_to_write_in() {
+        use cosmic::iced::core::widget::{Tree, tree};
+        fn fields(of: &Tree) -> usize {
+            usize::from(of.tag == tree::Tag::of::<text_input::State>()) + of.children.iter().map(fields).sum::<usize>()
         }
+        let shown = |hud: &DiveApp| fields(&Tree::new(&hud.view_skydive_cluster()));
+        let mut hud = in_the_field();
+        assert_eq!(shown(&hud), 1, "the one of the pill, so they are counted");
+        let _ = hud.update(event(DaemonEvent::Asked { question: question::tests::question(3) }));
+        assert_eq!(shown(&hud), 0, "it asks");
+        let _ = hud.keyboard_moved(true);
+        assert_eq!(shown(&hud), 0, "clicked");
+        hud.question.as_mut().unwrap().stays(pt::not_counted("program"));
+        assert_eq!(shown(&hud), 0, "with why the yes was none");
+        let _ = hud.on_escape();
+        assert_eq!(shown(&hud), 1, "it is over");
     }
 
     /// The window gets the same click from a mouse and from a program: whether it was a yes is known only once the daemon says so. Until
@@ -3089,11 +3095,6 @@ mod tests {
         let _ = hud.update(Msg::Stop);
         let _ = hud.update(Msg::YesTaken(5, Err(format!("{NOT_COUNTED}program"))));
         assert!(hud.question.is_none());
-        // The word is no yes, by whatever it was written.
-        asks(&mut hud, 6);
-        let _ = hud.update(Msg::Question(question::Touch::Typed("sim".into())));
-        let _ = hud.update(Msg::Question(question::Touch::Enter));
-        assert!(hud.unsure.is_none() && hud.question.as_ref().is_some_and(|asked| asked.says() == Some(pt::ONLY_BY_A_CLICK)));
     }
 
     /// The place that the daemon compares the click with is the one that the button is drawn at.
