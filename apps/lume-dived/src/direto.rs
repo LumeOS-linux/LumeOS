@@ -703,15 +703,16 @@ pub(crate) fn private_of<'a>(names: &[String], mut windows: impl Iterator<Item =
         // Never the title, which may tell what is in there.
         let program = w.app_id.rsplit('.').next().filter(|name| !name.is_empty()).unwrap_or("Um programa");
         if is_the_program {
-            Some(format!("\u{201c}{program}\u{201d} está na {PRIVATE}"))
+            Some(format!("\u{201c}{program}\u{201d} está na sua lista de janelas privadas"))
         } else {
             // The user put no "firefox" on their list.
-            has(&w.title).then(|| format!("Uma janela de \u{201c}{program}\u{201d} tem no título um nome da {PRIVATE}"))
+            has(&w.title).then(|| format!("Uma janela de \u{201c}{program}\u{201d} tem no título um nome da sua lista de janelas privadas"))
         }
     })
 }
 
-const PRIVATE: &str = "sua lista de janelas privadas. Minimize-a e peça de novo.";
+/// What the user does about one that is in sight.
+const PUT_AWAY: &str = ". Minimize-a e peça de novo.";
 
 /// Why nothing of the screen goes to the model now, by the windows as they were told last: one of the user's private ones is in sight. One
 /// behind another counts too, for nobody tells here what is covered.
@@ -720,12 +721,12 @@ async fn shows_nothing_private(shared: &Arc<Mutex<SharedState>>) -> Result<(), S
     let names = of_the_user(&st.config);
     let wm = &st.wm_state;
     let is_in_sight = |w: &&WmWindow| !w.minimized && (wm.workspaces.iter().all(|desktop| !desktop.active) || wm.workspaces.iter().any(|desktop| desktop.active && desktop.id == w.workspace_id));
-    private_of(&names, wm.windows.iter().filter(is_in_sight)).map_or(Ok(()), Err)
+    private_of(&names, wm.windows.iter().filter(is_in_sight)).map_or(Ok(()), |which| Err(which + PUT_AWAY))
 }
 
 /// What the user reads when there is no picture for `err`.
 fn not_seen(err: &str) -> String {
-    if err.ends_with(PRIVATE) { err.into() } else { format!("Não consegui ver a tela: {err}") }
+    if err.ends_with(PUT_AWAY) { err.into() } else { format!("Não consegui ver a tela: {err}") }
 }
 
 /// The picture, once it shows something else than `before` or after a few tries.
@@ -3019,7 +3020,7 @@ pub(crate) mod tests {
         assert!(of_the_user(&config(&[])).is_empty() && of_the_user(&config(&["", "  "])).is_empty());
         let names = of_the_user(&config(&[" Diario "]));
         assert_eq!(names, ["diario"]);
-        for (app_id, title, wanted) in [("org.exemplo.Diario", "Meu diario", Some("\u{201c}Diario\u{201d} está na sua lista de janelas privadas. Minimize-a e peça de novo.")), ("firefox", "Meu diario", Some("Uma janela de \u{201c}firefox\u{201d} tem no título um nome da sua lista de janelas privadas. Minimize-a e peça de novo.")), ("firefox", "Loja", None), ("org.keepassxc.KeePassXC", "senhas", None)] {
+        for (app_id, title, wanted) in [("org.exemplo.Diario", "Meu diario", Some("\u{201c}Diario\u{201d} está na sua lista de janelas privadas")), ("firefox", "Meu diario", Some("Uma janela de \u{201c}firefox\u{201d} tem no título um nome da sua lista de janelas privadas")), ("firefox", "Loja", None), ("org.keepassxc.KeePassXC", "senhas", None)] {
             assert_eq!(private_of(&names, [private(app_id, title)].iter()).as_deref(), wanted, "{app_id} {title}");
         }
         // Nor does the list of what is open tell of it, on whatever desktop it is.
