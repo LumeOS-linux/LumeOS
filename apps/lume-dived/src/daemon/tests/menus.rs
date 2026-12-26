@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::actions::{BUTTON_HELD, WINDOW_HELD, MENU_OF_ANOTHER, MENU_OPEN, MENU_OPENED};
-use crate::actions::tests::{TOUCHED, WHILE_READING, describe_screen};
+use crate::actions::tests::{TOUCHED, WHILE_READING, describe_app, describe_screen};
 use crate::scene::tests::{element, entry};
 use crate::scene::{About, Element, Rect, Scene, WindowMapping};
 
@@ -596,28 +596,27 @@ async fn no_key_follows_the_right_button_in_the_same_batch() {
 async fn an_ordinary_click_costs_no_look_and_neither_do_the_keys_after_it() {
     let click = |x: u32, button: &str| json!({ "type": "click", "x": x, "y": 200, "button": button });
     let key = |key: &str| json!({ "type": "key", "key": key });
-    for (name, steps) in [
-        ("plain", vec![click(200, "left"), click(300, "left"), click(200, "left")]),
+    for (name, steps, reads) in [
+        ("plain", vec![click(200, "left"), click(300, "left"), click(200, "left")], 5),
         // no Enter: without a field that has the keyboard none goes out
-        ("keys", vec![click(200, "left"), key("Down"), key("Up")]),
+        ("keys", vec![click(200, "left"), key("Down"), key("Up")], 2),
     ] {
         let (sock, seen) = fake_comp_showing(&format!("menu-fast-{name}"), "ok", vec![Some(here())]);
         let shared = acting(&sock);
         a_picture();
-        describe_screen(Some(listed(vec![element("Salvar", 190.0, 190.0, false)])));
+        // How often somebody read the window, by how much went out until then.
+        let looks = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (noted, sent) = (std::rc::Rc::clone(&looks), Arc::clone(&seen));
+        describe_app(move || {
+            noted.borrow_mut().push(inputs(&sent));
+            listed(vec![element("Salvar", 190.0, 190.0, false)])
+        });
         assert!(dispatch_request(a_look(), &shared).await.ok);
-        let last = Arc::new(std::sync::Mutex::new(None));
-        let (began, ended, all) = (Instant::now(), Arc::clone(&last), Arc::clone(&seen));
-        let watch = async {
-            while inputs(&all) < 3 && began.elapsed() < Duration::from_secs(5) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            *ended.lock().unwrap() = Some(began.elapsed());
-        };
         let request = ClientRequest::McpSteps { steps, reason: None, coord_space: Some("capture".into()) };
-        let (reply, ()) = tokio::join!(dispatch_request(request, &shared), watch);
-        let took = last.lock().unwrap().unwrap();
-        assert!(reply.ok && inputs(&seen) == 3 && took < Duration::from_millis(100), "{name}: {took:?} {:?}", reply.error);
+        let reply = dispatch_request(request, &shared).await;
+        assert!(reply.ok && inputs(&seen) == 3, "{name}: {:?}", reply.error);
+        // What each step reads to go on, and nothing to find out whether a menu came. After the last one it is for the answer.
+        assert_eq!(looks.borrow().iter().filter(|sent| (1..3).contains(*sent)).count(), reads, "{name}: {:?}", looks.borrow());
         describe_screen(None);
     }
 }
