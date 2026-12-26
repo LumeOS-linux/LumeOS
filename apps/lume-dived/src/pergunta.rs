@@ -1403,6 +1403,8 @@ pub(crate) mod tests {
         assert_eq!(asked(Some("ls"), None).await, "Escrevo «ls» em «Painel»? Aqui pode ser um terminal, e o que está escrito pode rodar como comando.");
         assert_eq!(asked(None, Some("Enter")).await, "Aperto Enter em «Painel»? Aqui pode ser um terminal, e o que está escrito pode rodar como comando.");
         assert!(asked(None, None).await.starts_with("Colo o que foi copiado em «Painel»? Aqui pode ser um terminal"));
+        // Here the window is read, and it has no app to ask.
+        crate::actions::tests::TERMINAL_UNTOLD.set(true);
         // All the way: also a key that goes by itself elsewhere, and a text without a line break.
         shared.lock().await.wm_state.windows.push(page);
         let free = Presas::default();
