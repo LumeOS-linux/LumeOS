@@ -200,12 +200,17 @@ mod tests {
         let went = {
             let writes = daemon::as_task(&shared, crate::direct::write(&shared, text, None, false));
             tokio::pin!(writes, times);
-            loop {
+            let went = loop {
                 tokio::select! {
                     went = &mut writes => break went,
                     long = &mut times, if held.is_zero() => held = long.max(Duration::from_millis(1)),
                 }
+            };
+            // Where the text ends with that space, it may be over before the key is seen to come up.
+            if held.is_zero() && ways().iter().any(|op| op == "space false") {
+                held = times.await;
             }
+            went
         };
         (CURSOR.take(), LETTERS.take());
         (went, ways(), held)
