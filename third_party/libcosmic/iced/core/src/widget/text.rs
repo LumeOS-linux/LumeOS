@@ -68,6 +68,8 @@ where
     format: Format<Renderer::Font>,
     class: Theme::Class<'a>,
     selectable: bool,
+    #[cfg(feature = "a11y")]
+    is_drawing: bool,
 }
 
 impl<'a, Theme, Renderer> Text<'a, Theme, Renderer>
@@ -83,7 +85,21 @@ where
             format: Format::default(),
             class: Theme::default(),
             selectable: false,
+            #[cfg(feature = "a11y")]
+            is_drawing: false,
         }
+    }
+
+    /// lume: it is a symbol, and no words: there is nothing in it to read.
+    #[must_use]
+    pub fn drawing(mut self) -> Self {
+        #[cfg(feature = "a11y")]
+        {
+            self.is_drawing = true;
+        }
+        #[cfg(not(feature = "a11y"))]
+        let _ = &mut self;
+        self
     }
 
     /// Sets the size of the [`Text`].
@@ -756,6 +772,10 @@ where
             A11yTree,
             accesskit::{Live, Node, Rect, Role},
         };
+
+        if self.is_drawing {
+            return A11yTree::default();
+        }
 
         let Rectangle {
             x,

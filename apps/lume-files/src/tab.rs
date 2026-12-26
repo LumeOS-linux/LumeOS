@@ -854,6 +854,11 @@ impl Tab {
         self.expand_tweens.get(path).copied()
     }
 
+    /// The folder is open in the tree: what is in it is under it.
+    pub fn is_open(&self, folder: &Path) -> bool {
+        self.expanded.contains_key(folder)
+    }
+
     /// How far `folder`'s triangle has turned toward "open", 0..=1.
     pub fn disclosure_turn(&self, folder: &Path, now: Instant) -> f32 {
         match self.turns.get(folder) {

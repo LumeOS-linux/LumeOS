@@ -375,7 +375,8 @@ pub fn glyph<'a>(s: lume_ui::symbol::Symbol, size: f32) -> cosmic::iced::widget:
 /// What closes a card, at the right end of its head.
 pub fn close_button<'a>(message: Message) -> Element<'a, Message> {
     use lume_ui::symbol::{sym, symbol};
-    glyph_button(symbol(sym::XMARK, 11.0, lume_ui::text::Style::Row.weight()), 28.0, Some(message))
+    let button = glyph_button(symbol(sym::XMARK, 11.0, lume_ui::text::Style::Row.weight()), 28.0, Some(message));
+    lume_ui::told::called("Close", button)
 }
 
 /// What is pointed at, chosen or about to take a drop.
@@ -595,6 +596,7 @@ pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32, short: bool) -
     let magnifier = field_glyph(sym::MAGNIFYINGGLASS).class(cosmic::style::Text::Color(ink));
     let line = lume_ui::text::Style::Body.line_height();
     let clear = glyph_button_in(p, bar_off(&p), field_glyph(sym::XMARK_CIRCLE_FILL), [line; 2], false, Some(Message::SearchInput(String::new())));
+    let clear = lume_ui::told::called("Clear the search", clear);
     let input = widget::text_input("Search", query)
         .id(id)
         .on_input(Message::SearchInput)

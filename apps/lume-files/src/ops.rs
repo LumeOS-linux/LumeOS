@@ -1153,12 +1153,15 @@ impl Ops {
                 .spacing(8)
                 .align_y(Alignment::Center);
             if !finishing {
-                top = top.push(
+                top = top.push(lume_ui::told::called_by(
+                    || format!("Cancel operation {id}"),
+                    // Its own name: the words beside it change as it goes.
                     widget::button::custom(widget::icon::from_name("window-close-symbolic").size(14))
+                        .id(widget::Id::new(format!("cancel-{id}")))
                         .padding(4)
                         .class(lume_ui::flat_class(0.0, lume_ui::tokens::RADIUS_CTL))
                         .on_press(Message::Op(Event::Cancel(id))),
-                );
+                ));
             }
             let bar = look::progress(op.progress);
             rows.push(widget::column::with_capacity(2).push(top).push(bar).spacing(4).into());
@@ -1175,12 +1178,13 @@ impl Ops {
             let row = widget::row::with_capacity(3)
                 .push(icon)
                 .push(lume_ui::text::subheadline(err.as_str()).width(Length::Fill))
-                .push(
+                .push(lume_ui::told::called_by(
+                    || format!("Dismiss: {err}"),
                     widget::button::custom(widget::icon::from_name("window-close-symbolic").size(14))
                         .padding(4)
                         .class(lume_ui::flat_class(0.0, lume_ui::tokens::RADIUS_CTL))
                         .on_press(Message::Op(Event::DismissError(id))),
-                )
+                ))
                 .spacing(8)
                 .align_y(Alignment::Center);
             rows.push(row.into());

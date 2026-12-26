@@ -206,7 +206,7 @@ fn apple_close_button<'a>(on_press: Message) -> Element<'a, Message> {
     .height(size)
     .center_x(size)
     .center_y(size);
-    widget::button::custom(glyph)
+    let button = widget::button::custom(glyph)
         .width(size)
         .height(size)
         .padding(0)
@@ -240,8 +240,8 @@ fn apple_close_button<'a>(on_press: Message) -> Element<'a, Message> {
                 s
             }),
         })
-        .on_press(on_press)
-        .into()
+        .on_press(on_press);
+    lume_ui::told::called("Close", button)
 }
 
 /// Kind, size and date, as Get Info's first lines.

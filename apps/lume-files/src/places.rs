@@ -760,7 +760,8 @@ fn row<'a>(
         } else {
             cosmic::style::Text::Custom(crate::look::dim)
         };
-        content = content.push(
+        content = content.push(lume_ui::told::called_by(
+            || format!("Eject {}", place.name),
             widget::button::custom(
                 lume_ui::symbol::symbol(sf("eject"), 12.0, cosmic::iced::font::Weight::Normal)
                     .class(ink),
@@ -768,7 +769,7 @@ fn row<'a>(
                 .padding([2.0, 4.0])
                 .class(lume_ui::flat_class(0.0, 6.0))
                 .on_press(Message::Unmount(*key, item.clone())),
-        );
+        ));
     }
 
     let button = widget::button::custom(content)

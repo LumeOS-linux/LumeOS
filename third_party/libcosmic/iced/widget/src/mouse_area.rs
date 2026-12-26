@@ -64,6 +64,13 @@ impl<'a, Message, Theme, Renderer> MouseArea<'a, Message, Theme, Renderer> {
         self
     }
 
+    /// lume: what a press on it does is not to go to what is under it, and
+    /// nothing else: to who asks it is no button.
+    #[must_use]
+    pub fn only_covers(self) -> Self {
+        self.begins_a_drag()
+    }
+
     /// The message to emit when a drag is initiated.
     #[must_use]
     pub fn on_drag(mut self, message: Message) -> Self {
