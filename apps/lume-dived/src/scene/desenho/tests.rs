@@ -21,6 +21,7 @@ const FRAME: u32 = 23;
 const CANVAS: u32 = 6;
 const IMAGE: u32 = 27;
 const BUTTON: u32 = 43;
+const EMBEDDED: u32 = 78;
 const PARAGRAPH: u32 = 73;
 const ENTRY: u32 = 79;
 const PART: u32 = 85;
@@ -399,6 +400,52 @@ async fn a_field_laid_over_a_drawing_is_the_drawing() {
     // What a page of maps lays over its map to search with.
     let search = browser("", "Mapa", vec![page("/page", "https://a.com/", WHOLE), remote(), focused(thing("/page/campo", ENTRY, "Pesquisar", (20, 100, 300, 40)))]).await;
     assert_eq!(text(&search, "padaria").await, Ok(None));
+}
+
+/// An editor that calls itself an application, as CKEditor does: its field and its buttons are what they are, however large it is. The box where it keeps
+/// its menus covers no field beside it.
+#[tokio::test]
+async fn an_editor_that_calls_itself_an_application_is_no_drawing() {
+    let menus = |at| thing("/page/menus", EMBEDDED, "", at);
+    let of = async |on_the_subject: bool, tall: i32, menus: Thing| {
+        let has = |thing: Thing, it: bool| if it { focused(thing) } else { thing };
+        browser("", "Mensagem", vec![
+            page("/page", "https://a.com/", WHOLE), has(thing("/page/assunto", ENTRY, "Assunto", (20, 100, 700, 30)), on_the_subject),
+            thing("/page/e", EMBEDDED, "Rich Text Editor", (20, 150, 700, 40 + tall)), thing("/page/e/b", BUTTON, "Negrito", (20, 150, 40, 40)), thing("/page/e/b/i", IMAGE, "", (25, 155, 20, 20)),
+            has(thing("/page/e/campo", ENTRY, "Mensagem", (20, 190, 700, tall)), !on_the_subject), thing("/page/e/campo/p", PARAGRAPH, "Bom dia", (30, 200, 600, 30)), menus,
+        ]).await
+    };
+    for tall in [80, 380] {
+        for at in [(720, 580, 120, 16), (-9990, -9903, 11225, 10739)] {
+            for on_the_subject in [false, true] {
+                let shared = of(on_the_subject, tall, menus(at)).await;
+                let name = format!("{tall}, {at:?}, {on_the_subject}");
+                assert_eq!((text(&shared, "bom dia, Ana").await, press(&shared, &["pgdn"]).await), (Ok(None), None), "{name}: the keys");
+                assert_eq!((left(&shared, (100.0, 215.0)).await, left(&shared, (100.0, 190.0 + f64::from(tall) - 5.0)).await), (None, None), "{name}: in the field");
+                assert_eq!((left(&shared, (30.0, 160.0)).await, left(&shared, (100.0, 110.0)).await), (None, None), "{name}: a button, and the field beside it");
+            }
+        }
+    }
+}
+
+/// What a page calls an application is a drawing still, unless all of that is there: a field in it, a name and a frame around it prove nothing.
+#[tokio::test]
+async fn any_other_application_of_a_page_is_a_drawing() {
+    let button = || thing("/page/x/b", BUTTON, "Tela cheia", (0, 80, 100, 30));
+    let field = |at| focused(thing("/page/x/campo", ENTRY, "", at));
+    let low = (100, 400, 600, 100);
+    for (name, inside) in [
+        ("alone", vec![]), ("with-a-button", vec![button()]), ("hidden-field", vec![button(), field((400, 300, 1, 1))]), ("field-out-of-it", vec![button(), field((-900, 80, 100, 30))]),
+        ("no-button", vec![field(low)]), ("button-without-a-name", vec![thing("/page/x/b", BUTTON, "", (0, 80, 100, 30)), field(low)]),
+        ("canvas", vec![button(), thing("/page/x/t", CANVAS, "", WHOLE), field(low)]), ("video", vec![button(), thing("/page/x/t", VIDEO, "", WHOLE), field(low)]), ("image", vec![button(), thing("/page/x/t", IMAGE, "", WHOLE), field(low)]),
+        ("frame", vec![button(), thing("/page/x/t", FRAMED, "", WHOLE), field(low)]), ("another-one", vec![button(), thing("/page/x/t", EMBEDDED, "", WHOLE), field(low)]),
+    ] {
+        let shared = browser("", "Sessão", [vec![page("/page", "https://sessao.remota.net/", WHOLE), thing("/page/x", EMBEDDED, "Sessão", WHOLE)], inside].concat()).await;
+        assert!(left(&shared, ON).await.is_some() && text(&shared, "ls").await.unwrap().is_some() && press(&shared, &["enter"]).await.is_some(), "{name}");
+    }
+    // An editor too, where the pointer is on nothing that it tells of.
+    let shared = browser("", "Mensagem", vec![page("/page", "https://a.com/", WHOLE), thing("/page/x", EMBEDDED, "", WHOLE), button(), field(low)]).await;
+    assert!(left(&shared, (400.0, 200.0)).await.is_some());
 }
 
 #[tokio::test]

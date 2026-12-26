@@ -14,13 +14,19 @@ use std::time::Instant;
 use futures_util::future::join_all;
 use lume_wm::{WmState, WmWindow};
 
-use super::{AROUND_TIMEOUT, DOCUMENT_ROLES, Element, ObjRef, ROLE_FRAME, ROLE_ICON, ROLE_IMAGE, STATE_FOCUSED, STATE_SHOWING, Scene, SceneClient, WindowMapping};
+use super::{AROUND_TIMEOUT, DOCUMENT_ROLES, Element, ObjRef, ROLE_FRAME, ROLE_ICON, ROLE_IMAGE, STATE_EDITABLE, STATE_FOCUSED, STATE_SHOWING, Scene, SceneClient, WindowMapping};
 use super::{address, children, extents, find_frame, matches, matches_all, object_at, output_scale, parent, property, read_role, read_states};
 use crate::actions::is_browser;
 use crate::quadro;
 
 /// Canvas, drawing area and embedded.
 const BLANK: &[u32] = &[6, 18, 78];
+/// Embedded: what a page calls an application. An editor of text calls itself that as well.
+const APPLICATION: u32 = 78;
+/// Section.
+const PLAIN: u32 = 85;
+/// A page puts so far to the left what nobody is meant to see.
+const OUT_OF_SIGHT: i32 = -4000;
 /// Internal frame: what a page puts another page in.
 const FRAMED: u32 = 28;
 /// Icon, image, chart, image map and video.
@@ -152,11 +158,43 @@ struct Way {
     pages: Vec<ObjRef>,
 }
 
+/// The fields of `place`, an application of a page, when it is an editor: it tells of a field that can be seen and of a button with a name, and of
+/// nothing that may be a screen. A remote screen hides its field, or has a canvas, a picture or a page that is not told.
+async fn fields_of_editor(conn: &zbus::Connection, place: &ObjRef) -> Option<Vec<ObjRef>> {
+    let fields = matches_all(conn, place, [-1; 5], 1 << STATE_EDITABLE | 1 << STATE_SHOWING);
+    let screens = matches(conn, place, BLANK.iter().copied().chain([FRAMED]), STATE_SHOWING);
+    let pictures = matches(conn, place, PICTURES.iter().copied(), STATE_SHOWING);
+    let pressed = matches(conn, place, PRESSED.iter().copied(), STATE_SHOWING);
+    let (area, fields, screens, pictures, pressed) = tokio::join!(extents(conn, place), fields, screens, pictures, pressed);
+    let (area, fields, pressed) = (area?, fields?, pressed?);
+    if screens?.iter().any(|screen| screen != place) {
+        return None;
+    }
+    let (at, shown, names) = tokio::join!(
+        join_all(fields.iter().map(|field| extents(conn, field))),
+        join_all(pictures?.iter().map(|picture| extents(conn, picture)).collect::<Vec<_>>()),
+        join_all(pressed.iter().map(|button| property(conn, button, "Name"))),
+    );
+    let is_seen = |at: &Box4| at.2 > THIN && at.3 > THIN && holds(area, middle(*at));
+    let may_be_a_screen = shown.into_iter().any(|at| at.is_none_or(|(_, _, w, h)| w >= LEAST.0 && h >= LEAST.1));
+    let is_named = names.into_iter().flatten().any(|name| name.chars().any(char::is_alphanumeric));
+    (!may_be_a_screen && is_named && at.iter().flatten().any(is_seen)).then_some(fields)
+}
+
 async fn way_up(conn: &zbus::Connection, from: &ObjRef) -> Option<Way> {
     const MOST: usize = 128;
     let (mut at, mut way) = (from.clone(), Way { parts: Vec::new(), pages: Vec::new() });
+    let mut below: Vec<ObjRef> = Vec::new();
     for _ in 0..MOST {
-        let role = read_role(conn, &at).await?;
+        let mut role = read_role(conn, &at).await?;
+        // In the field of an editor, or on one of its buttons. What else is in it tells nothing.
+        if role == APPLICATION
+            && way.pages.is_empty()
+            && let Some(fields) = fields_of_editor(conn, &at).await
+            && (way.parts.iter().any(|part| part.named) || below.iter().any(|part| fields.contains(part)))
+        {
+            role = PLAIN;
+        }
         if role == ROLE_FRAME {
             return Some(way);
         }
@@ -166,6 +204,7 @@ async fn way_up(conn: &zbus::Connection, from: &ObjRef) -> Option<Way> {
             let named = PRESSED.contains(&role) && property(conn, &at, "Name").await.is_some_and(|name| name.chars().any(char::is_alphanumeric));
             way.parts.push(Part { role, named });
         }
+        below.push(at.clone());
         at = parent(conn, &at).await.filter(|up| *up != at && !up.path.ends_with("/null") && !up.path.ends_with("/root"))?;
     }
     None
@@ -243,7 +282,13 @@ async fn search(conn: &zbus::Connection, frame: &ObjRef) -> Option<(Vec<Drawing>
             let sizes = join_all(all.map(|(obj, is_picture)| async move {
                 let at = extents(conn, &obj).await?;
                 // The page inside of it is asked by itself.
-                let is_told = !is_picture && read_role(conn, &obj).await? == FRAMED && !children(conn, &obj).await.is_empty();
+                let role = if is_picture { None } else { Some(read_role(conn, &obj).await?) };
+                let is_told = match role {
+                    Some(FRAMED) => !children(conn, &obj).await.is_empty(),
+                    // An editor keeps its menus in one as well, out of sight, and that one is said to be as large as the way to there.
+                    Some(APPLICATION) => at.0 < OUT_OF_SIGHT || fields_of_editor(conn, &obj).await.is_some(),
+                    _ => false,
+                };
                 Some((at, is_picture, is_told))
             }))
             .await;
