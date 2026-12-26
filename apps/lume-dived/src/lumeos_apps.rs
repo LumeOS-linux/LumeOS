@@ -205,6 +205,10 @@ pub(crate) fn is_files(front: &WmWindow) -> bool {
     matches!(App::of(front), Some(App::Files | App::Chooser)) || low(&front.app_id).starts_with("org.lumeos.files")
 }
 
+pub(crate) fn is_viewer(front: &WmWindow) -> bool {
+    App::of(front) == Some(App::Viewer)
+}
+
 pub(crate) fn is_chooser(front: &WmWindow) -> bool {
     is_files(front) && low(&front.app_id).contains("chooser")
 }
