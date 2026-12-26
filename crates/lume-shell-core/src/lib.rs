@@ -36,6 +36,7 @@ pub mod focus;
 pub mod fps;
 pub mod hypr;
 pub mod icons;
+pub mod insert;
 pub mod launchpad;
 pub mod lidswitch;
 pub mod media;

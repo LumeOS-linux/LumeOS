@@ -1124,7 +1124,9 @@ impl Application for Bar {
             tokio::time::sleep(BOOT_READY_FALLBACK).await;
             Message::BootReady
         });
-        (bar, Task::batch([place, boot_fallback]))
+        // At once: lume-comp compares the bar that runs with the one installed.
+        let typing = surfaces::run(lume_shell_core::insert::begin());
+        (bar, Task::batch([place, boot_fallback, typing]))
     }
 
     fn subscription(&self) -> Subscription<Message> {

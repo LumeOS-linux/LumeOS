@@ -1,7 +1,7 @@
 //! Voice dictation engine (services/Voice.qml): records 16 kHz mono s16 WAV
 //! via `pw-record`, transcribes on ElevenLabs Scribe via `curl` (API key passed
 //! on stdin so it never appears in `/proc/*/cmdline`), and provides clipboard
-//! (`wl-copy`) and virtual-keyboard (`wtype`) helpers.
+//! (`wl-copy`) and typing (`insert`) helpers.
 //!
 //! No global background task runs while idle: the surface owns a [`Voice`]
 //! instance and drives its recording and transcription tasks on demand.
@@ -23,7 +23,7 @@ pub const DEFAULT_LANGUAGE: &str = "pt";
 pub const MIN_RECORDING_MS: u64 = 400;
 /// Elapsed counter cadence while recording (Voice.qml `tick`).
 pub const TICK_INTERVAL: Duration = Duration::from_millis(250);
-/// Wait for the overlay surface to unmap before `wtype` injects (VoiceIsland.qml `typeTimer`).
+/// Wait for the overlay surface to unmap before the text goes in (VoiceIsland.qml `typeTimer`).
 pub const TYPE_DELAY: Duration = Duration::from_millis(100);
 
 const STT_URL: &str = "https://api.elevenlabs.io/v1/speech-to-text";
@@ -36,7 +36,6 @@ const BAD_JSON_MSG: &str = "Could not read the ElevenLabs response.";
 const SILENCE_MSG: &str = "Silence: no words recognized.";
 
 static STARTUP_SWEEP: OnceLock<()> = OnceLock::new();
-static HAS_TYPER: OnceLock<bool> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -162,7 +161,6 @@ pub struct Voice {
     text: String,
     error_msg: String,
     language: String,
-    has_typer: bool,
     wav: PathBuf,
     session_id: u64,
     rec_tx: Option<oneshot::Sender<RecCmd>>,
@@ -175,11 +173,9 @@ impl Default for Voice {
 }
 
 impl Voice {
-    /// Creates the engine, sweeping any orphaned `pw-record` and probing
-    /// `wtype` in `PATH` once per process (zero-fork).
+    /// Creates the engine, sweeping any orphaned `pw-record` once per process.
     pub fn new() -> Self {
         STARTUP_SWEEP.get_or_init(sweep_orphans);
-        let has_typer = *HAS_TYPER.get_or_init(probe_typer);
         Self {
             phase: Phase::Idle,
             elapsed_ms: 0,
@@ -187,7 +183,6 @@ impl Voice {
             text: String::new(),
             error_msg: String::new(),
             language: DEFAULT_LANGUAGE.to_string(),
-            has_typer,
             wav: wav_path(),
             session_id: 0,
             rec_tx: None,
@@ -235,7 +230,7 @@ impl Voice {
     }
 
     pub fn has_typer(&self) -> bool {
-        self.has_typer
+        crate::insert::is_there()
     }
 
     pub fn status_line(&self) -> String {
@@ -452,25 +447,10 @@ pub async fn copy_to_clipboard(text: String) {
     }
 }
 
-/// Waits for the overlay to unmap and types `text` into the focused window via
-/// `wtype -` (stdin, avoiding CLI flag parsing or argument-list exposure).
+/// Waits for the overlay to unmap and puts `text` in the focused field.
 pub async fn type_into_focused(text: String) {
     tokio::time::sleep(TYPE_DELAY).await;
-    let Ok(mut child) = Command::new("wtype")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        log::warn!("voice: failed to spawn wtype");
-        return;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
-    let _ = child.wait().await;
+    crate::insert::text(text).await;
 }
 
 struct TempFile(PathBuf);

@@ -2,8 +2,8 @@
 //! Character Viewer: an inset search field on top, the section's title over a
 //! 9-column grid, the categories at the BOTTOM, "Frequently Used" being the
 //! recents (~/.cache/lumeos/emoji-recents.json, the QML's file). A pick
-//! TYPES the emoji into the focused field (wtype) once the picker has given
-//! the keyboard back, without touching the clipboard (wl-copy without wtype).
+//! puts the emoji in the focused field once the picker has given the keyboard
+//! back; onto the clipboard only where it cannot (`lume_shell_core::insert`).
 
 mod data;
 
@@ -234,7 +234,7 @@ impl Emoji {
                     // After the picker parks and the keyboard goes back to
                     // the field (the exit plays first).
                     tokio::time::sleep(Duration::from_millis(lume_ui::anim::EXIT + 220)).await;
-                    type_text(&e);
+                    lume_shell_core::insert::text(e).await;
                 });
             }
             Msg::Category(c) => {
@@ -650,18 +650,6 @@ async fn save_recents(r: &[Recent]) {
     let tmp = path.with_extension("json.tmp");
     if tokio::fs::write(&tmp, json).await.is_ok() {
         let _ = tokio::fs::rename(&tmp, &path).await;
-    }
-}
-
-/// Types `s` into the focused field (wtype); without wtype, onto the clipboard.
-fn type_text(s: &str) {
-    let has_wtype = std::env::var_os("PATH")
-        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("wtype").is_file()));
-    // Out of the bar's cgroup: the wl-copy outlives a restart of the bar.
-    if has_wtype {
-        lume_shell_core::detached::launch_with_input("wtype", ["-"], s.as_bytes());
-    } else {
-        lume_shell_core::detached::copy_text(s);
     }
 }
 

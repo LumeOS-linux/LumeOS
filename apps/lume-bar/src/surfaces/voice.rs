@@ -5,7 +5,7 @@
 //! speaking so keyboard focus is never stolen from the user's active window).
 //! When transcription finishes — or fails — the card opens by itself with
 //! exclusive keyboard focus for review: Ctrl+Enter inserts into the previously
-//! focused window (`wtype -`, falling back to copy without `wtype`), Enter
+//! focused window (`lume_shell_core::insert`, or copies where it cannot), Enter
 //! copies (`wl-copy`), Shift+Enter adds a newline, Esc discards.
 //!
 //! IPC syntax (`lume-bar msg voice <arg>`):
