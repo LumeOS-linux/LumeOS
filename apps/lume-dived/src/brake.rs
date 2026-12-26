@@ -758,17 +758,38 @@ impl Drop for Loan {
     }
 }
 
+/// How long the last keys may take. After it the connection closes, and lume-comp lets go of what is down.
+const AWAY_WITHIN: Duration = Duration::from_millis(100);
+
+/// The last of a lease that ends with a space down in `window`: the keyboard goes on to the next thing, the key comes up there, and
+/// nothing more goes out. Nothing is read first, and one that fails ends as without it. The answer may be the one to the space itself, for
+/// whoever sent it was stopped, so the lease is given back before the connection closes.
+pub(crate) async fn leaves_the_space(mut lease: DiveLeaseClient, window: String) {
+    let away = async {
+        let _ = lease.send_input_to(crate::direct::off_the_space(), &window).await;
+        let _ = lease.release().await;
+    };
+    let _ = tokio::time::timeout(AWAY_WITHIN, away).await;
+}
+
 /// The lease while one task has it: the only way to send input to the compositor.
 pub(crate) struct HeldLease {
     /// First, so that nothing more of the task goes out by the time the lease is dropped.
     loan: Loan,
-    client: DiveLeaseClient,
+    /// There until it is given back.
+    client: Option<DiveLeaseClient>,
     brake: Brake,
+    /// The window where a space is down, or may be. The task ends at any moment, also while the answer to it is on its way.
+    space: Option<String>,
 }
 
 impl HeldLease {
-    pub(crate) fn new(client: DiveLeaseClient, brake: Brake, loan: Loan) -> Self {
-        Self { loan, client, brake }
+    pub(crate) fn new(client: DiveLeaseClient, brake: Brake, loan: Loan, space: Option<String>) -> Self {
+        Self { loan, client: Some(client), brake, space }
+    }
+
+    pub(crate) fn client(&self) -> &DiveLeaseClient {
+        self.client.as_ref().expect("it is there until the lease is given back")
     }
 
     /// Sends one batch to the window that its step chose. A stop while the compositor carries it out ends the wait, and the lease must
@@ -776,12 +797,21 @@ impl HeldLease {
     pub(crate) async fn send(&mut self, ops: Vec<DiveInputOp>, to: &Pinned) -> std::io::Result<()> {
         let stopped = || std::io::Error::other(STOPPED);
         self.brake.check().map_err(|_| stopped())?;
+        let client = self.client.as_mut().ok_or_else(stopped)?;
+        let is_down = crate::direct::touches_the_space(&ops);
+        if is_down == Some(true) {
+            self.space = Some(to.id.clone());
+        }
         tokio::select! {
             biased;
-            sent = self.client.send_input_to(ops, &to.id) => {
+            sent = client.send_input_to(ops, &to.id) => {
                 // lume-comp lets nothing in while the user drags a window.
                 if let (Ok(()), Some(seen)) = (&sent, &to.seen) {
                     seen.confirm();
+                }
+                // It lets go of all with a batch that it turns down.
+                if is_down == Some(false) && sent.is_ok() || sent.as_ref().is_err_and(|err| lume_wm::lume_comp::InputRefused::of(err).is_some()) {
+                    self.space = None;
                 }
                 sent
             }
@@ -790,24 +820,33 @@ impl HeldLease {
     }
 
     /// Whether the program confirmed the last batch. It means something after a scroll only.
-    pub(crate) const fn settled(&self) -> Option<bool> {
-        self.client.settled()
+    pub(crate) fn settled(&self) -> Option<bool> {
+        self.client().settled()
     }
 
-    /// The lease goes back where it came from: call it with the state locked.
-    pub(crate) fn into_client(self) -> DiveLeaseClient {
-        self.loan.settle();
-        self.client
+    /// The lease goes back where it came from, and the window where a space is down: call it with the state locked.
+    pub(crate) fn into_client(mut self) -> (DiveLeaseClient, Option<String>) {
+        self.loan.open = false;
+        (self.client.take().expect("it is there until the lease is given back"), self.space.take())
     }
 
     /// The lease is gone, or good for nothing: lume-comp lets go of what it held at once, and the
     /// task ends as in [`Loan::lost`].
-    pub(crate) async fn lost(self) {
-        let Self { mut loan, client, .. } = self;
-        let told = loan.end();
-        drop(client);
+    pub(crate) async fn lost(mut self) {
+        let told = self.loan.end();
+        drop(self);
         if let Some(told) = told {
             let _ = told.await;
+        }
+    }
+}
+
+/// However the task ends that had it.
+impl Drop for HeldLease {
+    fn drop(&mut self) {
+        self.loan.end();
+        if let (Some(client), Some(window)) = (self.client.take(), self.space.take()) {
+            self.loan.runtime.spawn(leaves_the_space(client, window));
         }
     }
 }

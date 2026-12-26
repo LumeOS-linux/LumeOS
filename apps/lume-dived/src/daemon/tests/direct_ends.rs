@@ -145,3 +145,89 @@ async fn the_user_reads_how_many_escapes_it_takes() {
         assert_eq!(finished(&mut events).await, (false, said.to_string()), "{name}");
     }
 }
+
+/// A button takes the space as the key comes up. So whoever stops a text with it down has the keyboard go on first, and nothing more
+/// goes out, whatever is left of the text. With the key up, or once lume-comp took the controls, nothing goes out at all.
+#[tokio::test]
+async fn a_stop_with_the_space_down_presses_no_button() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Space {
+        Down,
+        /// lume-comp did not say yet that it is down.
+        OnItsWay,
+        Up,
+    }
+    stands_in();
+    for (at, (space, how)) in [
+        (Space::Down, How::Stopped),
+        (Space::OnItsWay, How::Stopped),
+        (Space::Up, How::Stopped),
+        // a new request over it
+        (Space::Down, How::Asks),
+        (Space::Down, How::TurnedOff),
+        (Space::Down, How::Escaped),
+        // nobody stops it, and the window does not answer: it is not held for that either
+        (Space::OnItsWay, How::Fails),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let what = format!("{space:?}, {how:?}");
+        let name = format!("turn-stop-space-{at}");
+        let (sock, seen) = fake_comp(&name, "ok");
+        let shared = acting(&sock);
+        {
+            let mut st = shared.lock().await;
+            st.wm_state.windows[0].id = "slow-space".into();
+            st.wm_state.focused_window = Some("slow-space".into());
+        }
+        let text = if space == Space::Up { "type \"a b\"\n" } else { "type \"a b c d e f g h i j k l m n o p\"\n" };
+        let cli = writes(&name, &[&[text]], true).0;
+        shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+        assert!(start_prompt_turn(&shared, "escreve isso".into(), None, None).await.ok);
+        let of = |lease: u64| -> Vec<Value> {
+            let seen = seen.lock().unwrap();
+            seen.iter().filter(|r| r["op"] == "dive_input" && r["lease_id"] == lease).flat_map(|r| r["ops"].as_array().cloned().unwrap()).collect()
+        };
+        let there = async {
+            loop {
+                let st = shared.lock().await;
+                let lease = st.lease.as_ref().map(DiveLeaseClient::lease_id);
+                let ready = match space {
+                    Space::Down => lease.filter(|_| st.space_in.is_some()),
+                    Space::OnItsWay => st.lent().filter(|id| of(*id).last().is_some_and(|op| op["keysym"] == "space" && op["pressed"] == true)),
+                    Space::Up => lease.filter(|id| of(*id).last().is_some_and(|op| op["text"] == "b")),
+                };
+                if let Some(id) = ready {
+                    return (st, id);
+                }
+                drop(st);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let (mut st, id) = tokio::time::timeout(Duration::from_secs(20), there).await.unwrap_or_else(|_| panic!("{what}: {:?}", seen.lock().unwrap()));
+        assert_eq!(st.space_in.is_some(), space == Space::Down, "{what}");
+        let before = of(id).len();
+        match how {
+            How::Escaped => {
+                let turn = st.comp_turn.as_ref().unwrap().number;
+                on_aborted(&mut st, id, DiveAbortReason::DoubleEscape, Some(turn));
+            }
+            How::TurnedOff => st.go_dark(),
+            How::Asks => {}
+            How::Fails => slow(&sock, Duration::from_secs(1)),
+            _ => st.cancel_turn_and_drop_lease(DivePhase::Idle, None),
+        }
+        drop(st);
+        if how == How::Asks {
+            assert!(start_prompt_turn(&shared, "outra coisa".into(), None, None).await.ok);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after = of(id).split_off(before);
+        let wanted = if space == Space::Up || how == How::Escaped { vec![] } else { vec![json!({ "type": "key_combo", "keys": ["Tab"] }), json!({ "type": "key_sym", "keysym": "space", "pressed": false })] };
+        assert_eq!(after, wanted, "{what}");
+        let mut st = shared.lock().await;
+        assert!(matches!(how, How::Asks | How::Fails) || st.space_in.is_none() && st.lease.is_none() && !st.turn_open, "{what}");
+        st.cancel_turn_and_drop_lease(DivePhase::Idle, None);
+    }
+}

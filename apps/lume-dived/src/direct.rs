@@ -794,6 +794,23 @@ fn space(pressed: bool) -> DiveInputOp {
     DiveInputOp::KeySym { keysym: "space".into(), pressed }
 }
 
+/// A key that is down longer types itself again: after 400 ms on this system, and never before 200 in any that is known.
+const DOWN_FOR: Duration = Duration::from_millis(150);
+const TOO_SLOW: &str = "the window did not say in time what it shows now";
+
+/// Off what may have got a space, before the key comes up.
+pub(crate) fn off_the_space() -> Vec<DiveInputOp> {
+    vec![DiveInputOp::KeyCombo { keys: vec!["Tab".into()] }, space(false)]
+}
+
+/// Whether the space is down after `ops`, when they are about it.
+pub(crate) fn touches_the_space(ops: &[DiveInputOp]) -> Option<bool> {
+    ops.iter().rev().find_map(|op| match op {
+        DiveInputOp::KeySym { keysym, pressed } if keysym == "space" => Some(*pressed),
+        _ => None,
+    })
+}
+
 /// The space that went down at `sent` comes up. Where the field does not show it, the window has to be as it was. If it is not, the space may
 /// be on a button that nobody saw: the keyboard goes on to the next thing first, and that one the key does not press.
 async fn lets_go_of_the_space(shared: &Arc<Mutex<SharedState>>, passe: &Passe, id: &str, entram: Option<&mut tecla::Entram>, sent: Instant) -> Result<(), String> {
@@ -806,11 +823,12 @@ async fn lets_go_of_the_space(shared: &Arc<Mutex<SharedState>>, passe: &Passe, i
     } else {
         tokio::time::sleep_until((sent + SHOWS_UP).into()).await;
         let presas = shared.lock().await.presas.clone();
-        trava::deixa(shared, &Vai::Entrada { ops: &[DiveInputOp::TypeText { text: " ".into() }], presas: &presas, janela: id }, De::Texto(passe)).await
+        let vai = Vai::Entrada { ops: &[DiveInputOp::TypeText { text: " ".into() }], presas: &presas, janela: id };
+        tokio::time::timeout_at((sent + DOWN_FOR).into(), trava::deixa(shared, &vai, De::Texto(passe))).await.unwrap_or_else(|_| Err(TOO_SLOW.into()))
     };
     let ops = match &stands {
         Ok(()) => vec![space(false)],
-        Err(_) => vec![DiveInputOp::KeyCombo { keys: vec!["Tab".into()] }, space(false)],
+        Err(_) => off_the_space(),
     };
     let went = first_of(shared, ops, vec![id.to_string()], De::Larga(passe)).await;
     stands?;
