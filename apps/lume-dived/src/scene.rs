@@ -1497,6 +1497,20 @@ impl SceneClient {
         tokio::time::timeout(PAGES_IN, olhar_de(&conn, &was.frame, was.is_browser)).await.ok()?
     }
 
+    /// The least of that, for right before a key that acts as it goes down: whether nothing came up since `was`, and the keyboard is where it was.
+    pub(crate) async fn is_as_it_was(&self, was: &Olhar) -> Option<bool> {
+        #[cfg(test)]
+        if let Some(said) = tests::LAST_LOOK.with_borrow(|look| look.as_ref().map(|look| look())) {
+            return said;
+        }
+        #[cfg(test)]
+        if !self.has_app().await {
+            return Some(true);
+        }
+        let conn = self.connection().await.ok()?;
+        tokio::time::timeout(PAGES_IN, is_as_it_was(&conn, was)).await.ok()?
+    }
+
     /// Whether the browser in `win` tells what is on a page of it, and not only that there is one.
     pub(crate) async fn tells_of_its_page(&self, win: &WmWindow, wm: &WmState) -> bool {
         #[cfg(test)]
@@ -2484,6 +2498,8 @@ pub(crate) struct Olhar {
     foco: Vec<Foco>,
     /// The boxes and the menus that are open.
     caixas: Vec<Caixa>,
+    /// Where all of that was looked for: the pages, and the window last.
+    places: Vec<ObjRef>,
 }
 
 #[derive(Debug, Clone)]
@@ -2735,7 +2751,7 @@ async fn olhar_de(conn: &zbus::Connection, frame: &ObjRef, is_browser: bool) -> 
         let marks = if is_box { None } else { marks(conn, &obj).await };
         Caixa { obj, name: name.unwrap_or_default(), is_box, marks }
     });
-    Some(Olhar { frame: frame.clone(), pagina, is_browser, foco, caixas: join_all(boxes).await })
+    Some(Olhar { frame: frame.clone(), pagina, is_browser, foco, caixas: join_all(boxes).await, places })
 }
 
 /// The fields of a window that may be read.
@@ -2800,6 +2816,16 @@ async fn fields_in(conn: &zbus::Connection, frame: &ObjRef, is_browser: bool) ->
         }
     }
     Some(Campos { all, is_all })
+}
+
+/// Whether what had the keyboard still has it, and nothing came up since `was`: as little as tells that, and all of it at once. `None` when any of
+/// it is not told.
+async fn is_as_it_was(conn: &zbus::Connection, was: &Olhar) -> Option<bool> {
+    let keeps = join_all(was.foco.iter().map(|has| async { Some(read_states(conn, &has.obj).await? >> STATE_FOCUSED & 1 == 1) }));
+    let boxes = join_all(was.places.iter().map(|place| matches(conn, place, POPUP_ROLES.iter().copied(), STATE_SHOWING)));
+    let (keeps, boxes) = tokio::join!(keeps, boxes);
+    let (keeps, boxes) = (keeps.into_iter().collect::<Option<Vec<_>>>()?, boxes.into_iter().collect::<Option<Vec<_>>>()?);
+    Some(keeps.into_iter().all(|keeps| keeps) && boxes.into_iter().flatten().all(|obj| was.caixas.iter().any(|one| one.obj == obj)))
 }
 
 /// The page that `frame` shows, and not what is framed in it. `None` when that is not told in [`PAGES_IN`], and also for two side by side.
@@ -3860,6 +3886,8 @@ pub(crate) mod tests {
         pub(crate) static CARET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         /// Where the caret of the field is in a test and what is before it. Without it nobody asks, and a space comes up as in the Editor.
         pub(crate) static CURSOR: std::cell::RefCell<Option<Box<dyn Fn() -> Option<(i32, String)>>>> = const { std::cell::RefCell::new(None) };
+        /// What the last look before a key says in a test. Without it nothing changed.
+        pub(crate) static LAST_LOOK: std::cell::RefCell<Option<Box<dyn Fn() -> Option<bool>>>> = const { std::cell::RefCell::new(None) };
         /// The fields of the window in a test, `None` for one that does not tell. Without it there is none but the one with the keyboard.
         pub(crate) static FIELDS: std::cell::RefCell<Option<Box<dyn Fn() -> Option<Campos>>>> = const { std::cell::RefCell::new(None) };
         /// What those hold that are not the one with the keyboard, and nothing for that one.
@@ -3888,6 +3916,7 @@ pub(crate) mod tests {
     pub(crate) fn mostra(id: &str, pagina: Option<&str>, campo: Option<&Element>, caixas: &[&str]) -> Olhar {
         Olhar {
             frame: ObjRef::for_test("a", id),
+            places: vec![ObjRef::for_test("a", id)],
             pagina: pagina.map(String::from),
             is_browser: pagina.is_some(),
             foco: campo.iter().map(|e| Foco {
@@ -4275,7 +4304,9 @@ pub(crate) mod tests {
         role: u32,
         name: &'static str,
         is_editable: bool,
+        is_focused: bool,
         above: &'static str,
+        boxes: &'static [&'static str],
         pages: &'static [&'static str],
         fields: &'static [&'static str],
     }
@@ -4293,7 +4324,7 @@ pub(crate) mod tests {
         }
 
         fn get_state(&self) -> Vec<u32> {
-            vec![if self.0.is_editable { 1 << STATE_EDITABLE } else { 0 }, 0]
+            vec![u32::from(self.0.is_editable) << STATE_EDITABLE | u32::from(self.0.is_focused) << STATE_FOCUSED, 0]
         }
 
         #[zbus(property)]
@@ -4316,7 +4347,42 @@ pub(crate) mod tests {
         fn get_matches(&self, rule: Rule, _sort: u32, _count: i32, _all: bool) -> Vec<(String, OwnedObjectPath)> {
             // Of any role are the fields. None of these is told to be in sight.
             let wants_fields = rule.4 == [-1; 5] && rule.0[0] as u32 == 1 << STATE_EDITABLE;
-            refs(if wants_fields { self.0.fields } else { self.0.pages })
+            let wants_boxes = !wants_fields && rule.4[0] & 1 << POPUP_ROLES[1] != 0;
+            refs(if wants_fields { self.0.fields } else if wants_boxes { self.0.boxes } else { self.0.pages })
+        }
+    }
+
+    /// An app made of `things` at the other end of a private socket, and the end of the Dive.
+    async fn app_of(things: &[(&'static str, Thing)]) -> (zbus::Connection, zbus::Connection) {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut app = zbus::connection::Builder::async_io_unix_stream(theirs).server(zbus::Guid::generate()).unwrap().p2p();
+        for (path, thing) in things {
+            app = app.serve_at(*path, Named(thing.clone())).unwrap().serve_at(*path, Searched(thing.clone())).unwrap();
+        }
+        let dive = zbus::connection::Builder::async_io_unix_stream(ours).p2p().build();
+        let (app, dive) = tokio::join!(app.build(), dive);
+        (app.unwrap(), dive.unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_last_look_sees_a_new_box_and_a_field_that_lost_the_keyboard() {
+        let at = |path: &str| ObjRef::for_test(":1.1", path);
+        let field = Element { obj: at("/field"), ..campo() };
+        for (name, is_focused, boxes, known, is) in [
+            ("same", true, &[][..], None, Some(true)),
+            ("box", true, &["/box"], None, Some(false)),
+            ("box-that-was-there", true, &["/box"], Some("/box"), Some(true)),
+            ("lost-the-keyboard", false, &[], None, Some(false)),
+            ("gone", true, &[], Some("/box"), Some(true)),
+        ] {
+            let window = Thing { above: "/root", boxes, ..Thing::default() };
+            let (_app, dive) = app_of(&[("/window", window), ("/field", Thing { is_editable: true, is_focused, above: "/window", ..Thing::default() })]).await;
+            let mut was = Olhar { places: vec![at("/window")], ..mostra("1", None, Some(&field), &[]) };
+            was.caixas.extend(known.map(|path| Caixa { obj: at(path), name: String::new(), is_box: true, marks: None }));
+            assert_eq!(is_as_it_was(&dive, &was).await, is, "{name}");
+            // One that does not answer for a place says nothing.
+            was.places.push(at("/nowhere"));
+            assert_eq!(is_as_it_was(&dive, &was).await, None, "{name}");
         }
     }
 
@@ -4337,14 +4403,7 @@ pub(crate) mod tests {
             ("/card", field("Número do cartão", "/page")),
             ("/framed", Thing { is_editable: true, ..page("/page", &[], &["/line"]) }),
         ];
-        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut app = zbus::connection::Builder::async_io_unix_stream(theirs).server(zbus::Guid::generate()).unwrap().p2p();
-        for (path, thing) in things {
-            app = app.serve_at(path, Named(thing.clone())).unwrap().serve_at(path, Searched(thing)).unwrap();
-        }
-        let dive = zbus::connection::Builder::async_io_unix_stream(ours).p2p().build();
-        let (app, dive) = tokio::join!(app.build(), dive);
-        let (_app, dive) = (app.unwrap(), dive.unwrap());
+        let (_app, dive) = app_of(&things).await;
         let at = |path: &str| ObjRef::for_test(":1.1", path);
         for (window, is_browser, fields) in [("/browser", true, Some(&["/subject", "/editor", "/framed"][..])), ("/app", false, Some(&["/bar"][..])), ("/app", true, None)] {
             let found = fields_in(&dive, &at(window), is_browser).await;

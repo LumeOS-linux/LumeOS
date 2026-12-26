@@ -51,6 +51,10 @@ pub(crate) struct Visto {
     saiu: bool,
     /// What the window said when the last act was compared.
     lido: Option<Olhar>,
+    /// When that was asked for, and when it was known.
+    leu: Option<(Instant, Instant)>,
+    /// When the last look before a key began and ended, see [`de_perto`].
+    perto: Option<(Instant, Instant)>,
     /// The list right before the picture, and the one that the model got with it. See `alvo.rs`.
     listas: (Option<Lista>, Option<Lista>),
 }
@@ -293,7 +297,7 @@ impl Visto {
     /// The picture that the model gets, what the window said right before it, and the list that was read with it.
     pub(crate) async fn de(shared: &Arc<Mutex<SharedState>>, antes: Antes, cena: Option<Arc<Scene>>, foto: Option<CapturedFrame>) {
         let mut st = shared.lock().await;
-        st.visto = Some(Self { turn: st.turns, janela: antes.janela, cena, olhar: antes.olhar, foto: foto.map(Arc::new), preso: None, beside: false, saiu: false, lido: None, listas: (None, None) });
+        st.visto = Some(Self { turn: st.turns, janela: antes.janela, cena, olhar: antes.olhar, foto: foto.map(Arc::new), preso: None, beside: false, saiu: false, lido: None, leu: None, perto: None, listas: (None, None) });
     }
 
     /// And the lists around it.
@@ -531,8 +535,71 @@ pub(crate) async fn ainda(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: D
     if since.elapsed() > AT_ONCE {
         deixa(shared, vai, de).await?;
     }
+    if matches!(vai, Vai::Entrada { ops, .. } if acts_as_it_goes_down(ops)) && !matches!(de, De::Cena | De::TextoDaCena(_) | De::Larga(_)) {
+        de_perto(shared, vai, de).await?;
+    }
     sai(&mut *shared.lock().await, vai, de);
     Ok(())
+}
+
+/// Whether `ops` are an Enter or a Tab, in a text or by itself, with Ctrl or Shift or without. A button takes these when they go down, so nothing can
+/// be done about one any more, as `direct.rs` does about a space.
+fn acts_as_it_goes_down(ops: &[DiveInputOp]) -> bool {
+    use lume_dive_core::keys;
+    matches!(ops, [DiveInputOp::KeyCombo { keys }] if keys.split_last().is_some_and(|(last, held)| {
+        ["Return", "KP_Enter", "Tab"].contains(&last.as_str()) && held.iter().all(|key| keys::is_ctrl(key) || keys::is_shift(key) || ["ctrl", "shift"].contains(&key.to_lowercase().as_str()))
+    }))
+}
+
+const APART: Duration = Duration::from_millis(20);
+
+/// The last thing before such a key goes out. To read a window takes a while, and a box that comes up meanwhile is not in it: this asks only whether
+/// one did and whether the keyboard is where it was. If not, all is read anew. One that does not say so in time gets no key.
+///
+/// A browser tells of a box some time after it opened: of 122 that it did not tell of at first, half were 2 ms old and three were 15. So this look
+/// begins no sooner than [`APART`] after the one before it did, and the key goes as soon as it is over.
+async fn de_perto(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) -> Result<(), String> {
+    const TRIES: usize = 3;
+    for _ in 0..TRIES {
+        let (client, read) = {
+            let st = shared.lock().await;
+            (st.scene_client.clone(), st.visto.as_ref().filter(|visto| visto.turn == st.turns).and_then(|visto| visto.lido.clone().zip(visto.leu)))
+        };
+        // The app tells nothing of itself.
+        let Some((lido, (read_at, _))) = read else { return Ok(()) };
+        tokio::time::sleep_until((read_at + APART).into()).await;
+        let began = Instant::now();
+        let is_so = client.is_as_it_was(&lido).await;
+        let ended = Instant::now();
+        trace::emit("direct.last_look", json!({ "same": is_so, "us": (ended - began).as_micros() as u64 }));
+        match is_so {
+            Some(true) => {
+                if let Some(visto) = &mut shared.lock().await.visto {
+                    visto.perto = Some((began, ended));
+                }
+                return Ok(());
+            }
+            Some(false) => deixa(shared, vai, de).await?,
+            None => return Err(Mudou::Calado.says()),
+        }
+    }
+    Err(Mudou::Calado.says())
+}
+
+/// Writes down how old what was known is by the time that such a key went out, at `sent`: a box that came up in between got it.
+pub(crate) async fn saiu_a_tecla(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], sent: Instant) {
+    if !acts_as_it_goes_down(ops) {
+        return;
+    }
+    let Some((leu, perto)) = shared.lock().await.visto.as_mut().map(|visto| (visto.leu, visto.perto.take())) else { return };
+    let before = |at: Instant| sent.saturating_duration_since(at).as_micros() as u64;
+    trace::emit(
+        "direct.key_out",
+        json!({
+            "read_began_us": leu.map(|(began, _)| before(began)), "read_ended_us": leu.map(|(_, ended)| before(ended)), "look_began_us": perto.map(|(began, _)| before(began)), "look_ended_us": perto.map(|(_, ended)| before(ended)),
+            "out_ago_us": sent.elapsed().as_micros() as u64,
+        }),
+    );
 }
 
 /// Whether `vai` may go out by what is on the screen right now. It is asked again before each part of a text and each stroke of a scene.
@@ -600,11 +667,19 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) ->
     keeps(&mut *shared.lock().await, &None);
     // Once the field is proved the rest is asked as ever: a click that comes next is on something else.
     let is_proved = preso.is_some();
+    let began = Instant::now();
     let (now, wm, client) = match preso {
         Some(preso) => prova(shared, &janela, olhar.as_ref(), &preso.campo.ok_or(Mudou::Ato)?, takes).await?,
         None => agora(shared, &janela, olhar.as_ref()).await?,
     };
-    keeps(&mut *shared.lock().await, &now);
+    {
+        let mut st = shared.lock().await;
+        keeps(&mut *st, &now);
+        if let Some(visto) = &mut st.visto {
+            // Where it was asked for more than once nobody knows here when the last time began.
+            visto.leu = now.as_ref().map(|_| (if is_proved { Instant::now() } else { began }, Instant::now()));
+        }
+    }
     if let (Some(was), Some(now), false) = (&olhar, &now, is_proved) {
         was.compara(now, is_scene, takes, beside)?;
         if at.is_none() && !is_scene && !was.same_keyboard(now) {
@@ -1330,6 +1405,74 @@ pub(crate) mod tests {
             assert!(went.is_err() && daemon::tests::inputs(&seen) <= most, "{name}: {went:?}, {} parts", daemon::tests::inputs(&seen));
             assert!(tells || daemon::tests::inputs(&seen) > 2, "{name}: nothing waits for a field that says nothing");
         }
+    }
+
+    /// An Enter and a Tab act as they go down, and a window takes a while to be read: what came up meanwhile is seen by a last look, which begins some
+    /// time after the reading did. Nothing else waits for it.
+    #[tokio::test]
+    async fn a_box_that_comes_up_while_the_window_is_read_gets_no_enter() {
+        use crate::scene::tests::{LAST_LOOK, OLHAR};
+        #[derive(Clone, Copy, PartialEq)]
+        enum Then {
+            Same,
+            Opens,
+            /// A list closed by itself, and all is as it was.
+            Settles,
+            Mute,
+        }
+        for (key, text) in [("Return", "ab\ncd"), ("Tab", "ab\tcd"), ("Return", "ab\n"), ("none", "abcd")] {
+            for then in [Then::Same, Then::Opens, Then::Settles, Then::Mute] {
+                let name = format!("last-look-{key}-{}-{}", text.len(), then as u8);
+                let (shared, tela, _sock, seen) = vista_de("google-chrome", &name, Some(mostra("1", SITE, Some(&campo()), &[]))).await;
+                let (read_at, looks) = (std::rc::Rc::new(std::cell::Cell::new(None)), std::rc::Rc::new(std::cell::Cell::new(0)));
+                let (shows, reads) = (Arc::clone(&tela), std::rc::Rc::clone(&read_at));
+                OLHAR.set(Some(Box::new(move |_| {
+                    reads.set(Some(Instant::now()));
+                    shows.lock().unwrap().clone()
+                })));
+                let (reads, count) = (std::rc::Rc::clone(&read_at), std::rc::Rc::clone(&looks));
+                LAST_LOOK.set(Some(Box::new(move || {
+                    let since = reads.get().unwrap().elapsed();
+                    assert!(since >= APART - Duration::from_millis(2), "only {since:?} after the reading began");
+                    count.set(count.get() + 1);
+                    match then {
+                        Then::Same => Some(true),
+                        Then::Opens => {
+                            *tela.lock().unwrap() = Some(mostra("1", SITE, Some(&campo()), &["/caixa"]));
+                            Some(false)
+                        }
+                        Then::Settles => Some(count.get() > 1),
+                        Then::Mute => None,
+                    }
+                })));
+                let went = daemon::as_task(&shared, crate::direct::write(&shared, text, None, false)).await;
+                (OLHAR.take(), LAST_LOOK.take());
+                let keys = crate::direct::tests::sent(&seen).iter().filter(|op| op["keys"][0] == key).count();
+                let goes = key == "none" || matches!(then, Then::Same | Then::Settles);
+                assert_eq!((went.is_ok(), keys), (goes, usize::from(goes && key != "none")), "{name}: {went:?}");
+                assert_eq!(looks.get(), if key == "none" { 0 } else { 1 + usize::from(then == Then::Settles) }, "{name}");
+            }
+        }
+        // One by itself as well, which may be the end of a search.
+        for (then, goes) in [(Some(true), true), (None, false)] {
+            let (shared, _tela, _sock, seen) = vista(&format!("last-look-alone-{goes}"), Some(mostra("1", SITE, Some(&campo()), &[]))).await;
+            LAST_LOOK.set(Some(Box::new(move || then)));
+            let went = daemon::as_task(&shared, async { vai(&shared, &tecla(&["Return"])).await }).await;
+            LAST_LOOK.take();
+            drop(seen);
+            assert_eq!(went.is_ok(), goes, "{went:?}");
+        }
+    }
+
+    #[test]
+    fn what_acts_as_it_goes_down_is_an_enter_or_a_tab() {
+        for (keys, is) in [
+            (&["Return"][..], true), (&["KP_Enter"], true), (&["Tab"], true), (&["Control_L", "Return"], true), (&["ctrl", "Return"], true), (&["Shift_L", "Tab"], true),
+            (&["Alt_L", "Tab"], false), (&["Super_L", "Return"], false), (&["space"], false), (&["a"], false), (&["Escape"], false), (&[], false),
+        ] {
+            assert_eq!(acts_as_it_goes_down(&tecla(keys)), is, "{keys:?}");
+        }
+        assert!(!acts_as_it_goes_down(&[DiveInputOp::TypeText { text: "a".into() }]) && !acts_as_it_goes_down(&crate::direct::off_the_space()));
     }
 
     /// A button takes a space when the key comes up. One that is there by then, and that nobody saw, loses the keyboard before that.

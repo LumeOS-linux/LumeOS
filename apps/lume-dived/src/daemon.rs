@@ -5287,7 +5287,9 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, mut ops: Vec<D
         st.went_out();
         crate::tecla::sai(&mut st);
     }
+    let out_at = Instant::now();
     let sent = lease.send(ops, &Pinned::anywhere(id)).await;
+    trava::saiu_a_tecla(shared, &told, out_at).await;
     // The click went out, and what is turned down is the wait for the app. It may be that the click closed the window.
     let refused = sent.as_ref().err().and_then(InputRefused::of).filter(|refused| waits.is_some() && refused.counted && refused.ops_done >= told.len() as u64);
     let by_hand = refused.is_some_and(|refused| refused.error == HAND_IN_BETWEEN);
