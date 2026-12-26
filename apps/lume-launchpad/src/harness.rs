@@ -1358,3 +1358,50 @@ fn at_rest_nothing_is_drawn_and_a_late_word_of_a_closed_window_does_nothing() {
     let _ = b.app.update(Message::Settled(old));
     assert!(!b.app.settled && b.app.ready_pages.is_empty(), "that was another way in");
 }
+
+/// What `task` tells the app within a second and a half.
+fn told_by(task: Task<Message>) -> Vec<Message> {
+    use cosmic::iced::futures::StreamExt;
+    use cosmic::iced::runtime::{Action, task::into_stream};
+    let Some(mut said) = into_stream(task) else { return Vec::new() };
+    let clock = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("a clock");
+    clock.block_on(async {
+        let mut all = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+            while let Some(action) = said.next().await {
+                if let Action::Output(cosmic::Action::App(message)) = action {
+                    all.push(message);
+                }
+            }
+        })
+        .await;
+        all
+    })
+}
+
+#[test]
+fn one_that_turns_around_before_it_had_settled_settles_as_well() {
+    let settled = |task, id| told_by(task).iter().filter(|m| matches!(m, Message::Settled(of) if *of == id)).count();
+    let mut b = Bench::new(Some("tiny-skia"));
+    b.fill(3);
+    b.frame(16);
+    let id = b.app.window.expect("a window");
+    assert!(b.app.window_drawn && !b.app.settled);
+
+    // Closed on its way in: what the timer says meanwhile is not heard.
+    let _ = b.app.begin_hide(Reason::Asked);
+    let _ = b.app.update(Message::Settled(id));
+    assert!(!b.app.settled);
+    let back = b.app.show();
+    assert_eq!(b.app.window, Some(id), "the same one, turned around");
+    assert_eq!(settled(back, id), 1, "it will be told again");
+    let _ = b.app.update(Message::Settled(id));
+    b.settle();
+    assert_eq!(b.app.ready_pages, [0, 1]);
+
+    // Turned around once it had, it has all of it still.
+    let _ = b.app.begin_hide(Reason::Asked);
+    let back = b.app.show();
+    assert_eq!(settled(back, id), 0);
+    assert!(b.app.settled);
+}
