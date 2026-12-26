@@ -70,7 +70,7 @@ use crate::switch::{self, Switch};
 use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
 };
-use crate::brake::{ANOTHER_PICTURE, Action, Admitted, Brake, HeldLease, Loan};
+use crate::brake::{ANOTHER_PICTURE, Action, Admitted, Brake, By, HeldLease, Loan, OLD_WAY};
 use crate::confirm::{self, ASKING, Subject, Try, Yes};
 use crate::peer::Peer;
 use crate::times::{self, End, Part, Path as TurnPath, Spent, Times};
@@ -3443,6 +3443,9 @@ async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmActi
         if st.mode() != DiveMode::Act {
             return DaemonReply::err(onde::why_not("window actions need Act mode: Guide only looks"));
         }
+        if !onde::the_old_may_act() {
+            return DaemonReply::err(OLD_WAY);
+        }
     }
     if !is_allowed_window_action(&action) {
         trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
@@ -3560,6 +3563,10 @@ async fn execute_mcp_open(
     app: Option<String>,
     args: Vec<String>,
 ) -> DaemonReply {
+    opens_by(shared, By::Old, url, app, args).await
+}
+
+async fn opens_by(shared: &Arc<Mutex<SharedState>>, by: By, url: Option<String>, app: Option<String>, args: Vec<String>) -> DaemonReply {
     let epoch = task_gen(shared).await;
     let marks = times::mine(shared).await;
     let _time = marks.part(Part::Hands);
@@ -3582,7 +3589,7 @@ async fn execute_mcp_open(
         let asked = { shared.lock().await.asked.clone() };
         if let Some(request) = crate::named::in_request(&asked, name) {
             let file = request.file();
-            return match crate::named::open(shared, epoch, request).await {
+            return match crate::named::open(shared, epoch, by, request).await {
                 // The names of the folders are for the HUD, and a model gets none.
                 Ok(done) => {
                     if done.user != done.model {
@@ -3631,7 +3638,7 @@ async fn execute_mcp_open(
     let (bin, final_args) = (chosen.bin, chosen.args);
 
     let sent_at = Instant::now();
-    match launch(shared, epoch, (&bin, url.as_deref()), &final_args, (None, None), || Ok(())).await {
+    match launch_by(shared, epoch, by, (&bin, url.as_deref()), &final_args, (None, None), || Ok(())).await {
         Ok(()) => {
             marks.acted(sent_at);
             let desc = format!("Opened {bin} {}", final_args.join(" ")).trim().to_string();
@@ -3674,12 +3681,29 @@ pub(crate) async fn launch(
     (asks, yes): (Option<&Subject>, Option<&Yes>),
     ready: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
+    launch_by(shared, epoch, By::Old, (bin, url), args, (asks, yes), ready).await
+}
+
+/// The same, for the Dive that asks for it.
+pub(crate) async fn launch_by(
+    shared: &Arc<Mutex<SharedState>>,
+    epoch: u64,
+    by: By,
+    (bin, url): (&str, Option<&str>),
+    args: &[String],
+    (asks, yes): (Option<&Subject>, Option<&Yes>),
+    ready: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    if by == By::Old && !onde::the_old_may_act() {
+        // The brake says so too, after somebody was asked.
+        return Err(OLD_WAY.into());
+    }
     let present = if bin.contains('/') { std::path::Path::new(bin).is_file() } else { command_exists(bin) };
     if !present {
         return Err(format!("'{bin}' is not installed"));
     }
     // It is kept until the program began: nothing opens without it.
-    let _passe = porta::passes(shared, &porta::Vai::Programa { bin, args }).await?;
+    let passe = porta::passes(shared, &porta::Vai::Programa { bin, args }).await?;
     // A stop while the app was looked up: it does not open.
     let mut cmd = app_command(bin)?;
     let mut in_the_editor = lumeos_apps::opened_in_the_editor(bin, args);
@@ -3699,7 +3723,8 @@ pub(crate) async fn launch(
         let st = shared.lock().await;
         (st.last_act(), st.front.opening.clone())
     };
-    let admitted = in_task(epoch, Brake::admit(shared, &Action::Open(asks, yes))).await?;
+    let action = if by == By::Direct { Action::Opens(asks, yes, &passe) } else { Action::Open(asks, yes) };
+    let admitted = in_task(epoch, Brake::admit(shared, &action)).await?;
     cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     let mut asks_again = true;
     let (mut st, clear) = loop {
@@ -4574,6 +4599,11 @@ pub(crate) async fn start_prompt_turn(
             spawn_turn(shared, turn, epoch, direct_turn(Arc::clone(shared), mind, prompt, turn, epoch, allowed));
             return DaemonReply::ok_status(status);
         }
+        if st.acts_on_windows() && !onde::the_old_may_act() {
+            // The machine was closed or opened since the request came: nothing of before takes the place of the direct Dive.
+            drop(st);
+            return finish_reflex_turn(shared, turn, false, OLD_WAY.into()).await;
+        }
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
         let reflex = matches!(route, RouteDecision::Reflex(_));
         if st.acts_on_windows()
@@ -4586,7 +4616,7 @@ pub(crate) async fn start_prompt_turn(
             let owned = Arc::clone(shared);
             // It may ask, and the caller does not wait for that.
             spawn_turn(shared, turn, epoch, async move {
-                let (ok, summary) = match crate::named::open(&owned, epoch, request).await {
+                let (ok, summary) = match crate::named::open(&owned, epoch, By::Old, request).await {
                     Ok(done) => (true, done.user),
                     Err(why) => (false, confirm::for_the_user(&why.user).unwrap_or(why.user)),
                 };
@@ -5164,7 +5194,7 @@ fn gets_ready(st: &SharedState) {
 
 /// Opens an address or an app for the direct Dive.
 pub(crate) async fn open_direct(shared: &Arc<Mutex<SharedState>>, url: Option<String>, app: Option<String>) -> Result<(), String> {
-    let opened = Box::pin(execute_mcp_open(shared, url, app, Vec::new())).await;
+    let opened = Box::pin(opens_by(shared, By::Direct, url, app, Vec::new())).await;
     if opened.ok { Ok(()) } else { Err(opened.error.unwrap_or_else(|| "it did not open".into())) }
 }
 
@@ -5225,6 +5255,8 @@ async fn long_request(
 
 /// Refusals and failures by their fixed beginning, in the user's words. What is not here is told as
 /// "a step failed": the error itself is in English, and parts of it may come from a page.
+const ONLY_THE_DIRECT: &str = "esse caminho do Dive está fechado; peça de novo, com as suas palavras, na janela dele";
+
 const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (DEAF, "o Dive perdeu o contato com a tela; tente de novo em alguns segundos"),
     (SIGN_OUT, "a tela ainda usa uma versão antiga do LumeOS: atualize, saia da sessão e entre de novo"),
@@ -5232,6 +5264,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (FRONT_UNREAD, "não consegui ver qual janela está na frente, então nada foi feito"),
     ("refused: the Dive is off", "o Dive está desligado (ligue no HUD, em Control)"),
     ("refused: stopped by the user", INTERRUPTED),
+    ("refused: this way of acting is closed", ONLY_THE_DIRECT),
     ("refused: that task is over", "o pedido já tinha terminado"),
     ("stopped before this step", INTERRUPTED),
     (crate::actions::NOBODY_LOOKED, INTERRUPTED),

@@ -74,6 +74,15 @@ pub(crate) fn may_act() -> bool {
     is_for_tests()
 }
 
+/// Whether the Dive of before the direct one may act: nowhere, whatever the machine. What it does goes by no lock of what is on the screen
+/// and by no question. Only its own tests still run it.
+pub(crate) fn the_old_may_act() -> bool {
+    #[cfg(test)]
+    return !LET.get();
+    #[cfg(not(test))]
+    false
+}
+
 /// Whether this is a virtual machine marked for tests, where nobody has anything to keep private. Read anew each time, for the mark may be
 /// gone, and what cannot be read is a no. After one no it stays so until the daemon starts again: what lume-comp must be able to do was
 /// not asked for meanwhile, and a request that the Dive began by one rule does not go on by another.

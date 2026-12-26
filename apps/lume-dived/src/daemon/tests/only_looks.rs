@@ -866,3 +866,61 @@ async fn only_its_window_asks_or_reads_where_it_only_looks() {
     assert_eq!(own.status.unwrap().last_message.as_deref(), Some("abacaxi"), "its window shows it");
     shut(&[]);
 }
+
+/// Every action of the Dive of before.
+fn each_of_before<'a>(ops: &'a [DiveInputOp], only: &'a Pinned, seen: &'a crate::actions::Seen, focus: &'a lume_wm::WmAction, field: &'a crate::scene::Element) -> [(&'static str, Action<'a>); 7] {
+    [
+        ("input", Action::Input { ops, only }),
+        ("aim", Action::Aim { ops, only }),
+        ("seen", Action::Seen { ops, only, seen, yes: None }),
+        ("window", Action::Window(focus, None)),
+        ("shortcut", Action::Shortcut(focus, None)),
+        ("open", Action::Open(None, None)),
+        ("element", Action::Element { element: field, on: "1", touch: Touch::Reveal }),
+    ]
+}
+
+/// What the user lets act on their computer is the direct Dive. The one of before presses what a model asks for, and goes by no lock of what
+/// is on the screen and by no question: none of its ways goes out, at the brake itself and wherever it is asked for.
+#[tokio::test]
+async fn nothing_of_the_dive_of_before_goes_out_where_the_user_lets_it_act() {
+    use crate::brake::OLD_WAY;
+    use crate::onde::LET;
+    let (sock, seen) = fake_comp("one-way-brake", "ok");
+    let shared = acting(&sock);
+    let (ops, only, focus) = (vec![DiveInputOp::PointerScroll { dx: 0.0, dy: 10.0 }], Pinned::anywhere("1"), lume_wm::WmAction::FocusWindow { id: "1".into() });
+    let (looked, field) = (crate::actions::Seen::of("1"), crate::scene::tests::element("Nome", 0.0, 0.0, false));
+    let all = each_of_before(&ops, &only, &looked, &focus, &field);
+    for (name, action) in &all {
+        let shared = acting(&sock);
+        assert!(Brake::admit(&shared, action).await.is_ok(), "{name}: it goes out in its own tests");
+    }
+    LET.set(true);
+    for (name, action) in &all {
+        let shared = acting(&sock);
+        assert_eq!(Brake::admit(&shared, action).await.map(|_| ()), Err(OLD_WAY.into()), "{name}");
+    }
+    // The direct one does, each act by the pass that the door made for it.
+    let passe = porta::passes(&shared, &porta::Vai::Janela(&focus)).await.unwrap();
+    for (name, action) in [("window", Action::Direct(&focus, &passe)), ("program", Action::Program(&passe)), ("open", Action::Opens(None, None, &passe)), ("controls", Action::Lease)] {
+        assert!(Brake::admit(&shared, &action).await.is_ok(), "{name}");
+    }
+    // A window comes back after a question, and nothing else is done to it by that word.
+    let close = lume_wm::WmAction::CloseWindow { id: "1".into() };
+    assert!(Brake::admit(&shared, &Action::Back(&focus)).await.is_ok());
+    assert!(Brake::admit(&shared, &Action::Back(&close)).await.is_err());
+    // «Não é para você salvar», and a model that saves all the same.
+    shared.lock().await.asked = "não é para você salvar".into();
+    let before = asked_to_act(&seen).len();
+    let save = ClientRequest::McpSteps { steps: vec![json!({ "type": "key", "keys": ["ctrl", "s"] })], reason: None, coord_space: None };
+    let open = ClientRequest::McpOpen { url: Some("https://example.com".into()), app: None, args: Vec::new() };
+    for ask in [save, ClientRequest::McpWindowAction { action: close }, open] {
+        let reply = dispatch_request(ask.clone(), &shared).await;
+        assert_eq!(reply.error.as_deref(), Some(OLD_WAY), "{ask:?}");
+    }
+    assert_eq!(asked_to_act(&seen).len(), before);
+    for way in [Way::Steps, Way::Window, Way::Words, Way::Planned] {
+        assert_eq!(asks_by(way, &[]).await, Vec::<Value>::new(), "{way:?}");
+    }
+    LET.set(false);
+}

@@ -90,6 +90,7 @@ pub(crate) enum Resposta {
 }
 
 /// One act may go out, or one text, to one window.
+#[derive(Debug)]
 pub(crate) struct Passe {
     janela: Option<String>,
 }

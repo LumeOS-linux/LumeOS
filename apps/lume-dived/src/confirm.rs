@@ -1098,7 +1098,7 @@ async fn bring_back(shared: &Arc<Mutex<SharedState>>, asked: &Subject, front: Op
         tokio::time::sleep(CHECK_EVERY).await;
     }
     let focus = WmAction::FocusWindow { id: asked.window.clone() };
-    let admitted = Brake::admit(shared, &Action::Window(&focus, None)).await?;
+    let admitted = Brake::admit(shared, &Action::Back(&focus)).await?;
     let done = admitted.window(focus.clone()).await;
     trace::emit("confirm.window_back", json!({ "error": done.err().map(|err| err.to_string()) }));
     for _ in 0..WINDOW_COMES_BACK {

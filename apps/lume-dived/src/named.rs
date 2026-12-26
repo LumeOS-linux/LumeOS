@@ -20,8 +20,9 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::json;
 use tokio::sync::Mutex as TokioMutex;
 
+use crate::brake::By;
 use crate::confirm::{Subject, Try, Yes};
-use crate::daemon::{SharedState, launch};
+use crate::daemon::{SharedState, launch_by};
 use crate::trace;
 
 const PATIENCE: Duration = Duration::from_millis(300);
@@ -722,14 +723,14 @@ async fn waits_for(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, ask: impl 
 }
 
 /// Does what [`request`] found. The answer is what the user reads.
-pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, request: Request) -> Result<Told, Told> {
+pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, by: By, request: Request) -> Result<Told, Told> {
     let home = crate::daemon::home();
     if home.as_os_str().is_empty() {
         return Err("Não sei qual é a sua pasta pessoal.".to_string().into());
     }
     let (name, seen) = match request {
         Request::Page(page) => {
-            launch(shared, epoch, ("lume-settings", None), &[page.into()], (None, None), || Ok(())).await?;
+            launch_by(shared, epoch, by, ("lume-settings", None), &[page.into()], (None, None), || Ok(())).await?;
             return Ok("Abri as configurações nessa página.".to_string().into());
         }
         Request::Nothing => return Ok("Certo, não abri nada.".to_string().into()),
@@ -762,7 +763,7 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
             Err(Told { user: question, model })
         }
         Next::Open(found) => {
-            let done = start(shared, epoch, &found, &way(&found).await?, (None, None)).await?;
+            let done = start(shared, epoch, by, &found, &way(&found).await?, (None, None)).await?;
             Ok(opened(done, &seen, &found, &home))
         }
         Next::Ask(found) => {
@@ -775,7 +776,7 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
                     if yes.is_none() {
                         return Ok(Try::Asks(asks));
                     }
-                    start(shared, epoch, found, way, (Some(&asks), yes.as_ref())).await.map(Try::Done)
+                    start(shared, epoch, by, found, way, (Some(&asks), yes.as_ref())).await.map(Try::Done)
                 }
             });
             Ok(done.await?.into())
@@ -934,9 +935,9 @@ fn of_lumeos(mime: &str, path: &str) -> Option<Way> {
 }
 
 /// Opens it, if it is still what was looked at.
-async fn start(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, found: &Found, (bin, args, with): &Way, asked: (Option<&Subject>, Option<&Yes>)) -> Result<String, String> {
+async fn start(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, by: By, found: &Found, (bin, args, with): &Way, asked: (Option<&Subject>, Option<&Yes>)) -> Result<String, String> {
     let still = || if found.is_still() { Ok(()) } else { Err(CHANGED.to_string()) };
-    launch(shared, epoch, (bin, None), args, asked, still).await?;
+    launch_by(shared, epoch, by, (bin, None), args, asked, still).await?;
     Ok(format!("Abri {} com {with}.", called(found)))
 }
 
@@ -1825,7 +1826,7 @@ mod tests {
                 // each is a new request, and opens nothing by itself
                 ("abre o menu Editar", false), ("não, o menu", true), ("não quero o menu", false), ("um menu bonito", false), ("abre um arquivo", false), ("o menu?", false),
             ] {
-                let why = runtime.block_on(open(&shared, 0, either.clone())).unwrap_err();
+                let why = runtime.block_on(open(&shared, 0, By::Old, either.clone())).unwrap_err();
                 assert!(why.user.contains("Qual abro? 1) ") && why.user.ends_with("; 2) o menu ou programa") && is_said_to_the_user(&why.user), "{why:?}");
                 assert!(!why.model.contains("Documents") && !why.model.contains("Pictures"), "{why:?}");
                 let mut st = runtime.block_on(shared.lock());
@@ -1835,10 +1836,10 @@ mod tests {
                 assert_eq!(file == Some(Request::Nothing), ["não quero o menu", "nenhum dos dois"].contains(&answer), "{answer}: {file:?}");
             }
             // stopped before it was asked: there is nothing to answer
-            assert_eq!(runtime.block_on(open(&shared, 7, either.clone())).unwrap_err().user, crate::daemon::STOPPED);
+            assert_eq!(runtime.block_on(open(&shared, 7, By::Old, either.clone())).unwrap_err().user, crate::daemon::STOPPED);
             assert!(runtime.block_on(shared.lock()).name_asked.take(Instant::now()).is_none());
             // too late, and once
-            runtime.block_on(open(&shared, 0, either.clone())).unwrap_err();
+            runtime.block_on(open(&shared, 0, By::Old, either.clone())).unwrap_err();
             let mut st = runtime.block_on(shared.lock());
             assert_eq!(st.name_asked.other("o menu", Instant::now() + Duration::from_secs(31)), None);
             assert_eq!(st.name_asked.other("o menu", Instant::now()), None);
@@ -1864,14 +1865,14 @@ mod tests {
         let shared = Arc::new(TokioMutex::new(st));
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         // the search has 300 ms, and the machine of the tests may be busy
-        let mut tries = (0..20).map(|_| runtime.block_on(open(&shared, 0, Request::Name("ata.pdf".into(), Wanted::Either))).unwrap_err());
+        let mut tries = (0..20).map(|_| runtime.block_on(open(&shared, 0, By::Old, Request::Name("ata.pdf".into(), Wanted::Either))).unwrap_err());
         let why = tries.find(|why| why.user.contains("Achei 2")).unwrap();
         // and nothing is opened, nor said to have failed, for a no
-        assert_eq!(runtime.block_on(open(&shared, 0, Request::Nothing)), Ok(Told::from("Certo, não abri nada.".to_string())));
+        assert_eq!(runtime.block_on(open(&shared, 0, By::Old, Request::Nothing)), Ok(Told::from("Certo, não abri nada.".to_string())));
         let waits = || runtime.block_on(shared.lock()).name_asked.take(Instant::now()).is_some();
         assert!(waits(), "the answer is waited for");
         // stopped before it was asked
-        assert!((0..20).any(|_| runtime.block_on(open(&shared, 7, Request::Name("ata.pdf".into(), Wanted::Either))).unwrap_err().user == crate::daemon::STOPPED));
+        assert!((0..20).any(|_| runtime.block_on(open(&shared, 7, By::Old, Request::Name("ata.pdf".into(), Wanted::Either))).unwrap_err().user == crate::daemon::STOPPED));
         assert!(!waits(), "and no answer is waited for");
         crate::daemon::tests::HOME.set(None);
         assert!(why.user.contains("Divorcio") && why.user.contains("Contas"), "{why:?}");

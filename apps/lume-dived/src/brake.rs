@@ -31,6 +31,7 @@ use crate::daemon::{
 };
 use crate::glide::Halt;
 use crate::lumeos_apps::{is_same_picture, keeps_the_text};
+use crate::porta::Passe;
 use crate::risk::is_window_asked_for;
 use crate::scene::Element;
 use crate::terminals;
@@ -89,10 +90,16 @@ pub(crate) enum Action<'a> {
     Shortcut(&'a WmAction, Option<&'a Yes>),
     /// An app opens: which one is for `open.rs`. With what the user has to be asked about it, and their yes.
     Open(Option<&'a Subject>, Option<&'a Yes>),
-    /// A window action of the direct way, which asks nothing: what is not saved is for the app to ask about.
-    Direct(&'a WmAction),
-    /// A program of the system runs to its end, see `sistema.rs`. It opens no window.
-    Program,
+    /// The window that the user was asked about comes to the front again, for the HUD had the keyboard.
+    Back(&'a WmAction),
+    /// A window action of the direct way, by the pass of that act: `porta.rs` looked at the screen, and asked when it had to.
+    Direct(&'a WmAction, &'a Passe),
+    /// The same for an app that opens.
+    Opens(Option<&'a Subject>, Option<&'a Yes>, &'a Passe),
+    /// The same for a program of the system that runs to its end, see `sistema.rs`. It opens no window.
+    Program(&'a Passe),
+    /// A program of the system that only tells something, and changes nothing.
+    Reads,
     /// The app does it itself, asked through the accessibility tree.
     Element {
         /// For the rules of the field and of its risk.
@@ -112,6 +119,18 @@ pub(crate) enum Touch {
     /// It scrolls into view.
     Reveal,
 }
+
+/// Which Dive opens something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum By {
+    /// The one of before: its shortcuts, its plans and the tools of its models.
+    Old,
+    Direct,
+}
+
+/// Why nothing goes out by a way of the Dive of before.
+pub(crate) const OLD_WAY: &str = "refused: this way of acting is closed, and only what the user asks for in the window of Lume Dive is done. \
+     Tell them what to do instead of doing it";
 
 #[derive(Debug, Clone)]
 pub(crate) struct Brake {
@@ -395,6 +414,9 @@ impl Brake {
     fn decide(&self, st: &mut SharedState, action: &Action<'_>, looked: &[terminals::Looked]) -> Result<Admitted, String> {
         // 1 and 2: the Dive is on, it may act, nobody stopped the task, and Esc twice would be heard.
         may_go(st, self.epoch)?;
+        if is_of_before(action) && !crate::onde::the_old_may_act() {
+            return Err(OLD_WAY.into());
+        }
         // 3. The window and its program. First whether a menu may be anywhere: where it is matters to every other rule.
         if let Some((id, false)) = acts_on(action)
             && st.menu_in_doubt(id, self.epoch)
@@ -439,8 +461,9 @@ impl Brake {
             }
             Action::Window(action, yes) => confirm::allows(confirm::closing(st, action, false)?.as_ref(), *yes)?,
             Action::Shortcut(action, yes) => confirm::allows(confirm::closing(st, action, true)?.as_ref(), *yes)?,
-            Action::Open(asks, yes) => confirm::allows(*asks, *yes)?,
-            Action::Lease | Action::Input { .. } | Action::Aim { .. } | Action::Element { .. } | Action::Direct(..) | Action::Program => {}
+            Action::Open(asks, yes) | Action::Opens(asks, yes, _) => confirm::allows(*asks, *yes)?,
+            Action::Back(action) if !matches!(action, WmAction::FocusWindow { .. }) => return Err("refused: a window only comes back to the front".into()),
+            Action::Lease | Action::Input { .. } | Action::Aim { .. } | Action::Element { .. } | Action::Back(..) | Action::Direct(..) | Action::Program(..) | Action::Reads => {}
         }
         //
         // The state is locked from 1 to here and nothing waits, so 2 and 3 still hold for what 4
@@ -457,26 +480,26 @@ impl Brake {
             }
         }
         match action {
-            Action::Window(..) | Action::Shortcut(..) | Action::Open(..) | Action::Direct(..) => st.asks_for_a_window(false),
-            Action::Program | Action::Lease | Action::Input { .. } | Action::Aim { .. } | Action::Seen { .. } | Action::Element { .. } => {}
+            Action::Window(..) | Action::Shortcut(..) | Action::Open(..) | Action::Opens(..) | Action::Back(..) | Action::Direct(..) => st.asks_for_a_window(false),
+            Action::Program(..) | Action::Reads | Action::Lease | Action::Input { .. } | Action::Aim { .. } | Action::Seen { .. } | Action::Element { .. } => {}
         }
         if let Some((id, true)) = acts_on(action).filter(|_| !matches!(action, Action::Window(WmAction::ToggleFloat { .. } | WmAction::ToggleFullscreen { .. }, _))) {
             st.puts_away(id);
         }
-        if let Action::Direct(WmAction::CloseWindow { id } | WmAction::MinimizeWindow { id } | WmAction::MoveWindowToWorkspace { id, .. } | WmAction::MoveWindowToOutput { id, .. }) = action {
+        if let Action::Direct(WmAction::CloseWindow { id } | WmAction::MinimizeWindow { id } | WmAction::MoveWindowToWorkspace { id, .. } | WmAction::MoveWindowToOutput { id, .. }, _) = action {
             st.puts_away(id);
         }
         match action {
-            Action::Lease | Action::Aim { .. } | Action::Program => {}
+            Action::Lease | Action::Aim { .. } | Action::Program(..) | Action::Reads => {}
             Action::Input { only, .. } | Action::Seen { only, .. } => st.acts(Brings::This(only.id.clone())),
             Action::Element { on, .. } => st.acts(Brings::This((*on).into())),
-            Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }, _) | Action::Direct(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => {
+            Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }, _) | Action::Direct(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }, _) | Action::Back(WmAction::FocusWindow { id }) => {
                 st.goes_to(id);
                 st.acts(Brings::This(id.clone()));
             }
             Action::Window(WmAction::FocusWorkspace { id }, _) => st.acts(Brings::Desktop(*id)),
-            Action::Window(..) | Action::Shortcut(..) | Action::Direct(..) => st.acts(Brings::Any),
-            Action::Open(..) => st.acts(Brings::Opened { bin: String::new(), site: None }),
+            Action::Window(..) | Action::Shortcut(..) | Action::Back(..) | Action::Direct(..) => st.acts(Brings::Any),
+            Action::Open(..) | Action::Opens(..) => st.acts(Brings::Opened { bin: String::new(), site: None }),
         }
         let closes_menu = escapes(&ops) && menu_owner(&st.wm_state).is_some();
         Ok(Admitted { brake: self.clone(), ops, closes_menu, turn: st.lease_turn(), needs_a_turn: st.needs_a_turn(), comp: st.comp.clone() })
@@ -537,9 +560,22 @@ fn acts_on<'a>(action: &Action<'a>) -> Option<(&'a str, bool)> {
         )
         | Action::Shortcut(..)
         | Action::Lease
+        | Action::Back(..)
         | Action::Direct(..)
-        | Action::Program
-        | Action::Open(..) => None,
+        | Action::Program(..)
+        | Action::Reads
+        | Action::Open(..)
+        | Action::Opens(..) => None,
+    }
+}
+
+/// Whether `action` is of the Dive of before the direct one, which nobody asks about what is on the screen as `porta.rs` does. Without a `_`: an
+/// action that comes later has to say so here, and then goes into `each_of_before` of the tests.
+fn is_of_before(action: &Action<'_>) -> bool {
+    match action {
+        Action::Input { .. } | Action::Aim { .. } | Action::Seen { .. } | Action::Window(..) | Action::Shortcut(..) | Action::Open(..) | Action::Element { .. } => true,
+        // The controls send nothing by themselves, and what comes back was in front already.
+        Action::Lease | Action::Back(..) | Action::Direct(..) | Action::Opens(..) | Action::Program(..) | Action::Reads => false,
     }
 }
 
@@ -580,7 +616,7 @@ fn batch_of<'a>(action: &Action<'a>) -> Option<(&'a [DiveInputOp], &'a Pinned)> 
     match action {
         Action::Input { ops, only } | Action::Aim { ops, only } | Action::Seen { ops, only, .. } => Some((ops, only)),
         // No `_`: an action that comes later has to say here whether it is input, and then goes into `each_input` of the tests.
-        Action::Lease | Action::Window(..) | Action::Shortcut(..) | Action::Open(..) | Action::Direct(..) | Action::Program | Action::Element { .. } => None,
+        Action::Lease | Action::Window(..) | Action::Shortcut(..) | Action::Open(..) | Action::Opens(..) | Action::Back(..) | Action::Direct(..) | Action::Program(..) | Action::Reads | Action::Element { .. } => None,
     }
 }
 
@@ -588,7 +624,7 @@ fn batch_of<'a>(action: &Action<'a>) -> Option<(&'a [DiveInputOp], &'a Pinned)> 
 fn goes_out<'a>(action: &Action<'a>) -> Option<&'a [DiveInputOp]> {
     match action {
         Action::Input { ops, .. } | Action::Seen { ops, .. } => Some(ops),
-        Action::Lease | Action::Aim { .. } | Action::Window(..) | Action::Shortcut(..) | Action::Open(..) | Action::Direct(..) | Action::Program | Action::Element { .. } => None,
+        Action::Lease | Action::Aim { .. } | Action::Window(..) | Action::Shortcut(..) | Action::Open(..) | Action::Opens(..) | Action::Back(..) | Action::Direct(..) | Action::Program(..) | Action::Reads | Action::Element { .. } => None,
     }
 }
 
@@ -654,8 +690,8 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<(Vec<DiveInputOp>,
         Action::Window(action, _) | Action::Shortcut(action, _) if !is_allowed_window_action(action) => {
             Err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows".into())
         }
-        Action::Direct(action) if !is_allowed_window_action(action) && !matches!(action, WmAction::MoveWindowToOutput { .. }) => Err("the direct Dive takes no such action to lume-comp".into()),
-        Action::Window(action, _) => shows_a_terminal(&st.wm_state, action).map_or(nothing, |why| Err(why.into())),
+        Action::Direct(action, _) if !is_allowed_window_action(action) && !matches!(action, WmAction::MoveWindowToOutput { .. }) => Err("the direct Dive takes no such action to lume-comp".into()),
+        Action::Window(action, _) | Action::Back(action) => shows_a_terminal(&st.wm_state, action).map_or(nothing, |why| Err(why.into())),
         Action::Element { on, touch, .. } => {
             let wm = &st.wm_state;
             // Without one nobody knows which window the element is of.
@@ -674,7 +710,7 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<(Vec<DiveInputOp>,
                 None => nothing,
             }
         }
-        Action::Lease | Action::Shortcut(..) | Action::Open(..) | Action::Direct(..) | Action::Program => nothing,
+        Action::Lease | Action::Shortcut(..) | Action::Open(..) | Action::Opens(..) | Action::Direct(..) | Action::Program(..) | Action::Reads => nothing,
     }
 }
 

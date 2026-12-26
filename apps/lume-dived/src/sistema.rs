@@ -19,10 +19,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
 
-use crate::brake::{Action, Brake};
+use crate::brake::{Action, Brake, By};
 use crate::daemon::{self, STOPPED, SharedState, halted, in_front, in_task, refresh_windows};
 use crate::direct::Allowed;
-use crate::porta::{self, Vai};
+use crate::porta::{self, Passe, Vai};
 use crate::router::normalize_pt;
 use crate::{trace, trava};
 
@@ -264,7 +264,12 @@ struct Hands<'a> {
 
 impl Hands<'_> {
     /// Runs a program to its end, for no longer than `limit`.
-    async fn run(self, bin: &str, args: &[&str], limit: Duration) -> Result<Ran, String> {
+    async fn run(self, bin: &str, args: &[&str], limit: Duration, passe: Option<&Passe>) -> Result<Ran, String> {
+        let action = match passe {
+            Some(passe) => Action::Program(passe),
+            None if only_tells(bin, args) => Action::Reads,
+            None => return Err(format!("não foi feito: «{bin}» muda alguma coisa, e nada o deixou passar")),
+        };
         let known = place().programs.map_or_else(|| bin.to_string(), |dir| dir.join(bin).to_string_lossy().into_owned());
         if !(if known.contains('/') { Path::new(&known).is_file() } else { daemon::command_exists(&known) }) {
             return Err(format!("o programa «{bin}» não está instalado"));
@@ -280,7 +285,7 @@ impl Hands<'_> {
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
-        let admitted = Brake::admit(self.shared, &Action::Program).await?;
+        let admitted = Brake::admit(self.shared, &action).await?;
         let mut child = admitted.clear().await?.start(&mut cmd)?;
         let mut family = Family(child.id().and_then(|pid| Pid::from_raw(pid as i32)));
         daemon::delivered();
@@ -344,8 +349,8 @@ impl Hands<'_> {
 
     /// Asks lume-comp for it.
     async fn send(self, action: WmAction) -> Result<(), String> {
-        let _passe = porta::passes(self.shared, &Vai::Janela(&action)).await?;
-        let admitted = Brake::admit(self.shared, &Action::Direct(&action)).await?;
+        let passe = porta::passes(self.shared, &Vai::Janela(&action)).await?;
+        let admitted = Brake::admit(self.shared, &Action::Direct(&action, &passe)).await?;
         admitted.brake.check()?;
         self.shared.lock().await.went_out();
         daemon::delivered();
@@ -431,10 +436,10 @@ impl Hands<'_> {
         if !others.is_empty() {
             return Err(format!("o mesmo programa tem outras janelas, que fechariam junto: {}", others.join("; ")));
         }
-        let _passe = porta::passes(self.shared, &Vai::Mata { janelas: &found }).await?;
+        let passe = porta::passes(self.shared, &Vai::Mata { janelas: &found }).await?;
         let pids: Vec<Pid> = pids.into_iter().filter_map(|pid| Pid::from_raw(pid as i32)).collect();
         for signal in [Signal::TERM, Signal::KILL] {
-            let clear = Brake::admit(self.shared, &Action::Program).await?.clear().await?;
+            let clear = Brake::admit(self.shared, &Action::Program(&passe)).await?.clear().await?;
             clear.touch(async { pids.iter().for_each(|&pid| { let _ = kill_process(pid, signal); }) }).await?;
             let end = Instant::now() + Duration::from_millis(1500);
             while Instant::now() < end {
@@ -463,8 +468,8 @@ impl Hands<'_> {
             return Ok(format!("«{title}» já estava em {output}"));
         }
         let action = WmAction::MoveWindowToOutput { id: window.id.clone(), output: output.clone() };
-        let _passe = porta::passes(self.shared, &Vai::Janela(&action)).await?;
-        let admitted = Brake::admit(self.shared, &Action::Direct(&action)).await?;
+        let passe = porta::passes(self.shared, &Vai::Janela(&action)).await?;
+        let admitted = Brake::admit(self.shared, &Action::Direct(&action, &passe)).await?;
         match admitted.window_to_output(&window.id, &output).await {
             Ok(there) => {
                 daemon::delivered();
@@ -499,7 +504,7 @@ impl Hands<'_> {
         let before: HashSet<String> = self.windows().await?.windows.into_iter().map(|w| w.id).collect();
         // An app may be no more than a page: `firefox https://…`, or `--app=https://…`.
         let site = args.iter().find_map(|word| page_in(word)).or(Some(with).filter(|with| with.starts_with("http")));
-        daemon::launch(self.shared, self.epoch, (&bin, site), &args, (None, None), || Ok(())).await?;
+        daemon::launch_by(self.shared, self.epoch, By::Direct, (&bin, site), &args, (None, None), || Ok(())).await?;
         let also = if also.is_empty() { String::new() } else { format!(". Parecidos: {}", also.join("; ")) };
         let is_new = |wm: &WmState| wm.windows.iter().any(|w| !before.contains(&w.id) && !is_the_dive(w));
         if self.until(WINDOW_WITHIN, is_new).await? {
@@ -531,14 +536,14 @@ impl Hands<'_> {
         let panel = panel.ok_or(NO_BRIGHTNESS)?;
         let before = level_of(&panel).ok_or("não consegui ler o brilho da tela")?;
         let aim = wanted.from(before);
-        let _passe = porta::passes(self.shared, &Vai::Brilho).await?;
-        let ran = self.run("brightnessctl", &["set", &format!("{aim}%"), "-q"], Duration::from_secs(2)).await?;
+        let passe = porta::passes(self.shared, &Vai::Brilho).await?;
+        let ran = self.run("brightnessctl", &["set", &format!("{aim}%"), "-q"], Duration::from_secs(2), Some(&passe)).await?;
         told(before, aim, level_of(&panel), &ran, "")
     }
 
     /// The bus and the name of the monitor that is meant.
     async fn monitor(self, said: &str, here: &str) -> Result<(String, String), String> {
-        let ran = self.run("ddcutil", &["detect", "--brief"], Duration::from_secs(6)).await?;
+        let ran = self.run("ddcutil", &["detect", "--brief"], Duration::from_secs(6), None).await?;
         let all = monitors_in(&ran.said);
         let wanted = normalize_pt(if said.is_empty() { here } else { said });
         let named = all.iter().find(|m| normalize_pt(&m.connector) == wanted || normalize_pt(&m.name).contains(&wanted));
@@ -552,11 +557,11 @@ impl Hands<'_> {
     }
 
     async fn set_monitor(self, bus: &str, name: &str, wanted: Level) -> Result<String, String> {
-        let read = async || self.run("ddcutil", &["getvcp", "10", "--bus", bus, "--brief"], Duration::from_secs(3)).await.map(|ran| vcp_in(&ran.said));
+        let read = async || self.run("ddcutil", &["getvcp", "10", "--bus", bus, "--brief"], Duration::from_secs(3), None).await.map(|ran| vcp_in(&ran.said));
         let before = read().await?.ok_or_else(|| format!("não consegui ler o brilho de {name}"))?;
         let aim = wanted.from(before);
-        let _passe = porta::passes(self.shared, &Vai::Brilho).await?;
-        let ran = self.run("ddcutil", &["setvcp", "10", &aim.to_string(), "--bus", bus], Duration::from_secs(3)).await?;
+        let passe = porta::passes(self.shared, &Vai::Brilho).await?;
+        let ran = self.run("ddcutil", &["setvcp", "10", &aim.to_string(), "--bus", bus], Duration::from_secs(3), Some(&passe)).await?;
         told(before, aim, read().await?, &ran, &format!(" em {name}"))
     }
 }
@@ -585,6 +590,11 @@ fn output_of(wm: &WmState, window: &WmWindow, said: &str) -> Result<String, Stri
 }
 
 const NO_BRIGHTNESS: &str = "não há brilho para ajustar nesta máquina";
+
+/// Whether it is one of the two questions about the brightness of a monitor. Whatever else runs changes something, and takes a pass.
+fn only_tells(bin: &str, args: &[&str]) -> bool {
+    bin == "ddcutil" && matches!(args.first(), Some(&("detect" | "getvcp")))
+}
 
 /// Whether that program can start here.
 fn is_here(bin: &str) -> bool {
@@ -1337,8 +1347,9 @@ pub(crate) mod tests {
         let (sock, _) = fake_comp("sistema-ends", "ok");
         let shared = acting(&sock);
         let epoch = shared.lock().await.halt.load(Ordering::Acquire);
+        let passe = porta::passes(&shared, &Vai::Brilho).await.unwrap();
         let by = Hands { shared: &shared, epoch };
-        let late = in_task(epoch, by.run("slow", &[], Duration::from_millis(700))).await.unwrap_err();
+        let late = in_task(epoch, by.run("slow", &[], Duration::from_millis(700), Some(&passe))).await.unwrap_err();
         assert!(late.contains("«slow» não terminou"), "{late}");
         gone("late").await;
         let stops = async {
@@ -1349,13 +1360,27 @@ pub(crate) mod tests {
             shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
             Instant::now()
         };
-        let (ended, stopped) = tokio::join!(async { (in_task(epoch, by.run("slow", &[], Duration::from_secs(30))).await, Instant::now()) }, stops);
+        let (ended, stopped) = tokio::join!(async { (in_task(epoch, by.run("slow", &[], Duration::from_secs(30), Some(&passe))).await, Instant::now()) }, stops);
         assert_eq!(ended.0.unwrap_err(), STOPPED);
         assert!(ended.1.saturating_duration_since(stopped) < Duration::from_millis(500));
         gone("stopped").await;
         // And nothing of that task begins any more.
-        assert_eq!(in_task(epoch, by.run("slow", &[], Duration::from_secs(1))).await.unwrap_err(), STOPPED);
+        assert_eq!(in_task(epoch, by.run("slow", &[], Duration::from_secs(1), Some(&passe))).await.unwrap_err(), STOPPED);
         assert!(!dir.join("own").exists());
+    }
+
+    /// What changes something needs the pass of its act, and only the two questions about a monitor go without.
+    #[tokio::test]
+    async fn a_program_that_changes_something_does_not_run_without_a_pass() {
+        let dir = system("no-pass", &[("brightnessctl", "touch ran"), ("ddcutil", "touch ran")]);
+        let (sock, _) = fake_comp("sistema-no-pass", "ok");
+        let shared = acting(&sock);
+        let by = Hands { shared: &shared, epoch: shared.lock().await.halt.load(Ordering::Acquire) };
+        for (bin, args) in [("brightnessctl", &["set", "5%"][..]), ("ddcutil", &["setvcp", "10", "5"]), ("ddcutil", &[]), ("brightnessctl", &["getvcp"])] {
+            assert!(by.run(bin, args, Duration::from_secs(5), None).await.is_err_and(|why| why.contains("nada o deixou passar")), "{bin} {args:?}");
+            assert!(!dir.join("ran").exists(), "{bin} {args:?}");
+        }
+        assert!(by.run("ddcutil", &["detect"], Duration::from_secs(5), None).await.is_ok() && dir.join("ran").exists());
     }
 
     #[tokio::test]
@@ -1364,7 +1389,8 @@ pub(crate) mod tests {
         let (sock, _) = fake_comp("sistema-env", "ok");
         let shared = acting(&sock);
         let epoch = shared.lock().await.halt.load(Ordering::Acquire);
-        let said = in_task(epoch, Hands { shared: &shared, epoch }.run("tells", &["$HOME; echo a b"], Duration::from_secs(5))).await.unwrap().said;
+        let passe = porta::passes(&shared, &Vai::Brilho).await.unwrap();
+        let said = in_task(epoch, Hands { shared: &shared, epoch }.run("tells", &["$HOME; echo a b"], Duration::from_secs(5), Some(&passe))).await.unwrap().said;
         let mut lines: Vec<&str> = said.lines().collect();
         assert_eq!(lines.pop(), Some("$HOME; echo a b"), "an argument is one, whatever is in it");
         let own = ["PWD", "OLDPWD", "SHLVL", "_"];
