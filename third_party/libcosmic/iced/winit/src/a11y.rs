@@ -338,6 +338,27 @@ mod tests {
         assert_ne!(reading(&again), reading(&first));
     }
 
+    /// Whoever asks again finds what did not change by the number it had, and
+    /// by an old one nobody.
+    #[test]
+    fn off_and_on_keeps_what_is_the_same_and_only_that() {
+        let (mut said, id) = open();
+        said.turn(true);
+        let button = |update: Option<TreeUpdate>| update.unwrap().nodes[1].0;
+        let first = button(said.tell(id, &W, tree(&[2])));
+        said.turn(false);
+        said.turn(true);
+        assert_eq!(button(said.tell(id, &W, tree(&[2]))), first);
+        // Changed while nobody looked, and back: another, and the old is no one.
+        let _ = said.tell(id, &W, tree(&[2, 3]));
+        said.turn(false);
+        said.turn(true);
+        let now = button(said.tell(id, &W, tree(&[2])));
+        assert_ne!(now, first);
+        assert_eq!(said.whose(id, &W, tree(&[2]), first), None);
+        assert_eq!(said.whose(id, &W, tree(&[2]), now), Some(NodeId(2)));
+    }
+
     /// A program that draws itself larger is clicked where it is seen.
     #[test]
     fn places_are_in_the_points_of_the_surface() {

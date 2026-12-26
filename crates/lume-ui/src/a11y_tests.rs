@@ -162,6 +162,50 @@ fn a_window_knows_whether_all_of_it_is_told() {
     };
     let with = |other: Element<'static, &'static str>| widget::scrollable(widget::column::with_children(vec![block("save"), other])).into();
     assert!(!is_partial(with(widget::Space::new().height(10).into())));
-    // It says nothing of itself yet (25/12): when it does, take another here.
-    assert!(is_partial(with(widget::text_input("name", "").into())));
+    // It says nothing of itself yet (26/12): when it does, take another here.
+    assert!(is_partial(with(cosmic::iced::widget::progress_bar(0.0..=1.0, 0.5).into())));
+}
+
+/// Every node of the window but the window.
+fn nodes<'a>(view: Element<'a, &'static str>) -> Vec<Node> {
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+    let mut ui = UserInterface::build(view, Size::new(300.0, 100.0), Cache::default(), &mut renderer);
+    let (tree, focus) = ui.a11y_described(&renderer, mouse::Cursor::Unavailable).unwrap();
+    assert!(!tree.is_partial());
+    described(NodeId(9_000_000_000), "w", (300.0, 100.0), tree, focus.as_ref()).unwrap().nodes.into_iter().skip(1).map(|(_, n)| n).collect()
+}
+
+#[test]
+fn a_field_tells_what_it_is_and_never_what_is_written() {
+    let plain = nodes(widget::text_input("Search files", "my diary").on_input(|_| "typed").into());
+    let secret = nodes(widget::secure_input("Password", "hunter2", None, true).on_input(|_| "typed").into());
+    // With the eye open it is a password no less.
+    let shown = nodes(widget::secure_input("Password", "hunter2", Some("eye"), false).on_input(|_| "typed").into());
+    assert_eq!((plain[0].role(), plain[0].placeholder()), (Role::TextInput, Some("Search files")));
+    assert!(plain[0].supports_action(Action::Focus) && !plain[0].supports_action(Action::Click));
+    assert!(!plain[0].is_disabled() && !plain[0].is_read_only());
+    assert_eq!((secret[0].role(), secret[0].placeholder()), (Role::PasswordInput, Some("Password")));
+    assert_eq!(shown[0].role(), Role::PasswordInput);
+    for all in [plain, secret, shown] {
+        let all = format!("{all:?}");
+        assert!(!all.contains("diary") && !all.contains("hunter2"), "{all}");
+    }
+    let off = nodes(widget::text_input("Name", "").into());
+    assert!(off[0].is_disabled());
+}
+
+#[test]
+fn a_switch_tells_whether_it_is_on_and_a_click_turns_it() {
+    use cosmic::iced_accessibility::accesskit::Toggled;
+    let switch = |on: bool| widget::toggler(on).on_toggle(|to| if to { "on" } else { "off" });
+    for (on, is, says) in [(true, Toggled::True, "off"), (false, Toggled::False, "on")] {
+        let all = nodes(switch(on).into());
+        assert_eq!((all[0].role(), all[0].toggled()), (Role::Switch, Some(is)));
+        let row = || widget::row::with_children(vec![switch(on).into(), named("save").on_press("save").into()]).into();
+        assert_eq!(asked(row(), 2, 0, Action::Click), [says]);
+        assert_eq!(asked(row(), 2, 1, Action::Click), ["save"]);
+    }
+    let off = nodes(widget::toggler(true).into());
+    assert!(off[0].is_disabled() && !off[0].supports_action(Action::Click));
 }

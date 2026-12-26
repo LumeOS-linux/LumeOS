@@ -133,7 +133,8 @@ where
                 .apply(crate::widget::container)
                 .padding(8)
                 .into(),
-        );
+        )
+        .secret();
     if hidden {
         input = input.password();
     }
@@ -190,6 +191,8 @@ pub struct TextInput<'a, Message> {
     placeholder: Cow<'a, str>,
     value: Value,
     is_secure: bool,
+    /// lume: what goes in it is a secret, also while it is shown.
+    is_secret: bool,
     is_editable_variant: bool,
     is_read_only: bool,
     select_on_focus: bool,
@@ -247,6 +250,7 @@ where
             placeholder: placeholder.into(),
             value: Value::new(v.as_ref()),
             is_secure: false,
+            is_secret: false,
             is_editable_variant: false,
             is_read_only: false,
             select_on_focus: false,
@@ -369,6 +373,14 @@ where
     #[inline]
     pub const fn password(mut self) -> Self {
         self.is_secure = true;
+        self
+    }
+
+    /// lume: what goes in it is a secret, whether or not it is shown now:
+    /// whoever reads the window is told it is a password.
+    #[inline]
+    pub const fn secret(mut self) -> Self {
+        self.is_secret = true;
         self
     }
 
@@ -1348,6 +1360,75 @@ where
             cursor_position,
             self.on_input.is_none() && !self.manage_value,
         )
+    }
+
+    /// lume: what the field is, never what is written in it.
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        tree: &Tree,
+        cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        use iced_accessibility::accesskit::{Action, Node, Rect, Role};
+        use iced_accessibility::{A11yNode, A11yTree};
+
+        // The picture of what is dragged, and no field.
+        if self.dnd_icon {
+            return A11yTree::unsaid();
+        }
+        let text_layout = self.text_layout(layout);
+        let Rectangle {
+            x,
+            y,
+            width,
+            height,
+        } = text_layout.bounds();
+
+        let mut node = Node::new(if self.is_secure || self.is_secret {
+            Role::PasswordInput
+        } else {
+            Role::TextInput
+        });
+        node.set_bounds(Rect::new(
+            x as f64,
+            y as f64,
+            (x + width) as f64,
+            (y + height) as f64,
+        ));
+        node.add_action(Action::Focus);
+        if let Some(label) = self.label.as_deref() {
+            node.set_label(label);
+        }
+        if !self.placeholder.is_empty() {
+            node.set_placeholder(self.placeholder.as_ref());
+        }
+        if let Some(helper) = self.helper_text.as_deref() {
+            node.set_description(helper);
+        }
+        if self.on_input.is_none() && !self.manage_value {
+            node.set_disabled();
+        }
+        if tree.state.downcast_ref::<State>().is_read_only {
+            node.set_read_only();
+        }
+
+        // After the text, in the order they were made.
+        let icons = self.leading_icon.iter().chain(&self.trailing_icon);
+        let icons = A11yTree::join(
+            icons
+                .zip(&tree.children)
+                .zip(text_layout.children().skip(1))
+                .map(|((icon, tree), layout)| {
+                    // A click there is the field's own, whatever the icon is.
+                    if self.is_editable_variant {
+                        A11yTree::unsaid()
+                    } else {
+                        icon.as_widget().a11y_nodes(layout, tree, cursor)
+                    }
+                }),
+        );
+        A11yTree::node_with_child_tree(A11yNode::new(node, self.id.clone()), icons)
     }
 
     #[inline]

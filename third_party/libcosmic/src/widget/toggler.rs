@@ -276,8 +276,54 @@ impl<'a, Message> Widget<Message, crate::Theme, crate::Renderer> for Toggler<'a,
                     shell.request_redraw();
                 }
             }
+            #[cfg(feature = "a11y")]
+            Event::A11y(id, iced_accessibility::accesskit::ActionRequest { action, .. })
+                if iced_core::id::IdEq::eq(&self.id, id) =>
+            {
+                if matches!(action, iced_accessibility::accesskit::Action::Click) {
+                    shell.publish((on_toggle)(!self.is_toggled));
+                    state.anim.changed(self.duration);
+                    state.prev_toggled = !self.is_toggled;
+                }
+                shell.capture_event();
+            }
             _ => {}
         }
+    }
+
+    /// lume: a switch, on or off, that a click changes.
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        _tree: &Tree,
+        _cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        use iced_accessibility::accesskit::{Action, Node, Rect, Role, Toggled};
+
+        let Rectangle {
+            x,
+            y,
+            width,
+            height,
+        } = layout.bounds();
+        let mut node = Node::new(Role::Switch);
+        node.set_bounds(Rect::new(
+            x as f64,
+            y as f64,
+            (x + width) as f64,
+            (y + height) as f64,
+        ));
+        if let Some(label) = self.label.as_deref() {
+            node.set_label(label);
+        }
+        node.set_toggled(Toggled::from(self.is_toggled));
+        if self.on_toggle.is_some() {
+            node.add_action(Action::Click);
+        } else {
+            node.set_disabled();
+        }
+        iced_accessibility::A11yTree::leaf(node, self.id.clone())
     }
 
     fn mouse_interaction(

@@ -295,6 +295,21 @@ mod tests {
         assert!(twice[0].0 != twice[1].0 && twice.iter().all(|t| t.0 != first[1].0));
     }
 
+    /// The price of it: beside a clock, what has no name is another at every
+    /// tick, and what was asked of it is lost. With a name it is the same.
+    #[test]
+    fn beside_words_that_change_only_a_name_lasts() {
+        let clock = |time: &str| node(Role::Label, time, Id::from(PLACES + 1));
+        let mut w = Window::new();
+        let mut at = |time: &str, id: Id| {
+            let button = node(Role::Button, "Pause", id);
+            w.say(A11yTree::join([clock(time), button].into_iter()))[0].0
+        };
+        let placed = || Id::from(PLACES + 2);
+        assert_ne!(at("0:01", placed()), at("0:02", placed()));
+        assert_eq!(at("0:03", Id::new("pause")), at("0:04", Id::new("pause")));
+    }
+
     fn told(all: &[(u64, u64)]) -> Vec<u64> {
         all.iter().map(|(told, _)| *told).collect()
     }

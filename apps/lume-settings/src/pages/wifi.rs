@@ -1072,6 +1072,7 @@ impl Page {
             .on_submit(|_| Msg::SubmitPassword)
             .on_copy(|text| Msg::CopyTyped(Secret::new(text)))
             .width(Length::Fill);
+        let input = input.secret();
         if self.draws_secret() { input } else { input.password() }
     }
 
