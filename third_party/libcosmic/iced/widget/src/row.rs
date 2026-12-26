@@ -404,19 +404,16 @@ where
         state: &Tree,
         out: &mut Vec<iced_accessibility::Over>,
     ) {
-        
-            self.children
-                .iter()
-                .zip(layout.children())
-                .zip(state.children.iter())
-                .map(|((c, c_layout), state)| {
-                    c.as_widget().a11y_covers(
-                        c_layout.with_virtual_offset(layout.virtual_offset()),
-                        state,
-                        out,
-                    )
-                })
-        .for_each(drop);
+        let vo = layout.virtual_offset();
+        for ((child, layout), state) in
+            self.children.iter().zip(layout.children()).zip(&state.children)
+        {
+            child.as_widget().a11y_covers(
+                layout.with_virtual_offset(vo),
+                state,
+                out,
+            );
+        }
     }
 
     fn drag_destinations(

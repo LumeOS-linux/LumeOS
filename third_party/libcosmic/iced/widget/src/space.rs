@@ -96,9 +96,8 @@ where
         &self,
         _layout: Layout<'_>,
         _state: &Tree,
-        out: &mut Vec<iced_accessibility::Over>,
+        _out: &mut Vec<iced_accessibility::Over>,
     ) {
-
     }
 
     fn draw(

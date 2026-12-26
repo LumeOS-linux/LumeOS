@@ -343,7 +343,7 @@ where
     ) {
         self.content
             .as_widget()
-            .a11y_covers(layout, &tree.children[0], out)
+            .a11y_covers(layout, &tree.children[0], out);
     }
 
     fn overlay<'b>(

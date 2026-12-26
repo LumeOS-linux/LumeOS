@@ -424,7 +424,7 @@ where
                         action,
                         iced_accessibility::accesskit::Action::Click
                     ))
-                .then(|| self.on_press.as_ref())
+                .then_some(self.on_press.as_ref())
                 {
                     state.is_pressed = false;
                     shell.publish(on_press.get());
