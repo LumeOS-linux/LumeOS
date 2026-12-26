@@ -636,4 +636,31 @@ mod tests {
         .await;
         assert!(!end.ok && end.lines.len() == 1 && end.has("pointer_click") == 0 && end.summary == SAYS_ALL && end.trips == 2, "{end:?}");
     }
+
+    /// A stroke of a drawing that they come into breaks off, and nothing is mended or taken back. Without them all of it goes out.
+    #[tokio::test]
+    async fn a_stroke_stops_at_the_hand_and_nothing_mends_it() {
+        for (name, nth) in [("stroke", 2), ("stroke-alone", 0)] {
+            let (sock, _seen) = fake_comp(&format!("mao-{name}-{COUNTS_HANDS}"), "ok");
+            let shared = acting(&sock);
+            let (path, went) = with_a_hand(&sock, when("dive_input", nth));
+            shared.lock().await.comp = lume_wm::lume_comp::LumeCompBackend::with_socket(path);
+            daemon::as_task(&shared, async {
+                let passe = crate::porta::passes(&shared, &crate::porta::Vai::Brilho).await.unwrap();
+                let points = [(100.0, 100.0), (300.0, 200.0), (500.0, 100.0)];
+                let (drew, _) = daemon::drag_direct(&shared, &points, None, "1", lume_wm::drag::Pace::SURE, &passe, De::Cena).await;
+                let undo = vec![DiveInputOp::KeyCombo { keys: vec!["Control_L".into(), "z".into()] }];
+                let (mended, _) = daemon::send_direct(&shared, undo, "1", &passe, De::Cena).await;
+                let went = went.lock().unwrap().clone();
+                let after = went.iter().skip_while(|one| *one != HAND).count();
+                if nth == 0 {
+                    assert!(drew.is_ok() && mended.is_ok() && went.len() > 5 && after == 0, "{drew:?} {mended:?} {went:?}");
+                } else {
+                    let ended = |went: &Result<(), String>| went.as_ref().is_err_and(|why| ends_with(why).is_some());
+                    assert!(ended(&drew) && ended(&mended) && after == 1, "{drew:?} {mended:?} {went:?}");
+                }
+            })
+            .await;
+        }
+    }
 }

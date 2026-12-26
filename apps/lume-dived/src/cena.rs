@@ -414,7 +414,8 @@ impl Cena {
                 }
                 Err(missed) => {
                     why = missed.why;
-                    if self.hand.is_stuck() {
+                    // Their hand on the board ends the drawing, with nothing taken back and nothing drawn again.
+                    if self.hand.is_stuck() || crate::mao::ends_with(&why).is_some() {
                         return Err(why);
                     }
                     if !missed.nothing {
