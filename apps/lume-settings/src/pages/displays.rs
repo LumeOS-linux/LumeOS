@@ -160,6 +160,22 @@ struct Drag {
     moved: bool,
 }
 
+/// What a key says to the question of the countdown. Held since the button that
+/// applied, it says nothing: whoever sees no picture would keep it that way.
+fn answer(e: &Event) -> Option<Msg> {
+    let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, repeat: false, .. }) = e else {
+        return None;
+    };
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return None;
+    }
+    match key {
+        keyboard::Key::Named(keyboard::key::Named::Enter) => Some(Msg::Keep),
+        keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Msg::Revert),
+        _ => None,
+    }
+}
+
 /// Logical layout → canvas pixels.
 #[derive(Clone, Copy)]
 struct Geom {
@@ -2378,18 +2394,7 @@ impl Page {
             _ => None,
         });
         if self.confirming {
-            let keys = event::listen_with(|e, _, _| match e {
-                cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
-                {
-                    match key {
-                        keyboard::Key::Named(keyboard::key::Named::Enter) => Some(Msg::Keep),
-                        keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Msg::Revert),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            });
+            let keys = event::listen_with(|e, _, _| answer(&e));
             return Subscription::batch([release, keys]);
         }
         // lume-comp pushes its state on every change, so the page hears a
@@ -3405,6 +3410,29 @@ mod tests {
             let _ = page.update(Msg::Read(lit, None), &mut ctx);
             assert_eq!(page.woken, ["DP-2"]);
         }
+    }
+
+    /// Enter held on Apply goes on into the countdown, and is not its answer.
+    #[test]
+    fn a_key_that_is_held_does_not_keep_the_change() {
+        use keyboard::key::{Code, Named, Physical};
+        let press = |key, code, repeat, modifiers| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key),
+                modified_key: keyboard::Key::Named(key),
+                physical_key: Physical::Code(code),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            })
+        };
+        let none = keyboard::Modifiers::empty();
+        assert!(matches!(answer(&press(Named::Enter, Code::Enter, false, none)), Some(Msg::Keep)));
+        assert!(matches!(answer(&press(Named::Escape, Code::Escape, false, none)), Some(Msg::Revert)));
+        assert!(answer(&press(Named::Enter, Code::Enter, true, none)).is_none());
+        assert!(answer(&press(Named::Escape, Code::Escape, true, none)).is_none());
+        assert!(answer(&press(Named::Enter, Code::Enter, false, keyboard::Modifiers::CTRL)).is_none());
     }
 
     /// One that mirrors, with its home where its source is: both are seen.
