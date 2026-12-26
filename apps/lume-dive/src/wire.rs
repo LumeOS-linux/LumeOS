@@ -31,6 +31,34 @@ pub(crate) async fn tell(sock: &Path, req: &ClientRequest) -> Result<(), String>
     write(sock, req, Beside::default()).await.map(drop)
 }
 
+/// How long the daemon may take to write down that the user understood, and to turn the Dive on: before that it waits for lume-comp to listen.
+const UNDERSTOOD_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 3000 });
+const ON_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 10_000 });
+
+const NO_ANSWER: &str = "lume-dived went away before it answered";
+
+/// Sends `req` and reads whether it was done. No answer in time, or a part of one, is none.
+async fn done(sock: &Path, req: &ClientRequest, within: Duration) -> Result<(), String> {
+    let asks = async {
+        let mut line = String::new();
+        BufReader::new(write(sock, req, Beside::default()).await?).read_line(&mut line).await.map_err(|e| e.to_string())?;
+        Ok::<_, String>(line)
+    };
+    let line = tokio::time::timeout(within, asks).await.unwrap_or_else(|_| Err(NO_ANSWER.into()))?;
+    match serde_json::from_str::<DaemonReply>(line.trim()) {
+        Ok(reply) if reply.ok => Ok(()),
+        Ok(reply) => Err(reply.error.unwrap_or_else(|| "lume-dived turned it down".into())),
+        Err(_) => Err(NO_ANSWER.into()),
+    }
+}
+
+/// The user understood the text `told`, and turns the Dive on with the same click. The daemon reads each connection by itself: the second request
+/// was turned down where it was read first, so it goes once the daemon said yes to the first.
+pub(crate) async fn understood(sock: &Path, told: u32) -> Result<(), String> {
+    done(sock, &ClientRequest::Understood { told }, UNDERSTOOD_WITHIN).await?;
+    done(sock, &ClientRequest::SetControl { on: true }, ON_WITHIN).await
+}
+
 /// How long a yes waits to be told whether it counts. The daemon asks `lume-comp`, which has two seconds for it.
 const COUNTED_WITHIN: Duration = Duration::from_secs(4);
 
@@ -44,7 +72,7 @@ async fn answered(stream: UnixStream) -> Result<DaemonReply, String> {
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).await.map_err(|e| e.to_string())?;
     if line.trim().is_empty() {
-        return Err("lume-dived went away before it answered".into());
+        return Err(NO_ANSWER.into());
     }
     let reply: DaemonReply = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
     if reply.ok { Ok(reply) } else { Err(reply.error.unwrap_or_else(|| "lume-dived turned it down".into())) }

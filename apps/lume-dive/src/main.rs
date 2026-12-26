@@ -345,6 +345,8 @@ enum Msg {
     },
     ToggleSharePictures,
     ToggleEnabled,
+    /// What came of the click that says that the user understood.
+    TurnedOn(Result<(), String>),
     GiveAccessibilityBack,
     ToggleKeepPictures,
     ToggleSettings,
@@ -473,6 +475,9 @@ struct DiveApp {
     lets_go_of: Option<watch::Sender<bool>>,
     /// The user turned the Dive on here, and it is not on yet.
     turned_on: bool,
+    /// When the user clicked that they understood, and whether the daemon still has to say what came of it. Another click meanwhile, or right after
+    /// that one, is of the same two.
+    understood: Option<(Instant, bool)>,
     /// When a click brought up the text about what goes to the AI. The button that says that the user understood may be right where they clicked.
     text_came: Option<Instant>,
     /// The text about what goes to the AI that the user went through to its end.
@@ -1669,6 +1674,7 @@ impl Application for DiveApp {
             stays_out: false,
             lets_go_of: None,
             turned_on: false,
+            understood: None,
             text_came: None,
             read: None,
             notice_waits: false,
@@ -2029,6 +2035,9 @@ impl Application for DiveApp {
             Msg::ToggleEnabled => {
                 // The daemon answers with the settings: until then nothing is on.
                 let on = self.turns_on();
+                if self.understood.is_some_and(|(at, waits)| waits && on || at.elapsed() < READS_FIRST) {
+                    return Task::none();
+                }
                 let asks = self.asks_for_the_ai();
                 if on && self.text_came.is_some_and(|at| at.elapsed() < READS_FIRST) {
                     return Task::none();
@@ -2057,17 +2066,20 @@ impl Application for DiveApp {
                 }
                 self.turned_on = on;
                 if on && self.status.has_to_tell {
-                    return cosmic::task::future(async move {
-                        let read = send_request(ClientRequest::Understood { told: TOLD }).await;
-                        Msg::RequestResult(match read {
-                            Ok(()) => send_request(ClientRequest::SetControl { on }).await,
-                            Err(why) => Err(why),
-                        })
-                    });
+                    self.understood = Some((Instant::now(), true));
+                    let daemon = self.daemon.clone();
+                    return cosmic::task::future(async move { Msg::TurnedOn(wire::understood(&daemon, TOLD).await) });
                 }
                 return cosmic::task::future(async move {
                     Msg::RequestResult(send_request(ClientRequest::SetControl { on }).await)
                 });
+            }
+            Msg::TurnedOn(Ok(())) => self.understood.iter_mut().for_each(|(_, waits)| *waits = false),
+            Msg::TurnedOn(Err(why)) => {
+                (self.understood, self.turned_on) = (None, false);
+                // The button stays, and brings back what the user understood before it counts again, see `asks_to_read`.
+                self.say(why);
+                return self.sync_panel();
             }
             Msg::GiveAccessibilityBack => {
                 return cosmic::task::future(async move { Msg::RequestResult(send_request(ClientRequest::GiveAccessibilityBack).await) });
@@ -4305,6 +4317,90 @@ mod tests {
         // The end is in view at the end, to a pixel or two, and not before it.
         assert!(is_at_the_end(220.0, 320.0, 540.0) && is_at_the_end(218.5, 320.0, 540.0));
         assert!(!is_at_the_end(0.0, 320.0, 540.0) && !is_at_the_end(210.0, 320.0, 540.0));
+    }
+
+    /// The daemon reads each connection by itself, and turned the Dive on or down by whichever of the two it read first. So the second one goes out
+    /// once the first was answered with a yes, one click is one of each, and the user reads why when nothing came of it.
+    #[tokio::test]
+    async fn the_dive_is_turned_on_once_the_daemon_said_that_it_wrote_down_that_the_user_understood() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        const YES: &str = "{\"ok\":true}\n";
+        const NO: &str = "{\"ok\":false,\"error\":\"não gravei\"}\n";
+        const GONE: &str = "lume-dived went away before it answered";
+        // What the daemon answers to the two (`None`: nothing, and it keeps the connection), and what the user reads.
+        for (name, understood, on, reads) in [
+            ("yes", Some(YES), Some(YES), None),
+            ("not-understood", Some(NO), None, Some("não gravei")),
+            ("not-on", Some(YES), Some(NO), Some("não gravei")),
+            ("mute", None, None, Some(GONE)),
+            ("mute-on", Some(YES), None, Some(GONE)),
+            ("cut", Some("{\"ok\":tr"), None, Some(GONE)),
+        ] {
+            let sock = std::env::temp_dir().join(format!("lume-dive-understood-{}-{name}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let next = || async {
+                let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect("the window asks").unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                (serde_json::from_str::<ClientRequest>(line.trim()).unwrap(), stream)
+            };
+            let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+            hud.daemon = sock.clone();
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+            let status = DiveStatus { has_to_tell: true, only_looks_here: true, mode: DiveMode::Guide, ..DiveStatus::default() };
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Event(DaemonEvent::Status { status })));
+            hud.tell_off();
+            let _ = hud.update(Msg::ReadToTheEnd);
+            assert!(hud.asks_to_read() && hud.has_read(), "{name}");
+            hud.text_came = None;
+            let clicked = tokio::spawn(carried_out(hud.update(Msg::ToggleEnabled)));
+            // the second of two in a row
+            assert!(carried_out(hud.update(Msg::ToggleEnabled)).await.is_empty(), "{name}: one click is one");
+            let (first, mut answers) = next().await;
+            assert_eq!(first, ClientRequest::Understood { told: TOLD }, "{name}");
+            // It takes its time, and nothing else goes out meanwhile.
+            assert!(tokio::time::timeout(Duration::from_millis(150), listener.accept()).await.is_err(), "{name}: it was turned on before the answer");
+            let mut second = None;
+            if let Some(says) = understood {
+                answers.write_all(says.as_bytes()).await.unwrap();
+                answers.shutdown().await.unwrap();
+            }
+            if understood == Some(YES) {
+                let (asks, mut answers) = next().await;
+                assert_eq!(asks, ClientRequest::SetControl { on: true }, "{name}");
+                if let Some(says) = on {
+                    answers.write_all(says.as_bytes()).await.unwrap();
+                }
+                second = Some(answers);
+            }
+            let told = clicked.await.unwrap();
+            drop((answers, second));
+            assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err(), "{name}: nothing more goes out");
+            for msg in told {
+                let _ = hud.update(msg);
+            }
+            match reads {
+                None => {
+                    // Right after it was turned on, the second click of two does not turn it off.
+                    let _ = hud.update(Msg::Daemon(DaemonSignal::Event(DaemonEvent::ConfigUpdated { config: DiveConfig { enabled: true, ..DiveConfig::default() } })));
+                    assert!(carried_out(hud.update(Msg::ToggleEnabled)).await.is_empty(), "{name}: it stays on");
+                    hud.understood = hud.understood.map(|(at, waits)| (at - READS_FIRST, waits));
+                    hud.daemon = "/nowhere/lume-dive.sock".into();
+                    assert!(!carried_out(hud.update(Msg::ToggleEnabled)).await.is_empty(), "{name}: a click later on is one to turn it off");
+                }
+                Some(why) => {
+                    let bubble = hud.current_bubble().unwrap();
+                    assert!(bubble == why && hud.offers_control() && !hud.turned_on, "{name}: {bubble}");
+                    hud.daemon = "/nowhere/lume-dive.sock".into();
+                    assert!(carried_out(hud.update(Msg::ToggleEnabled)).await.is_empty() && hud.asks_to_read(), "{name}: the text is there again first");
+                    hud.text_came = None;
+                    assert!(!carried_out(hud.update(Msg::ToggleEnabled)).await.is_empty(), "{name}: the button works again");
+                }
+            }
+            let _ = std::fs::remove_file(&sock);
+        }
     }
 
     /// The settings ask for the other AI: the button changes that, and the user still reads where it goes before anything is on.
