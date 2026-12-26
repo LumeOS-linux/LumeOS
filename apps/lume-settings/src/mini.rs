@@ -416,6 +416,10 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Over {
         cosmic::iced_accessibility::A11yTree::default()
     }
 
+    /// What it draws is of the card under it, which has the press.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, _: Layout<'_>, _: &Tree, _: &mut Vec<cosmic::iced_accessibility::Over>) {}
+
     fn draw(
         &self,
         _tree: &Tree,

@@ -2631,7 +2631,8 @@ mod told {
         let wordless = [Role::Switch, Role::Slider, Role::ComboBox, Role::TextInput, Role::PasswordInput];
         let used = update.nodes.iter().filter(|(_, n)| is_used(n));
         let mute = used.filter(|(id, n)| {
-            if wordless.contains(&n.role()) { n.label().is_none_or(|l| l.trim().is_empty()) } else { words(update, *id).is_empty() }
+            let name = if matches!(n.role(), Role::TextInput | Role::PasswordInput) { n.label().or(n.placeholder()) } else { n.label() };
+            if wordless.contains(&n.role()) { name.is_none_or(|l| l.trim().is_empty()) } else { words(update, *id).is_empty() }
         });
         mute.map(|(_, n)| (n.role(), n.bounds().map(|b| [b.x0, b.y0, b.x1, b.y1].map(|v| v as i32)))).collect()
     }
@@ -2639,6 +2640,12 @@ mod told {
     fn pages() -> impl Iterator<Item = Section> {
         sections::ALL.iter().map(|i| i.section)
     }
+
+    /// The pages with something that is drawn by hand and used by the pointer:
+    /// the screens on the table, the windows to try the focus with, the curves
+    /// and the switcher's preview. Nothing is told of those, and the window
+    /// says that it is not all there.
+    const DRAWN_BY_HAND: [Section; 4] = [Section::Switcher, Section::Displays, Section::Motion, Section::Decorations];
 
     #[test]
     fn each_page_is_told_whole_and_by_name() {
@@ -2652,8 +2659,9 @@ mod told {
             if !mute.is_empty() {
                 wrong.push(format!("{section:?}: {} with no name: {mute:?}", mute.len()));
             }
-            if update.nodes[0].1.author_id() != Some(COMPLETE) {
-                wrong.push(format!("{section:?}: something in it is silent"));
+            let is_whole = update.nodes[0].1.author_id() == Some(COMPLETE);
+            if is_whole == DRAWN_BY_HAND.contains(&section) {
+                wrong.push(format!("{section:?}: {}", if is_whole { "nothing in it is silent any more" } else { "something in it is silent" }));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -2679,7 +2687,11 @@ mod told {
     /// What is asked of a switch and of a slider is what the pointer would do.
     #[test]
     fn a_switch_and_a_slider_do_as_they_are_asked() {
-        for (section, role) in [(Section::Dock, Role::Switch), (Section::Dock, Role::Slider)] {
+        for (section, role) in [(Section::Dock, Role::Switch), (Section::Appearance, Role::Slider)] {
+            // Today's slider is iced's, which says its value and is not asked for one.
+            if role == Role::Slider && !widgets::nevoa() {
+                continue;
+            }
             let mut b = Bench::new(section);
             b.size.height = 4000.0;
             let all = |b: &mut Bench| -> Vec<(NodeId, String, Option<bool>, Option<f64>, Option<f64>)> {

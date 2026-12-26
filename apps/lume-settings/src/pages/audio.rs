@@ -484,7 +484,7 @@ impl Page {
             .width(Length::Fill)
             .clip(true)
             .into(),
-            sound_slider_bar(out_slider, out_muted, has_default.then_some(Msg::ToggleDefaultMute), look),
+            lume_ui::told::of(|| "Output volume".into(), sound_slider_bar(out_slider, out_muted, has_default.then_some(Msg::ToggleDefaultMute), look)),
             pct_label(out_pct, 40.0, look),
         ])
         .spacing(8)
@@ -497,7 +497,7 @@ impl Page {
         let notif_slider = slider(0.0..=1.0, self.notif.volume, 0.01, Msg::NotifVolume, None, look);
         let notif_header = widget::row::with_children(vec![
             widget::container(label("Notification sounds", 13.0, look.fg)).width(Length::Fill).into(),
-            sound_slider_bar(notif_slider, notif_muted, Some(Msg::NotifToggleMute), look),
+            lume_ui::told::of(|| "Notification sounds".into(), sound_slider_bar(notif_slider, notif_muted, Some(Msg::NotifToggleMute), look)),
             pct_label(notif_pct, 40.0, look),
         ])
         .spacing(8)
@@ -565,7 +565,7 @@ impl Page {
                         .width(Length::Fill)
                         .clip(true)
                         .into(),
-                    sound_slider_bar(s, muted, Some(Msg::ToggleSinkMute(sink.name.clone())), look),
+                    lume_ui::told::of(|| sink.description.clone(), sound_slider_bar(s, muted, Some(Msg::ToggleSinkMute(sink.name.clone())), look)),
                     device_pct(vol, muted, look),
                 ])
                 .spacing(8)
@@ -622,7 +622,7 @@ impl Page {
                 .align_y(Alignment::Center);
                 widget::row::with_children(vec![
                     name.width(Length::Fill).into(),
-                    sound_slider_bar(s, muted, Some(Msg::ToggleSourceMute(src.name.clone())), look),
+                    lume_ui::told::of(|| src.description.clone(), sound_slider_bar(s, muted, Some(Msg::ToggleSourceMute(src.name.clone())), look)),
                     device_pct(vol, muted, look),
                 ])
                 .spacing(8)
@@ -697,7 +697,7 @@ impl Page {
                     look,
                 );
                 header = header
-                    .push(sound_slider_bar(s, muted, Some(mute_msg), look))
+                    .push(lume_ui::told::of(|| g.name.to_string(), sound_slider_bar(s, muted, Some(mute_msg), look)))
                     .push(pct_label(pct, 40.0, look));
                 header.width(Length::Fill).into()
             })

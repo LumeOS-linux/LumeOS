@@ -1,8 +1,10 @@
 //! Widget and Window IDs.
 
 use std::borrow::{self, Cow};
+use std::collections::BTreeMap;
 use std::hash::Hash;
 use std::sync::atomic::{self, AtomicU64};
+use std::sync::{Mutex, PoisonError};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum A11yId {
@@ -83,7 +85,8 @@ pub struct Id(pub Internal);
 impl Id {
     /// Creates a custom [`Id`].
     pub fn new(id: impl Into<borrow::Cow<'static, str>>) -> Self {
-        Self(Internal::Custom(Self::next(), id.into()))
+        let name = id.into();
+        Self(Internal::Custom(Self::of_name(&name), name))
     }
 
     /// resets the id counter
@@ -93,6 +96,19 @@ impl Id {
 
     fn next() -> u64 {
         NEXT_ID.fetch_add(1, atomic::Ordering::Relaxed)
+    }
+
+    /// lume: the number of a name is the same each time the widget is built:
+    /// what is asked of it by the number it was told with still finds it.
+    fn of_name(name: &str) -> u64 {
+        static NAMES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+        let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(number) = names.get(name) {
+            return *number;
+        }
+        let number = Self::next();
+        let _ = names.insert(name.to_owned(), number);
+        number
     }
 
     /// Creates a unique [`Id`].
@@ -113,13 +129,13 @@ impl IdEq for Id {
 
 impl From<&'static str> for Id {
     fn from(value: &'static str) -> Self {
-        Id(Internal::Custom(Id::next(), Cow::Borrowed(value)))
+        Id::new(value)
     }
 }
 
 impl<'a> From<String> for Id {
     fn from(value: String) -> Self {
-        Id(Internal::Custom(Id::next(), Cow::Owned(value.to_string())))
+        Id::new(value)
     }
 }
 
@@ -225,6 +241,16 @@ impl Hash for Internal {
 #[cfg(test)]
 mod tests {
     use super::Id;
+
+    #[test]
+    fn a_name_has_the_same_number_each_time_and_no_other_has_it() {
+        let number = |id: Id| u64::from(id);
+        let one = number(Id::new("one"));
+        assert_ne!(one, number(Id::new("other")));
+        assert_ne!(one, number(Id::unique()));
+        assert_eq!(one, number(Id::new(String::from("one"))));
+        assert_eq!(one, number("one".into()));
+    }
 
     #[test]
     fn unique_generates_different_ids() {

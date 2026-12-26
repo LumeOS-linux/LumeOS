@@ -502,6 +502,28 @@ where
         self.row.size()
     }
 
+    /// lume: what the row has.
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.row.a11y_nodes(layout, state, cursor)
+    }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        self.row.a11y_covers(layout, state, out);
+    }
+
     fn layout(
         &mut self,
         tree: &mut Tree,

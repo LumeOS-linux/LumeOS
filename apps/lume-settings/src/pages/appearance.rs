@@ -1037,7 +1037,7 @@ impl Page {
         let preview_radius = if new { lume_ui::tokens::now().control.radius } else { RADIUS_TOOLBAR };
         let text_size_row = widget::row::with_children(vec![
             crate::widgets::words(widget::container(text_size_left).width(Length::Fill)),
-            widget::container(slider(TEXT_SIZE_MIN..=TEXT_SIZE_MAX, text_px, TEXT_SIZE_STEP, Msg::TextSize, None, look))
+            widget::container(lume_ui::told::of(|| "Text size".into(), slider(TEXT_SIZE_MIN..=TEXT_SIZE_MAX, text_px, TEXT_SIZE_STEP, Msg::TextSize, None, look)))
                 .width(Length::Fixed(SLIDER_COMPACT_W))
                 .into(),
         ])

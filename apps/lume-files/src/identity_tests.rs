@@ -1773,7 +1773,8 @@ mod told {
 
     /// What a click asked of the one called `name` sends.
     fn asked_of(sim: &mut Sim, name: &str, what: &str) -> Vec<Message> {
-        let update = window(sim, what);
+        // Today's bar of an operation says nothing: its words have the number.
+        let update = if look::nevoa() { window(sim, what) } else { sim.ui(|ui, renderer, _| read(ui, renderer, SIZE)) };
         let mut of = clicked(&update).into_iter().filter(|(_, n)| n.label() == Some(name));
         let id = of.next().unwrap_or_else(|| panic!("{what}: no {name}")).0;
         assert!(of.next().is_none(), "{what}: two {name}");

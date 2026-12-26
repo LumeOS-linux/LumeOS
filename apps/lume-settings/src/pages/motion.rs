@@ -1503,7 +1503,7 @@ fn mini_dropdown_row<'a>(
     control: Element<'a, Msg>,
     look: &Look,
 ) -> Element<'a, Msg> {
-    widget::row::with_children(vec![mini_title(title, hint, look).into(), control])
+    widget::row::with_children(vec![mini_title(title, hint, look).into(), lume_ui::told::of(|| title.into(), control)])
         .spacing(10)
         .align_y(Alignment::Center)
         .width(Length::Fill)
@@ -1528,7 +1528,7 @@ fn mini_slider_row<'a>(
     .align_y(Alignment::Center)
     .width(Length::Fill);
 
-    widget::column::with_children(vec![header.into(), slider_el])
+    widget::column::with_children(vec![header.into(), lume_ui::told::of(|| title.into(), slider_el)])
         .spacing(5)
         .width(Length::Fill)
         .into()

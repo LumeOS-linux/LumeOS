@@ -834,8 +834,8 @@ impl Page {
         if busy {
             controls.push(text::<Msg>("Scanning…", 11.5, look.fg_subtle, Weight::Medium).into());
         }
-        controls.push(scan_btn.into());
-        controls.push(switch(self.wifi_enabled, Msg::ToggleWifi, look));
+        controls.push(lume_ui::told::called("Scan for Networks", scan_btn));
+        controls.push(lume_ui::told::of(|| "Wi-Fi".into(), switch(self.wifi_enabled, Msg::ToggleWifi, look)));
 
         let controls = widget::row::with_children(controls).spacing(8).align_y(Alignment::Center).width(Length::Fill);
         if new {

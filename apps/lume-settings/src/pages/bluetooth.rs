@@ -802,7 +802,7 @@ impl Page {
         let hero_row: Element<'a, Msg> = widget::row::with_children(vec![
             tile.into(),
             widgets::words(widget::container(titles).width(Length::Fill).clip(true)),
-            switch(powered, Msg::TogglePower, look),
+            lume_ui::told::of(|| "Bluetooth".into(), switch(powered, Msg::TogglePower, look)),
         ])
         .spacing(12)
         .align_y(Alignment::Center)

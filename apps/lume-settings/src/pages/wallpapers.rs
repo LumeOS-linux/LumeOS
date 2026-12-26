@@ -1197,10 +1197,8 @@ impl Page {
         );
         let framed = if new { crate::widgets::chosen(framed, is_current, radius, look) } else { framed };
 
-        widget::mouse_area(framed)
-            .interaction(mouse::Interaction::Pointer)
-            .on_press(Msg::SelectWallpaper(path_str.into_owned()))
-            .into()
+        let tile = widget::mouse_area(framed).interaction(mouse::Interaction::Pointer).on_press(Msg::SelectWallpaper(path_str.into_owned()));
+        lume_ui::told::chosen(is_current, lume_ui::told::called_by(|| path.file_name().unwrap_or_default().to_string_lossy().into_owned(), tile))
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {

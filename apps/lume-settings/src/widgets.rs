@@ -1428,7 +1428,7 @@ pub fn color_field<'a, M: Clone + 'static>(
         FieldEdge::Filled,
         look,
     );
-    widget::row::with_children(vec![swatch.into(), field.into()]).spacing(8).align_y(Alignment::Center).into()
+    widget::row::with_children(vec![told::called("Choose Color", swatch), field.into()]).spacing(8).align_y(Alignment::Center).into()
 }
 
 /// A SettingsCard with its own `contentMargins` all round (the lists: 2;
@@ -2618,10 +2618,7 @@ pub fn round_button_class(look: &Look, radius: f32) -> cosmic::style::Button {
 
 /// Animated 8-spoke macOS/LumeOS activity spinner (advance `step` every ~85 ms).
 pub fn spinner<'a, M: 'a>(size: f32, step: u8, color: Color) -> Element<'a, M> {
-    cosmic::iced::widget::canvas::Canvas::new(SpinnerProgram { step, color })
-        .width(size)
-        .height(size)
-        .into()
+    told::drawing(cosmic::iced::widget::canvas::Canvas::new(SpinnerProgram { step, color }).width(size).height(size))
 }
 
 struct SpinnerProgram {

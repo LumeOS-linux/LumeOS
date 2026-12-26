@@ -66,6 +66,15 @@ pub fn of<'a, M: 'a>(_name: impl FnOnce() -> String, content: impl Into<Element<
     content.into()
 }
 
+/// `content` is only a drawing, of what is said by the words beside it, and no
+/// press on it does a thing: nothing is told of it.
+pub fn drawing<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    #[cfg(feature = "a11y")]
+    return told(content, Said { drawing: true, ..Said::default() });
+    #[cfg(not(feature = "a11y"))]
+    content.into()
+}
+
 /// What is said of a control besides what it says itself.
 #[cfg(feature = "a11y")]
 #[derive(Default)]
@@ -75,6 +84,7 @@ struct Said<'a> {
     ticked: Option<bool>,
     chosen: Option<bool>,
     of: Option<String>,
+    drawing: bool,
 }
 
 #[cfg(feature = "a11y")]
@@ -194,6 +204,9 @@ mod called {
         }
 
         fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> A11yTree {
+            if self.said.drawing {
+                return A11yTree::default();
+            }
             let mut inside = self.content.as_widget().a11y_nodes(layout, tree, cursor);
             let is_used = |n: &Node| n.supports_action(Action::Click) || n.supports_action(Action::Focus) || n.supports_action(Action::SetValue) || n.is_disabled();
             if let Some(of) = &self.said.of {
@@ -229,7 +242,9 @@ mod called {
         }
 
         fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<Over>) {
-            self.content.as_widget().a11y_covers(layout, tree, out);
+            if !self.said.drawing {
+                self.content.as_widget().a11y_covers(layout, tree, out);
+            }
         }
     }
 }
