@@ -373,7 +373,7 @@ async fn a_stop_with_the_space_down_sees_the_keyboard_leave_the_button() {
         ("page-had-it-no-bar", "chromium", true, (Takes::Yes, BEFORE), (Takes::NotThere, 0), "unseen", 600, 800, Some(KEPT)),
         ("nothing-helps", "chromium", true, (Takes::Yes, NEVER), (Takes::Yes, NEVER), "unseen", 600, 800, Some(KEPT)),
         ("both-say-no", "chromium", true, NO, NO, "refused", 600, 800, Some(KEPT)),
-        ("another-program", "caderno", true, YES, YES, "not_browser", 0, 60, Some(MAY_HAVE)),
+        ("another-program", "test:lume-edit", true, YES, YES, "not_browser", 0, 60, Some(MAY_HAVE)),
         ("up", "chromium", false, YES, YES, "", 0, 60, None),
     ] {
         // The next one comes right away, or once the user reads the end of this one.

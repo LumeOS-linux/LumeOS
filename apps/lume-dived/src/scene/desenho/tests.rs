@@ -449,7 +449,9 @@ async fn a_browser_that_tells_nothing_is_a_drawing_and_another_program_is_not() 
     assert!(press(&shared, &["escape"]).await.is_some(), "a browser: a key");
     assert!(text(&shared, "bom dia").await.unwrap().is_some() && click(&shared, ON, DiveMouseButton::Right, 1).await.is_some(), "a browser");
     let shared = untold("md.obsidian.Obsidian").await;
-    assert_eq!((text(&shared, "bom dia").await, press(&shared, &["escape"]).await, click(&shared, ON, DiveMouseButton::Right, 1).await), (Ok(None), None, None), "a program: as it was");
+    // It tells of no field, so a text is asked about as a letter is.
+    assert!(text(&shared, "bom dia").await.unwrap().is_some_and(|line| line.contains("Não vejo um campo ali")), "a program: a text");
+    assert_eq!((press(&shared, &["escape"]).await, click(&shared, ON, DiveMouseButton::Right, 1).await), (None, None), "a program: as it was");
     assert!(press(&shared, &["enter"]).await.is_some() && press(&shared, &["a"]).await.is_some() && left(&shared, ON).await.is_some(), "a program: what was asked about before");
 }
 

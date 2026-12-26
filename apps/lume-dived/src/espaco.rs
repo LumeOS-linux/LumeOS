@@ -213,7 +213,8 @@ pub(crate) mod tests {
             ("click", "libreoffice-writer", "scroll 100 50 0 200\n", false, "", 0, false),
         ] {
             let name = format!("espaco-{name}");
-            let (cli, mind) = writes(&name, &[&[reply], if ends { &[reply] } else { &[DONE] }, &[DONE], &[DONE], &[DONE]], false);
+            let second = [if ends { reply } else { DONE }];
+            let (cli, mind) = writes(&name, &[&[reply], &second, &[DONE], &[DONE], &[DONE]], false);
             let (shared, seen, task) = turn_of(&name, "escreve bom dia", mind).await;
             let mut asked_for = {
                 let mut st = shared.lock().await;
@@ -276,25 +277,27 @@ pub(crate) mod tests {
     async fn letters_go_to_the_launcher_that_the_dive_opened_and_to_nothing_else_of_the_shell() {
         const DONE: &str = "done \"Feito.\"\n";
         const OPENS: &str = "press super+space\n";
+        let mut wrong = Vec::new();
         // The replies, until how many inputs the launcher is there, what is typed, and what the user reads.
         for (name, replies, lasts, types, reads) in [
             ("ours", vec![OPENS, "type \"bom q\"\n"], usize::MAX, "bom q", None),
             ("of-the-user", vec!["type \"bom q\"\n", "type \"qm\"\n"], usize::MAX, "", Some(SAYS_NO_LAUNCHER)),
             ("a-letter", vec!["press q\n", "press m\n"], usize::MAX, "", Some(SAYS_NO_LAUNCHER)),
-            ("closed-by-it", vec![OPENS, "type \"qm\"\n", "type \"qm\"\n"], 0, "", None),
+            ("closed-by-it", vec![OPENS, "type \"qm\"\n"], 0, "", None),
             ("closes", vec![OPENS, "type \"bomq\"\n"], 2, "bo", None),
             // A window is in front, and the launcher takes a moment, or never comes.
             ("late", vec![OPENS, "type \"bom q\"\n"], usize::MAX, "bom q", None),
             ("never", vec![OPENS, "type \"bom q\"\n"], usize::MAX, "", None),
         ] {
             let name = format!("lancador-{name}");
+            let opens = replies[0] == OPENS;
             let next: Vec<[&str; 1]> = replies.into_iter().map(|one| [one]).collect();
             let replies: Vec<&[&str]> = next.iter().map(|one| &one[..]).chain([&[DONE][..], &[DONE], &[DONE]]).collect();
             let (cli, mind) = writes(&name, &replies, false);
             let (shared, seen, task) = turn_of(&name, "escreve", mind).await;
             let (is_late, never) = (name.ends_with("late"), name.ends_with("never"));
-            // In the others no window has the keyboard.
-            shared.lock().await.wm_state = if is_late || never { WmState { focused_window: Some("1".into()), windows: vec![window("1", "test:lume-edit", (0, 0, 800, 600), true)], ..WmState::default() } } else { WmState::default() };
+            // The shortcut goes to the window in front, as every key does. Where the user opened the launcher none is told of.
+            shared.lock().await.wm_state = if opens { WmState { focused_window: Some("1".into()), windows: vec![window("1", "test:lume-edit", (0, 0, 800, 600), true)], ..WmState::default() } } else { WmState::default() };
             let (counts, first) = (Arc::clone(&seen), std::cell::Cell::new(None::<Instant>));
             LAYER.set(Some(Box::new(move || {
                 let asked = first.get().unwrap_or_else(Instant::now);
@@ -305,10 +308,11 @@ pub(crate) mod tests {
             LAYER.set(None);
             let heard = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
             let text: String = sent(&seen).iter().filter_map(typed).collect();
-            assert_eq!(text, types, "{name}: {heard}");
             let to_a_window = seen.lock().unwrap().iter().any(|r| r["op"] == "dive_input" && r["target_window_id"] != SCREEN && r["ops"].to_string().contains("type_text"));
-            assert!(!to_a_window, "{name}");
-            assert!(reads.is_none_or(|reads| said == reads), "{name}: {said}");
+            if text != types || to_a_window || reads.is_some_and(|reads| said != reads) {
+                wrong.push(format!("{name}: {text:?}, {to_a_window}: {said}: {heard}"));
+            }
         }
+        assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 }
