@@ -599,7 +599,8 @@ pub(crate) mod tests {
             assert_eq!((ok, summary.as_str()), (true, "Enviei."), "{name}");
             shots.push(count.get());
         }
-        assert!(shots[0] <= shots[1] + 1, "{shots:?}");
+        // With all the looks they are eight.
+        assert!(shots[0] <= shots[1] + 1 && shots[1] <= 5, "{shots:?}");
     }
 
     /// An app that never says how many letters its field holds is not waited for.
