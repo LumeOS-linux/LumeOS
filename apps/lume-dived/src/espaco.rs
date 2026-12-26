@@ -15,12 +15,12 @@ use lume_dive_core::keys;
 use lume_wm::{DiveInputOp, WmState, WmWindow};
 use tokio::sync::Mutex;
 
-use crate::{actions, cursor};
+use crate::{actions, como_texto, cursor};
 use crate::daemon::{SharedState, app_of_lumeos};
 use crate::direct::SCREEN;
 use crate::pergunta::{Act, acts_of, as_shortcuts, runs_commands};
 use crate::porta::Vai;
-use crate::scene::SceneClient;
+use crate::scene::{SceneClient, Terminal};
 
 /// The apps of LumeOS where no button takes a space. One that is measured comes in with its name, and one that fails goes out.
 const APPS: &[&str] = &["lume-edit"];
@@ -70,6 +70,9 @@ pub(crate) fn says(why: &str) -> Option<String> {
     if why.contains(NO_PAGE) {
         return Some(SAYS_NO_PAGE.into());
     }
+    if let Some(says) = como_texto::says(why) {
+        return Some(says.into());
+    }
     if why.contains(NO_CARET) {
         return Some(SAYS_NO_CARET.into());
     }
@@ -93,6 +96,35 @@ pub(crate) async fn confere(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> 
     };
     if writes && id != SCREEN && closed_by_itself(shared).await {
         return Err(NOT_THERE.into());
+    }
+    if let Vai::Texto { tudo, .. } = vai
+        && como_texto::is_on()
+    {
+        let (client, wm) = {
+            let st = shared.lock().await;
+            (st.scene_client.clone(), st.wm_state.clone())
+        };
+        if !como_texto::takes_keys(&wm, id) {
+            // It presses nothing there, so any program will do that takes a text. It is read again once it went out.
+            let Some(window) = wm.windows.iter().find(|w| w.id == id) else { return Ok(()) };
+            if !cursor::tells(&client, window, &wm).await {
+                return Err(NO_CARET.into());
+            }
+            let olhar = if tudo.contains('\n') { client.olha(window, &wm).await } else { None };
+            como_texto::may_break(&wm, id, olhar.as_ref(), tudo)?;
+            // A page may have a terminal in it. One that does not say so counts as one.
+            if como_texto::go_along(&wm, id, tudo) {
+                let field = olhar.as_ref().and_then(|olhar| olhar.em_cena(window)).and_then(|cena| cena.elements.into_iter().next());
+                let is_none = match &field {
+                    Some(field) => client.terminal(field).await == Terminal::No,
+                    None => false,
+                };
+                if !is_none {
+                    return Err(como_texto::BREAKS_STAY_OUT.into());
+                }
+            }
+            return Ok(());
+        }
     }
     if !writes || !has_space && id != SCREEN {
         return Ok(());

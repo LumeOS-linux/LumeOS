@@ -996,6 +996,30 @@ impl HeldLease {
         }
     }
 
+    /// Has the window of `to` say which of its fields takes a text: see [`DiveLeaseClient::prepare_text`].
+    pub(crate) async fn prepare_text(&mut self, to: &Pinned) -> std::io::Result<u64> {
+        let stopped = || std::io::Error::other(STOPPED);
+        self.brake.check().map_err(|_| stopped())?;
+        let client = self.client.as_mut().ok_or_else(stopped)?;
+        tokio::select! {
+            biased;
+            field = client.prepare_text(&to.id) => field,
+            () = self.brake.pulled() => Err(stopped()),
+        }
+    }
+
+    /// Puts `text` in that field, or nothing of it anywhere.
+    pub(crate) async fn insert_text(&mut self, text: &str, field: u64, to: &Pinned) -> std::io::Result<()> {
+        let stopped = || std::io::Error::other(STOPPED);
+        self.brake.check().map_err(|_| stopped())?;
+        let client = self.client.as_mut().ok_or_else(stopped)?;
+        tokio::select! {
+            biased;
+            sent = client.insert_text(text, field, &to.id) => sent,
+            () = self.brake.pulled() => Err(stopped()),
+        }
+    }
+
     /// Whether the program confirmed the last batch. It means something after a scroll only.
     pub(crate) fn settled(&self) -> Option<bool> {
         self.client().settled()

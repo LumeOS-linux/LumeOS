@@ -15,6 +15,7 @@ mod brain;
 mod brake;
 mod capture;
 mod cena;
+mod como_texto;
 mod confirm;
 mod continua;
 mod cursor;

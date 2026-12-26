@@ -25,7 +25,7 @@ use lume_dive_core::keys;
 use lume_wm::{DiveInputOp, DiveMouseButton, WmAction, WmState, WmWindow};
 use tokio::sync::Mutex;
 
-use crate::actions;
+use crate::{actions, como_texto};
 use crate::confirm::{self, Asks, CHANGED, Setting, Subject, Try, Yes};
 use crate::daemon::{SharedState, app_of_lumeos, hands_off, is_of_the_dive, refresh_windows};
 use crate::direct::SCREEN;
@@ -661,6 +661,12 @@ impl Seen {
         (!in_page).then_some(odd)
     }
 
+    /// Whether an Enter that may send stays out of here: in a page, but for a search and the bar of the browser. What is drawn has no button to click
+    /// instead, and there the user is asked.
+    fn takes_no_enter(&self, focus: Focus) -> bool {
+        como_texto::is_on() && self.is_of_the_web() && !matches!(focus, Focus::Search | Focus::Board | Focus::Drawing | Focus::Control)
+    }
+
     /// Whether what is written here is a name or a line that Enter opens: the launcher, and whatever else is no window, and Files.
     fn opens_the_line(&self) -> bool {
         self.window.as_ref().is_none_or(lumeos_apps::is_files)
@@ -859,6 +865,9 @@ impl Seen {
             Weight::Asks(Kind::Close) if self.window.as_ref().is_some_and(|w| !confirm::has_unsaved(w)) => return Ok(None),
             Weight::Asks(kind) => kind,
         };
+        if kind == Kind::Send && is_enter(names) && self.takes_no_enter(focus) {
+            return Err(como_texto::ENTER_STAYS_OUT.into());
+        }
         let (Some(window), Some(scene)) = (&self.window, &self.scene) else {
             let mut blind = self.own(InApp::PressBlind, kind, (self.title(), String::new(), None), ops, Some(said)).await?;
             if kind == Kind::Send && self.window.is_some() {
@@ -1066,6 +1075,9 @@ impl Seen {
     async fn text(&self, all: &str, hands: &Hands, focus: Focus) -> Result<Option<Subject>, String> {
         if let Focus::Closed(why) = focus {
             return Err(why.into());
+        }
+        if all.ends_with('\n') && !self.runs && self.takes_no_enter(focus) {
+            return Err(como_texto::ENTER_STAYS_OUT.into());
         }
         let op = [DiveInputOp::TypeText { text: all.into() }];
         let whole = || (self.title(), String::new(), Some(all.to_string()));
@@ -1758,6 +1770,31 @@ pub(crate) mod tests {
         for text in ["ls\n", "y", "a\tb"] {
             assert!(there.text(text, &hands(Some("")), Focus::Unknown).await.unwrap().is_some(), "{text:?}");
         }
+    }
+
+    /// What sends in a page is a click, which the user is asked about. A search goes on with Enter, and a program that is no browser as well.
+    #[tokio::test]
+    async fn no_enter_that_may_send_goes_to_a_page() {
+        let shared = room("no-enter", When::Always).await;
+        let window = |app: &str| WmWindow { id: "2".into(), app_id: app.into(), title: "Ana".into(), ..WmWindow::default() };
+        let (page, app) = (seen(&shared, Some(window("firefox")), false).await, seen(&shared, Some(window("org.gnome.Fractal")), false).await);
+        let hands = Hands::new("2");
+        let enter = combo(&["enter"]);
+        let stays_out = async |there: &Seen, focus, keys: &[&str]| there.keys(keys, (&enter, &enter), &hands, focus).await.is_err_and(|why| why == como_texto::ENTER_STAYS_OUT);
+        como_texto::tests::IS_ON.set(true);
+        for keys in [&["Return"][..], &["KP_Enter"], &["Control_L", "Return"], &["Shift_L", "Return"]] {
+            for (focus, stays) in [(Focus::Line, true), (Focus::Lines, true), (Focus::Unknown, true), (Focus::Mute, true), (Focus::Control, false), (Focus::Drawing, false), (Focus::Search, false)] {
+                assert_eq!(stays_out(&page, focus, keys).await, stays, "{keys:?} {focus:?}");
+                assert!(!stays_out(&app, focus, keys).await, "{keys:?} {focus:?} in an app");
+            }
+        }
+        assert!(!stays_out(&page, Focus::Lines, &["Tab"]).await);
+        for (text, focus, stays) in [("oi\n", Focus::Lines, true), ("oi", Focus::Lines, false), ("padaria\n", Focus::Search, false)] {
+            assert_eq!(page.text(text, &hands, focus).await.is_err_and(|why| why == como_texto::ENTER_STAYS_OUT), stays, "{text:?} {focus:?}");
+            assert!(app.text(text, &hands, focus).await.is_ok(), "{text:?} {focus:?} in an app");
+        }
+        como_texto::tests::IS_ON.set(false);
+        assert!(!stays_out(&page, Focus::Line, &["Return"]).await, "where texts go on keys it is asked about");
     }
 
     #[tokio::test]

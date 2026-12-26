@@ -55,7 +55,7 @@ use crate::eleven_realtime::{
 use crate::lumeos_apps;
 use crate::named::Reads;
 use crate::glide::Halt;
-use crate::{porta, trava};
+use crate::{como_texto, porta, trava};
 use crate::look::{self, Marks};
 use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt};
 use crate::scene::{About, Element, Rect, Scene, SceneClient};
@@ -5265,6 +5265,17 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, mut ops: Vec<D
         Ok(lease) => lease,
         Err(err) => return (Err(err.to_string()), false),
     };
+    let (text, is_barred) = {
+        let st = shared.lock().await;
+        (como_texto::text_of(&st.wm_state, &ops, id, de).map(String::from), como_texto::is_barred(&st.wm_state, &ops, id, de))
+    };
+    if let Some(text) = text {
+        return deliver(shared, lease, &ops, &text, id, de).await;
+    }
+    if is_barred {
+        return_lease(shared, Some(lease)).await;
+        return (Err(como_texto::BARRED.into()), false);
+    }
     let (presas, waits) = {
         let st = shared.lock().await;
         let waits = matches!(de, porta::De::Ia) && lease.client().asks_who_scrolls() && may_be_lost(&st, &ops, id);
@@ -5316,6 +5327,66 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, mut ops: Vec<D
         // For no other window: it would be a second click.
         Some(why) => (Err(why.into()), false),
         None => (sent.map_err(|err| why_not(&err, id, elsewhere)), elsewhere),
+    }
+}
+
+/// Puts `text`, which is all of `ops`, in the field of `id` that has the keyboard, and reads there whether it came. Nothing of it goes on keys.
+async fn deliver(shared: &Arc<Mutex<SharedState>>, mut lease: HeldLease, ops: &[DiveInputOp], text: &str, id: &str, de: porta::De<'_>) -> (Result<(), String>, bool) {
+    if !lease.client().puts_text() {
+        return_lease(shared, Some(lease)).await;
+        return (Err(como_texto::COMP_TOO_OLD.into()), false);
+    }
+    let to = Pinned::anywhere(id);
+    let mut tries = 0;
+    let mut at_first = None;
+    loop {
+        tries += 1;
+        let field = match lease.prepare_text(&to).await {
+            Ok(field) => field,
+            Err(err) => {
+                let why = como_texto::why(&err).map_or_else(|| err.to_string(), String::from);
+                settle_lease(shared, lease, &Err(err)).await;
+                return (Err(why), false);
+            }
+        };
+        let before = como_texto::before(shared, id).await;
+        // Whatever is there now is what the field said its number for, or lume-comp turns the text down.
+        let presas = shared.lock().await.presas.clone();
+        let vai = porta::Vai::Entrada { ops, presas: &presas, janela: id };
+        if let Err(why) = trava::deixa(shared, &vai, de).await {
+            return_lease(shared, Some(lease)).await;
+            return (Err(why), false);
+        }
+        if let Err(why) = before.is_still(at_first.as_ref()) {
+            return_lease(shared, Some(lease)).await;
+            return (Err(why), false);
+        }
+        trava::sai(&mut *shared.lock().await, &vai, de);
+        let sent_at = Instant::now();
+        // Whoever stops it meanwhile leaves it so.
+        let half = in_flight(shared, de).await;
+        {
+            let mut st = shared.lock().await;
+            st.went_out();
+            crate::tecla::sai(&mut st);
+        }
+        let sent = lease.insert_text(text, field, &to).await;
+        let is_out = !sent.as_ref().is_err_and(|err| InputRefused::of(err).is_some_and(|refused| refused.counted && refused.ops_done == 0 && refused.typed == 0));
+        if !is_out && tries < como_texto::TRIES && sent.as_ref().is_err_and(como_texto::is_another_field) {
+            lands(shared, de, half).await;
+            at_first.get_or_insert(before);
+            continue;
+        }
+        if sent.is_ok() {
+            times::mine(shared).await.acted(sent_at);
+        }
+        settle_lease(shared, lease, &sent).await;
+        let went = match sent {
+            Ok(()) => before.holds(shared, text).await,
+            Err(err) => Err(como_texto::why(&err).map_or_else(|| err.to_string(), String::from)),
+        };
+        lands(shared, de, half || is_out && went.is_err()).await;
+        return (went, false);
     }
 }
 
@@ -9973,6 +10044,22 @@ pub(crate) mod tests {
     /// The sockets of compositors whose screen is locked: no turn begins there.
     static LOCKED_SCREENS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+    /// What each fake that puts texts in fields answers to a batch with one.
+    type Answers = Box<dyn FnMut(&Value) -> Value + Send>;
+    static PUTS_TEXT: std::sync::Mutex<Vec<(PathBuf, Answers)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(crate) fn puts_text(socket: &Path, answers: impl FnMut(&Value) -> Value + Send + 'static) {
+        PUTS_TEXT.lock().unwrap().push((socket.to_path_buf(), Box::new(answers)));
+    }
+
+    fn answer_to_a_text(socket: &Path, req: &Value) -> Option<Value> {
+        let op = &req["ops"][0];
+        if req["op"] != "dive_input" || !["prepare_text", "insert_text"].iter().any(|kind| op["type"] == *kind) {
+            return None;
+        }
+        PUTS_TEXT.lock().unwrap().iter_mut().find(|(at, _)| at == socket).map(|(_, answers)| answers(op))
+    }
+
     pub(crate) fn after_inputs(socket: &Path, count: usize, state: WmState) {
         TURNS.lock().unwrap().push((socket.to_path_buf(), count, state));
     }
@@ -10075,8 +10162,13 @@ pub(crate) mod tests {
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }
                         let off = req["op"].as_str().filter(|op| ["dive_acquire", "dive_turn", "dive_turn_check", "dive_input"].contains(op)).and_then(|_| off_by_file(&socket));
+                        let text = answer_to_a_text(&socket, &req);
                         let reply = match req["op"].as_str() {
                             _ if off.is_some() => off.unwrap(),
+                            _ if text.is_some() => text.unwrap(),
+                            Some("dive_acquire") if PUTS_TEXT.lock().unwrap().iter().any(|(at, _)| *at == socket) => {
+                                json!({ "ok": true, "lease_id": id, "features": [&lume_wm::lume_comp::NEEDED[..], &["insert_text"]].concat() })
+                            }
                             Some("snapshot") => match screen {
                                 Some(state) => json!({ "ok": true, "state": state }),
                                 None => json!({ "ok": false, "error": "no answer" }),

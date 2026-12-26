@@ -94,6 +94,12 @@ pub enum DiveReason {
     /// It went out, and nobody knows whether the app took it: the app did not answer in time, or the user took the
     /// pointer meanwhile.
     NotConfirmed,
+    /// No field of the window said that it takes a text that is no keys.
+    NoTextInput,
+    /// It is not the field that was prepared for the text, or it said something else of itself since. Nothing went in.
+    FieldChanged,
+    /// An input method of the user has the fields.
+    InputMethodInUse,
     /// One that this version does not know.
     #[serde(other)]
     Unknown,
@@ -116,6 +122,12 @@ pub struct WmResponse {
     pub ops_done: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<u64>,
+    /// How many characters it gave to a field as a text, and the number of the field that it prepared for one: see
+    /// [`crate::lume_comp::DiveLeaseClient::prepare_text`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inserted: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<u64>,
     /// Whether the program confirmed that it read all that a `dive_input` pressed and scrolled. Only a scroll is
     /// asked about: after a click it is false, and that says nothing. None if nothing was pressed or scrolled, or
     /// from a `lume-comp` that does not say it (`pointer_settled`).

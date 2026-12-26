@@ -446,7 +446,7 @@ pub(crate) fn acaba(why: &str) -> Option<&'static str> {
     [(OTHER_TEXT, NOT_SENT), (TEXT_CHANGED, SAYS_CHANGED), (TEXT_LOST, SAYS_LOST)].into_iter().find(|(known, _)| why.contains(known)).map(|(_, says)| says)
 }
 
-fn letters(text: &str) -> Vec<char> {
+pub(crate) fn letters(text: &str) -> Vec<char> {
     crate::risk::plain(text).chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
@@ -458,6 +458,11 @@ fn without_numbers(text: &str) -> String {
         rest.strip_prefix(['.', ')']).filter(|_| is_one).unwrap_or(line).to_string()
     };
     text.lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// Whether a field that held `before` holds `text` as well `now`, whatever an editor made of it.
+pub(crate) fn holds_it_too(before: &str, text: &str, now: &str) -> bool {
+    is_just(before, text, now) || tem(before, text, now) == Tem::Igual
 }
 
 /// What `now` is to a field that held `before` and got `text`.

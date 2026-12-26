@@ -181,7 +181,7 @@ mod tests {
         // How many letters it holds is told as late as the letters.
         let counts = std::rc::Rc::clone(&told);
         LETTERS.set(Some(Box::new(move || counts().map(|(caret, _)| caret))));
-        CURSOR.set(Some(Box::new(move || told())));
+        CURSOR.set(Some(Box::new(move |_| told())));
         let ways = || -> Vec<String> { sent(&seen).iter().map(|op| op["text"].as_str().or(op["keys"][0].as_str()).map_or_else(|| format!("{} {}", op["keysym"].as_str().unwrap(), op["pressed"]), String::from)).collect() };
         let times = async {
             let mut down = None;
@@ -274,7 +274,7 @@ mod tests {
     async fn a_field_that_tells_of_no_caret_gets_no_text_with_a_space() {
         for (name, text, goes) in [("space", "bom dia", false), ("none", "bom", true)] {
             let (shared, _tela, _sock, seen) = vista_de("google-chrome", &format!("cursor-mute-{name}"), Some(mostra("1", SITE, Some(&campo()), &[]))).await;
-            CURSOR.set(Some(Box::new(|| None)));
+            CURSOR.set(Some(Box::new(|_| None)));
             let went = daemon::as_task(&shared, crate::direct::write(&shared, text, None, false)).await;
             CURSOR.take();
             assert_eq!((went.is_ok(), daemon::tests::inputs(&seen) > 0), (goes, goes), "{name}: {went:?}");
@@ -286,7 +286,7 @@ mod tests {
     #[tokio::test]
     async fn no_caret_is_asked_for_outside_of_a_browser() {
         let (shared, _tela, _sock, seen) = vista_de("test:lume-edit", "cursor-editor", Some(mostra("1", None, Some(&campo()), &[]))).await;
-        CURSOR.set(Some(Box::new(|| -> Option<(i32, String)> { panic!("nobody asks") })));
+        CURSOR.set(Some(Box::new(|_: &str| -> Option<(i32, String)> { panic!("nobody asks") })));
         assert!(Cursor::de(&shared, "1").await.is_none() && Cursor::de(&shared, crate::direct::SCREEN).await.is_none());
         let wm = shared.lock().await.wm_state.clone();
         assert!(crate::espaco::takes(wm.windows.iter().find(|w| w.id == "1").unwrap()));

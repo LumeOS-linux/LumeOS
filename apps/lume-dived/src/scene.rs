@@ -1853,9 +1853,9 @@ impl SceneClient {
     pub(crate) async fn before_the_caret(&self, olhar: &Olhar) -> Vec<Caret> {
         const MOST: usize = 1000;
         const LETTERS: i32 = 16;
-        let Some((field, _)) = olhar.campo().filter(|_| olhar.foco.iter().all(|has| has.role != ROLE_PASSWORD)) else { return Vec::new() };
+        let Some((field, _name)) = olhar.campo().filter(|_| olhar.foco.iter().all(|has| has.role != ROLE_PASSWORD)) else { return Vec::new() };
         #[cfg(test)]
-        if let Some(says) = tests::CURSOR.with_borrow(|says| says.as_ref().map(|says| says())) {
+        if let Some(says) = tests::CURSOR.with_borrow(|says| says.as_ref().map(|says| says(&_name))) {
             return says.map(|(caret, says)| Caret { obj: field, caret, says }).into_iter().collect();
         }
         let Ok(conn) = self.connection().await else { return Vec::new() };
@@ -1911,6 +1911,10 @@ impl SceneClient {
 
     /// Whether this is the field of a terminal, one inside a page too.
     pub async fn terminal(&self, element: &Element) -> Terminal {
+        #[cfg(test)]
+        if let Some(is) = tests::TERMINAL.get() {
+            return is;
+        }
         let Ok(conn) = self.connection().await else { return Terminal::Untold };
         tokio::time::timeout(AROUND_TIMEOUT, terminal_at(&conn, &element.obj)).await.unwrap_or(Terminal::Untold)
     }
@@ -3885,8 +3889,10 @@ pub(crate) mod tests {
         pub(crate) static BESIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Whether the caret goes to the end of the field in a test. Without it the bus is asked.
         pub(crate) static CARET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-        /// Where the caret of the field is in a test and what is before it. Without it nobody asks, and a space comes up as in the Editor.
-        pub(crate) static CURSOR: std::cell::RefCell<Option<Box<dyn Fn() -> Option<(i32, String)>>>> = const { std::cell::RefCell::new(None) };
+        /// Where the caret of the field of that name is in a test and what is before it. Without it nobody asks, and a space comes up as in the Editor.
+        pub(crate) static CURSOR: std::cell::RefCell<Option<Box<dyn Fn(&str) -> Option<(i32, String)>>>> = const { std::cell::RefCell::new(None) };
+        /// Whether the field of a test is of a terminal. Without it the bus is asked.
+        pub(crate) static TERMINAL: std::cell::Cell<Option<Terminal>> = const { std::cell::Cell::new(None) };
         /// What the last look before a key says in a test. Without it nothing changed.
         pub(crate) static LAST_LOOK: std::cell::RefCell<Option<Box<dyn Fn() -> Option<bool>>>> = const { std::cell::RefCell::new(None) };
         /// The fields of the window in a test, `None` for one that does not tell. Without it there is none but the one with the keyboard.

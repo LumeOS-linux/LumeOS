@@ -22,7 +22,7 @@ use crate::scene::{Element, Olhar, SceneClient};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
 use crate::worker_pool::WarmWorkerPool;
-use crate::{cursor::Cursor, doing, escrito, espaco, porta, refusal, sistema, tecla, trace, trava};
+use crate::{como_texto, cursor::Cursor, doing, escrito, espaco, porta, refusal, sistema, tecla, trace, trava};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
 const TELLS_EVERY: usize = 25;
@@ -695,6 +695,9 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
     let mut passe: Option<Arc<Passe>> = None;
     let mut entram: Option<tecla::Entram> = None;
     let mut cursor: Option<Cursor> = None;
+    // Whether it goes to a field as a text and not on keys. The window that it goes to says so.
+    let mut as_text = false;
+    let mut breaks = como_texto::Breaks::ByEnter;
     // What closed may have opened something, and what is in front then has none of these letters.
     let broke_off = |at: usize, window: Option<&str>, why: &str| {
         let place = if window == Some(SCREEN) { TO_THE_LAUNCHER } else { "" };
@@ -705,7 +708,10 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
         shared.lock().await.entrou = Some(false);
     }
     while at < letters.len() {
-        tokio::time::sleep_until((start + gaps(at)).into()).await;
+        // A line that goes in at once has no pace.
+        if !as_text || wpm.is_some() {
+            tokio::time::sleep_until((start + gaps(at)).into()).await;
+        }
         // Of a space it is known already.
         if let (Some(all), Some(last)) = (entram.as_mut().filter(|_| at > 0 && letters[at - 1] != ' '), record.last)
             && !all.chegou(record.began + last).await
@@ -719,12 +725,17 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
             start = start.max(Instant::now().checked_sub(gaps(at + behind)).unwrap_or(start));
         }
         // A space that a button got presses it once the key comes up. So it goes down, and comes up when it is known where it went.
-        let is_space = !is_of_a_scene && letters[at] == ' ';
+        let mut is_space = !is_of_a_scene && !as_text && letters[at] == ' ';
         if let Some(cursor) = cursor.as_mut().filter(|_| is_space && at > 0) {
             cursor.looks().await;
         }
-        let (ops, count) = if is_space { (vec![space(true)], 1) } else { piece(&letters[at..], together) };
-        if !is_of_a_scene && at > 0 && matches!(letters[at], '\n' | '\t') {
+        let is_a_key = como_texto::is_a_key(&letters[at..], breaks);
+        let (mut ops, mut count) = match () {
+            () if is_space => (vec![space(true)], 1),
+            () if as_text && !is_a_key => como_texto::piece(&letters[at..], wpm.is_some(), breaks),
+            () => piece(&letters[at..], together),
+        };
+        if !is_of_a_scene && at > 0 && is_a_key {
             // Such a key does what it does when it goes down. The letters before it may have opened something that nobody tells of yet.
             tokio::time::sleep(SHOWS_UP).await;
         }
@@ -756,11 +767,25 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
                 }
             }
         };
+        let to = match to {
+            Ok(mut to) if window.is_none() && !is_of_a_scene && como_texto::is_on() && !como_texto::takes_keys(&shared.lock().await.wm_state, &to[0]) => {
+                // For this window and for nothing else, and no keys if it turns the text down.
+                (as_text, is_space) = (true, false);
+                to.truncate(1);
+                breaks = como_texto::breaks(&shared.lock().await.wm_state, &to[0]);
+                if !como_texto::is_a_key(&letters[at..], breaks) {
+                    (ops, count) = como_texto::piece(&letters[at..], wpm.is_some(), breaks);
+                }
+                Ok(to)
+            }
+            to => to,
+        };
         let went = match to {
             Ok(to) => match &passe {
                 Some(passe) => first_of(shared, ops, to, if is_of_a_scene { De::TextoDaCena(passe) } else { De::Texto(passe) }).await,
                 None => first_part(shared, text, ops, to, is_of_a_scene).await.map(|(id, one, (all, caret))| {
-                    (entram, cursor) = (all, caret);
+                    // Each line of a text is read where it went, see `como_texto.rs`.
+                    (entram, cursor) = if as_text { (None, None) } else { (all, caret) };
                     cursor.iter_mut().for_each(|cursor| cursor.is_a_race = wpm.is_some());
                     let one = Arc::new(one);
                     race.iter_mut().for_each(|race| race.passe = Some(Arc::clone(&one)));
@@ -834,7 +859,8 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
             Some((all, last)) => all.todas(record.began + last).await,
             None => None,
         };
-        shared.lock().await.entrou = entrou;
+        // Each line was read there as it came.
+        shared.lock().await.entrou = if as_text { (letters.last() != Some(&'\n')).then_some(true) } else { entrou };
     }
     if let Some(passe) = &passe {
         passe.foi(shared).await;
@@ -973,6 +999,9 @@ const SPACE_KEPT: &str = ", which kept the keyboard";
 
 /// What the user reads when `why` ends the task.
 pub(crate) fn ends_with(why: &str) -> Option<&'static str> {
+    if let Some(says) = como_texto::ends_with(why) {
+        return Some(says);
+    }
     why.contains(SPACE_AWAY).then_some(if why.contains(NOT_SEEN) {
         // Whether there was a box at all nobody knows.
         "Parei: não sei se o último espaço entrou no texto. Se um aviso tinha acabado de abrir, ele pode ter sido aceito. Confira na tela."
@@ -996,7 +1025,7 @@ async fn first_part(shared: &Arc<Mutex<SharedState>>, text: &str, ops: Vec<DiveI
         let reads = if is_of_a_scene {
             (None, None)
         } else {
-            let cursor = async { if text.contains(' ') { Cursor::de(shared, &id).await } else { None } };
+            let cursor = async { if text.contains(' ') && !como_texto::is_on() { Cursor::de(shared, &id).await } else { None } };
             let (entram, (), cursor) = tokio::join!(tecla::escreve(shared), escrito::comeca(shared), cursor);
             (entram, cursor)
         };

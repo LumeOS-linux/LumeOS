@@ -130,7 +130,7 @@ pub fn lease_survives(err: &io::Error) -> bool {
     use DiveReason as R;
     if let Some(reason) = InputRefused::reason_of(err) {
         return match reason {
-            R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::WindowDragged | R::BatchRunning | R::KeyHeld | R::NotConfirmed => true,
+            R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::WindowDragged | R::BatchRunning | R::KeyHeld | R::NotConfirmed | R::NoTextInput | R::FieldChanged | R::InputMethodInUse => true,
             R::TargetNotPinned | R::LeaseLost | R::SessionLocked => false,
             R::Unknown => InputRefused::of(err).is_some_and(|refused| !refused.error.to_ascii_lowercase().contains("lease")),
         };
@@ -854,7 +854,25 @@ pub struct DiveLeaseClient {
     mode: DiveMode,
     one_escape: bool,
     asks_who_scrolls: bool,
+    puts_text: bool,
     settled: Option<bool>,
+}
+
+/// A batch with what is no key and no pointer, see [`DiveLeaseClient::prepare_text`]. It is none of [`DiveInputOp`], so nothing else can send it.
+#[derive(serde::Serialize)]
+struct TextBatch<'a> {
+    op: &'static str,
+    lease_id: u64,
+    ops: [TextOp<'a>; 1],
+    target_window_id: &'a str,
+    target_pinned: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TextOp<'a> {
+    PrepareText,
+    InsertText { text: &'a str, field: u64 },
 }
 
 impl DiveLeaseClient {
@@ -877,7 +895,7 @@ impl DiveLeaseClient {
             // The connection closes here, and the lease goes with it before anything was sent.
             return Err(io::Error::new(io::ErrorKind::Unsupported, "this lume-comp is too old for Dive"));
         }
-        Ok(Self { reader, writer, lease_id, mode, one_escape: names(&answer, "one_escape"), asks_who_scrolls: names(&answer, "pointer_settled"), settled: None })
+        Ok(Self { reader, writer, lease_id, mode, one_escape: names(&answer, "one_escape"), asks_who_scrolls: names(&answer, "pointer_settled"), puts_text: names(&answer, "insert_text"), settled: None })
     }
 
     /// Asks for a lease and gives back the line that answers it, and its connection.
@@ -972,6 +990,45 @@ impl DiveLeaseClient {
     /// Whether this `lume-comp` keeps the pointer where it scrolled until the program says that it read all that came before.
     pub const fn asks_who_scrolls(&self) -> bool {
         self.asks_who_scrolls
+    }
+
+    /// Whether this `lume-comp` can give a field a text that is no keys.
+    pub const fn puts_text(&self) -> bool {
+        self.puts_text
+    }
+
+    /// Has the window say which of its fields takes a text, and gives back the number of that one. It is another one once the field, what it
+    /// says of itself or the text around its caret is, so whoever asks looks at the window next, and then the text goes in.
+    pub async fn prepare_text(&mut self, target_window_id: &str) -> io::Result<u64> {
+        let resp = self.send_text_op(TextOp::PrepareText, target_window_id).await?;
+        resp.field.ok_or_else(|| io::Error::other("lume-comp prepared a field and did not say which"))
+    }
+
+    /// Puts `text` in that field, all of it or none: a button that has the keyboard by now is not pressed by it. That it was given to the field
+    /// is all that is known: a program may lose it. No line break and no other control character may be in it.
+    pub async fn insert_text(&mut self, text: &str, field: u64, target_window_id: &str) -> io::Result<()> {
+        let resp = self.send_text_op(TextOp::InsertText { text, field }, target_window_id).await?;
+        let (all, gone) = (text.chars().count() as u64, resp.inserted.unwrap_or(0));
+        if gone == all {
+            return Ok(());
+        }
+        Err(io::Error::other(InputRefused { reason: None, error: SHORT_TEXT.into(), ops_done: resp.ops_done.unwrap_or(0), typed: gone, counted: resp.inserted.is_some() }))
+    }
+
+    async fn send_text_op(&mut self, op: TextOp<'_>, target_window_id: &str) -> io::Result<WmResponse> {
+        self.settled = None;
+        let req = TextBatch { op: "dive_input", lease_id: self.lease_id, ops: [op], target_window_id, target_pinned: true };
+        let resp = read_response(&exchange(IO_TIMEOUT, &mut self.reader, &mut self.writer, &req).await?)?;
+        if resp.ok {
+            return Ok(resp);
+        }
+        Err(io::Error::other(InputRefused {
+            reason: resp.reason,
+            error: resp.error.unwrap_or_else(|| "lume-comp dive_input failed".into()),
+            ops_done: resp.ops_done.unwrap_or(0),
+            typed: resp.inserted.unwrap_or(0),
+            counted: resp.ops_done.is_some(),
+        }))
     }
 
     /// What the last batch that went out whole was answered about itself: see [`WmResponse::settled`].
@@ -1078,7 +1135,7 @@ async fn exchange(
     limit: Duration,
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
-    req: &WmRequest,
+    req: &impl serde::Serialize,
 ) -> io::Result<String> {
     let mut payload = serde_json::to_string(req).map_err(io::Error::other)?;
     payload.push('\n');
@@ -1382,6 +1439,22 @@ mod tests {
         )));
         let half = refused(r#"{"ok":false,"error":"refused: x","reason":"key_held","ops_done":1,"typed":7,"focused_window_id":"3"}"#);
         assert!(half.to_string().contains("7 characters"), "{half}");
+    }
+
+    /// Word for word what lume-comp reads, for nothing else of this crate says it.
+    #[test]
+    fn a_text_for_a_field_is_a_batch_of_its_own() {
+        let line = |op| serde_json::to_string(&TextBatch { op: "dive_input", lease_id: 7, ops: [op], target_window_id: "3", target_pinned: true }).unwrap();
+        assert_eq!(line(TextOp::PrepareText), r#"{"op":"dive_input","lease_id":7,"ops":[{"type":"prepare_text"}],"target_window_id":"3","target_pinned":true}"#);
+        let insert = line(TextOp::InsertText { text: "ação", field: 4 });
+        assert_eq!(insert, r#"{"op":"dive_input","lease_id":7,"ops":[{"type":"insert_text","text":"ação","field":4}],"target_window_id":"3","target_pinned":true}"#);
+        let answer = read_response(r#"{"ok":true,"ops_done":1,"typed":0,"inserted":4,"field":9}"#).unwrap();
+        assert_eq!((answer.inserted, answer.field), (Some(4), Some(9)));
+        for reason in ["no_text_input", "field_changed", "input_method_in_use"] {
+            let refused = read_response(&format!(r#"{{"ok":false,"error":"refused","reason":"{reason}","ops_done":0,"typed":0}}"#)).unwrap().reason.unwrap();
+            assert_ne!(refused, DiveReason::Unknown, "{reason}");
+            assert!(lease_survives(&io::Error::other(InputRefused { reason: Some(refused), error: "refused".into(), ops_done: 0, typed: 0, counted: true })), "{reason}");
+        }
     }
 
     #[test]
