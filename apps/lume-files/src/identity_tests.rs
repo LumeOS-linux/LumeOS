@@ -1519,28 +1519,24 @@ mod told {
         let _still = anim::still();
         let mut sim = Sim::new(View::List, false);
         sim.send(Message::ColumnsDialog(true));
-        let is_on = |sim: &mut Sim| {
-            let update = card(sim, "the columns");
-            buttons(&update, &["Done", "Move Size up", "Move Size down"], "the columns");
-            let mut size = clicked(&update).into_iter().filter(|(_, n)| n.role() == Role::CheckBox && n.label() == Some("Size"));
-            let (id, node) = size.next().expect("a box for the size");
-            assert!(size.next().is_none(), "two of the same name");
-            (id, node.toggled())
-        };
+        let _ = card(&mut sim, "the columns");
         let shown = |sim: &Sim| sim.app.columns_dialog.as_ref().unwrap().cols.get(viewprefs::Column::Size);
         for _ in 0..2 {
             let was = shown(&sim);
-            let (id, told) = is_on(&mut sim);
-            assert_eq!(told, Some(was.into()));
-            let request = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: id, data: None };
-            let messages = {
-                let dialog = Application::dialog(&sim.app).expect("the dialog");
-                let mut ui = UserInterface::build(dialog, SIZE, Cache::default(), &mut sim.renderer);
-                let mut messages = Vec::new();
-                let event = Event::A11y(Id::from(id.0), request);
-                let _ = ui.update(&[event], mouse::Cursor::Unavailable, &mut sim.renderer, &mut sim.board, &mut messages);
-                messages
-            };
+            let dialog = Application::dialog(&sim.app).expect("the dialog");
+            let mut ui = UserInterface::build(dialog, SIZE, Cache::default(), &mut sim.renderer);
+            let update = read(&mut ui, &sim.renderer, SIZE);
+            holds_all(&update, "the columns");
+            buttons(&update, &["Done", "Move Size up", "Move Size down"], "the columns");
+            let boxes = clicked(&update).into_iter().filter(|(_, n)| n.role() == Role::CheckBox && n.label() == Some("Size"));
+            let boxes: Vec<_> = boxes.map(|(id, n)| (id, n.toggled())).collect();
+            assert_eq!(boxes.len(), 1, "a box for the size");
+            assert_eq!(boxes[0].1, Some(was.into()));
+            let request = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: boxes[0].0, data: None };
+            let mut messages = Vec::new();
+            let event = Event::A11y(Id::from(boxes[0].0.0), request);
+            let _ = ui.update(&[event], mouse::Cursor::Unavailable, &mut sim.renderer, &mut sim.board, &mut messages);
+            drop(ui);
             messages.into_iter().for_each(|m| sim.send(m));
             assert_eq!(shown(&sim), !was);
         }
