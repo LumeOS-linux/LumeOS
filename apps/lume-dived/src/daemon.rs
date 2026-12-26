@@ -276,12 +276,16 @@ pub(crate) struct SharedState {
     pub(crate) vazio: Option<crate::tecla::Vazio>,
     /// What the Dive wrote in the field that has the keyboard.
     pub(crate) escrito: Option<crate::escrito::Escrito>,
+    /// The text that has to be whole in its field before an Enter goes there.
+    pub(crate) primeiro: Option<crate::escrito::Primeiro>,
     /// The text that broke off, for the request after that one.
     pub(crate) meio: Option<crate::continua::Meio>,
     /// The turn in which the Dive pressed what opens the launcher.
     pub(crate) lancador: Option<u64>,
     /// And nothing went out since: the next text is for that.
     pub(crate) lancador_vem: bool,
+    /// Or the Dive chose something in it, clicked, or opened something else: what is in front then is what the model works on.
+    pub(crate) lancador_foi: bool,
     /// The windows of a browser that never told of the page they show, each with its title, see `muda.rs`.
     pub(crate) mudas: HashSet<(String, String)>,
     /// The turn whose model was asked anew in another process: that one only read what was done, and may do it again.
@@ -530,9 +534,11 @@ impl SharedState {
             next_tecla: None,
             vazio: None,
             escrito: None,
+            primeiro: None,
             meio: None,
             lancador: None,
             lancador_vem: false,
+            lancador_foi: false,
             mudas: HashSet::new(),
             begun_anew: None,
             entrou: None,

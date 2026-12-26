@@ -2522,6 +2522,11 @@ impl Olhar {
         self.pagina == now.pagina && self.campo().zip(now.campo()).is_some_and(|(was, now)| was.0 == now.0)
     }
 
+    /// The same field, whatever the page is called by now.
+    pub(crate) fn same_place(&self, now: &Self) -> bool {
+        self.campo().zip(now.campo()).is_some_and(|(was, now)| was.0 == now.0)
+    }
+
     /// The same, but with no menu that `was` had not: nobody saw it yet.
     pub(crate) fn without_new_menus(mut self, was: &Self) -> Self {
         self.caixas.retain(|one| one.is_box || was.caixas.iter().any(|was| was.is(one)));

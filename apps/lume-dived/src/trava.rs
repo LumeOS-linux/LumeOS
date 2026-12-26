@@ -351,6 +351,7 @@ pub(crate) fn sai(st: &mut SharedState, vai: &Vai<'_>, de: De<'_>) {
         // It looks at what it drew.
         return;
     }
+    crate::espaco::sai(st, vai);
     if matches!(de, De::Ia) && !matches!(vai, Vai::Entrada { ops, presas, .. } if is_harmless(ops, presas)) {
         crate::escrito::sai(st, vai);
     }
