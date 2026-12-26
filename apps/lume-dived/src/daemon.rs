@@ -3502,7 +3502,12 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 Some(frame) => still_shareable(&wm_state, &config).map(|()| frame),
                 None => {
                     if arrivals.fades().is_some() {
+                        let stops = shared.lock().await.stops;
                         crate::doing::waits(shared, crate::doing::FOR_THE_PRIVATE).await;
+                        arrivals.is_gone().await;
+                        if shared.lock().await.stops != stops {
+                            return DaemonReply::err(STOPPED);
+                        }
                     }
                     let res = picture_of_now(&comp, &arrivals, &wm_state, &config, window_id.as_deref(), max_dim).await;
                     if let Ok(ref frame) = res
@@ -7916,7 +7921,15 @@ async fn run_claude_skydive_loop(
             let wm_now = shared.lock().await.wm_state.clone();
             let fr = match cached.filter(|f| f.shows(&wm_now, &arrivals)) {
                 Some(f) => still_shareable(&wm_now, config).map(|()| f),
-                None => picture_now(&comp, &arrivals, &wm_now, config, (mode == DiveMode::Act).then_some(aims_again), goes_on).await,
+                None => {
+                    let mut stop = cancel_rx.clone();
+                    tokio::select! {
+                        biased;
+                        // It may have to wait, and after a stop there is none.
+                        Ok(_) = stop.wait_for(|stop| *stop) => Err(STOPPED.into()),
+                        taken = picture_now(&comp, &arrivals, &wm_now, config, (mode == DiveMode::Act).then_some(aims_again), goes_on) => taken,
+                    }
+                }
             };
             (onde::told_of(wm_now, config), fr)
         };
