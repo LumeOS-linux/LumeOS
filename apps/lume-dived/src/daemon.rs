@@ -9912,6 +9912,13 @@ pub(crate) mod tests {
         TURNS.lock().unwrap().push((socket.to_path_buf(), count, state));
     }
 
+    /// What a fake shows once, the first time that it is asked after so many inputs.
+    static ONCE: std::sync::Mutex<Vec<(std::path::PathBuf, usize, WmState)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(crate) fn once_after_inputs(socket: &Path, count: usize, state: WmState) {
+        ONCE.lock().unwrap().push((socket.to_path_buf(), count, state));
+    }
+
     /// The fake lume-comp shows `state` from now on, whatever it got: what it says as news it answers to `snapshot` as well.
     fn shows_now(socket: &Path, state: WmState) {
         TURNS.lock().unwrap().retain(|(at, ..)| at != socket);
@@ -9963,6 +9970,13 @@ pub(crate) mod tests {
                         log.lock().unwrap().push(note);
                         let shown = || {
                             let sent = log.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").count();
+                            // Without the ones that only ask.
+                            let went = inputs(&log);
+                            let mut once = ONCE.lock().unwrap();
+                            if let Some(at) = once.iter().position(|(at, count, _)| *at == socket && went >= *count) {
+                                return Some(once.remove(at).2);
+                            }
+                            drop(once);
                             let turned = TURNS.lock().unwrap().iter().rev().find(|(at, count, _)| *at == socket && sent >= *count).map(|t| t.2.clone());
                             if turned.is_some() {
                                 return turned;

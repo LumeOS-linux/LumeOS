@@ -2680,7 +2680,7 @@ pub(crate) mod tests {
     /// opened, and the Enter waits for a picture of it. Whatever else is there by then ends the request, as it would without an open.
     #[tokio::test]
     async fn a_text_for_the_page_that_the_dive_opened_is_followed_by_its_enter() {
-        use crate::scene::tests::{OLHAR, PAGE, campo, mostra};
+        use crate::scene::tests::{OLHAR, PAGE, SAYS, campo, mostra};
         const OTHER: &str = "https://chat.com/c/3";
         const FIRST: &str = "type \"abcdefghi\"\npress enter\n";
         const ALL: usize = 5;
@@ -2718,6 +2718,8 @@ pub(crate) mod tests {
             // Where one searches the end of the address is what is searched for.
             ("searches-at-enter", (LIA, 0), (ALL, Then::Page("https://chat.com/c/2?q=oi")), "press enter\n", ALL, 1, "Enviei."),
             ("box", (LIA, 0), (3, Then::Box), "press enter\n", 3, 0, BOX_CAME),
+            // The same where the field proves that it has all that went out: what is missing of it goes behind that, once.
+            ("box-told", (LIA, 0), (3, Then::Box), "type \"ghi\"\npress enter\n", ALL, 1, "Enviei."),
             ("box-at-enter", (LIA, 0), (ALL, Then::Box), "press enter\n", ALL, 0, BOX_CAME),
             ("silent-at-enter", (LIA, 0), (ALL, Then::Silent), "press enter\n", ALL, 0, BOX_CAME),
             ("blinks-at-enter", (LIA, 0), (ALL, Then::Blinks), "press enter\n", ALL, 1, "Enviei."),
@@ -2777,8 +2779,13 @@ pub(crate) mod tests {
                 let field = if searches(page?) { crate::scene::Element { name: "Pesquisar".into(), ..campo() } } else { campo() };
                 Some(mostra(id, page, Some(&field), if is_box { &["/caixa"] } else { &[] }))
             })));
+            let is_told = name.ends_with("box-told");
+            if is_told {
+                let sent = Arc::clone(&seen);
+                SAYS.set(Some(Box::new(move || Some(direct::tests::sent(&sent).iter().filter_map(direct::tests::typed).collect()))));
+            }
             let (_, ok, summary) = ends(&shared, task).await;
-            (OLHAR.take(), PAGE.take());
+            (OLHAR.take(), PAGE.take(), SAYS.take());
             let ops = direct::tests::sent(&seen);
             let typed: String = ops.iter().filter_map(direct::tests::typed).collect();
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
@@ -2787,7 +2794,8 @@ pub(crate) mod tests {
             assert_eq!((keys, daemon::tests::inputs(&seen)), (enters, letters + enters), "{name}: {summary}");
             assert_eq!((ok, summary.as_str()), (enters == 1, reads), "{name}");
             // The Enter never goes out in the reply that opens the page, and the model hears which part ran.
-            assert_eq!(asked.lines().nth(1).is_some_and(|heard| heard.contains("não foi feito")), ok, "{name}: {asked}");
+            let hears = if is_told { "What is missing is \\\"ghi\\\"" } else { "não foi feito" };
+            assert_eq!(asked.lines().nth(1).is_some_and(|heard| heard.contains(hears)), ok, "{name}: {asked}");
         }
     }
 
@@ -3816,21 +3824,13 @@ pub(crate) mod tests {
                 WmState { focused_window: Some(front.into()), windows, ..WmState::default() }
             };
             if name.ends_with("window") {
-                // What lume-comp tells for each picture.
+                // The first text is three inputs, and one of the rest is the fourth. Before the next one the Dive asks what is in front, and by the next
+                // picture it is as it was.
                 daemon::tests::after_inputs(&sock, 0, shows("1"));
+                daemon::tests::once_after_inputs(&sock, 4, shows("2"));
             }
             let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
             shared.lock().await.config.asks = lume_dive_core::config::Asks::Always;
-            if name.ends_with("window") {
-                let (other, shared, seen) = (shows("2"), Arc::clone(&shared), Arc::clone(&seen));
-                tokio::spawn(async move {
-                    // The first text is three inputs, and the fourth is of the rest. The next picture asks lume-comp, and there it is gone again.
-                    while daemon::tests::inputs(&seen) < 4 {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                    shared.lock().await.wm_state = other;
-                });
-            }
             let mut cards = crate::confirm::tests::cards(&*shared.lock().await);
             let field = move || crate::scene::Element { id: 1, role: "entry", states: 1 << crate::scene::STATE_EDITABLE | 1 << crate::scene::STATE_FOCUSED, page: Some(1.0), ..element("Mensagem", 100.0, 100.0, false) };
             crate::actions::tests::describe_app(move || {
