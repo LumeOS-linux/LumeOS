@@ -1855,7 +1855,7 @@ pub(crate) mod tests {
     /// One page of Settings keeps the commands of the shortcuts, and all of them can be reached with Tab and Enter.
     #[tokio::test]
     async fn settings_asks_before_each_text_and_each_enter() {
-        const COMMAND: &str = "sh -c \"rm -r fotos\"";
+        const COMMAND: &str = "\"/usr/bin/poweroff\"";
         // With a program behind it, or nobody could tell which one it is and nothing would go there.
         let runs = Runs::new();
         let window = |app_id: &str| WmWindow { id: "s".into(), app_id: app_id.into(), title: "Settings".into(), focused: true, pid: runs.0.id(), ..WmWindow::default() };
@@ -1891,6 +1891,10 @@ pub(crate) mod tests {
                 }
             }
         }
+        // One with a space does not even get that far.
+        let shared = shows("space", "test:lume-settings", When::Always).await;
+        let mut none = cards(&*shared.lock().await);
+        assert!(porta::passes(&shared, &Vai::Texto { tudo: "rm -r fotos", presas: &free, janela: "s" }).await.is_err_and(|why| why.contains("a space may press a button")) && none.none_came());
         let shared = shows("others", "test:lume-settings", When::Always).await;
         let turned_down = async |vai: Vai<'_>| weigh(&shared, &vai, None, false).await.err();
         let long = "a".repeat(TEXT_MAX + 1);

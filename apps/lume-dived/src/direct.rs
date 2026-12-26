@@ -2059,10 +2059,13 @@ pub(crate) mod tests {
         assert_eq!(sent(&seen).len(), 1, "only the second one");
     }
 
+    /// A text with a space goes into few apps, see `espaco.rs`.
+    const TAKES_A_SPACE: &str = "test:lume-edit";
+
     /// The user goes to another window in the middle of a text.
     #[tokio::test]
     async fn a_text_stays_with_the_window_it_began_in() {
-        let window = |id: &str, focused| lume_wm::WmWindow { id: id.into(), width: 800, height: 600, focused, ..Default::default() };
+        let window = |id: &str, focused| lume_wm::WmWindow { id: id.into(), app_id: TAKES_A_SPACE.into(), width: 800, height: 600, focused, ..Default::default() };
         let front = |id: &str| WmState { windows: vec![window("loses-focus", id == "loses-focus"), window("2", id == "2")], focused_window: Some(id.into()), ..WmState::default() };
         for wpm in [None, Some(600)] {
             let (sock, seen) = daemon::tests::fake_comp(&format!("direct-stays-{}", wpm.is_some()), "ok");
@@ -2130,18 +2133,19 @@ pub(crate) mod tests {
         let (sock, seen) = daemon::tests::fake_comp("has-screen-text", "ok");
         let shared = daemon::tests::acting(&sock);
         shared.lock().await.wm_state = WmState {
-            windows: vec![lume_wm::WmWindow { id: "loses-focus".into(), width: 800, height: 600, focused: true, ..Default::default() }],
+            windows: vec![lume_wm::WmWindow { id: "loses-focus".into(), app_id: TAKES_A_SPACE.into(), width: 800, height: 600, focused: true, ..Default::default() }],
             focused_window: Some("loses-focus".into()),
             ..WmState::default()
         };
         assert!(daemon::as_task(&shared, write(&shared, "um texto que ainda vai longe", None, false)).await.is_err());
+        assert!(daemon::tests::inputs(&seen) > 0, "it began");
         assert!(seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").all(|r| r["target_window_id"] == "loses-focus"));
     }
 
     /// A window that takes no keys now, as while the launcher is open.
     fn behind_the_launcher() -> WmState {
         WmState {
-            windows: vec![lume_wm::WmWindow { id: "menu-elsewhere".into(), width: 800, height: 600, focused: true, ..Default::default() }],
+            windows: vec![lume_wm::WmWindow { id: "menu-elsewhere".into(), app_id: TAKES_A_SPACE.into(), width: 800, height: 600, focused: true, ..Default::default() }],
             focused_window: Some("menu-elsewhere".into()),
             ..WmState::default()
         }

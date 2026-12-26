@@ -213,7 +213,8 @@ pub(crate) mod tests {
             ("click", "libreoffice-writer", "scroll 100 50 0 200\n", false, "", 0, false),
         ] {
             let name = format!("espaco-{name}");
-            let (cli, mind) = writes(&name, &[&[reply], if ends { &[reply] } else { &[DONE] }, &[DONE], &[DONE], &[DONE]], false);
+            let second = [if ends { reply } else { DONE }];
+            let (cli, mind) = writes(&name, &[&[reply], &second, &[DONE], &[DONE], &[DONE]], false);
             let (shared, seen, task) = turn_of(&name, "escreve bom dia", mind).await;
             let mut asked_for = {
                 let mut st = shared.lock().await;
@@ -281,20 +282,21 @@ pub(crate) mod tests {
             ("ours", vec![OPENS, "type \"bom q\"\n"], usize::MAX, "bom q", None),
             ("of-the-user", vec!["type \"bom q\"\n", "type \"qm\"\n"], usize::MAX, "", Some(SAYS_NO_LAUNCHER)),
             ("a-letter", vec!["press q\n", "press m\n"], usize::MAX, "", Some(SAYS_NO_LAUNCHER)),
-            ("closed-by-it", vec![OPENS, "type \"qm\"\n", "type \"qm\"\n"], 0, "", None),
+            ("closed-by-it", vec![OPENS, "type \"qm\"\n"], 0, "", None),
             ("closes", vec![OPENS, "type \"bomq\"\n"], 2, "bo", None),
             // A window is in front, and the launcher takes a moment, or never comes.
             ("late", vec![OPENS, "type \"bom q\"\n"], usize::MAX, "bom q", None),
             ("never", vec![OPENS, "type \"bom q\"\n"], usize::MAX, "", None),
         ] {
             let name = format!("lancador-{name}");
+            let opens = replies[0] == OPENS;
             let next: Vec<[&str; 1]> = replies.into_iter().map(|one| [one]).collect();
             let replies: Vec<&[&str]> = next.iter().map(|one| &one[..]).chain([&[DONE][..], &[DONE], &[DONE]]).collect();
             let (cli, mind) = writes(&name, &replies, false);
             let (shared, seen, task) = turn_of(&name, "escreve", mind).await;
             let (is_late, never) = (name.ends_with("late"), name.ends_with("never"));
-            // In the others no window has the keyboard.
-            shared.lock().await.wm_state = if is_late || never { WmState { focused_window: Some("1".into()), windows: vec![window("1", "test:lume-edit", (0, 0, 800, 600), true)], ..WmState::default() } } else { WmState::default() };
+            // The shortcut goes to the window in front, as every key does. Where the user opened the launcher none is told of.
+            shared.lock().await.wm_state = if opens { WmState { focused_window: Some("1".into()), windows: vec![window("1", "test:lume-edit", (0, 0, 800, 600), true)], ..WmState::default() } } else { WmState::default() };
             let (counts, first) = (Arc::clone(&seen), std::cell::Cell::new(None::<Instant>));
             LAYER.set(Some(Box::new(move || {
                 let asked = first.get().unwrap_or_else(Instant::now);
