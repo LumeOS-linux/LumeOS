@@ -611,8 +611,8 @@ struct Inner {
     /// Where the user let the request type without Dive seeing where the cursor is.
     /// The last window that was in front. Nobody is while the HUD has the keyboard.
     front: Option<String>,
-    /// What the direct Dive did with the keyboard in the window of its last act.
-    hands: crate::pergunta::Hands,
+    /// What the direct Dive did with the keyboard, in each window.
+    hands: std::collections::HashMap<String, crate::pergunta::Hands>,
 }
 
 #[derive(Clone, Copy)]
@@ -688,11 +688,11 @@ impl Desk {
     }
 
     pub(crate) fn hands(&self, window: &str) -> crate::pergunta::Hands {
-        self.inner().hands.clone().of(window)
+        self.inner().hands.get(window).cloned().unwrap_or_else(|| crate::pergunta::Hands::new(window))
     }
 
     pub(crate) fn keeps(&self, hands: crate::pergunta::Hands) {
-        self.inner().hands = hands;
+        self.inner().hands.insert(hands.window().into(), hands);
     }
 
     pub fn seat(&self, pid: i32) -> Seat {

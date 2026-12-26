@@ -99,15 +99,12 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
     if is_known && first.is_some() {
         first = weigh(shared, vai, None, never).await?;
     }
-    let Some(first) = first else {
-        remembers(shared, vai).await;
-        return Ok(Resposta::Livre);
-    };
+    let Some(first) = first else { return Ok(Resposta::Livre) };
     if vai.held().is_some_and(|held| !held.is_empty()) {
         return Err(HELD.into());
     }
     let first = &std::sync::Mutex::new(Some(first));
-    let done = confirm::until_done(shared, |yes: Option<Yes>| {
+    confirm::until_done(shared, |yes: Option<Yes>| {
         let known = first.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         async move {
             let now = match known {
@@ -125,9 +122,7 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
             }
         }
     })
-    .await?;
-    remembers(shared, vai).await;
-    Ok(done)
+    .await
 }
 
 /// Before a drag that went out step by step lets go at `ponto`, where the button is still down and nobody can be asked: an `Err` says that
@@ -457,7 +452,7 @@ impl Seen {
 
     /// Whether `op` may press a button of the box where the editor asks about what is not saved: one of them throws the text away.
     fn may_answer_the_editor(&self, op: &DiveInputOp, hands: &Hands) -> bool {
-        self.window.as_ref().zip(hands.closing.as_ref()).is_some_and(|(window, closing)| closing.may_press(window, op))
+        self.window.as_ref().is_some_and(|window| hands.closing.iter().any(|closing| closing.may_press(window, op)))
     }
 
     /// What is asked about the keys `names` of `whole`, which is `ops` by [`as_shortcuts`], in the window that has the keyboard.
@@ -794,14 +789,26 @@ pub(crate) struct Hands {
     /// `None`: keys went there that nobody can follow, so what stands in the line is not known.
     line: Option<String>,
     all: bool,
-    /// The editor may be asking whether to save. It does so in its own window, whatever other one gets something meanwhile.
-    closing: Option<Closing>,
+    /// The editor may be asking whether to save, in one of these.
+    closing: Vec<Closing>,
 }
 
 impl Hands {
-    /// Of the window `id`. In another one nothing of this counts.
-    pub(crate) fn of(self, id: &str) -> Self {
-        if self.window == id { self } else { Self { window: id.into(), line: Some(String::new()), all: false, closing: self.closing } }
+    /// Of the window `id`, where nothing went yet.
+    pub(crate) fn new(id: &str) -> Self {
+        Self { window: id.into(), line: Some(String::new()), ..Self::default() }
+    }
+
+    pub(crate) fn window(&self) -> &str {
+        &self.window
+    }
+
+    /// While it is not known whether what makes `now` of it goes out: what asks for care in either of the two.
+    fn or(mut self, now: &Self) -> Self {
+        self.all |= now.all;
+        self.line = self.line.filter(|line| now.line.as_ref() == Some(line));
+        self.closing.extend(now.closing.iter().filter(|closing| !self.closing.contains(closing)).cloned().collect::<Vec<_>>());
+        self
     }
 
     fn after(mut self, act: &Act) -> Self {
@@ -824,26 +831,37 @@ impl Hands {
     }
 }
 
-/// `vai` goes out now: what the next question has to know of it.
-async fn remembers(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) {
+/// What the next question has to know once `vai` went out. It may still be turned down after this, by the lock or by lume-comp: until
+/// [`foi`] is told that it went, only what asks for more care counts, and what asks for less does not.
+pub(crate) async fn remembers(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> Option<Hands> {
     let (whole, at, id) = match vai {
         Vai::Entrada { ops, presas, janela } => (as_shortcuts(ops, presas), presas.ponteiro, janela),
         Vai::Texto { tudo, janela, .. } => (vec![DiveInputOp::TypeText { text: (*tudo).into() }], None, janela),
-        _ => return,
+        _ => return None,
     };
     let acts = acts_of(&whole, at);
     if acts.is_empty() {
-        return;
+        return None;
     }
     let (desk, front) = {
         let st = shared.lock().await;
+        if st.config.asks == When::Never {
+            return None;
+        }
         (st.confirm.clone(), st.wm_state.windows.iter().find(|w| w.id == *id).cloned())
     };
-    let mut now = acts.iter().fold(desk.hands(id), |hands, act| hands.after(act));
-    if let Some(front) = front {
-        now.closing = Closing::after(now.closing.take(), &front, &whole);
+    let was = desk.hands(id);
+    let mut now = acts.iter().fold(was.clone(), |hands, act| hands.after(act));
+    if let Some(front) = front.filter(lumeos_apps::is_editor) {
+        now.closing = Closing::after(&now.closing, &front, &whole).into_iter().collect();
     }
-    desk.keeps(now);
+    desk.keeps(was.or(&now));
+    Some(now)
+}
+
+/// All of the act that [`remembers`] gave `now` for went out.
+pub(crate) async fn foi(shared: &Arc<Mutex<SharedState>>, now: Hands) {
+    shared.lock().await.confirm.keeps(now);
 }
 
 #[cfg(test)]
@@ -851,6 +869,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::confirm::tests::{cards, line};
     use crate::daemon::tests::{acting, fake_comp};
+    use crate::porta;
     use lume_dive_core::config::DiveConfig;
 
     fn combo(keys: &[&str]) -> Vec<DiveInputOp> {
@@ -978,7 +997,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_line_of_a_terminal_is_followed_and_lost_with_what_nobody_can_follow() {
-        let after = |acts: &[Act]| acts.iter().fold(Hands::default().of("t"), |hands, act| hands.after(act));
+        let after = |acts: &[Act]| acts.iter().fold(Hands::new("t"), |hands, act| hands.after(act));
         let text = |text: &str| Act::Text(text.into());
         assert_eq!(after(&[text("rm -r"), text(" fotos")]).line.as_deref(), Some("rm -r fotos"));
         assert_eq!(after(&[text("ls\nrm x")]).line.as_deref(), Some("rm x"));
@@ -990,7 +1009,7 @@ pub(crate) mod tests {
         }
         assert_eq!(after(&[text("ls"), Act::Press { at: None, button: DiveMouseButton::Middle }]).line, None);
         let all = after(&[Act::Keys(vec!["Control_L", "a"])]);
-        assert!(all.all && all.clone().of("t").all && !all.clone().of("another").all && !all.after(&text("a")).all);
+        assert!(all.all && !all.after(&text("a")).all);
     }
 
     #[test]
@@ -1097,7 +1116,7 @@ pub(crate) mod tests {
         let shared = room("text", When::Always).await;
         let page = WmWindow { id: "2".into(), app_id: "firefox".into(), title: "Correio".into(), ..WmWindow::default() };
         let there = seen(&shared, Some(page), false).await;
-        let fresh = Hands::default().of("2");
+        let fresh = Hands::new("2");
         let asked = async |text: &str, hands: &Hands, focus| there.text(text, hands, focus).await.unwrap().map(|asks| line(&asks));
         assert_eq!(asked("Bom dia, Ana", &fresh, Focus::Lines).await, None);
         assert_eq!(asked("Bom dia\n\nAté logo", &fresh, Focus::Lines).await.unwrap(), "Escrevo 2 linhas em «Correio»? Ali a quebra de linha pode enviar. O texto: «Bom dia Até logo».");
@@ -1217,8 +1236,13 @@ pub(crate) mod tests {
             shared.lock().await.wm_state.windows = vec![window("e", "test:lume-edit", title), window("o", "firefox", "Loja")];
         };
         let free = Presas::default();
-        let does = async |ops: &[DiveInputOp], janela: &str| remembers(&shared, &Vai::Entrada { ops, presas: &free, janela }).await;
-        let writes = async |tudo: &str| remembers(&shared, &Vai::Texto { tudo, presas: &free, janela: "e" }).await;
+        let went = async |vai: Vai<'_>| {
+            if let Some(now) = remembers(&shared, &vai).await {
+                foi(&shared, now).await;
+            }
+        };
+        let does = async |ops: &[DiveInputOp], janela: &str| went(Vai::Entrada { ops, presas: &free, janela }).await;
+        let writes = async |tudo: &str| went(Vai::Texto { tudo, presas: &free, janela: "e" }).await;
         let asked = async |ops: &[DiveInputOp]| weigh(&shared, &Vai::Entrada { ops, presas: &free, janela: "e" }, None, false).await.unwrap().is_some_and(|asks| line(&asks).contains(ASKS));
         let asked_of = async |tudo: &str| weigh(&shared, &Vai::Texto { tudo, presas: &free, janela: "e" }, None, false).await.unwrap().is_some_and(|asks| line(&asks).contains(ASKS));
         let (close, tab, esc) = (combo(&["ctrl", "w"]), combo(&["tab"]), combo(&["esc"]));
@@ -1268,6 +1292,45 @@ pub(crate) mod tests {
         all_ask("nothing to save", false).await;
     }
 
+    /// The door let it through, and then the lock turned it down: the box is still there, and so is what was selected.
+    #[tokio::test]
+    async fn what_did_not_go_out_makes_nothing_harmless() {
+        let shows = |page| Some(crate::scene::tests::mostra("1", Some(page), None, &[]));
+        let (enter, written) = (combo(&["enter"]), [typed("novo")]);
+        for (name, first, second, then, says) in [("box", combo(&["ctrl", "w"]), combo(&["esc"]), &enter[..], "Clico no editor"), ("all", combo(&["ctrl", "a"]), combo(&["down"]), &written[..], "apague ou troque o texto todo")] {
+            let (shared, tela, sock, _seen) = crate::trava::tests::vista(&format!("turned-down-{name}"), shows("https://site.com/a")).await;
+            let wm = {
+                let mut st = shared.lock().await;
+                st.config.asks = When::Always;
+                (st.wm_state.windows[0].app_id, st.wm_state.windows[0].title) = ("test:lume-edit".into(), "\u{2022} lista.txt".into());
+                st.wm_state.clone()
+            };
+            crate::daemon::tests::after_inputs(&sock, 0, wm);
+            let free = Presas::default();
+            let asks = async || weigh(&shared, &Vai::Entrada { ops: then, presas: &free, janela: "1" }, None, false).await.unwrap().is_some_and(|asks| line(&asks).contains(says));
+            assert!(!asks().await, "{name}");
+            let now = remembers(&shared, &Vai::Entrada { ops: &first, presas: &free, janela: "1" }).await.unwrap();
+            foi(&shared, now).await;
+            assert!(asks().await, "{name}");
+            for goes in [false, true] {
+                let passe = porta::passes(&shared, &Vai::Entrada { ops: &second, presas: &free, janela: "1" }).await.map_err(|why| format!("{name}: {why}")).unwrap();
+                *tela.lock().unwrap() = shows(if goes { "https://site.com/a" } else { "https://site.com/b" });
+                // Someone else has the controls for a moment, and so the screen is asked once more.
+                let gate = Arc::clone(&shared.lock().await.lease_gate);
+                let turn = gate.lock().await;
+                let later = async {
+                    tokio::time::sleep(crate::trava::AT_ONCE * 3).await;
+                    drop(turn);
+                };
+                let ((went, _), ()) = tokio::join!(crate::daemon::send_direct(&shared, second.clone(), "1", &passe, porta::De::Ia), later);
+                assert_eq!(went.is_ok(), goes, "{name}: {went:?}");
+                *tela.lock().unwrap() = shows("https://site.com/a");
+                assert_eq!(asks().await, !goes, "{name}");
+            }
+            crate::scene::tests::OLHAR.take();
+        }
+    }
+
     /// The same all the way: the shortcut goes out after a yes, and what comes next is another question.
     #[tokio::test]
     async fn the_enter_after_the_one_that_closes_a_text_asks_again() {
@@ -1286,8 +1349,8 @@ pub(crate) mod tests {
                 tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
                 answer.send(go).unwrap();
             };
-            let (said, ()) = tokio::join!(antes(&shared, &vai, None), answers);
-            assert_eq!(said.is_ok(), go, "{ops:?}: {said:?}");
+            let (said, ()) = tokio::join!(porta::passes(&shared, &vai), answers);
+            assert_eq!(said.is_ok(), go, "{ops:?}: {:?}", said.err());
         }
     }
 

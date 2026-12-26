@@ -433,11 +433,11 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
             doing::now(shared, doing::LOOKS.into()).await;
         }
         let looked = Instant::now();
-        let (wm, config) = {
+        let (wm, config, private) = {
             let _time = times::part(shared, Part::Picture).await;
             refresh_windows(shared).await;
             let st = shared.lock().await;
-            (st.wm_state.clone(), open_eyed(&st.config))
+            (st.wm_state.clone(), open_eyed(&st.config), crate::direto::of_the_user(&st.config))
         };
         let blind = round == 1 && without;
         let antes = trava::Antes::le(shared).await;
@@ -472,7 +472,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, mind: &Mind, request: 
                 request,
                 photo: (!blind).then(|| Photo { mime: &frame.mime_type, base64: &frame.base64, width: frame.width, height: frame.height }),
                 so_far: &lines,
-                windows: &windows_of(&wm),
+                windows: &windows_of(&wm, &private),
                 page: &page,
                 earlier: &earlier,
             };
@@ -551,9 +551,10 @@ pub(crate) fn open_eyed(config: &DiveConfig) -> DiveConfig {
 }
 
 
-pub(crate) fn windows_of(wm: &WmState) -> String {
+/// The windows for the model, without those that one of the names `private` is in.
+pub(crate) fn windows_of(wm: &WmState, private: &[String]) -> String {
     let line = |w: &lume_wm::WmWindow| format!("- {} {:?}{}\n", w.app_id, w.title, if w.focused { " [in front]" } else { "" });
-    wm.windows.iter().filter(|w| !w.minimized).take(12).map(line).collect()
+    wm.windows.iter().filter(|w| !w.minimized && crate::direto::private_of(private, std::iter::once(*w)).is_none()).take(12).map(line).collect()
 }
 
 /// One round, for the rounds after it.
@@ -737,6 +738,9 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
         }
     }
     record.end = "done";
+    if let Some(passe) = &passe {
+        passe.foi(shared).await;
+    }
     Ok(())
 }
 

@@ -1817,12 +1817,10 @@ impl Closing {
         is_editor(front) && self.window == front.id && self.title == front.title.trim()
     }
 
-    /// After `ops`, each key of which is a whole shortcut, went to `front`.
-    pub(crate) fn after(was: Option<Self>, front: &WmWindow, ops: &[DiveInputOp]) -> Option<Self> {
-        if !is_editor(front) {
-            return was;
-        }
-        let here = was.filter(|was| was.is_over(front));
+    /// After `ops`, each key of which is a whole shortcut, went to `front`, a window of the editor.
+    pub(crate) fn after(was: &[Self], front: &WmWindow, ops: &[DiveInputOp]) -> Option<Self> {
+        // The one that is surely there, when it may be either.
+        let here = was.iter().filter(|was| was.is_over(front)).max_by_key(|was| was.firm).cloned();
         let any = |fits: &dyn Fn(&Combo) -> bool| ops.iter().any(|op| Combo::of(op).is_some_and(|c| fits(&c)));
         if !is_unsaved(&front.title) || any(&|c| c.key == "Escape") {
             return None;

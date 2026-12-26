@@ -99,12 +99,21 @@ pub(crate) enum Resposta {
 #[derive(Debug)]
 pub(crate) struct Passe {
     janela: Option<String>,
+    /// What the next question goes by once all of it went out.
+    depois: Option<pergunta::Hands>,
 }
 
 impl Passe {
     /// Whether it is for the window `id`.
     pub(crate) fn serve(&self, id: &str) -> bool {
         self.janela.as_deref().is_none_or(|janela| janela == id)
+    }
+
+    /// All of it went out. Until then what the act would make harmless is still asked about.
+    pub(crate) async fn foi(&self, shared: &Arc<Mutex<SharedState>>) {
+        if let Some(depois) = &self.depois {
+            pergunta::foi(shared, depois.clone()).await;
+        }
     }
 }
 
@@ -136,7 +145,7 @@ pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> R
     if matches!(vai, Vai::Janela(_) | Vai::Programa { .. } | Vai::Mata { .. }) {
         trava::sai(&mut *shared.lock().await, vai, de);
     }
-    Ok(Passe { janela })
+    Ok(Passe { janela, depois: pergunta::remembers(shared, vai).await })
 }
 
 #[cfg(test)]

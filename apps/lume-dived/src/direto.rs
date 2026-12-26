@@ -683,14 +683,14 @@ pub(crate) async fn photo_now(shared: &Arc<Mutex<SharedState>>) -> Option<Captur
 }
 
 /// The names that the user put on the list of private windows themselves, and not the ones that it came with.
-fn of_the_user(config: &DiveConfig) -> Vec<String> {
+pub(crate) fn of_the_user(config: &DiveConfig) -> Vec<String> {
     let made_with = default_blocked_app_ids();
     config.blocked_app_ids.iter().map(|name| name.trim().to_lowercase()).filter(|name| !name.is_empty() && !made_with.contains(name)).collect()
 }
 
-/// The program of a window that one of `names` is in, by what it calls itself, its title or the file that runs. Without a name nothing is
-/// looked at.
-fn private_of<'a>(names: &[String], mut windows: impl Iterator<Item = &'a WmWindow>) -> Option<String> {
+/// What the user reads of a window that one of `names` is in: what its program calls itself, the file that runs, or its title. Without a
+/// name nothing is looked at.
+pub(crate) fn private_of<'a>(names: &[String], mut windows: impl Iterator<Item = &'a WmWindow>) -> Option<String> {
     if names.is_empty() {
         return None;
     }
@@ -699,12 +699,20 @@ fn private_of<'a>(names: &[String], mut windows: impl Iterator<Item = &'a WmWind
         names.iter().any(|name| text.contains(name))
     };
     let runs = |w: &WmWindow| std::fs::read_link(format!("/proc/{}/exe", w.pid)).ok()?.file_name().map(|name| name.to_string_lossy().into_owned());
-    let w = windows.find(|w| has(&w.app_id) || has(&w.title) || w.pid != 0 && runs(w).is_some_and(|program| has(&program)))?;
-    // Never the title, which may tell what is in there.
-    Some(w.app_id.rsplit('.').next().filter(|name| !name.is_empty()).unwrap_or("Um programa").to_string())
+    windows.find_map(|w| {
+        let is_the_program = has(&w.app_id) || w.pid != 0 && runs(w).is_some_and(|program| has(&program));
+        // Never the title, which may tell what is in there.
+        let program = w.app_id.rsplit('.').next().filter(|name| !name.is_empty()).unwrap_or("Um programa");
+        if is_the_program {
+            Some(format!("\u{201c}{program}\u{201d} está na {PRIVATE}"))
+        } else {
+            // The user put no "firefox" on their list.
+            has(&w.title).then(|| format!("Uma janela de \u{201c}{program}\u{201d} tem no título um nome da {PRIVATE}"))
+        }
+    })
 }
 
-const PRIVATE: &str = "está na sua lista de janelas privadas. Minimize-a e peça de novo.";
+const PRIVATE: &str = "sua lista de janelas privadas. Minimize-a e peça de novo.";
 
 /// Why nothing of the screen goes to the model now, by the windows as they were told last: one of the user's private ones is in sight. One
 /// behind another counts too, for nobody tells here what is covered.
@@ -713,10 +721,7 @@ async fn shows_nothing_private(shared: &Arc<Mutex<SharedState>>) -> Result<(), S
     let names = of_the_user(&st.config);
     let wm = &st.wm_state;
     let is_in_sight = |w: &&WmWindow| !w.minimized && (wm.workspaces.iter().all(|desktop| !desktop.active) || wm.workspaces.iter().any(|desktop| desktop.active && desktop.id == w.workspace_id));
-    match private_of(&names, wm.windows.iter().filter(is_in_sight)) {
-        Some(program) => Err(format!("\u{201c}{program}\u{201d} {PRIVATE}")),
-        None => Ok(()),
-    }
+    private_of(&names, wm.windows.iter().filter(is_in_sight)).map_or(Ok(()), Err)
 }
 
 /// What the user reads when there is no picture for `err`.
@@ -742,7 +747,8 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
             log::warn!("lume-dived: the picture of {}x{} is made smaller on the way", frame.width, frame.height);
         }
         let scene = tokio::time::timeout(LISTS_IN, crate::actions::refresh_scene(shared, "claude_fast")).await.ok();
-        return Ok(Look { frame, scene, windows: windows_of(&wm), shown: ids(&wm), antes });
+        let names = of_the_user(&shared.lock().await.config);
+        return Ok(Look { frame, scene, windows: windows_of(&wm, &names), shown: ids(&wm), antes });
     }
 }
 
@@ -3014,9 +3020,13 @@ pub(crate) mod tests {
         assert!(of_the_user(&config(&[])).is_empty() && of_the_user(&config(&["", "  "])).is_empty());
         let names = of_the_user(&config(&[" Diario "]));
         assert_eq!(names, ["diario"]);
-        for (app_id, title, wanted) in [("org.exemplo.Diario", "terça", Some("Diario")), ("firefox", "Meu diario", Some("firefox")), ("", "diario", Some("Um programa")), ("firefox", "Loja", None), ("org.keepassxc.KeePassXC", "senhas", None)] {
+        for (app_id, title, wanted) in [("org.exemplo.Diario", "Meu diario", Some("\u{201c}Diario\u{201d} está na sua lista de janelas privadas. Minimize-a e peça de novo.")), ("firefox", "Meu diario", Some("Uma janela de \u{201c}firefox\u{201d} tem no título um nome da sua lista de janelas privadas. Minimize-a e peça de novo.")), ("firefox", "Loja", None), ("org.keepassxc.KeePassXC", "senhas", None)] {
             assert_eq!(private_of(&names, [private(app_id, title)].iter()).as_deref(), wanted, "{app_id} {title}");
         }
+        // Nor does the list of what is open tell of it, on whatever desktop it is.
+        let wm = WmState { windows: vec![private("firefox", "Loja"), private("firefox", "Meu diario"), private("org.exemplo.Diario", "terça")], ..WmState::default() };
+        assert_eq!(windows_of(&wm, &names), "- firefox \"Loja\"\n");
+        assert_eq!(windows_of(&wm, &[]).lines().count(), 3);
         // Without a list of their own not one window is looked at.
         let window = private("org.exemplo.Diario", "terça");
         assert_eq!(private_of(&of_the_user(&config(&[])), std::iter::from_fn(|| panic!("nothing to look for")).chain([&window])), None);
@@ -3052,6 +3062,7 @@ pub(crate) mod tests {
             crate::capture::AFTER_SHOT.take();
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap_or_default();
             assert_eq!((ok, asked.is_empty(), daemon::tests::inputs(&seen) > 0), (goes, !goes, goes), "{name}: {summary}: {asked}");
+            assert!(!asked.contains("segredo") && !asked.contains("Diario"), "{name}: {asked}");
             if !goes {
                 assert_eq!(summary, "\u{201c}Diario\u{201d} está na sua lista de janelas privadas. Minimize-a e peça de novo.", "{name}");
                 assert_eq!(shots.load(std::sync::atomic::Ordering::Relaxed), usize::from(then), "{name}: pictures");
