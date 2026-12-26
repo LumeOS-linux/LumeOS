@@ -3993,6 +3993,46 @@ pub(crate) mod tests {
         }
     }
 
+    /// The field does not tell what came to it, and the box shows up late. The space is still down then: nothing else goes out, and the keyboard goes
+    /// on to the next thing before the key comes up. Without a box all of the text goes out.
+    #[tokio::test]
+    async fn a_box_that_shows_up_late_gets_a_space_and_no_letter() {
+        use crate::scene::tests::{LETTERS, OLHAR, campo, mostra};
+        const SITE: Option<&str> = Some("https://chat.com/c/1");
+        for (name, after) in [("soon", Some(5)), ("late", Some(25)), ("later", Some(40)), ("never", None)] {
+            let name = format!("caixa-tarde-{name}");
+            let (_cli, mind) = direct::tests::writes(&name, &[&["type \"bo dia\"\n"], &["done \"Escrevi.\"\n"], &["done \"Escrevi.\"\n"]], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            let (sent, down) = (Arc::clone(&seen), std::cell::Cell::new(None::<Instant>));
+            LETTERS.set(Some(Box::new(|| None)));
+            // When the space came to the fake.
+            let looks = Arc::new(std::sync::Mutex::new(None::<Instant>));
+            let since = Arc::clone(&looks);
+            let watched = Arc::clone(&seen);
+            tokio::spawn(async move {
+                while !direct::tests::sent(&watched).iter().any(|op| op["keysym"] == "space") {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                *looks.lock().unwrap() = Some(Instant::now());
+            });
+            OLHAR.set(Some(Box::new(move |id| {
+                if down.get().is_none() && direct::tests::sent(&sent).iter().any(|op| op["keysym"] == "space") {
+                    down.set(Some(since.lock().unwrap().unwrap_or_else(Instant::now)));
+                }
+                let is_open = after.zip(down.get()).is_some_and(|(after, down)| down.elapsed() >= Duration::from_millis(after));
+                Some(if is_open { mostra(id, SITE, None, &["/aviso"]) } else { mostra(id, SITE, Some(&campo()), &[]) })
+            })));
+            let (_, ok, summary) = ends(&shared, task).await;
+            (OLHAR.take(), LETTERS.take());
+            let ops = direct::tests::sent(&seen);
+            let text: String = ops.iter().filter_map(direct::tests::typed).collect();
+            assert_eq!((ok, text.as_str()), if after.is_some() { (false, "bo ") } else { (true, "bo dia") }, "{name}: {summary}");
+            let at = |is: &dyn Fn(&Value) -> bool| ops.iter().position(is);
+            let (tab, up) = (at(&|op| op["keys"][0] == "Tab"), at(&|op| op["keysym"] == "space" && op["pressed"] == false));
+            assert!(up.is_some() && tab.is_some() == after.is_some() && tab.is_none_or(|tab| Some(tab) < up), "{name}: {ops:?}");
+        }
+    }
+
     /// The compositor counted that nothing went out, or the Dive itself turned it down.
     #[tokio::test]
     async fn after_a_step_that_surely_did_not_go_out_no_end_says_that_it_may_have() {
