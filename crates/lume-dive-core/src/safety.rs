@@ -117,15 +117,15 @@ pub fn is_terminal(name: &str) -> bool {
         "ptyxis", "rxvt", "tilix", "yakuake", "dev.warp", "gnome.console",
     ];
     // Too short, or too common, to look for inside other names.
-    const WORDS: [&str; 21] = [
+    const WORDS: [&str; 22] = [
         "foot", "footclient", "termit", "pterm", "wterm", "kterm", "kgx", "rio", "tabby", "hyper", "blackbox", "contour", "havoc",
         "sakura", "guake", "tilda",
-        "aterm", "eterm", "vte", "xst", "urxvt",
+        "aterm", "eterm", "vte", "xst", "urxvt", "delinea",
     ];
     let name = name.to_lowercase();
     PARTS.iter().any(|part| name.contains(part))
         || name.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
-        || matches!(name.as_str(), "st" | "st-256color" | "console" | "term")
+        || matches!(name.as_str(), "st" | "st-256color" | "console" | "term" | "gr08-term" | "com.gr08.term")
 }
 
 /// Why the Dive keeps its hands off apps that command an agent or a shell, for the user.
@@ -140,14 +140,16 @@ pub fn commands_agents(name: &str) -> bool {
         "antigravity", "claude", "codex", "chatgpt", "opencode", "jetbrains", "intellij", "pycharm", "webstorm", "phpstorm", "rubymine", "rustrover",
         "goland", "datagrip", "android-studio", "gnome.builder", "gnome-builder", "neovide",
     ];
-    const WORDS: [&str; 30] = [
+    const WORDS: [&str; 33] = [
         "gvim", "nvim", "geany", "rstudio", "spyder", "qtcreator", "eclipse", "sublime", "subl", "jan", "aider", "code",
         "codium", "cursor", "zed", "zeditor", "idea", "clion", "rider", "fleet", "kiro", "trae", "void",
-        "positron", "theia", "lapce", "kate", "kdevelop", "emacs", "goose",
+        "positron", "theia", "lapce", "kate", "kdevelop", "emacs", "goose", "t3code", "t3tools", "herdr",
     ];
     let name = name.to_lowercase();
     PARTS.iter().any(|part| name.contains(part))
         || name.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
+        // The whole name: sites of the same company are windows of a browser, and each site that Firefox keeps as an app has a number.
+        || matches!(name.as_str(), "vfr-app" | "ffpwa-01maj4embdz12a0r9vhnpacj4c")
 }
 
 #[cfg(test)]
@@ -208,13 +210,14 @@ mod tests {
             "org.gnome.Ptyxis", "org.gnome.Console", "kgx", "XTerm", "URxvt", "st-256color", "Tilix", "xfce4-terminal",
             "com.system76.CosmicTerm", "dev.warp.Warp", "warp-terminal", "com.raggesilver.BlackBox",
             "terminator", "st", "zutty", "stjerm", "putty", "asbru-cm", "cool-retro-term", "xdg-terminal-exec", "terminal",
-            "pterm", "wterm", "kterm", "termit", "com.gexperts.Terminix", "termius-app", "electerm", "WindTerm",
+            "pterm", "wterm", "kterm", "termit", "com.gexperts.Terminix", "termius-app", "electerm", "WindTerm", "com.gr08.Term", "gr08-term",
+            "chrome-pucrs.delinea.app__-Default",
         ] {
             assert!(is_terminal(name), "{name}");
         }
         for name in [
             "", "firefox", "google-chrome", "lume-files", "lume-edit", "lume-calc", "asterly-pyxis", "org.gnome.TextEditor", "steam", "footage",
-            "com.mattermost.Desktop", "Mattermost", "app.drey.Warp", "com.st.stm32cubeprog", "com.example.console-games", "determined", "intermittent",
+            "com.mattermost.Desktop", "Mattermost", "app.drey.Warp", "com.st.stm32cubeprog", "com.example.console-games", "determined", "intermittent", "gr08-files", "com.exemplo.Termos",
         ] {
             assert!(!is_terminal(name), "{name}");
         }
@@ -226,11 +229,14 @@ mod tests {
             "asterly-pyxis", "Code", "code-oss", "com.visualstudio.code", "VSCodium", "cursor", "dev.zed.Zed", "zeditor",
             "jetbrains-idea", "jetbrains-pycharm-ce", "com.jetbrains.IntelliJ-IDEA-Community", "Claude", "codex", "windsurf",
             "org.kde.kate", "org.gnome.Builder", "emacs", "gvim", "nvim-qt", "geany", "rstudio", "spyder", "org.qt-project.qtcreator",
-            "sublime_text", "lm-studio",
+            "sublime_text", "lm-studio", "com.t3tools.T3Code", "t3code", "T3-Code.AppImage", "herdr-app", "vfr-app", "FFPWA-01MAJ4EMBDZ12A0R9VHNPACJ4C",
         ] {
             assert!(commands_agents(name), "{name}");
         }
-        for name in ["", "firefox", "google-chrome", "asterly-graphee", "lume-files", "lume-edit", "steam", "org.gnome.TextEditor", "zoom", "app.drey.Warp"] {
+        for name in ["", "firefox", "google-chrome", "asterly-graphee", "lume-files", "lume-edit", "steam", "org.gnome.TextEditor", "zoom", "app.drey.Warp"]
+            .into_iter()
+            .chain(["chrome-kb.vfr.com.br__-Default", "chrome-helpdesklite.vfr.com.br__-Default", "chrome-omni.vfr.com.br__-Default", "Obsidian", "gridcraft", "com.exemplo.T3Player", "FFPWA-01MAJ4EMBDZ12A0R9VHNPACJ4D"])
+        {
             assert!(!commands_agents(name), "{name}");
         }
     }
