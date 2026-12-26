@@ -16,13 +16,26 @@ pub fn called<'a, M: 'a>(_name: impl Into<Cow<'a, str>>, content: impl Into<Elem
 /// would say. Nothing of it changes on the screen.
 #[cfg(feature = "a11y")]
 pub fn called<'a, M: 'a>(name: impl Into<Cow<'a, str>>, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
-    Element::new(called::Called { content: content.into(), name: name.into() })
+    Element::new(called::Called { content: content.into(), name: name.into(), key: None })
 }
 
 /// The same, where the name has to be put together: only when it is of use.
 pub fn called_by<'a, M: 'a>(_name: impl FnOnce() -> String, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     #[cfg(feature = "a11y")]
     return called(_name(), content);
+    #[cfg(not(feature = "a11y"))]
+    content.into()
+}
+
+/// One of many, as a file in a list: called what `name` says, and the same
+/// one, wherever it goes, as long as `key` is the same.
+pub fn one_of<'a, M: 'a>(
+    _key: impl FnOnce() -> String,
+    _name: impl FnOnce() -> String,
+    content: impl Into<Element<'a, M>>,
+) -> Element<'a, M> {
+    #[cfg(feature = "a11y")]
+    return Element::new(called::Called { content: content.into(), name: _name().into(), key: Some(_key()) });
     #[cfg(not(feature = "a11y"))]
     content.into()
 }
@@ -43,6 +56,7 @@ mod called {
     pub struct Called<'a, M> {
         pub content: Element<'a, M>,
         pub name: Cow<'a, str>,
+        pub key: Option<String>,
     }
 
     /// Its state is its content's: it is there or not without a difference.
@@ -144,6 +158,9 @@ mod called {
             let mut inside = self.content.as_widget().a11y_nodes(layout, tree, cursor);
             for n in inside.root_mut().iter_mut().filter(|n| n.node().supports_action(Action::Click)) {
                 n.node_mut().set_label(self.name.as_ref());
+                if let Some(key) = &self.key {
+                    n.node_mut().set_author_id(key.as_str());
+                }
             }
             inside
         }

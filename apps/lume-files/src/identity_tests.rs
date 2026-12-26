@@ -1341,6 +1341,37 @@ mod told {
         }
     }
 
+    /// What was asked of a file goes to it, or to nobody: also after others came
+    /// and went, with the list and all its widgets in other places.
+    #[test]
+    fn a_file_is_the_same_one_wherever_it_goes() {
+        use cosmic::iced_accessibility::{Numbers, names};
+        for view in [View::List, View::Grid] {
+            let mut sim = Sim::new(view, false);
+            let (mut numbers, mut next) = (Numbers::default(), 0);
+            let mut file = |sim: &mut Sim, name: &str| {
+                sim.ui(|ui, renderer, _| {
+                    let (tree, _) = ui.a11y_described(renderer, mouse::Cursor::Unavailable).expect("nothing over it");
+                    let names = names(&tree);
+                    let size = (f64::from(SIZE.width), f64::from(SIZE.height));
+                    let update = described(ROOT, "Files", size, tree, None).expect("a tree");
+                    let (update, _) = numbers.put(update, &names, &mut next);
+                    let is_it = |n: &Node| n.supports_action(Action::Click) && n.label() == Some(name);
+                    update.nodes.iter().find(|(_, n)| is_it(n)).map(|(id, _)| *id)
+                })
+            };
+            let was = file(&mut sim, "Item 005").expect("in sight");
+            let other = file(&mut sim, "Item 002").expect("in sight");
+            // The first of them are gone.
+            let left: Vec<String> = (3..200).map(super::name).collect();
+            sim.scan(&left);
+            sim.frame();
+            assert_eq!(file(&mut sim, "Item 005"), Some(was), "{view:?}");
+            assert_eq!(file(&mut sim, "Item 002"), None);
+            assert_ne!(file(&mut sim, "Item 003"), Some(other), "{view:?}: another in its place");
+        }
+    }
+
     #[test]
     fn a_menu_is_told_whole_and_by_name() {
         let mut sim = Sim::new(View::List, false);
