@@ -2188,6 +2188,10 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         }
         Act::Hold { key } => {
             let key = held_key(key)?;
+            // Any other does something by itself as it goes down or comes up, and a held one comes up with nobody looking.
+            if !trava::with_others(&key) {
+                return Err(format!("não foi feito: only shift, ctrl, alt and super are held, and {key} is not. To press it write press {key}"));
+            }
             if !hands.keys.contains(&key) {
                 hands.on_a_leash(shared).await?;
                 // Noted before it goes: what may be down is let go of.
@@ -2497,6 +2501,22 @@ pub(crate) mod tests {
             let heard = asked.lines().nth(1).unwrap();
             assert_eq!(heard.contains("não foi feito"), hears.is_some(), "{name}: {heard}");
             assert!(hears.is_none_or(|hears| heard.contains(hears)), "{name}: {heard}");
+        }
+    }
+
+    /// A key that does something by itself is never down while nobody looks: it comes up wherever the keyboard is by then.
+    #[tokio::test]
+    async fn only_the_keys_that_go_with_others_are_held() {
+        for (key, goes) in [("shift", true), ("ctrl", true), ("alt", true), ("super", true), ("space", false), ("enter", false), ("a", false), ("tab", false), ("delete", false)] {
+            let name = format!("holds-{key}");
+            let line = format!("hold {key}\n");
+            let (cli, mind) = direct::tests::writes(&name, &[&[line.as_str()], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "segura a tecla", mind).await;
+            ends(&shared, task).await;
+            let down = direct::tests::sent(&seen).iter().filter(|op| op["type"] == "key_sym" && op["pressed"] == true).count();
+            assert_eq!(down, usize::from(goes), "{key}");
+            let heard = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!(heard.contains("only shift, ctrl, alt and super are held"), !goes, "{key}: {heard}");
         }
     }
 
