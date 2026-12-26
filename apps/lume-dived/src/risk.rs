@@ -2090,11 +2090,19 @@ pub fn always(press: Press, target: Option<&Target>, around: &Around) -> Verdict
     if few && starts(&name, ENDS_THE_COMPUTER) {
         return by("what turns the computer off", Verdict::Ask(Kind::Other));
     }
+    if CALLS.contains(&name.trim()) {
+        return by("what calls somebody", Verdict::Ask(Kind::Other));
+    }
     found
 }
 
 /// What the name of a button that others notice begins with, beside those of [`SEND`].
 const SEEN_BY_OTHERS: &[&str] = &["seguir", "siga", "seguindo", "deixar de seguir", "follow", "following", "unfollow", "curtir", "curta", "descurtir", "like", "unlike", "gostei", "nao gostei", "dislike", "reagir", "react", "participar", "entrar no grupo", "join", "adicionar amigo", "add friend", "conectar", "connect"];
+/// All of the name of one that calls somebody or lets others see and hear the user. "Ligar" alone may turn on something else, and "Ligar o som" does.
+const CALLS: &[&str] = &[
+    "ligar", "ligar agora", "chamar", "chamada", "ligacao", "videochamada", "chamada de voz", "chamada de video", "chamada de audio", "ligacao de voz", "iniciar chamada",
+    "call", "call now", "audio call", "voice call", "video call", "start call", "join", "join now", "ingressar", "ingressar agora", "participar agora",
+];
 /// And what one that turns the computer off begins with.
 const ENDS_THE_COMPUTER: &[&str] = &["desligar", "desliga", "desligue", "reiniciar", "reinicie", "suspender", "hibernar", "shut down", "shutdown", "power off", "turn off", "restart", "reboot", "hibernate"];
 
@@ -3319,6 +3327,31 @@ mod tests {
         ] {
             if of(name, role, "vê os e-mails", (draft, false)) != Verdict::Free {
                 wrong.push(format!("{name:?} is asked about, draft {draft}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    #[test]
+    fn what_calls_somebody_is_asked_about_by_its_whole_name() {
+        let of = |name: &str, role: &str, asked: &str| {
+            let around = Around { app_id: "google-chrome", title: "Ana - Conversas", asked, near: &["Ana"], twins: 1, ..Around::default() };
+            always(Press::Click, Some(&Target { name, role, in_page: true, ..Target::default() }), &around)
+        };
+        let mut wrong = Vec::new();
+        for name in [
+            "Ligar", "LIGAR", "Ligar agora", "Chamar", "Chamada", "Ligação", "Videochamada", "Chamada de voz", "Chamada de vídeo", "chamada de audio", "Ligação de voz", "Iniciar chamada",
+            "Call", "Call now", "Audio call", "Voice call", "Video call", "Start call", "Join", "Join now", "Ingressar", "Ingressar agora", "Participar agora",
+        ] {
+            for (role, asked) in [("button", "liga para a Ana"), ("button", "vê o que a Ana disse"), ("menuitem", "liga para a Ana")] {
+                if !matches!(of(name, role, asked), Verdict::Ask(_)) {
+                    wrong.push(format!("{name:?} goes as {role}: {asked}"));
+                }
+            }
+        }
+        for name in ["Ligar o som", "Ligar o Wi-Fi", "Ligar notificações", "Call history", "Chamadas", "Histórico de chamadas"] {
+            if of(name, "button", "liga o som") != Verdict::Free {
+                wrong.push(format!("{name:?} is asked about"));
             }
         }
         assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
