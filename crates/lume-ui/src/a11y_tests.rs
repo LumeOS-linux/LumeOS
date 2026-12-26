@@ -55,8 +55,9 @@ fn a_click_asked_of_one_button_presses_that_one_alone() {
 
 #[test]
 fn one_that_is_off_gives_nobody_its_click() {
-    let row = widget::row::with_children(vec![named("save").into(), named("close").on_press("close").into()]);
-    assert!(asked(row.into(), 2, 0, Action::Click).is_empty());
+    // One on each side of it: the first on the way was who acted, whatever was asked.
+    let row = widget::row::with_children(vec![named("open").on_press("open").into(), named("save").into(), named("close").on_press("close").into()]);
+    assert_eq!(asked(row.into(), 3, 1, Action::Click), [""; 0]);
 }
 
 #[test]
