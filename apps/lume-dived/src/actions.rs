@@ -7071,8 +7071,8 @@ pub(crate) mod tests {
                     ("google-chrome", false, true, "Address and search bar", ENTRY, true, "Line"),
                     ("firefox", false, false, "Nome de usuário", ENTRY, true, "Line"),
                     ("firefox", true, false, "Pesquisar produtos", ENTRY, true, "Search"),
-                    // It asks, and is no more than slow.
-                    ("firefox", true, false, "Pesquisar produtos", ENTRY, false, "Lines"),
+                    ("firefox", true, false, "Pesquisar produtos", ENTRY, false, "Search"),
+                    ("firefox", true, false, "Pesquise ou digite um comando", ENTRY, false, "Lines"),
                     ("firefox", true, false, "Nome", ENTRY, true, "Line"),
                     ("firefox", true, false, "Mensagem", ENTRY, false, "Lines"),
                     ("firefox", true, false, "Pesquisar", PASSWORD, true, "Line"),
