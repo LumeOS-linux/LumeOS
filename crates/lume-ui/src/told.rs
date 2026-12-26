@@ -184,7 +184,7 @@ mod called {
 
         fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> A11yTree {
             let mut inside = self.content.as_widget().a11y_nodes(layout, tree, cursor);
-            let is_used = |n: &Node| n.supports_action(Action::Click) || n.supports_action(Action::Focus);
+            let is_used = |n: &Node| n.supports_action(Action::Click) || n.supports_action(Action::Focus) || n.is_disabled();
             for n in inside.root_mut().iter_mut().filter(|n| is_used(n.node())) {
                 let (n, said) = (n.node_mut(), &self.said);
                 if let Some(name) = &said.name {

@@ -1380,6 +1380,11 @@ mod told {
             let mut sim = Sim::new(view, false);
             let update = sim.ui(|ui, renderer, _| read(ui, renderer, SIZE));
             holds_all(&update, &format!("{view:?}"));
+            // Where there is nowhere to go they are off, and called so still.
+            for name in ["Back", "Forward"] {
+                let off = update.nodes.iter().filter(|(_, n)| n.label() == Some(name) && n.is_disabled()).count();
+                assert_eq!(off, 1, "{view:?}: {name}");
+            }
         }
     }
 
