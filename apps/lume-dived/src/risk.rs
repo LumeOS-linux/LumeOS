@@ -2090,7 +2090,7 @@ pub fn always(press: Press, target: Option<&Target>, around: &Around) -> Verdict
     if few && starts(&name, ENDS_THE_COMPUTER) {
         return by("what turns the computer off", Verdict::Ask(Kind::Other));
     }
-    if around.draft && matches!(target.role, "button" | "icon") && KEEPS_OR_SENDS.contains(&name.trim()) {
+    if around.draft && target.in_page && matches!(target.role, "button" | "icon") && KEEPS_OR_SENDS.contains(&name.trim()) {
         return by("a button that may send the text beside it", Verdict::Ask(Kind::Send));
     }
     if CALLS.contains(&name.trim()) {
@@ -3332,6 +3332,13 @@ mod tests {
         ] {
             if of(name, role, "vê os e-mails", (draft, false)) != Verdict::Free {
                 wrong.push(format!("{name:?} is asked about, draft {draft}"));
+            }
+        }
+        // A program that saves a file has its name beside the button.
+        for name in ["Salvar", "Save"] {
+            let around = Around { app_id: "org.gnome.TextEditor", title: "Salvar como", asked: "salva a ata", near: &["Nome"], draft: true, dialog: true, twins: 1, ..Around::default() };
+            if always(Press::Click, Some(&Target { name, role: "button", ..Target::default() }), &around) != Verdict::Free {
+                wrong.push(format!("{name:?} of a program is asked about"));
             }
         }
         assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));

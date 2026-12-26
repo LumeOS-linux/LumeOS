@@ -2821,11 +2821,12 @@ async fn fields_in(conn: &zbus::Connection, frame: &ObjRef, is_browser: bool) ->
 /// Whether what had the keyboard still has it, and nothing came up since `was`: as little as tells that, and all of it at once. `None` when any of
 /// it is not told.
 async fn is_as_it_was(conn: &zbus::Connection, was: &Olhar) -> Option<bool> {
+    // A window that is a box itself, as the one that saves, is found in its own search.
     let keeps = join_all(was.foco.iter().map(|has| async { Some(read_states(conn, &has.obj).await? >> STATE_FOCUSED & 1 == 1) }));
     let boxes = join_all(was.places.iter().map(|place| matches(conn, place, POPUP_ROLES.iter().copied(), STATE_SHOWING)));
     let (keeps, boxes) = tokio::join!(keeps, boxes);
     let (keeps, boxes) = (keeps.into_iter().collect::<Option<Vec<_>>>()?, boxes.into_iter().collect::<Option<Vec<_>>>()?);
-    Some(keeps.into_iter().all(|keeps| keeps) && boxes.into_iter().flatten().all(|obj| was.caixas.iter().any(|one| one.obj == obj)))
+    Some(keeps.into_iter().all(|keeps| keeps) && boxes.into_iter().flatten().filter(|obj| *obj != was.frame).all(|obj| was.caixas.iter().any(|one| one.obj == obj)))
 }
 
 /// The page that `frame` shows, and not what is framed in it. `None` when that is not told in [`PAGES_IN`], and also for two side by side.
@@ -4374,10 +4375,12 @@ pub(crate) mod tests {
             ("box-that-was-there", true, &["/box"], Some("/box"), Some(true)),
             ("lost-the-keyboard", false, &[], None, Some(false)),
             ("gone", true, &[], Some("/box"), Some(true)),
+            ("the-window-is-a-box", true, &["/window"], None, Some(true)),
+            ("a-box-over-that", true, &["/window", "/box"], None, Some(false)),
         ] {
             let window = Thing { above: "/root", boxes, ..Thing::default() };
             let (_app, dive) = app_of(&[("/window", window), ("/field", Thing { is_editable: true, is_focused, above: "/window", ..Thing::default() })]).await;
-            let mut was = Olhar { places: vec![at("/window")], ..mostra("1", None, Some(&field), &[]) };
+            let mut was = Olhar { frame: at("/window"), places: vec![at("/window")], ..mostra("1", None, Some(&field), &[]) };
             was.caixas.extend(known.map(|path| Caixa { obj: at(path), name: String::new(), is_box: true, marks: None }));
             assert_eq!(is_as_it_was(&dive, &was).await, is, "{name}");
             // One that does not answer for a place says nothing.
