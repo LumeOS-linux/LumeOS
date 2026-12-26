@@ -2247,6 +2247,9 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
             } else if this.left_its_enter {
                 this.broken = Some(crate::continua::ENTER_LEFT.into());
             }
+            if matches!(line.act, Act::Open { .. } | Act::Sys { .. }) {
+                shared.lock().await.lancador_foi = true;
+            }
             match &line.act {
                 // All that was in the field went away with it.
                 Act::Type { .. } if selected => this.ficou.anew(),
@@ -2346,6 +2349,7 @@ async fn what_goes(shared: &Arc<Mutex<SharedState>>, text: &str, selected: bool,
     this.settled |= matches!(next, Segue::Como | Segue::Atras(_) | Segue::So(..) | Segue::La(..));
     match next {
         Segue::Como | Segue::Fora | Segue::Atras(_) => {
+            crate::escrito::abre(shared, text, matches!(this.held, Some(Held::Page | Held::App)), selected).await;
             continua::comeca(shared, text).await;
             Ok(text.into())
         }
@@ -3343,6 +3347,91 @@ pub(crate) mod tests {
         assert!(!["erase it", "ctrl+a", "write only that", "write it anew"].iter().any(|what| IN_PART.contains(what)), "{IN_PART}");
     }
 
+    /// One line of a table that is wrong hides none of the others.
+    macro_rules! same {
+        ($wrong:expr, $is:expr, $should:expr, $($name:tt)+) => {
+            match (&$is, &$should) {
+                (is, should) => {
+                    if *is != *should {
+                        $wrong.push(format!("{}\n  left: {is:?}\n right: {should:?}", format!($($name)+)));
+                    }
+                }
+            }
+        };
+    }
+
+    /// A page that has just opened loses letters of the first text. No Enter goes to it before that text stands in its field, though the model wrote
+    /// behind it, pressed a key in between, or nobody was asked; and one that stands there gets its Enter, whatever else is in the field.
+    #[tokio::test]
+    async fn no_enter_goes_to_a_first_text_that_lost_letters() {
+        use crate::scene::tests::{OLHAR, SAYS, campo, mostra};
+        type Says = fn(&str) -> Option<String>;
+        const FIRST: &str = "bom dia pessoal";
+        let (paper, chat): (Shown, Shown) = (&[("1", "Jornal", NEWS, false)], &[("1", "Chat", LIA, false)]);
+        let lost: Says = |typed| Some(typed.chars().skip(4).collect());
+        let all: Says = |typed| Some(typed.into());
+        let end = || Act::Press { keys: vec!["end".into()] };
+        let types = |text: &str| Act::Type { text: text.into(), wpm: None };
+        // What the model does between the first text and the Enter, what the field says by what was typed, and whether the Enter goes out.
+        let cases: Vec<(&str, Says, Vec<Act>, bool)> = vec![
+            ("lost", lost, vec![], false),
+            ("behind", lost, vec![types("bom ")], false),
+            ("behind-key", lost, vec![end(), types("bom ")], false),
+            ("no-hint", |typed| (!typed.is_empty()).then(|| typed.chars().skip(4).collect()), vec![types("bom ")], false),
+            // All of it once more, behind what is left of it.
+            ("all-behind", lost, vec![types(FIRST)], false),
+            ("all-behind-key", lost, vec![end(), types(FIRST)], false),
+            ("whole", all, vec![], true),
+            ("whole-key", all, vec![end(), types(" tudo bem")], true),
+            ("end-written", |typed| Some(format!("{}{}", typed.chars().take(12).collect::<String>(), typed.get(FIRST.len()..).unwrap_or_default())), vec![end(), types("oal")], true),
+            ("of-the-user", |typed| Some(format!("Ana, {typed} até já")), vec![], true),
+            ("written-otherwise", |typed| Some(typed.to_uppercase().replace(' ', "\u{a0}")), vec![], true),
+            ("untold", |_| None, vec![types("bom ")], true),
+            // The first one went out by a click on its button, and the next is another.
+            ("sent", |typed| Some(typed.strip_prefix(FIRST).unwrap_or(typed).into()), vec![end(), types("tudo bem")], true),
+        ];
+        let mut wrong = Vec::new();
+        for (name, says, between, goes) in cases {
+            for is_its_own in [false, true] {
+                let name = format!("primeiro-{name}-{is_its_own}");
+                let (sock, seen) = daemon::tests::fake_comp(&name, "ok");
+                let shared = daemon::tests::acting(&sock);
+                shared.lock().await.wm_state = showing(chat);
+                daemon::tests::after_inputs(&sock, 0, showing(chat));
+                let _pages = told(chat);
+                OLHAR.set(Some(Box::new(|_| Some(mostra("1", Some(LIA), Some(&campo()), &[])))));
+                let sent = Arc::clone(&seen);
+                SAYS.set(Some(Box::new(move || says(&direct::tests::sent(&sent).iter().filter_map(direct::tests::typed).collect::<String>()))));
+                let was = HashMap::from([("1".to_string(), NEWS.to_string())]);
+                let mut this = Round { held: Some(Held::Page), opened: Some(Opened { app: daemon::Opening::of("xdg-open", Some(LIA)), before: showing(paper), pages: was, at: Instant::now(), took: None, page: None }), ..Round::default() };
+                let (mut hands, mut cena) = (Hands::default(), None);
+                let scale = Scale::of(&CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
+                // The Enter is a key of its own, or the end of the last text. What opens something takes one line alone.
+                let mut acts = vec![types(FIRST)];
+                acts.extend(between.iter().cloned());
+                match acts.last_mut() {
+                    Some(Act::Type { text, .. }) if is_its_own && !between.is_empty() => text.push('\n'),
+                    _ => acts.push(Act::Press { keys: vec!["enter".into()] }),
+                }
+                let mut ends = None;
+                for act in acts {
+                    let line = Read::Act(lume_dive_lines::Line { act, said: "a line".into(), index: 0 });
+                    daemon::as_task(&shared, carry_out(&shared, line, &mut this, &mut hands, &mut cena, scale, None, 0, Instant::now())).await;
+                    ends = this.cannot;
+                    if this.broken.is_some() {
+                        break;
+                    }
+                    // Each in a reply of its own.
+                    this = Round::default();
+                }
+                let enters = direct::tests::sent(&seen).iter().filter(|op| op["keys"][0] == "Return").count();
+                same!(wrong, (enters, ends.is_some_and(|why| why.starts_with("Não enviei"))), (usize::from(goes), !goes), "{name}: {:?}", this.broken);
+                (OLHAR.take(), SAYS.take());
+            }
+        }
+        assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
     /// A box with a field comes up between two texts for a page. It is no part of what they are for.
     #[tokio::test]
     async fn a_box_that_comes_between_two_texts_gets_none() {
@@ -3970,19 +4059,6 @@ pub(crate) mod tests {
             assert_eq!((ok, summary.contains("algumas letras podem ter caído nela")), (summary == "Enviei.", stops), "{name}: {summary}");
             assert_eq!(summary == PAGE_CHANGED, name.contains("talk"), "{name}: {summary}");
         }
-    }
-
-    /// One line of a table that is wrong hides none of the others.
-    macro_rules! same {
-        ($wrong:expr, $is:expr, $should:expr, $($name:tt)+) => {
-            match (&$is, &$should) {
-                (is, should) => {
-                    if *is != *should {
-                        $wrong.push(format!("{}\n  left: {is:?}\n right: {should:?}", format!($($name)+)));
-                    }
-                }
-            }
-        };
     }
 
     #[test]

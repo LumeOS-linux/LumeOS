@@ -138,6 +138,10 @@ pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> R
     let mut sim = false;
     if !matches!(vai, Vai::Entrada { ops, .. } if solta(ops)) {
         let began = Instant::now();
+        let sends = matches!(vai, Vai::Entrada { ops, .. } if escrito::envia(ops));
+        if sends {
+            escrito::inteiro(shared, None).await?;
+        }
         let lida = trava::leitura(shared, vai).await;
         match pergunta::antes(shared, vai, lida).await? {
             // To find out that nobody has to be asked may take a while too.
@@ -147,8 +151,9 @@ pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> R
             Resposta::Sim => {
                 sim = true;
                 trava::volta(shared, vai, de).await?;
-                if matches!(vai, Vai::Entrada { ops, .. } if escrito::envia(ops)) {
+                if sends {
                     let began = Instant::now();
+                    escrito::inteiro(shared, None).await?;
                     escrito::confere(shared).await?;
                     // Something may have come up while the field was read.
                     if began.elapsed() > trava::AT_ONCE {

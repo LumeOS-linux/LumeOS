@@ -78,6 +78,117 @@ enum Tem {
     Calado,
 }
 
+/// The first text in what the Dive had just opened. A page that is not ready loses its first letters, and what the model then writes behind the others
+/// makes no whole of it. So no Enter goes to that field before the text stands there, whatever came in between and whoever was asked.
+pub(crate) struct Primeiro {
+    turn: u64,
+    field: Olhar,
+    /// What the field held before it. A hint may be told as if it were a text.
+    before: Option<String>,
+    text: String,
+    /// Something else than the end that was missing was written behind a part of it: whatever stands there now is not what was meant.
+    is_spoiled: bool,
+    /// The last Enter that was asked about was for this field.
+    is_its: bool,
+}
+
+impl Primeiro {
+    /// Whether `next` is just what is missing of the text, behind a beginning of it that stands alone in the field or amid what was there before.
+    fn is_ended_by(&self, next: &str, says: &str) -> bool {
+        let (all, next, is, was) = (letters(&self.text), letters(next), letters(says), letters(self.before.as_deref().unwrap_or_default()));
+        let Some(begins) = all.strip_suffix(&next[..]).filter(|begins| !begins.is_empty() && !next.is_empty()) else { return false };
+        let is_put_in = || is.len() == was.len() + begins.len() && (0..=was.len()).any(|at| is[..at] == was[..at] && is[at..at + begins.len()] == *begins && is[at + begins.len()..] == was[at..]);
+        is == begins || is_put_in()
+    }
+}
+
+/// To call right before `text` goes out. `is_first`: into what this reply opened. `anew`: all that the field holds is selected.
+pub(crate) async fn abre(shared: &Arc<Mutex<SharedState>>, text: &str, is_first: bool, anew: bool) {
+    let has_one = |st: &SharedState| st.primeiro.as_ref().is_some_and(|one| one.turn == st.turns);
+    if !is_first && !has_one(&*shared.lock().await) {
+        return;
+    }
+    let Some(now) = Antes::le(shared).await.olhar().filter(|now| now.campo().is_some()) else { return };
+    let began = Instant::now();
+    let client = shared.lock().await.scene_client.clone();
+    loop {
+        let says = tokio::time::timeout(SAYS_IN, client.text_at(&now)).await.ok().flatten();
+        let mut st = shared.lock().await;
+        let turn = st.turns;
+        let Some(one) = st.primeiro.as_mut().filter(|one| one.turn == turn && one.field.same_place(&now)) else {
+            if is_first {
+                st.primeiro = Some(Primeiro { turn, field: now, before: says, text: text.into(), is_spoiled: false, is_its: false });
+            }
+            return;
+        };
+        let is_as_before = says.as_ref().is_some_and(|says| letters(says).is_empty() || one.before.as_ref().is_some_and(|before| letters(before) == letters(says)));
+        if anew || is_as_before {
+            // What stood there is sent, or gone. Then this one is what has to be there.
+            (one.text, one.is_spoiled) = (text.into(), false);
+            return;
+        }
+        if letters(&one.text).is_empty() || says.as_ref().is_none_or(|says| stands_in(&one.text, says) || one.is_ended_by(text, says)) {
+            return;
+        }
+        // The last letters may still be on their way.
+        if began.elapsed() >= COMES_IN {
+            one.is_spoiled = true;
+            return;
+        }
+        drop(st);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// To call before an Enter goes out: the first text has to stand in its field, one letter after the other, wherever in it. `typing`: the text that is
+/// under way, and how much of it went out. A field that does not tell what it holds proves nothing, and there it goes as it went.
+///
+/// Letters and digits alone count, and neither accents nor how large they are: an editor changes the rest.
+pub(crate) async fn inteiro(shared: &Arc<Mutex<SharedState>>, typing: Option<(&str, usize)>) -> Result<(), String> {
+    let began = Instant::now();
+    let (client, field, text, is_spoiled) = {
+        let st = shared.lock().await;
+        let Some(one) = st.primeiro.as_ref().filter(|one| one.turn == st.turns) else { return Ok(()) };
+        let text = match typing {
+            Some((all, went)) if all == one.text => all.chars().take(went).collect(),
+            _ => one.text.clone(),
+        };
+        (st.scene_client.clone(), one.field.clone(), text, one.is_spoiled)
+    };
+    let now = Antes::le(shared).await.olhar().filter(|now| field.same_place(now));
+    if let Some(one) = &mut shared.lock().await.primeiro {
+        one.is_its = now.is_some();
+    }
+    let Some(now) = now else { return Ok(()) };
+    if is_spoiled {
+        trace::emit("direct.first_text", json!({ "is": "spoiled" }));
+        return Err(OTHER_TEXT.into());
+    }
+    let text = text.trim_end_matches('\n');
+    // Where a line break sends, only what came after the last one is there.
+    let last = text.rsplit_once('\n').map_or(text, |(_, last)| last);
+    if letters(last).is_empty() {
+        return Ok(());
+    }
+    loop {
+        let Some(says) = tokio::time::timeout(SAYS_IN, client.text_at(&now)).await.ok().flatten() else { return Ok(()) };
+        if stands_in(text, &says) || stands_in(last, &says) {
+            return Ok(());
+        }
+        if began.elapsed() >= COMES_IN {
+            trace::emit("direct.first_text", json!({ "is": "not_whole", "ms": began.elapsed().as_millis() as u64 }));
+            return Err(OTHER_TEXT.into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Whether `says` has all of `text` in one place.
+fn stands_in(text: &str, says: &str) -> bool {
+    let is = letters(says);
+    [text.to_string(), without_numbers(text)].iter().map(|text| letters(text)).any(|wants| !wants.is_empty() && is.windows(wants.len()).any(|part| part == wants))
+}
+
 /// To call right before the first letter of a text goes out.
 pub(crate) async fn comeca(shared: &Arc<Mutex<SharedState>>) {
     let (client, olhar, turn) = {
@@ -124,7 +235,10 @@ fn has_shift(keys: &[String]) -> bool {
 pub(crate) fn sai(st: &mut SharedState, vai: &Vai<'_>) {
     let is_a_line = |ops: &[DiveInputOp]| matches!(ops, [DiveInputOp::KeyCombo { keys }] if keys.last().is_some_and(|key| key == "Return") && has_shift(keys));
     match vai {
-        Vai::Entrada { ops, .. } if envia(ops) => st.escrito = None,
+        Vai::Entrada { ops, .. } if envia(ops) => {
+            st.escrito = None;
+            st.primeiro = st.primeiro.take().filter(|one| !one.is_its);
+        }
         Vai::Entrada { ops, .. } if is_a_line(ops) => {}
         Vai::Entrada { .. } | Vai::Arrasto { .. } => mexeu(st),
         _ => {}

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use lume_dive_core::config::Asks as When;
 use lume_dive_core::keys;
-use lume_wm::{WmState, WmWindow};
+use lume_wm::{DiveInputOp, WmState, WmWindow};
 use tokio::sync::Mutex;
 
 use crate::actions;
@@ -43,8 +43,10 @@ const BAR_IN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2000
 const NO_SPACE: &str = "não foi feito: in this app a space may press a button that comes up under the text, so a text with a space does not go there, in whole or in parts, and no key space into a field. Nothing was typed. \
      If the same service has a page, open that in the browser with open. If not, tell the user so with say, and stop. The app:";
 pub(crate) const NO_LAUNCHER: &str = "não foi feito: no letter goes to the bar, the switcher or a launcher that the Dive did not open for this task. Nothing was typed there. To open an app write open \"Name\", or press super+space first";
-/// The shortcut closes one that is open.
-const NOT_THERE: &str = "não foi feito: the launcher did not come up after super+space, so nothing was typed. Look at the new picture. To open an app write open \"Name\"";
+/// The shortcut closes one that is open, and a letter that was for it would go into the window behind it.
+const NOT_THERE: &str = "não foi feito: the launcher that was to take this did not come up, or it is closed, and nothing was chosen in it. Nothing was typed. Look at the new picture. To open an app write open \"Name\". To write in the window that is there, click in its field first";
+/// What the user reads when the model insists on that.
+const SAYS_NOT_THERE: &str = "Parei: o lançador não está aberto, e não escrevi na janela de trás. Peça de novo, ou peça-me para abrir o programa pelo nome.";
 /// What the user reads when the model insists.
 const SAYS_NO_LAUNCHER: &str = "Parei: não escrevo na barra, na troca de janelas nem no lançador que não fui eu a abrir. Peça-me para abrir o programa pelo nome.";
 
@@ -52,6 +54,9 @@ const SAYS_NO_LAUNCHER: &str = "Parei: não escrevo na barra, na troca de janela
 pub(crate) fn says(why: &str) -> Option<String> {
     if why.contains(NO_LAUNCHER) {
         return Some(SAYS_NO_LAUNCHER.into());
+    }
+    if why.contains(NOT_THERE) {
+        return Some(SAYS_NOT_THERE.into());
     }
     let (_, app) = why.split_once(NO_SPACE)?;
     Some(format!("Não escrevi nada em {}: ali um espaço pode apertar um botão que abra a meio. Escrevo frases no navegador, no Editor e no lançador; se houver o mesmo serviço numa página, peça para abri-la no navegador.", app.trim()))
@@ -71,6 +76,9 @@ pub(crate) async fn confere(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> 
         }
         _ => return Ok(()),
     };
+    if writes && id != SCREEN && closed_by_itself(shared).await {
+        return Err(NOT_THERE.into());
+    }
     if !writes || !has_space && id != SCREEN {
         return Ok(());
     }
@@ -147,8 +155,24 @@ async fn lacks_a_bar(client: &SceneClient, window: &WmWindow, wm: &WmState) -> b
 pub(crate) fn opened(st: &mut SharedState, keys: &[String]) {
     if keys::combo(keys).is_some_and(|names| matches!(&names[..], [key, "space"] if keys::is_super(key))) {
         st.lancador = Some(st.turns);
-        st.lancador_vem = true;
+        (st.lancador_vem, st.lancador_foi) = (true, false);
     }
+}
+
+/// To call right before `vai` goes out.
+pub(crate) fn sai(st: &mut SharedState, vai: &Vai<'_>) {
+    if let Vai::Entrada { ops, janela, .. } = vai {
+        st.lancador_foi |= ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })) || *janela == SCREEN && crate::escrito::envia(ops);
+    }
+}
+
+/// Whether the launcher that the Dive opened for this request closed, and nothing was chosen in it: what lies behind may be a document of the user.
+async fn closed_by_itself(shared: &Arc<Mutex<SharedState>>) -> bool {
+    let may_be = {
+        let st = shared.lock().await;
+        st.lancador == Some(st.turns) && !st.lancador_foi
+    };
+    may_be && !is_the_launcher(shared).await
 }
 
 /// Whether what is written now is for the launcher, which the Dive opened for this request, and lume-comp says that it is there.
@@ -330,7 +354,10 @@ pub(crate) mod tests {
             ("ours", vec![OPENS, "type \"bom q\"\n"], usize::MAX, "bom q", None),
             ("of-the-user", vec!["type \"bom q\"\n", "type \"qm\"\n"], usize::MAX, "", Some(SAYS_NO_LAUNCHER)),
             ("a-letter", vec!["press q\n", "press m\n"], usize::MAX, "", Some(SAYS_NO_LAUNCHER)),
-            ("closed-by-it", vec![OPENS, "type \"qm\"\n"], 0, "", None),
+            // The window behind it takes any text, and gets none of this before the model clicks there.
+            ("closed-by-it", vec![OPENS, "type \"qm\"\n", "type \"qm\"\n"], 0, "", Some(SAYS_NOT_THERE)),
+            ("closed-letter", vec![OPENS, "type \"qm\"\n", "press q\n"], 0, "", Some(SAYS_NOT_THERE)),
+            ("closed-click", vec![OPENS, "type \"qm\"\n", "click 100 50\n", "type \"qm\"\n"], 0, "qm", None),
             ("closes", vec![OPENS, "type \"bomq\"\n"], 2, "bo", None),
             // A window is in front, and the launcher takes a moment, or never comes.
             ("late", vec![OPENS, "type \"bom q\"\n"], usize::MAX, "bom q", None),
@@ -356,7 +383,7 @@ pub(crate) mod tests {
             let heard = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
             let text: String = sent(&seen).iter().filter_map(typed).collect();
             let to_a_window = seen.lock().unwrap().iter().any(|r| r["op"] == "dive_input" && r["target_window_id"] != SCREEN && r["ops"].to_string().contains("type_text"));
-            if text != types || to_a_window || reads.is_some_and(|reads| said != reads) {
+            if text != types || to_a_window != name.ends_with("click") || reads.is_some_and(|reads| said != reads) {
                 wrong.push(format!("{name}: {text:?}, {to_a_window}: {said}: {heard}"));
             }
         }

@@ -726,6 +726,11 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
         }
         if !is_of_a_scene && letters[at..] == ['\n'] {
             tecla::antes(shared, &["enter".into()], at > 0).await;
+            // The page may have lost letters of it.
+            if let Err(why) = escrito::inteiro(shared, Some((text, at))).await {
+                (record.end, record.error) = ("refused", Some(why.clone()));
+                return Err(why);
+            }
             // The user said yes to the text before it was there.
             if passe.as_ref().is_some_and(|passe| passe.sim)
                 && let Err(why) = escrito::confere(shared).await
