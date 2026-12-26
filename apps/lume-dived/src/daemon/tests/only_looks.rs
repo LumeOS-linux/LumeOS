@@ -235,6 +235,8 @@ async fn nothing_private_is_on_a_picture_where_it_only_looks() {
         ("", "Tab S7 Lite", true),
         ("org.lumeos.Mirror", "S22", true),
         ("lume-sidecar", "Tablet", true),
+        // The vault in a window of its own, whose title does not name it.
+        ("chrome-vault.bitwarden.com__-Default", "Cofre", true),
         ("chromium", "Galaxy S22 Ultra: preço e ficha", false),
     ] {
         let mut wm = alone("1", "firefox", PLACE);
