@@ -20,6 +20,8 @@ use crate::trava::Antes;
 /// A text that is on its way, or that broke off.
 pub(crate) struct Meio {
     turn: u64,
+    /// The window in front as it went out.
+    janela: Option<String>,
     /// All of it, as the model wrote it.
     text: String,
     /// What the Dive had written in the same field before it.
@@ -32,6 +34,12 @@ pub(crate) struct Meio {
     apart: Option<Vec<char>>,
     /// A field with a part of a text and another one behind it: that part. No Enter goes to it.
     mixed: Option<(Olhar, Vec<char>)>,
+}
+
+impl Meio {
+    fn is_in(&self, now: &Antes) -> bool {
+        self.janela.as_deref() == now.janela()
+    }
 }
 
 struct Quebra {
@@ -70,6 +78,13 @@ pub(crate) const OTHER_THERE: &str = "Parei: o texto anterior ficou a meio, e o 
 pub(crate) const NOT_TOLD: &str = "Parei: o texto anterior ficou a meio, e não consigo ver o que está no campo. Não escrevi nada. Confira o campo e peça de novo.";
 pub(crate) const NO_END: &str = "Parei: o começo do texto já está no campo, mas não consigo pôr o cursor no fim dele. Não escrevi nada. Clique no fim do texto e peça de novo, ou apague-o.";
 pub(crate) const MIXED: &str = "Parei antes de enviar: no campo está também o começo de outro texto meu. Confira o campo, apague o que está a mais e envie.";
+
+/// What the model reads once the missing part of a text went out that was to end with an Enter.
+pub(crate) const ENTER_LEFT: &str = "the Enter at its end did NOT go out: only what was missing of the text did, and all of it stands in its field now. That text was not sent. If it is to be sent, press enter alone in the next reply";
+/// And the user, when the model ends with that Enter still missing.
+pub(crate) const SAYS_ENTER_LEFT: &str = "Escrevi o que faltava do texto, mas não apertei Enter, e não enviei esta mensagem. Confira e envie.";
+/// The same before what the model says, where a click since then may have sent it.
+pub(crate) const MAY_BE_SENT: &str = "Não apertei Enter: confira na tela se a mensagem foi enviada.";
 
 /// What the next text is to do.
 pub(crate) enum Segue {
@@ -121,7 +136,14 @@ pub(crate) async fn olha(shared: &Arc<Mutex<SharedState>>, text: &str, selected:
         match now.olhar_ref() {
             Some(there) if broke.field.same_field(there) => {}
             Some(there) if broke.field.is_under_a_box(there) => return Segue::Nada(crate::direto::NOT_IN_ITS_FIELD.into(), None),
-            _ => return Segue::Como,
+            Some(_) => return Segue::Como,
+            // Nobody knows that it is another field.
+            None if st.meio.as_ref().is_some_and(|meio| meio.is_in(&now)) => {
+                drop(st);
+                shared.lock().await.meio = None;
+                return Segue::Nada("não foi feito: the window does not say which field has the keyboard".into(), Some(NOT_TOLD));
+            }
+            None => return Segue::Como,
         }
         (st.scene_client.clone(), broke.field.clone(), (broke.before.clone(), broke.went))
     };
@@ -194,7 +216,7 @@ pub(crate) async fn at_the_end(shared: &Arc<Mutex<SharedState>>, field: &Olhar) 
     Err(NO_END)
 }
 
-/// Whether an Enter would send a part of the text: the field still has just that.
+/// Whether an Enter would send a part of the text: the field still has just that, or does not say what it has.
 pub(crate) async fn is_half(shared: &Arc<Mutex<SharedState>>) -> bool {
     let text = shared.lock().await.meio.as_ref().filter(|meio| meio.broke.is_some()).map(|meio| meio.text.clone());
     let Some(text) = text else { return false };
@@ -202,13 +224,15 @@ pub(crate) async fn is_half(shared: &Arc<Mutex<SharedState>>) -> bool {
     let (client, field, before, went) = {
         let st = shared.lock().await;
         let Some(broke) = st.meio.as_ref().and_then(|meio| meio.broke.as_ref()) else { return false };
-        if !now.olhar_ref().is_some_and(|there| broke.field.same_field(there)) {
-            return false;
+        match now.olhar_ref() {
+            Some(there) if broke.field.same_field(there) => {}
+            Some(_) => return false,
+            None => return st.meio.as_ref().is_some_and(|meio| meio.is_in(&now)),
         }
         (st.scene_client.clone(), broke.field.clone(), broke.before.clone(), broke.went)
     };
     let says = tokio::time::timeout(SAYS_IN, client.text_at(&field)).await.ok().flatten();
-    says.is_some_and(|says| matches!(vez_de(&before, &text, went, &text, &says), Vez::So(_)))
+    says.is_none_or(|says| matches!(vez_de(&before, &text, went, &text, &says), Vez::So(_)))
 }
 
 const NO_ENTER: &str = "não foi feito: the field has a part of another text too, and no Enter goes to it";
@@ -222,8 +246,10 @@ pub(crate) async fn is_mixed(shared: &Arc<Mutex<SharedState>>) -> bool {
     let (client, field, part) = {
         let st = shared.lock().await;
         let Some((field, part)) = st.meio.as_ref().and_then(|meio| meio.mixed.as_ref()) else { return false };
-        if !now.olhar_ref().is_some_and(|there| field.same_field(there)) {
-            return false;
+        match now.olhar_ref() {
+            Some(there) if field.same_field(there) => {}
+            Some(_) => return false,
+            None => return st.meio.as_ref().is_some_and(|meio| meio.is_in(&now)),
         }
         (st.scene_client.clone(), field.clone(), part.clone())
     };
@@ -236,7 +262,8 @@ pub(crate) async fn comeca(shared: &Arc<Mutex<SharedState>>, text: &str) {
     let st = &mut *shared.lock().await;
     let prior = st.escrito.as_ref().map(|one| one.so_far(st.turns)).unwrap_or_default();
     let mixed = st.meio.take().and_then(|meio| meio.mixed);
-    st.meio = Some(Meio { turn: st.turns, text: text.replace('\r', ""), prior, broke: None, told: false, apart: None, mixed });
+    let janela = crate::daemon::in_front(&st.wm_state).map(|w| w.id.clone());
+    st.meio = Some(Meio { turn: st.turns, janela, text: text.replace('\r', ""), prior, broke: None, told: false, apart: None, mixed });
 }
 
 /// All of it did.
