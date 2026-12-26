@@ -731,6 +731,9 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
         }
     }
     record.end = "done";
+    if let Some(passe) = &passe {
+        passe.foi(shared).await;
+    }
     Ok(())
 }
 

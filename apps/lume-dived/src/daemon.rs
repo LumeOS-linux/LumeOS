@@ -4864,6 +4864,10 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveI
     let sent = lease.send(ops, &Pinned::anywhere(id)).await;
     if sent.is_ok() {
         shared.lock().await.presas.follows(&told);
+        // A text went out once its last part did, see `direct::write`.
+        if matches!(de, porta::De::Ia) {
+            passe.foi(shared).await;
+        }
         times::mine(shared).await.acted(sent_at);
     }
     let elsewhere = sent.as_ref().err().is_some_and(|err| is_elsewhere(err, id));
@@ -9343,7 +9347,7 @@ pub(crate) mod tests {
     /// How long each fake takes to answer its next `snapshot`, once for each entry.
     static SLOW: std::sync::Mutex<Vec<(std::path::PathBuf, Duration)>> = std::sync::Mutex::new(Vec::new());
 
-    fn slow(socket: &Path, wait: Duration) {
+    pub(crate) fn slow(socket: &Path, wait: Duration) {
         SLOW.lock().unwrap().push((socket.to_path_buf(), wait));
     }
 

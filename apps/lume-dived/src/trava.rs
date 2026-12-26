@@ -490,7 +490,7 @@ async fn prova(shared: &Arc<Mutex<SharedState>>, janela: &Option<String>, was: O
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -545,10 +545,10 @@ mod tests {
         WmState { windows: vec![window("1"), window("2")], focused_window: Some(front.into()), ..WmState::default() }
     }
 
-    type Tela = Arc<std::sync::Mutex<Option<Olhar>>>;
+    pub(crate) type Tela = Arc<std::sync::Mutex<Option<Olhar>>>;
 
     /// A window with a field and a button, as the model has seen it. What it shows from then on is what is put in the second.
-    async fn vista(name: &str, was: Option<Olhar>) -> (Arc<Mutex<SharedState>>, Tela, std::path::PathBuf, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    pub(crate) async fn vista(name: &str, was: Option<Olhar>) -> (Arc<Mutex<SharedState>>, Tela, std::path::PathBuf, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
         let (sock, seen) = daemon::tests::fake_comp(&format!("trava-{name}"), "ok");
         let shared = daemon::tests::acting(&sock);
         shared.lock().await.wm_state = janelas("1");
@@ -1004,6 +1004,45 @@ mod tests {
             let since = Instant::now().checked_sub(Duration::from_millis(ago)).unwrap();
             assert_eq!(ainda(&shared, &vai, De::Ia, since).await.is_ok(), goes, "{name}");
         }
+    }
+
+    /// The list of the picture tells what a click meets until something went out, and from then on it is read anew.
+    #[tokio::test]
+    async fn the_question_about_a_click_goes_by_the_list_of_the_picture_until_something_went_out() {
+        let (shared, ..) = vista("list-of-the-picture", Some(mostra("1", SITE, Some(&campo()), &[]))).await;
+        let (press, around) = (click(&botao()), [DiveInputOp::PointerMoveAbs { x: 5.0, y: 5.0 }]);
+        let presas = Presas::default();
+        let knows = async || leitura(&shared, &Vai::Entrada { ops: &press, presas: &presas, janela: "1" }).await.is_some();
+        assert!(knows().await);
+        vai(&shared, &around).await.unwrap();
+        assert!(knows().await, "to look around changes nothing");
+        // The field had the keyboard already, so what comes next may go.
+        vai(&shared, &texto()).await.unwrap();
+        assert!(!esta_preso(&*shared.lock().await) && !knows().await);
+    }
+
+    /// To find out that nobody has to be asked took a while, and meanwhile the page went on.
+    #[tokio::test]
+    async fn what_was_weighed_for_long_is_compared_once_more() {
+        let (shared, _, sock, _) = vista("weighed-for-long", Some(mostra("1", SITE, Some(&campo()), &[]))).await;
+        {
+            let mut st = shared.lock().await;
+            st.config.asks = lume_dive_core::config::Asks::Always;
+            // Then the window is read anew, and lume-comp is slow to tell of it.
+            st.visto.as_mut().unwrap().saiu = true;
+        }
+        (0..20).for_each(|_| daemon::tests::slow(&sock, AT_ONCE * 2));
+        let reads = std::cell::Cell::new(0);
+        crate::scene::tests::OLHAR.set(Some(Box::new(move |_| {
+            reads.set(reads.get() + 1);
+            Some(mostra("1", if reads.get() == 1 { SITE } else { Some("https://site.com/b") }, Some(&campo()), &[]))
+        })));
+        let (x, y) = campo().rect.center();
+        // It opens a menu, and nobody is asked about that.
+        let ops = [DiveInputOp::PointerClick { x: Some(x), y: Some(y), button: lume_wm::DiveMouseButton::Right, count: 1 }];
+        let went = porta::passes(&shared, &Vai::Entrada { ops: &ops, presas: &Presas::default(), janela: "1" }).await;
+        crate::scene::tests::OLHAR.take();
+        assert!(went.is_err_and(|why| why == Mudou::Pagina.says()));
     }
 
     /// The page goes on right after the picture was taken: the model gets another picture, and what it writes is for that one.
