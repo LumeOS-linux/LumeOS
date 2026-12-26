@@ -1044,8 +1044,8 @@ impl Seen {
             let count = all.lines().filter(|line| !line.trim().is_empty()).count().max(1);
             return self.own(InApp::WriteLines, Kind::Send, (self.title(), count.to_string(), Some(all.into())), &op, None).await.map(Some);
         }
-        // Without a field each letter may be a shortcut of the page.
-        if matches!(focus, Focus::Control | Focus::Unknown) && self.window.is_some() || is_one_key(all) && focus == Focus::Mute && !editor {
+        // Without a field each letter may be a shortcut, of the page or of an app that tells nothing of itself.
+        if matches!(focus, Focus::Control | Focus::Unknown) && self.window.is_some() || focus == Focus::Mute && !editor {
             return self.own(InApp::WriteBlind, Kind::Other, whole(), &op, None).await.map(Some);
         }
         Ok(None)
@@ -1682,7 +1682,7 @@ pub(crate) mod tests {
         assert_eq!(asked("Bom dia\n\nAté logo", &fresh, Focus::Lines).await.unwrap(), "Escrevo 2 linhas em «Correio»? Ali a quebra de linha pode enviar. O texto: «Bom dia Até logo».");
         assert!(asked("abc", &fresh, Focus::Unknown).await.unwrap().contains("atalho"));
         assert!(asked("abc", &fresh, Focus::Control).await.is_some());
-        assert_eq!(asked("abc", &fresh, Focus::Mute).await, None, "an app that never tells");
+        assert!(asked("abc", &fresh, Focus::Mute).await.unwrap().contains("atalho"), "an app that never tells");
         assert!(asked("e", &fresh, Focus::Mute).await.is_some());
         let all = Hands { all: true, ..fresh };
         assert!(asked("novo", &all, Focus::Lines).await.unwrap().contains("apague ou troque o texto todo"));
