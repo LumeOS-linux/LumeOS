@@ -355,8 +355,8 @@ pub mod pt {
                 let place = format!("{}? Ali o que está escrito pode rodar como comando.", named("algo sem nome"));
                 match (keys_of(question), question.text.as_deref().filter(|text| !text.trim().is_empty()).map(both_ends)) {
                     (None, Some(text)) => format!("Escrevo em {place} O texto: «{text}». Confira na tela o que já está lá."),
-                    (Some(keys), Some(text)) => format!("Aperto {keys} em {place} Eu escrevi: «{text}». Confira na tela."),
-                    (keys, None) => format!("Aperto {} em {place} Não sei o que está na linha: confira na tela.", keys.unwrap_or_else(|| "uma tecla".into())),
+                    (Some(keys), Some(text)) => format!("Aperto {keys} em {place} Eu escrevi: «{text}». Confira na tela.{}", site_of(question)),
+                    (keys, None) => format!("Aperto {} em {place} Não sei o que está na linha: confira na tela.{}", keys.unwrap_or_else(|| "uma tecla".into()), site_of(question)),
                 }
             }
             InApp::WriteLines => {

@@ -380,6 +380,23 @@ fn is_paste(keys: &[&str]) -> bool {
     has(keys::is_ctrl) && keys.contains(&"v") || has(keys::is_shift) && keys.contains(&"Insert")
 }
 
+/// The sign that `keys` write, of those that an address may begin with.
+fn written_by(keys: &[&str]) -> Option<char> {
+    let (held, plain): (Vec<&str>, Vec<&str>) = keys.iter().copied().partition(|key| is_modifier(key));
+    let [key] = plain[..] else { return None };
+    let shift = held.iter().all(|key| keys::is_shift(key)) && !held.is_empty();
+    match key {
+        _ if !held.is_empty() && !shift => None,
+        "colon" => Some(':'),
+        "semicolon" if shift => Some(':'),
+        "slash" => Some('/'),
+        "period" => Some('.'),
+        "minus" => Some('-'),
+        "space" => Some(' '),
+        key => key.chars().next().filter(|_| key.len() == 1),
+    }
+}
+
 fn is_enter(keys: &[&str]) -> bool {
     keys.iter().any(|key| matches!(*key, "Return" | "KP_Enter"))
 }
@@ -472,9 +489,30 @@ impl Seen {
     }
 
     /// The question about what goes to a page where a terminal may have the keyboard.
-    async fn in_a_doubt(&self, text: Option<&str>, keys: Option<String>, ops: &[DiveInputOp]) -> Result<Option<Subject>, String> {
+    async fn in_a_doubt(&self, text: Option<&str>, (keys, line): (Option<String>, Option<&str>), ops: &[DiveInputOp]) -> Result<Option<Subject>, String> {
         let text = text.map(|text| all_of(text, FORM_MAX)).transpose()?;
+        if text.is_none() && keys.as_deref().is_some_and(|keys| keys.ends_with("Enter")) {
+            // The question says what the Dive wrote there, or that nobody knows it.
+            let line = line.map(|line| all_of(line, FORM_MAX)).transpose()?;
+            return self.own(InApp::RunLine, Kind::Other, (self.title(), String::new(), line), ops, keys).await.map(Some);
+        }
         self.own(InApp::MayBeTerminal, Kind::Other, (self.title(), String::new(), text), ops, keys).await.map(Some)
+    }
+
+    /// What would stand in the bar of the browser with `more`, when that is no plain address: see [`is_odd_address`]. The Dive may write it in
+    /// pieces, and a click in between may have kept what was there or not.
+    async fn odd_address(&self, more: &str, hands: &Hands, focus: Focus) -> Option<String> {
+        self.window.as_ref().filter(|w| actions::is_browser(&w.app_id))?;
+        let (all, since) = (format!("{}{more}", hands.bar), format!("{}{more}", &hands.bar[hands.clicked..]));
+        // Before a colon there may be a scheme that nobody saw.
+        let goes_on = since.trim_start().starts_with(':');
+        let odd = [all, since, more.to_string()].into_iter().find(|text| is_odd_address(text)).or_else(|| goes_on.then(|| more.to_string()))?;
+        // In a field of the page it is only a text.
+        let in_page = match self.focused().filter(|_| focus.is_field()) {
+            Some(field) => self.client.in_page(field).await,
+            None => false,
+        };
+        (!in_page).then_some(odd)
     }
 
     /// Whether what is written here is a name or a line that Enter opens: the launcher, and whatever else is no window, and Files.
@@ -589,6 +627,11 @@ impl Seen {
             // It presses a button that nobody sees, and one of them makes a command run by a shortcut.
             return self.own(InApp::PressBlind, Kind::Other, (self.title(), String::new(), None), ops, Some(said)).await.map(Some);
         }
+        if let Some(sign) = written_by(names)
+            && let Some(address) = self.odd_address(sign.encode_utf8(&mut [0; 4]), hands, focus).await
+        {
+            return self.own(InApp::Write, Kind::Other, (self.title(), String::new(), Some(all_of(&address, TEXT_MAX)?)), ops, Some(said)).await.map(Some);
+        }
         if let Some(window) = &self.window
             && let Some(known) = of_lumeos(window, whole, &self.asked)?
         {
@@ -666,7 +709,7 @@ impl Seen {
             return Err(TERMINALS_OFF.into());
         }
         if self.never && terminal == Terminal::Untold && in_page && button == DiveMouseButton::Middle {
-            return self.in_a_doubt(None, None, ops).await;
+            return self.in_a_doubt(None, (None, None), ops).await;
         }
         // To click where a terminal inside a page takes its keys runs nothing.
         let field = element.is_editable() || terminal == Terminal::Yes;
@@ -749,17 +792,8 @@ impl Seen {
             // It may be the command of a shortcut, so the user reads all of it.
             return self.own(InApp::Write, Kind::Other, shows(all, TEXT_MAX)?, &op, None).await.map(Some);
         }
-        if self.window.as_ref().is_some_and(|w| actions::is_browser(&w.app_id)) {
-            let line = format!("{}{all}", hands.line.as_deref().unwrap_or_default());
-            // In a field of the page it is only a text.
-            let in_page = async || match self.focused().filter(|_| matches!(focus, Focus::Line | Focus::Lines)) {
-                Some(field) => self.client.in_page(field).await,
-                None => false,
-            };
-            if [all, &line].into_iter().any(is_odd_address) && !in_page().await {
-                let text = if is_odd_address(&line) { &line } else { all };
-                return self.own(InApp::Write, Kind::Other, shows(text, TEXT_MAX)?, &op, None).await.map(Some);
-            }
+        if let Some(address) = self.odd_address(all, hands, focus).await {
+            return self.own(InApp::Write, Kind::Other, shows(&address, TEXT_MAX)?, &op, None).await.map(Some);
         }
         if self.may_answer_the_editor(&op[0], hands) {
             return self.own(InApp::PressInEditor, Kind::Other, (self.title(), String::new(), None), &op, None).await.map(Some);
@@ -835,7 +869,7 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
             let seen = Seen::of(shared, janela, cena).await.kept_out(never);
             let hands = shared.lock().await.confirm.hands(janela);
             if seen.may_type().await? {
-                return seen.in_a_doubt(Some(tudo), None, &[DiveInputOp::TypeText { text: tudo.to_string() }]).await;
+                return seen.in_a_doubt(Some(tudo), (None, None), &[DiveInputOp::TypeText { text: tudo.to_string() }]).await;
             }
             let focus = seen.focus().await;
             seen.text(tudo, &hands, focus).await
@@ -871,8 +905,8 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
                         focus = Focus::Unknown;
                         found
                     }
-                    Act::Keys(names) if in_doubt => seen.in_a_doubt(None, Some(spoken(names)), ops).await?,
-                    Act::Text(text) if in_doubt => seen.in_a_doubt(Some(text), None, ops).await?,
+                    Act::Keys(names) if in_doubt => seen.in_a_doubt(None, (Some(spoken(names)), hands.line.as_deref()), ops).await?,
+                    Act::Text(text) if in_doubt => seen.in_a_doubt(Some(text), (None, None), ops).await?,
                     Act::Keys(names) => seen.keys(names, (ops, whole), &hands, focus).await?,
                     Act::Text(text) => seen.text(text, &hands, focus).await?,
                 };
@@ -882,7 +916,7 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
                 asks = asks.or(found);
                 // What stands in the line for the next one of them.
                 let next = hands.clone().after(&act);
-                (hands.line, hands.replaces) = (next.line, next.replaces);
+                (hands.line, hands.replaces, hands.bar, hands.clicked) = (next.line, next.replaces, next.bar, next.clicked);
             }
             Ok(asks)
         }
@@ -957,6 +991,9 @@ pub(crate) struct Hands {
     opens: bool,
     /// There, what is written next takes the place of all that is in the field.
     replaces: bool,
+    /// All that the Dive wrote since a key that begins another address in a browser, and how much of it was there at the last click.
+    bar: String,
+    clicked: usize,
     /// The launcher opened: nothing is written there.
     fresh: bool,
     /// The editor may be asking whether to save, in one of these.
@@ -990,6 +1027,23 @@ impl Hands {
     fn after(mut self, act: &Act) -> Self {
         self.all = false;
         let replaces = std::mem::take(&mut self.replaces);
+        match act {
+            Act::Press { .. } => self.clicked = self.bar.len(),
+            Act::Text(text) => match text.rsplit_once(['\n', '\r', '\t']) {
+                Some((_, last)) => (self.bar, self.clicked) = (last.into(), 0),
+                None => self.bar.push_str(text),
+            },
+            Act::Keys(keys) => match (written_by(keys), &keys[..]) {
+                (Some(sign), _) => self.bar.push(sign),
+                (None, ["BackSpace"]) => {
+                    self.bar.pop();
+                    self.clicked = self.clicked.min(self.bar.len());
+                }
+                (None, ["Tab"]) => self.clicked = self.bar.len(),
+                // Enter, Esc, ctrl+l and the like.
+                _ => (self.bar, self.clicked) = (String::new(), 0),
+            },
+        }
         match act {
             Act::Press { .. } => self.line = None,
             Act::Text(text) => match text.rsplit_once(['\n', '\r']) {
@@ -1646,6 +1700,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// "Open With" is a menu of programs, with no field to write in: the menu opens, and the click on a program is asked about.
+    #[tokio::test]
+    async fn open_with_asks_before_the_click_on_a_program() {
+        let shared = room("open-with", When::Always).await;
+        shared.lock().await.wm_state.windows.push(WmWindow { id: "f".into(), app_id: "test:lume-files".into(), title: "Documentos".into(), ..WmWindow::default() });
+        let click = |button| DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button, count: 1 };
+        let said = one_after_another(&shared, &[("f", click(DiveMouseButton::Right)), ("f", click(DiveMouseButton::Left))]).await;
+        assert_eq!(said[0], Ok(None));
+        assert!(asks_of(&said[1]).contains("no Files? Não consigo") || asks_of(&said[1]).contains("do Files? Não consigo"), "{said:?}");
+    }
+
     /// By its title, a file that a shell, the session or a click runs: nothing is written there, and nothing saved.
     #[tokio::test]
     async fn nothing_is_written_in_a_file_that_the_system_runs() {
@@ -1702,11 +1767,58 @@ pub(crate) mod tests {
         for text in free {
             assert!(there.text(text, &fresh, Focus::Search).await.unwrap().is_none(), "{text:?}");
         }
-        // In pieces, where the Dive wrote the first one.
-        let hands = Hands { line: Some("java".into()), ..fresh.clone() };
-        assert!(line(&there.text("script:alert(1)", &hands, Focus::Search).await.unwrap().unwrap()).contains("«javascript:alert(1)»"));
         let long = format!("javascript:{}", "a".repeat(TEXT_MAX));
         assert_eq!(there.text(&long, &fresh, Focus::Search).await.err().as_deref(), Some(lumeos_apps::TOO_LONG));
+    }
+
+    /// The same in pieces, in the bar and in a field of the page.
+    #[tokio::test]
+    async fn an_address_in_pieces_is_shown_whole() {
+        let shared = room("address-pieces", When::Always).await;
+        let there = seen(&shared, Some(WmWindow { id: "2".into(), app_id: "firefox".into(), title: "Loja".into(), ..WmWindow::default() }), false).await;
+        let click = || DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: DiveMouseButton::Left, count: 1 };
+        let bar = || key(&["ctrl", "l"]);
+        // The question about the last act, where none of the others has one.
+        let last = async |acts: Vec<DiveInputOp>| {
+            let (mut hands, mut asked) = (Hands::new("2"), None);
+            for act in acts_of(&acts, None) {
+                assert_eq!(asked, None, "{acts:?}: before the end");
+                asked = match &act {
+                    Act::Text(text) => there.text(text, &hands, Focus::Search).await.unwrap(),
+                    Act::Keys(names) => there.keys(names, (&acts, &acts), &hands, Focus::Search).await.unwrap(),
+                    Act::Press { .. } => None,
+                }
+                .map(|asks| line(&asks));
+                hands = hands.after(&act);
+            }
+            asked
+        };
+        for (acts, shown) in [
+            (vec![bar(), typed("javascript"), typed(":alert(1)")], "javascript:alert(1)"),
+            (vec![bar(), typed("java"), typed("script"), typed(":alert(1)")], "javascript:alert(1)"),
+            (vec![click(), typed("java"), typed("script: x")], "javascript: x"),
+            (vec![bar(), typed("javascript"), click(), typed(":alert(1)")], "javascript:alert(1)"),
+            (vec![typed("Olá, "), click(), typed("javascript"), typed(":x")], "javascript:x"),
+            (vec![bar(), typed("javascripp"), key(&["backspace"]), typed("t"), typed(":x")], "javascript:x"),
+            (vec![bar(), typed("javascript"), key(&["colon"])], "javascript:"),
+            (vec![bar(), typed("javascript"), key(&["shift", "semicolon"])], "javascript:"),
+            (vec![bar(), key(&["v"]), key(&["s"]), typed("code"), typed("://x")], "vscode://x"),
+            // What stands before it nobody knows.
+            (vec![click(), typed(":alert(1)")], ":alert(1)"),
+            (vec![typed("javascript"), bar(), typed(":8080")], ":8080"),
+        ] {
+            let asked = last(acts.clone()).await.unwrap_or_else(|| panic!("{acts:?}"));
+            assert_eq!(asked, format!("Escrevo «{shown}» em «Loja»?"), "{acts:?}");
+        }
+        for acts in [
+            vec![bar(), typed("https"), typed("://a.com"), key(&["enter"])],
+            vec![click(), typed("a.com"), typed(":8080/x"), key(&["enter"])],
+            vec![bar(), typed("Nota"), typed(": pão")],
+            vec![bar(), typed("receita de pão"), key(&["enter"]), bar(), typed("a.com")],
+            vec![bar(), typed("javascript"), key(&["escape"]), bar(), typed("alert(1)")],
+        ] {
+            assert_eq!(last(acts.clone()).await, None, "{acts:?}");
+        }
     }
 
     /// Where a page may have a terminal the user reads all of the text too.
@@ -1715,8 +1827,13 @@ pub(crate) mod tests {
         let shared = room("long-in-a-page", When::Always).await;
         let there = seen(&shared, Some(WmWindow { id: "2".into(), app_id: "firefox".into(), title: "Painel".into(), ..WmWindow::default() }), false).await;
         let long = "a".repeat(FORM_MAX + 1);
-        assert_eq!(there.in_a_doubt(Some(&long), None, &[typed(&long)]).await.err().as_deref(), Some(lumeos_apps::TOO_LONG));
-        assert!(there.in_a_doubt(Some("ls"), None, &[typed("ls")]).await.unwrap().is_some());
+        assert_eq!(there.in_a_doubt(Some(&long), (None, None), &[typed(&long)]).await.err().as_deref(), Some(lumeos_apps::TOO_LONG));
+        assert!(there.in_a_doubt(Some("ls"), (None, None), &[typed("ls")]).await.unwrap().is_some());
+        let line_of = line;
+        let enter = async |line: Option<&str>| there.in_a_doubt(None, (Some("Enter".into()), line), &combo(&["enter"])).await.map(|asks| line_of(&asks.unwrap()));
+        assert_eq!(enter(Some("rm -r fotos")).await.unwrap(), "Aperto Enter em «Painel»? Ali o que está escrito pode rodar como comando. Eu escrevi: «rm -r fotos». Confira na tela.");
+        assert!(enter(None).await.unwrap().ends_with("Não sei o que está na linha: confira na tela."));
+        assert_eq!(enter(Some(&long)).await.err().as_deref(), Some(lumeos_apps::TOO_LONG));
         assert_eq!(all_of("a \"b\" «c»\u{61c}\n", 40).unwrap(), "a ″b″ ‹c›\u{fffd}⏎", "nothing is left out in silence");
     }
 
@@ -1808,9 +1925,9 @@ pub(crate) mod tests {
         assert_eq!(there.may_type().await, Ok(true));
         assert_eq!(seen(&shared, Some(page.clone()), false).await.may_type().await, Ok(false), "the other settings ask as they did");
         assert_eq!(seen(&shared, Some(calm), false).await.kept_out(true).may_type().await, Ok(false), "no browser");
-        let asked = async |text: Option<&str>, keys: Option<&str>| line(&there.in_a_doubt(text, keys.map(Into::into), &combo(&["enter"])).await.unwrap().unwrap());
+        let asked = async |text: Option<&str>, keys: Option<&str>| line(&there.in_a_doubt(text, (keys.map(Into::into), Some("")), &combo(&["enter"])).await.unwrap().unwrap());
         assert_eq!(asked(Some("ls"), None).await, "Escrevo «ls» em «Painel»? Aqui pode ser um terminal, e o que está escrito pode rodar como comando.");
-        assert_eq!(asked(None, Some("Enter")).await, "Aperto Enter em «Painel»? Aqui pode ser um terminal, e o que está escrito pode rodar como comando.");
+        assert_eq!(asked(None, Some("Enter")).await, "Aperto Enter em «Painel»? Ali o que está escrito pode rodar como comando. Não sei o que está na linha: confira na tela.");
         assert!(asked(None, None).await.starts_with("Colo o que foi copiado em «Painel»? Aqui pode ser um terminal"));
         // Here the window is read, and it has no app to ask.
         crate::actions::tests::TERMINAL_UNTOLD.set(true);
