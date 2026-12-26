@@ -448,6 +448,8 @@ struct DiveApp {
     greeted: bool,
     bubble_text: String,
     bubble_updated_at: Option<Instant>,
+    /// The request that the bubble answers did not end well.
+    ended_badly: bool,
     fold: Fold,
     /// Why another engine answers; the daemon says it once and it stays apart from the answer.
     engine_note: Option<String>,
@@ -1009,7 +1011,7 @@ impl DiveApp {
                 return "Esperando a sua resposta".into();
             }
             if let Some(line) = self.going.line(Instant::now()) {
-                return truncate_chars(&line, 34);
+                return truncate_chars(&line, LINE_CHARS);
             }
             if let Some(task) = self.active_task.as_deref().filter(|s| !s.trim().is_empty()) {
                 return truncate_chars(task, 32);
@@ -1097,6 +1099,8 @@ impl DiveApp {
             && !self.settings_open
             && !self.has_work()
             && !self.offers_control()
+            && !self.ended_badly
+            && !stays_whole(&self.bubble_text)
             && answer_height(self.bubble_text.trim()) > answer_height("1\n2")
     }
 
@@ -1406,6 +1410,11 @@ const A11Y_NO_WAY_BACK: &str = "Accessibility is on, but Dive could not tell or 
 
 const ONE_ESC: &str = "Esc para";
 const TWO_ESC: &str = "Esc duas vezes para";
+/// How much of what goes on fits in the pill.
+const LINE_CHARS: usize = 34;
+/// What the daemon says while it waits for these. With the seconds it does not fit.
+const PRIVATE_WINDOWS: &str = "Esperando janelas privadas saírem da tela";
+
 const NOT_RUNNING: &str = "Not running: its service is stopped or locked.";
 
 const A11Y_OFF: &str = "Turn accessibility off";
@@ -1427,6 +1436,13 @@ fn answer_height(text: &str) -> f32 {
 /// Whether a text of the height `whole` shows its end, with `offset` of it over the `room` that it has.
 fn is_at_the_end(offset: f32, room: f32, whole: f32) -> bool {
     offset + room >= whole - 2.0
+}
+
+/// Whether an answer to a request that ended well says that something may have been done which the user has to look at: it stays until they are
+/// done with it, for its end is the part that says so. An answer of the model with one of these words stays too.
+fn stays_whole(text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    text.starts_with("no pedido anterior") || ["confira", "ter sido aceito"].iter().any(|words| text.contains(words))
 }
 
 /// The first two lines of an answer.
@@ -1501,8 +1517,11 @@ impl Going {
 
     fn line(&self, at: Instant) -> Option<String> {
         let (line, since, waits) = self.now.as_ref()?;
+        // How to stop is under the pill, all of it.
+        let line = [TWO_ESC, ONE_ESC].iter().find_map(|stop| line.strip_suffix(stop)?.strip_suffix("; ")).unwrap_or(line);
+        let line = if line == PRIVATE_WINDOWS { "Esperando janela privada sair" } else { line };
         let seconds = at.saturating_duration_since(*since).as_secs();
-        Some(if *waits && seconds > 0 { format!("{line}, {seconds} s") } else { line.clone() })
+        Some(if *waits && seconds > 0 { format!("{line}, {seconds} s") } else { line.into() })
     }
 
     /// For the bubble.
@@ -1624,6 +1643,7 @@ impl Application for DiveApp {
             daemon: session::daemon_socket(),
             greeted: false,
             bubble_text: String::new(),
+            ended_badly: false,
             bubble_updated_at: None,
             fold: Fold::default(),
             engine_note: None,
@@ -1763,8 +1783,9 @@ impl Application for DiveApp {
                         return self.sync_panel();
                     }
                 }
-                DaemonEvent::TurnFinished { summary, .. } => {
+                DaemonEvent::TurnFinished { ok, summary } => {
                     self.turn_over();
+                    self.ended_badly = !ok;
                     self.bubble_text = summary;
                     // It stays until the next request or Esc: the user may be looking elsewhere when it comes.
                     self.bubble_updated_at = None;
@@ -1773,6 +1794,7 @@ impl Application for DiveApp {
                 }
                 DaemonEvent::Aborted { reason } => {
                     self.turn_over();
+                    self.ended_badly = true;
                     self.bubble_text = reason;
                     self.bubble_updated_at = None;
                     self.fold = Fold::open();
@@ -3247,6 +3269,110 @@ mod tests {
         let mut hud = answered("Fiz: abrir o site.\nNão fiz: a corrida.");
         waited(&mut hud, 100);
         assert!(!hud.is_folded() && hud.interactive_rects().len() == pill_only);
+    }
+
+    /// Something may have been done that the user did not want, or was not done: they read it whole, however late they look.
+    #[test]
+    fn what_may_have_been_done_does_not_fold() {
+        const KEPT: &str = "Mas não consegui tirar o teclado do aviso que abriu; ele pode ter sido aceito. Confira na tela.";
+        const MAY_HAVE: &str = "O Espaço estava em baixo: se um aviso tinha acabado de abrir, ele pode ter sido aceito. Confira na tela.";
+        const PART: &str = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
+        const DID_NOT: &str = "Fiz: abrir o site, escrever a mensagem no campo, escolher a conversa, abrir a lista de anexos. Não fiz: enviar.";
+        let (well, badly, aborted) = (0, 1, 2);
+        let new = || {
+            let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Event(DaemonEvent::ConfigUpdated { config: DiveConfig { enabled: true, ..DiveConfig::default() } })));
+            hud
+        };
+        // An hour after it came.
+        let ends = |hud: &mut DiveApp, way: usize, text: &str| {
+            let event = if way == aborted { DaemonEvent::Aborted { reason: text.into() } } else { DaemonEvent::TurnFinished { ok: way == well, summary: text.into() } };
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Event(event)));
+            hud.fold.since = Some(Instant::now().checked_sub(Duration::from_secs(3600)).unwrap());
+            let _ = hud.update(Msg::AnimTick);
+        };
+        let mut looks: Vec<String> = [
+            "Parei, mas não consegui tirar o teclado do aviso que abriu; ele pode ter sido aceito. Confira na tela.",
+            "Parei: a janela demorou a responder enquanto eu escrevia, e não sei onde caíram as últimas letras. Confira na tela.",
+            "Parei: abriu um aviso ou outra janela enquanto eu escrevia, e ele pode ter sido aceito. Algumas letras podem ter caído nele. Confira na tela.",
+            "Parei: abriu uma caixa ou outra página enquanto eu escrevia, e algumas letras podem ter caído nela. Confira na tela.",
+            "Parei: a janela do pedido saiu da frente, e ficou outra. Antes disso, escrevi o texto, ou só parte dele. Para continuar, confira na tela e peça só o que falta, na janela certa.",
+            "Parei: a janela fechou, e na frente ficou outra. Talvez o texto já tenha ido. Confira na tela antes de pedir de novo.",
+            "Apertei Enter, mas não vi a tela mudar. Confira na tela antes de pedir de novo. A IA disse: «Envio de novo?»",
+            "No pedido anterior, não consegui tirar o teclado do aviso que abriu; ele pode ter sido aceito. Confira na tela. São 19h20.",
+            "No pedido anterior, o Espaço estava em baixo: se um aviso tinha acabado de abrir, ele pode ter sido aceito. Confira na tela. São 19h20.",
+            // One word of these alone, and only the beginning.
+            "Fiz: abrir o site.\nEscrevi a mensagem inteira no campo.\nNão sei se ela foi: confira antes de mandar outra vez.",
+            "Fiz: abrir o site.\nEscrevi a mensagem inteira no campo.\nO aviso que abriu pode ter sido aceito.",
+            "No pedido anterior, abri o site, escrevi a mensagem inteira no campo e escolhi a conversa. Não a enviei, e a página fechou.",
+        ]
+        .map(Into::into)
+        .into();
+        for first in [
+            "Parei, como você pediu.",
+            "Parei: você apertou Esc duas vezes.",
+            "Parei: a tela foi bloqueada.",
+            "Parei: perdi o controle da tela.",
+            "Parei: você trocou de janela.",
+            "Parei. Ficou uma linha aberta no desenho: aperte Esc para fechar.",
+        ] {
+            looks.extend([KEPT, MAY_HAVE].map(|then| format!("{first} {then}")));
+        }
+        for first in ["Parei: não consegui fazer nada na tela em 3 tentativas.", "Parei no meio do desenho: a resposta da IA veio fora de ordem."] {
+            looks.push(format!("{first} {PART}"));
+        }
+        // These words keep it whole whichever way it ends; without them, that it did not end well does.
+        let looks = looks.iter().flat_map(|text| [well, badly, aborted].map(|way| (text.as_str(), way, false)));
+        for (text, way, folds) in looks.chain([(DID_NOT, badly, false), (DID_NOT, aborted, false), (DID_NOT, well, true)]) {
+            let mut hud = new();
+            ends(&mut hud, way, text);
+            assert_eq!(hud.is_folded(), folds, "{way}: {text}");
+            // As `view` shows it.
+            let whole = hud.current_bubble().unwrap();
+            let shown = if hud.is_folded() { folded(&whole) } else { whole };
+            assert_eq!(shown == text, !folds, "{shown}");
+            assert!(hud.bubble_height() <= ANSWER_MAX_H && hud.bubble_height() == answer_height(&shown), "{text}");
+            // The pill, with its Stop button, is above it, and takes its clicks.
+            assert_eq!(hud.interactive_rects()[0].height, PILL_H + 6.0);
+            assert!(hud.interactive_rects().iter().skip(1).all(|bubble| bubble.y >= panel::TOP + PILL_H + 8.0), "{text}");
+        }
+        // It is of that request, and not of the next one.
+        for way in [badly, aborted] {
+            let mut hud = new();
+            ends(&mut hud, way, DID_NOT);
+            ends(&mut hud, well, DID_NOT);
+            assert!(hud.is_folded(), "{way}: the next one stayed whole too");
+        }
+        // However much comes with it, it scrolls and gets no taller.
+        let mut hud = new();
+        ends(&mut hud, aborted, &format!("Parei. {}{KEPT}", "palavra ".repeat(400)));
+        assert!(!hud.is_folded() && hud.bubble_height() == ANSWER_MAX_H);
+    }
+
+    /// The daemon says how to stop after some of these, and that is under the pill. What waits counts the seconds at the end.
+    #[test]
+    fn what_goes_on_is_not_cut_in_the_pill() {
+        for (kind, said, line) in [
+            ("wait", "A IA está demorando; Esc duas vezes para", "A IA está demorando, 75 s"),
+            ("wait", "Sem ligação com a IA; Esc para", "Sem ligação com a IA, 75 s"),
+            ("doing", "Já foram 40 idas, continuo; Esc duas vezes para", "Já foram 40 idas, continuo"),
+            ("wait", PRIVATE_WINDOWS, "Esperando janela privada sair, 4 s"),
+            // Not how to stop: a name with that sign in it, which is cut with its dots or not at all.
+            ("doing", "clicando em «Sim; Esc»", "clicando em «Sim; Esc»"),
+            ("doing", "clicando em «Copiar; colar e fechar tudo»", "clicando em «Copiar; colar e fech…"),
+        ] {
+            let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Event(DaemonEvent::ConfigUpdated { config: DiveConfig { enabled: true, ..DiveConfig::default() } })));
+            (hud.status.mode, hud.status.phase) = (DiveMode::Act, DivePhase::Acting);
+            let _ = hud.update(Msg::PromptChanged("abre o editor".into()));
+            let _ = hud.update(Msg::SubmitPrompt);
+            assert!(hud.going.hears(kind, said));
+            hud.going.now.as_mut().unwrap().1 = Instant::now().checked_sub(Duration::from_secs(if said == PRIVATE_WINDOWS { 4 } else { 75 })).unwrap();
+            assert_eq!(hud.capsule_label(), line);
+            assert!(hud.current_bubble().is_some_and(|under| under.contains(TWO_ESC) || under.contains(ONE_ESC)), "{said}: {:?}", hud.current_bubble());
+        }
     }
 
     #[test]
