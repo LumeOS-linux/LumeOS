@@ -7,7 +7,8 @@
 //!
 //! The count of a window is the one from right before the first picture of the request with it in front: that is where the model chose. A new picture
 //! shows where they went and forgives nothing. Only their yes to a question does, for that was about what they left there. Every window has its count
-//! from before the picture, for the model may choose one beside that in front. One that has none gets none when the act goes out.
+//! from before the picture, for the model may choose one beside that in front. One that has none gets none when the act goes out. But one that came up
+//! since, as what the Dive opens does, was touched by nobody before that: it begins at nothing, and all that they do there counts.
 //!
 //! What lume-comp turns down it also lets go of, right where the pointer is. So nothing that carries something goes out for a count: their hand is asked
 //! for before, and then the thing goes back to where it was taken.
@@ -74,20 +75,28 @@ fn of<'a>(st: &'a mut SharedState, id: &str) -> Option<&'a mut Mao> {
     st.maos.iter_mut().find(|one| one.window == id)
 }
 
+/// The count that a window without one begins at, for what goes there. lume-comp begins at nothing for each window. So one that came up after the
+/// picture has a count without anybody being asked, and to ask would forgive what they did there since. `Err`: it was there, and did not tell. `None`:
+/// there was no picture in this request.
+fn begins_at(st: &SharedState, id: &str) -> Option<Result<u64, ()>> {
+    let (_, asked) = st.mao_vista.as_ref().filter(|(turn, _)| *turn == st.turns)?;
+    Some(if asked.iter().any(|one| one == id) { Err(()) } else { Ok(0) })
+}
+
 /// The count that `ops` go out for. `None`: whatever the user does there, they go.
 pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, lease: &mut HeldLease, ops: &[DiveInputOp], id: &str, de: De<'_>) -> Result<Option<u64>, String> {
     // What only lets go has to go out always.
     if id == SCREEN || matches!(de, De::Larga(_)) || crate::porta::solta(ops) {
         return Ok(None);
     }
-    let (known, carries, was_seen) = {
+    let (known, carries, begins) = {
         let mut st = shared.lock().await;
-        let (carries, was_seen) = (st.presas.botao, st.mao_vista.as_ref().is_some_and(|(turn, _)| *turn == st.turns));
+        let (carries, begins) = (st.presas.botao, begins_at(&st, id));
         let known = of(&mut st, id).map(|one| {
             one.fixed = true;
             one.hand
         });
-        (known, carries, was_seen)
+        (known, carries, begins)
     };
     // `Hands::go` asked for their hand, and the way back goes always.
     if carries && !ops.is_empty() && ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. })) {
@@ -97,10 +106,12 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, lease: &mut HeldLeas
     let hand = match known {
         Some(hand) => hand,
         None if !lease.client().counts_hands() => return Ok(None),
-        // The model chose it by a picture that did not have it. A scene goes by the board, which it reads before each stroke.
-        None if was_seen && !is_of_a_scene => return Err(nao_se_sabe()),
         None => {
-            let hand = lease.hand_in(id).await.map_err(|err| err.to_string())?;
+            let hand = match begins {
+                Some(Ok(hand)) => hand,
+                Some(Err(())) => return Err(nao_se_sabe()),
+                None => lease.hand_in(id).await.map_err(|err| err.to_string())?,
+            };
             let mut st = shared.lock().await;
             let turn = st.turns;
             st.maos.push(Mao { turn, window: id.into(), hand, did: Did::Nothing, asked: false, fixed: true });
@@ -301,6 +312,7 @@ pub(crate) async fn pergunta(shared: &Arc<Mutex<SharedState>>, id: &str) -> Resu
     let Some(hand) = now_in(shared, id).await? else { return Ok(()) };
     let mut st = shared.lock().await;
     let turn = st.turns;
+    let begins = begins_at(&st, id);
     match of(&mut st, id) {
         // They were there since the text began, and before anything was asked.
         Some(one) if one.hand != hand && !one.asked => {}
@@ -308,6 +320,8 @@ pub(crate) async fn pergunta(shared: &Arc<Mutex<SharedState>>, id: &str) -> Resu
             (one.hand, one.asked, one.fixed) = (hand, true, true);
             return Ok(());
         }
+        // It came up since the picture, and they were there already.
+        None if hand != 0 && begins == Some(Ok(0)) => {}
         None => {
             st.maos.push(Mao { turn, window: id.into(), hand, did: Did::Nothing, asked: true, fixed: true });
             return Ok(());
@@ -706,14 +720,15 @@ mod tests {
     }
 
     /// The model may choose a window beside the one in front, and one may come to the front right before the picture. What they do there after the picture
-    /// counts, and nothing goes to a window that has no count from before it.
+    /// counts, and in one that came up since all that they did.
     #[tokio::test]
     async fn every_window_of_the_picture_has_its_count() {
         for (name, theirs, front, comes, says) in [
             ("nobody", None, false, false, None),
             ("there", Some("2"), false, false, Some(BEFORE)),
             ("in-front", Some("1"), false, false, None),
-            ("came-up", None, false, true, Some(UNTOLD)),
+            ("came-up", None, false, true, None),
+            ("came-up-there", Some("2"), false, true, Some(BEFORE)),
             ("passes", Some("2"), true, false, Some(BEFORE)),
         ] {
             let (sock, seen) = fake_comp(&format!("mao-every-{name}-{COUNTS_HANDS}"), "ok");
@@ -740,7 +755,107 @@ mod tests {
                 let click = vec![DiveInputOp::PointerClick { button: lume_wm::DiveMouseButton::Left, x: Some(300.0), y: Some(200.0), count: 1 }];
                 let (went, _) = daemon::send_direct(&shared, click, "2", &passe, De::Ia).await;
                 assert_eq!(went.as_ref().err().map(String::as_str), says, "{name}");
-                assert!(says != Some(UNTOLD) || to(&seen).is_empty(), "{name}: {:?}", to(&seen));
+                // What lume-comp turned down is among it.
+                assert_eq!(to(&seen), ["2"], "{name}");
+            })
+            .await;
+        }
+    }
+
+    /// One that was there and did not tell its count gets nothing: to ask again when the act goes out would forgive what they did meanwhile.
+    #[tokio::test]
+    async fn a_window_that_did_not_tell_its_count_gets_nothing() {
+        let (sock, seen) = fake_comp(&format!("mao-mute-{COUNTS_HANDS}"), "ok");
+        let shared = acting(&sock);
+        shared.lock().await.wm_state = two("1");
+        // The first one is asked before, and then both in turn.
+        let (path, _went) = with_a_hand(&sock, When { untold: true, ..when("dive_hand", 2) });
+        shared.lock().await.comp = lume_wm::lume_comp::LumeCompBackend::with_socket(path);
+        daemon::as_task(&shared, async {
+            now_in(&shared, "1").await.unwrap();
+            assert_eq!(olha(&shared).await, Ok(()));
+            let passe = crate::porta::passes(&shared, &crate::porta::Vai::Brilho).await.unwrap();
+            for de in [De::Ia, De::Cena] {
+                let click = vec![DiveInputOp::PointerClick { button: lume_wm::DiveMouseButton::Left, x: Some(300.0), y: Some(200.0), count: 1 }];
+                let (went, _) = daemon::send_direct(&shared, click, "2", &passe, de).await;
+                assert_eq!(went, Err(UNTOLD.into()));
+            }
+            assert!(to(&seen).is_empty(), "{:?}", to(&seen));
+        })
+        .await;
+    }
+
+    /// The box for a file that an act of the Dive opens gets the text that comes next in the same reply, and nothing once they were there.
+    #[tokio::test]
+    async fn the_box_for_a_file_gets_its_text_unless_they_were_there() {
+        for theirs in [false, true] {
+            let (sock, seen) = fake_comp(&format!("mao-file-box-{theirs}-{COUNTS_HANDS}"), "ok");
+            let shared = acting(&sock);
+            daemon::as_task(&shared, async {
+                now_in(&shared, "1").await.unwrap();
+                assert_eq!(olha(&shared).await, Ok(()));
+                {
+                    let mut st = shared.lock().await;
+                    st.pictured = Some(crate::direct::Pictured::of(st.turns, ["1".to_string()].into()));
+                }
+                crate::direct::send(&shared, vec![DiveInputOp::KeyCombo { keys: vec!["Control_L".into(), "o".into()] }], None).await.unwrap();
+                // It is of the same program.
+                shared.lock().await.wm_state = two("2");
+                if theirs {
+                    hand_in(&sock, "2");
+                }
+                let went = crate::direct::write(&shared, "abcd", None, false).await;
+                let typed: String = crate::direct::tests::sent(&seen).iter().filter_map(crate::direct::tests::typed).collect();
+                if theirs {
+                    assert!(went.as_ref().is_err_and(|why| ends_with(why) == Some(SAYS_BEFORE)), "{went:?}");
+                } else {
+                    assert!(went.is_ok() && typed == "abcd" && to(&seen)[1..].iter().all(|to| to == "2"), "{went:?} {typed}");
+                }
+            })
+            .await;
+        }
+    }
+
+    /// Nor is the user asked about anything in a window that came up since the picture, once they were there.
+    #[tokio::test]
+    async fn no_question_comes_up_in_a_new_window_where_they_were() {
+        for theirs in [false, true] {
+            let (sock, _seen) = fake_comp(&format!("mao-asks-{theirs}-{COUNTS_HANDS}"), "ok");
+            let shared = acting(&sock);
+            daemon::as_task(&shared, async {
+                now_in(&shared, "1").await.unwrap();
+                assert_eq!(olha(&shared).await, Ok(()));
+                shared.lock().await.wm_state = two("2");
+                if theirs {
+                    hand_in(&sock, "2");
+                }
+                assert_eq!(pergunta(&shared, "2").await, if theirs { Err(BEFORE.into()) } else { Ok(()) });
+            })
+            .await;
+        }
+    }
+
+    /// The board that the Dive opened for a drawing came up after the picture. What they do there before the first stroke ends it.
+    #[tokio::test]
+    async fn a_drawing_does_not_begin_on_a_board_where_they_were() {
+        for theirs in [false, true] {
+            let (sock, _seen) = fake_comp(&format!("mao-board-{theirs}-{COUNTS_HANDS}"), "ok");
+            let shared = acting(&sock);
+            // It writes down what went out, and nobody presses anything by it.
+            let (path, went) = with_a_hand(&sock, when("", 0));
+            shared.lock().await.comp = lume_wm::lume_comp::LumeCompBackend::with_socket(path);
+            daemon::as_task(&shared, async {
+                now_in(&shared, "1").await.unwrap();
+                assert_eq!(olha(&shared).await, Ok(()));
+                shared.lock().await.wm_state = two("2");
+                if theirs {
+                    hand_in(&sock, "2");
+                }
+                let passe = crate::porta::passes(&shared, &crate::porta::Vai::Brilho).await.unwrap();
+                let points = [(100.0, 100.0), (300.0, 200.0), (500.0, 100.0)];
+                let (drew, _) = daemon::drag_direct(&shared, &points, None, "2", lume_wm::drag::Pace::SURE, &passe, De::Cena).await;
+                let went = went.lock().unwrap().clone();
+                assert_eq!((drew.is_err_and(|why| ends_with(&why) == Some(SAYS_BEFORE)), went.is_empty()), (theirs, theirs), "{went:?}");
             })
             .await;
         }

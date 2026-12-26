@@ -3837,6 +3837,48 @@ pub(crate) mod tests {
         }
     }
 
+    /// The same where lume-comp counts the hand of the user: the window of the app is in no picture yet, and nobody was there. Once they were, nothing
+    /// goes there.
+    #[tokio::test]
+    async fn a_text_for_the_app_that_opened_goes_unless_they_were_there() {
+        let shows = |all: &[(&str, &str)]| {
+            let windows: Vec<_> = all.iter().enumerate().map(|(i, (id, app))| daemon::tests::window(id, app, (0, 0, 800, 600), i == 0)).collect();
+            lume_wm::WmState { focused_window: windows.first().map(|w| w.id.clone()), windows, ..lume_wm::WmState::default() }
+        };
+        for theirs in [false, true] {
+            let name = format!("opens-touched-{theirs}-{}", daemon::tests::COUNTS_HANDS);
+            let dir = std::env::temp_dir().join(format!("lume-dived-opens-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (bin, ran) = (dir.join("prova"), dir.join("ran"));
+            crate::model_cli::tests::script_at(&bin, &format!("#!/bin/sh\necho $$ > {0}.new\nmv {0}.new {0}\nexec sleep 20\n", ran.display()));
+            let (_cli, mind) = direct::tests::writes(&name, &[&["open \"prova\"\n", "type \"oi\"\n"], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "prova".into(), command: bin.to_string_lossy().into_owned() }];
+            let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
+            daemon::tests::after_inputs(&sock, 0, shows(&[("1", "firefox")]));
+            let mut then = shows(&[("2", "prova"), ("1", "firefox")]);
+            tokio::spawn(async move {
+                while !ran.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                then.windows[0].pid = std::fs::read_to_string(&ran).unwrap().trim().parse().unwrap();
+                if theirs {
+                    daemon::tests::hand_in(&sock, "2");
+                }
+                daemon::tests::after_inputs(&sock, 0, then);
+            });
+            let (_, ok, summary) = ends(&shared, task).await;
+            let typed: String = direct::tests::sent(&seen).iter().filter_map(direct::tests::typed).collect();
+            if theirs {
+                // lume-comp turned that one down.
+                assert!(!ok && summary.contains("você clicou ou escreveu nessa janela, e não fiz lá") && daemon::tests::inputs(&seen) == 1, "{summary}: {typed}");
+            } else {
+                assert!(ok && typed == "oi", "{summary}: {typed}");
+            }
+        }
+    }
+
     /// Which windows may have the list of another one: those that were in no picture before the last, and any while the frame was another's.
     #[test]
     fn a_window_is_new_until_a_second_picture_shows_it() {
