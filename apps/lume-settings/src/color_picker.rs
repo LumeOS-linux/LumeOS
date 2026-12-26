@@ -266,10 +266,8 @@ impl PickerState {
                 )
                 .width(side)
                 .height(side);
-                mouse_area(dot)
-                    .interaction(mouse::Interaction::Pointer)
-                    .on_press(map(PickerMsg::Preset(hex)))
-                    .into()
+                let dot = mouse_area(dot).interaction(mouse::Interaction::Pointer).on_press(map(PickerMsg::Preset(hex)));
+                lume_ui::told::chosen(active, lume_ui::told::called(hex, dot))
             })
             .collect();
         // In the new look the chosen one has the ring all that is chosen has.
@@ -277,8 +275,10 @@ impl PickerState {
             let dot = |hex: &'static str| {
                 let c = parse_hex(hex).unwrap_or(look.accent);
                 let line = Border { radius: round.into(), width: 1.0, color: look.palette.control.line };
-                let dot = widgets::chosen(plain(widget::Space::new(), c, line).width(side).height(side), self.hex().eq_ignore_ascii_case(hex), round, look);
-                mouse_area(dot).interaction(mouse::Interaction::Pointer).on_press(map(PickerMsg::Preset(hex))).into()
+                let active = self.hex().eq_ignore_ascii_case(hex);
+                let dot = widgets::chosen(plain(widget::Space::new(), c, line).width(side).height(side), active, round, look);
+                let dot = mouse_area(dot).interaction(mouse::Interaction::Pointer).on_press(map(PickerMsg::Preset(hex)));
+                lume_ui::told::chosen(active, lume_ui::told::called(hex, dot))
             };
             PRESETS.into_iter().map(dot).collect()
         } else {

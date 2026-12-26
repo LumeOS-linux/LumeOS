@@ -1668,7 +1668,7 @@ pub fn radio<'a, M: Clone + 'static>(on: bool, name: impl Into<Cow<'a, str>>, on
     let (width, color) = if on { (ON_W, chosen_ink(look)) } else { (t.line_w, look.palette.control.ink_3) };
     let mark = plain(widget::Space::new(), Color::TRANSPARENT, Border { radius: radius.into(), width, color }).width(t.size).height(t.size);
     let button = widget::button::custom(mark).padding(0).class(veil_class(radius.into(), look)).on_press(on_press);
-    focus::named(button, name, radius, &look.palette).no_tip().into()
+    told::chosen(on, focus::named(button, name, radius, &look.palette).no_tip())
 }
 
 /// TextButton with `settingsStyle`: 24 px (19 `compact`), a demibold 11 px
@@ -2024,7 +2024,7 @@ pub fn search_box<'a, M: Clone + 'static>(input: widget::TextInput<'a, M>, clear
         let side = lume_ui::text::Style::Body.line_height().min(18.0);
         let cross = widget::container(crate::icons::glyph("xmark", 11.0, faint)).center(side);
         let cross = widget::mouse_area(cross).interaction(cosmic::iced::mouse::Interaction::Pointer).on_press(clear);
-        input = input.trailing_icon(cross.into());
+        input = input.trailing_icon(told::called("Clear", cross));
     }
     let field = if in_bar { lume_ui::shell::field::on_bar } else { lume_ui::shell::field::field };
     field(input, false, look.palette).into()
@@ -2073,7 +2073,7 @@ pub fn search_field_sized<'a, M: Clone + 'static>(
                 pressed: Box::new(move |_, _| round(hover)),
             })
             .on_press(clear);
-        row = row.push(button);
+        row = row.push(told::called("Clear", button));
     }
     let (bg, edge) = (look.search_bg, look.card_edge);
     widget::container(row)

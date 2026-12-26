@@ -1168,10 +1168,8 @@ fn theme_card<'a>(
         .spacing(8)
         .align_x(Alignment::Center)
         .width(Length::Fill);
-        return widget::mouse_area(col)
-            .interaction(cosmic::iced::mouse::Interaction::Pointer)
-            .on_press(Msg::Dark(dark_opt))
-            .into();
+        let card = widget::mouse_area(col).interaction(cosmic::iced::mouse::Interaction::Pointer).on_press(Msg::Dark(dark_opt));
+        return lume_ui::told::chosen(active, card);
     }
     use cosmic::iced::gradient::Linear;
     let (bg_a, bg_b, win_bg, win_edge) = if dark_opt {
@@ -1232,10 +1230,8 @@ fn theme_card<'a>(
     .spacing(6)
     .align_x(Alignment::Center)
     .width(Length::Fill);
-    widget::mouse_area(col)
-        .interaction(cosmic::iced::mouse::Interaction::Pointer)
-        .on_press(Msg::Dark(dark_opt))
-        .into()
+    let card = widget::mouse_area(col).interaction(cosmic::iced::mouse::Interaction::Pointer).on_press(Msg::Dark(dark_opt));
+    lume_ui::told::chosen(active, card)
 }
 
 /// A round accent swatch (22 px) with an outer accent selection ring (matches `.swatch.active`).
@@ -1244,10 +1240,10 @@ fn swatch<'a>(hex: &'static str, current: bool, look: &Look) -> Element<'a, Msg>
     if crate::widgets::nevoa() {
         let line = Border { radius: (SWATCH / 2.0).into(), width: 1.0, color: look.palette.control.line };
         let dot = crate::widgets::plain(widget::Space::new(), fill, line).width(SWATCH).height(SWATCH);
-        return widget::mouse_area(crate::widgets::chosen(dot, current, SWATCH / 2.0, look))
+        let dot = widget::mouse_area(crate::widgets::chosen(dot, current, SWATCH / 2.0, look))
             .interaction(cosmic::iced::mouse::Interaction::Pointer)
-            .on_press(Msg::Accent(hex))
-            .into();
+            .on_press(Msg::Accent(hex));
+        return lume_ui::told::chosen(current, lume_ui::told::called(hex, dot));
     }
     let accent = look.accent;
     let dot = widget::container(widget::Space::new()).width(20).height(20).class(cosmic::style::Container::Custom(Box::new(
@@ -1271,10 +1267,8 @@ fn swatch<'a>(hex: &'static str, current: bool, look: &Look) -> Element<'a, Msg>
             },
             ..Default::default()
         })));
-    widget::mouse_area(ringed)
-        .interaction(cosmic::iced::mouse::Interaction::Pointer)
-        .on_press(Msg::Accent(hex))
-        .into()
+    let dot = widget::mouse_area(ringed).interaction(cosmic::iced::mouse::Interaction::Pointer).on_press(Msg::Accent(hex));
+    lume_ui::told::chosen(current, lume_ui::told::called(hex, dot))
 }
 
 /// A dropdown of `options` (a placeholder dash while the list is empty).

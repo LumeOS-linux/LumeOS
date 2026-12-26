@@ -977,7 +977,9 @@ impl Page {
                     on_forget if new => {
                         widgets::ghost_button(close_glyph, lume_ui::tokens::now().control.height_small, "Forget", on_forget, look)
                     }
-                    Some(msg) => widget::mouse_area(close_glyph).interaction(mouse::Interaction::Pointer).on_press(msg).into(),
+                    Some(msg) => {
+                        lume_ui::told::called("Forget", widget::mouse_area(close_glyph).interaction(mouse::Interaction::Pointer).on_press(msg))
+                    }
                     None => close_glyph,
                 };
                 actions = actions.push(forget_btn);

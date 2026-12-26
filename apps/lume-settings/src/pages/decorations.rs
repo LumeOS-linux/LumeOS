@@ -942,7 +942,7 @@ impl Page {
                     .on_submit(move |_| Msg::BorderSubmit(i))
                     .width(Length::Fixed(96.0));
                 let suffix = widget::row::with_children(vec![
-                    swatch.into(),
+                    lume_ui::told::called("Choose Color", swatch),
                     widgets::text_field(input, 13.0, widgets::FieldEdge::Filled, look).into(),
                 ])
                 .spacing(8)

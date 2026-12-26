@@ -816,12 +816,11 @@ impl App {
             .spacing(7)
             .align_y(Alignment::Center);
         if !self.query.is_empty() {
-            row = row.push(
-                widget::button::custom(symbol(sym::XMARK_CIRCLE_FILL, 13.0, Weight::Normal).class(cosmic::style::Text::Color(subtle)))
-                    .padding(0)
-                    .class(cosmic::style::Button::Text)
-                    .on_press(Message::Query(String::new())),
-            );
+            let clear = widget::button::custom(symbol(sym::XMARK_CIRCLE_FILL, 13.0, Weight::Normal).class(cosmic::style::Text::Color(subtle)))
+                .padding(0)
+                .class(cosmic::style::Button::Text)
+                .on_press(Message::Query(String::new()));
+            row = row.push(lume_ui::told::called("Clear", clear));
         }
         let bg = lume_ui::sidebar::plate(look.sidebar_search, self.lights.active);
         let edge = look.card_edge;

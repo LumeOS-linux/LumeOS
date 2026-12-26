@@ -604,7 +604,7 @@ impl Page {
                     look,
                 );
                 let toggle = Some(Msg::ToggleSourceMute(src.name.clone()));
-                let mic = if nevoa() { mute_button(mic_icon, MIC_PLATE, muted, toggle, look) } else { icon_button(mic_icon, 18, toggle) };
+                let mic = if nevoa() { mute_button(mic_icon, MIC_PLATE, muted, toggle, look) } else { icon_button(mic_icon, 18, muted, toggle) };
                 let write = |s: std::borrow::Cow<'a, str>| match nevoa() {
                     true => styled::<Msg>(s, Style::Body, is_default, look.fg),
                     false => text::<Msg>(s, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW),
@@ -777,7 +777,7 @@ fn sound_slider_bar<'a>(
         return widget::row::with_children(vec![low.into(), high_icon]).spacing(SLIDER_GAP).align_y(Alignment::Center).into();
     }
     widget::row::with_children(vec![
-        icon_button(low_icon, 18, on_mute),
+        icon_button(low_icon, 18, muted, on_mute),
         track_col.into(),
         widget::container(high_icon).width(18).center_x(18).into(),
     ])
@@ -786,10 +786,14 @@ fn sound_slider_bar<'a>(
     .into()
 }
 
-fn icon_button<'a>(icon: Element<'a, Msg>, width: u16, on_press: Option<Msg>) -> Element<'a, Msg> {
+/// Today's: the speaker or the microphone alone, which silences it.
+fn icon_button<'a>(icon: Element<'a, Msg>, width: u16, muted: bool, on_press: Option<Msg>) -> Element<'a, Msg> {
     let slot = widget::container(icon).width(width).center_x(width);
     match on_press {
-        Some(msg) => widget::mouse_area(slot).interaction(mouse::Interaction::Pointer).on_press(msg).into(),
+        Some(msg) => {
+            let button = widget::mouse_area(slot).interaction(mouse::Interaction::Pointer).on_press(msg);
+            lume_ui::told::called(if muted { "Unmute" } else { "Mute" }, button)
+        }
         None => slot.into(),
     }
 }
@@ -830,7 +834,8 @@ fn radio_circle<'a>(selected: bool, name: &'a str, on_press: Msg, look: &Look) -
             border: Border { radius: 8.0.into(), ..Default::default() },
             ..Default::default()
         })));
-    widget::mouse_area(circle).interaction(mouse::Interaction::Pointer).on_press(on_press).into()
+    let circle = widget::mouse_area(circle).interaction(mouse::Interaction::Pointer).on_press(on_press);
+    lume_ui::told::chosen(selected, lume_ui::told::called(name, circle))
 }
 
 fn pct_label<'a>(value: String, width: f32, look: &Look) -> Element<'a, Msg> {
