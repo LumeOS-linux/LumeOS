@@ -21,7 +21,7 @@ use crate::scene::{Element, SceneClient};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
 use crate::worker_pool::WarmWorkerPool;
-use crate::{doing, porta, refusal, sistema, tecla, trace, trava};
+use crate::{doing, escrito, porta, refusal, sistema, tecla, trace, trava};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
 const TELLS_EVERY: usize = 25;
@@ -717,6 +717,13 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
         }
         if !is_of_a_scene && letters[at..] == ['\n'] {
             tecla::antes(shared, &["enter".into()], at > 0).await;
+            // The user said yes to the text before it was there.
+            if passe.as_ref().is_some_and(|passe| passe.sim)
+                && let Err(why) = escrito::confere(shared).await
+            {
+                (record.end, record.error) = ("refused", Some(why.clone()));
+                return Err(why);
+            }
         }
         let to = match &window {
             Some(id) => Ok(vec![id.clone()]),
@@ -748,7 +755,10 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
                 // Something of the shell took the letters so far, so there it is reached.
                 let why = if window.as_deref() == Some(SCREEN) && reached_nobody(&why) { "what they went to, as the launcher, closed or lost the keyboard".into() } else { why };
                 (record.end, record.error) = ("refused", Some(why.clone()));
-                shared.lock().await.half |= at > 0 && !is_of_a_scene;
+                let mut st = shared.lock().await;
+                st.half |= at > 0 && !is_of_a_scene;
+                escrito::mexeu(&mut st);
+                drop(st);
                 return Err(if at == 0 { why } else { format!("only the first {at} of {} characters were typed, and then: {why}", letters.len()) });
             }
         }
@@ -756,8 +766,14 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
             && let Err(why) = lets_go_of_the_space(shared, one, id, entram.as_mut(), Instant::now()).await
         {
             (record.end, record.error) = ("refused", Some(why.clone()));
-            shared.lock().await.half = true;
+            let mut st = shared.lock().await;
+            st.half = true;
+            escrito::mexeu(&mut st);
+            drop(st);
             return Err(format!("only the first {at} of {} characters were typed, and then: {why}", letters.len()));
+        }
+        if !is_of_a_scene {
+            escrito::foram(shared, &letters[at..at + count]).await;
         }
         at += count;
         record.sent += count;
@@ -767,6 +783,7 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
             match race.takes_back(shared, &letters, at, window.as_deref().unwrap_or_default()).await {
                 Ok(from) => {
                     record.again += 1;
+                    escrito::mexeu(&mut *shared.lock().await);
                     at = from;
                     start = Instant::now().checked_sub(gaps(at)).unwrap_or_else(Instant::now);
                 }
@@ -849,7 +866,8 @@ async fn first_part(shared: &Arc<Mutex<SharedState>>, text: &str, ops: Vec<DiveI
         let presas = shared.lock().await.presas.clone();
         let vai = if is_of_a_scene { Vai::Cena { janela: &id } } else { Vai::Texto { tudo: text, presas: &presas, janela: &id } };
         let passe = porta::passes(shared, &vai).await?;
-        let entram = if is_of_a_scene { None } else { tecla::escreve(shared).await };
+        // One asks how many letters the field holds, and the other which.
+        let entram = if is_of_a_scene { None } else { tokio::join!(tecla::escreve(shared), escrito::comeca(shared)).0 };
         let (sent, elsewhere) = daemon::send_direct(shared, ops.clone(), &id, &passe, if is_of_a_scene { De::TextoDaCena(&passe) } else { De::Texto(&passe) }).await;
         went = sent.map(|()| (id, passe, entram));
         if !elsewhere {

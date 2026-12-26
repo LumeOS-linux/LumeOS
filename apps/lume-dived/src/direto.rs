@@ -1968,7 +1968,7 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
         }
     };
     // Every other act there would come to the same.
-    this.cannot = went.as_ref().err().and_then(|why| crate::pergunta::nobody_can(why)).or(this.cannot);
+    this.cannot = went.as_ref().err().and_then(|why| crate::pergunta::nobody_can(why).or(crate::escrito::acaba(why))).or(this.cannot);
     {
         // One that did not go out is none, and the last one that did is still the one before.
         let mut st = shared.lock().await;

@@ -114,6 +114,8 @@ const NOTICE_ROLES: &[u32] = &[2, 16, 54, 101, 102];
 const WORD_ROLES: &[u32] = &[26, 27, 29, 56, 64, 73, 83, 85, 116];
 /// More than these at once is another page, and nobody reads them one by one.
 const MAX_NEW_WORDS: usize = 40;
+/// Icon and image.
+const PICTURE_ROLES: &[u32] = &[26, 27];
 /// Menu and popup menu.
 const MENU_ROLES: &[u32] = &[33, 41];
 /// Filler, layered pane, panel, root pane: views that only hold other views.
@@ -1670,6 +1672,47 @@ impl SceneClient {
             }
         }
         Some(all)
+    }
+
+    /// What that field holds, in the order it is read, with nothing for a picture in it.
+    pub(crate) async fn text_at(&self, olhar: &Olhar) -> Option<String> {
+        const MOST: usize = 400;
+        if olhar.foco.iter().any(|has| has.role == ROLE_PASSWORD) {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(says) = tests::SAYS.with_borrow(|says| says.as_ref().map(|says| says())).or_else(|| tests::LETTERS.with_borrow(Option::is_some).then_some(None)) {
+            return says;
+        }
+        enum Part {
+            Says(String),
+            Is(ObjRef),
+        }
+        let conn = &self.connection().await.ok()?;
+        let (mut parts, mut read) = (vec![Part::Is(olhar.campo()?.0)], 0);
+        // Each one that has others in it makes way for these, so what is deeper in stays where it stands.
+        while parts.iter().any(|part| matches!(part, Part::Is(_))) {
+            read += parts.iter().filter(|part| matches!(part, Part::Is(_))).count();
+            if read > MOST {
+                return None;
+            }
+            let looks = parts.into_iter().map(|part| async move {
+                let obj = match part {
+                    Part::Says(_) => return Some(vec![part]),
+                    Part::Is(obj) => obj,
+                };
+                let kids = to_refs(call(conn, &obj, ACCESSIBLE, "GetChildren", &()).await?.body().deserialize::<Vec<(String, OwnedObjectPath)>>().ok()?);
+                if !kids.is_empty() {
+                    return Some(kids.into_iter().map(Part::Is).collect());
+                }
+                match call(conn, &obj, TEXT, "GetText", &(0i32, -1i32)).await {
+                    Some(reply) => Some(vec![Part::Says(reply.body().deserialize().ok()?)]),
+                    None => PICTURE_ROLES.contains(&read_role(conn, &obj).await?).then(Vec::new),
+                }
+            });
+            parts = join_all(looks).await.into_iter().collect::<Option<Vec<_>>>()?.into_iter().flatten().collect();
+        }
+        Some(parts.iter().map(|part| if let Part::Says(text) = part { text.as_str() } else { "" }).collect::<Vec<_>>().join(" "))
     }
 
     pub(crate) async fn letters_of(&self, obj: &ObjRef) -> Option<i32> {
@@ -3389,6 +3432,11 @@ pub(crate) mod tests {
     thread_local! {
         /// How many letters each field of a test holds. Without it the bus is asked.
         pub(crate) static LETTERS: std::cell::RefCell<Option<Box<dyn Fn() -> Option<i32>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// What the field with the keyboard holds in a test. Without it the bus is asked.
+        pub(crate) static SAYS: std::cell::RefCell<Option<Box<dyn Fn() -> Option<String>>>> = const { std::cell::RefCell::new(None) };
     }
 
     thread_local! {

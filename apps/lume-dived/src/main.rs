@@ -24,6 +24,7 @@ mod doing;
 mod ears;
 mod eleven_realtime;
 mod engine;
+mod escrito;
 mod glide;
 mod keyper;
 mod lapis;

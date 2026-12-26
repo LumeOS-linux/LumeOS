@@ -196,6 +196,10 @@ impl Antes {
         self.janela != now.janela || self.olhar.as_ref().zip(now.olhar.as_ref()).is_some_and(|(was, now)| was.is_of_another_page(now))
     }
 
+    pub(crate) fn olhar(self) -> Option<Olhar> {
+        self.olhar
+    }
+
     pub(crate) fn has_a_field(&self) -> bool {
         self.olhar.as_ref().is_some_and(|olhar| olhar.campo().is_some())
     }
@@ -282,6 +286,9 @@ pub(crate) fn sai(st: &mut SharedState, vai: &Vai<'_>, de: De<'_>) {
     if matches!(de, De::Cena | De::TextoDaCena(_)) {
         // It looks at what it drew.
         return;
+    }
+    if matches!(de, De::Ia) && !matches!(vai, Vai::Entrada { ops, presas, .. } if is_harmless(ops, presas)) {
+        crate::escrito::sai(st, vai);
     }
     let Some(visto) = st.visto.as_mut().filter(|visto| visto.turn == turn) else { return };
     let campo = match vai {

@@ -268,6 +268,8 @@ pub(crate) struct SharedState {
     pub(crate) tecla: Option<Arc<crate::tecla::Tecla>>,
     pub(crate) next_tecla: Option<crate::tecla::Tecla>,
     pub(crate) vazio: Option<crate::tecla::Vazio>,
+    /// What the Dive wrote in the field that has the keyboard.
+    pub(crate) escrito: Option<crate::escrito::Escrito>,
     /// Whether the last part of the last text is in its field. `None`: the field does not tell.
     pub(crate) entrou: Option<bool>,
     /// See `direct::takers`.
@@ -508,6 +510,7 @@ impl SharedState {
             tecla: None,
             next_tecla: None,
             vazio: None,
+            escrito: None,
             entrou: None,
             stopped_by: None,
             newest_lease: 0,

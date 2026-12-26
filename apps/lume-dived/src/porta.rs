@@ -12,8 +12,7 @@ use lume_wm::{DiveInputOp, WmAction, WmWindow};
 use tokio::sync::Mutex;
 
 use crate::daemon::SharedState;
-use crate::pergunta;
-use crate::trava;
+use crate::{escrito, pergunta, trava};
 
 /// What is held down right now.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -103,6 +102,8 @@ pub(crate) struct Passe {
     janela: Option<String>,
     /// What the next question goes by once all of it went out.
     depois: Option<pergunta::Hands>,
+    /// The user was asked, and said yes.
+    pub(crate) sim: bool,
 }
 
 impl Passe {
@@ -132,6 +133,7 @@ pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> R
         Vai::Entrada { janela, .. } | Vai::Arrasto { janela, .. } | Vai::Texto { janela, .. } | Vai::Cena { janela } => Some(janela.to_string()),
         _ => None,
     };
+    let mut sim = false;
     if !matches!(vai, Vai::Entrada { ops, .. } if solta(ops)) {
         let began = Instant::now();
         let lida = trava::leitura(shared, vai).await;
@@ -140,14 +142,20 @@ pub(crate) async fn passes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> R
             Resposta::Livre if began.elapsed() <= trava::AT_ONCE => {}
             Resposta::Livre => trava::deixa(shared, vai, de).await?,
             // The question had the keyboard, and what is compared is still what was there before it.
-            Resposta::Sim => trava::volta(shared, vai, de).await?,
+            Resposta::Sim => {
+                sim = true;
+                trava::volta(shared, vai, de).await?;
+                if matches!(vai, Vai::Entrada { ops, .. } if escrito::envia(ops)) {
+                    escrito::confere(shared).await?;
+                }
+            }
         }
     }
     // What takes the controls first says so when it goes, see `trava::ainda`.
     if matches!(vai, Vai::Janela(_) | Vai::Programa { .. } | Vai::Mata { .. }) {
         trava::sai(&mut *shared.lock().await, vai, de);
     }
-    Ok(Passe { janela, depois: pergunta::remembers(shared, vai).await })
+    Ok(Passe { janela, depois: pergunta::remembers(shared, vai).await, sim })
 }
 
 #[cfg(test)]

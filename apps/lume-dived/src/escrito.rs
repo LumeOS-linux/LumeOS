@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Whether a field holds what the Dive wrote in it, asked once more after the yes to the Enter that sends it. The user read the text in the
+//! question, and a page may have lost a part of it since, or have another one there.
+//!
+//! Nothing is held back without a proof that something else is in the field: in doubt it goes as it went. Only letters and digits count, in their
+//! order, for editors make signs of «:)», put accents, begin with a large letter, and have spaces and lists of their own.
+//!
+//! What the field says is compared here and nowhere kept: no record and no model gets any of it.
+//!
+//! Not seen: a sign or an emoji that is not there, and what came before or after the text.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lume_wm::DiveInputOp;
+use serde_json::json;
+use tokio::sync::Mutex;
+
+use crate::daemon::SharedState;
+use crate::porta::Vai;
+use crate::scene::Olhar;
+use crate::trace;
+use crate::trava::Antes;
+
+/// How long the field may take to say what it holds, before the first letter and after the yes.
+const BEFORE_IN: Duration = Duration::from_millis(40);
+const SAYS_IN: Duration = Duration::from_millis(100);
+/// A slow editor has the last letters a moment later.
+const COMES_IN: Duration = Duration::from_millis(300);
+/// Letters of a text that is found wherever it stands.
+const SHORT: usize = 8;
+
+/// For the model, and with it the task ends.
+const OTHER_TEXT: &str = "não foi feito: the field does not hold the text that was written in it";
+const NOT_SENT: &str = "Não enviei: o campo não tem o texto que escrevi. Confira na tela.";
+
+/// What the Dive wrote in the field that has the keyboard, since it held `before`.
+pub(crate) struct Escrito {
+    turn: u64,
+    olhar: Olhar,
+    before: Option<String>,
+    text: String,
+    /// Another act may have changed it since, and then nobody knows what has to be there.
+    is_known: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tem {
+    Igual,
+    /// Shorter than it has to be.
+    Parte,
+    Outro,
+    /// As before the text: this field shows nothing of what is written in it.
+    Calado,
+}
+
+/// To call right before the first letter of a text goes out.
+pub(crate) async fn comeca(shared: &Arc<Mutex<SharedState>>) {
+    let (client, olhar, turn) = {
+        let mut st = shared.lock().await;
+        let turn = st.turns;
+        let there = st.visto.as_ref().filter(|visto| visto.turn() == turn).and_then(|visto| visto.olhar()).filter(|olhar| olhar.campo().is_some());
+        let Some(olhar) = there else {
+            st.escrito = None;
+            return;
+        };
+        if st.escrito.as_ref().is_some_and(|one| one.turn == turn && one.olhar.same_field(&olhar)) {
+            return;
+        }
+        (st.scene_client.clone(), olhar, turn)
+    };
+    let before = tokio::time::timeout(BEFORE_IN, client.text_at(&olhar)).await.ok().flatten();
+    shared.lock().await.escrito = Some(Escrito { turn, olhar, before, text: String::new(), is_known: true });
+}
+
+/// These went out.
+pub(crate) async fn foram(shared: &Arc<Mutex<SharedState>>, letters: &[char]) {
+    if let Some(one) = &mut shared.lock().await.escrito {
+        one.text.extend(letters);
+    }
+}
+
+/// Something else may have changed the field.
+pub(crate) fn mexeu(st: &mut SharedState) {
+    if let Some(one) = &mut st.escrito {
+        one.is_known = false;
+    }
+}
+
+/// Whether `ops` are the Enter that sends. With Shift it is a new line.
+pub(crate) fn envia(ops: &[DiveInputOp]) -> bool {
+    matches!(ops, [DiveInputOp::KeyCombo { keys }] if keys.last().is_some_and(|key| ["Return", "KP_Enter"].contains(&key.as_str())) && !has_shift(keys))
+}
+
+fn has_shift(keys: &[String]) -> bool {
+    keys.iter().any(|key| key.to_lowercase().starts_with("shift"))
+}
+
+/// To call right before an act of the model goes out. After an Enter the field begins anew.
+pub(crate) fn sai(st: &mut SharedState, vai: &Vai<'_>) {
+    let is_a_line = |ops: &[DiveInputOp]| matches!(ops, [DiveInputOp::KeyCombo { keys }] if keys.last().is_some_and(|key| key == "Return") && has_shift(keys));
+    match vai {
+        Vai::Entrada { ops, .. } if envia(ops) => st.escrito = None,
+        Vai::Entrada { ops, .. } if is_a_line(ops) => {}
+        Vai::Entrada { .. } | Vai::Arrasto { .. } => mexeu(st),
+        _ => {}
+    }
+}
+
+/// To call after the yes, right before the Enter goes out.
+pub(crate) async fn confere(shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+    let began = Instant::now();
+    let (client, field, before, text) = {
+        let st = shared.lock().await;
+        let Some(one) = st.escrito.as_ref().filter(|one| one.turn == st.turns && one.is_known) else { return Ok(()) };
+        let (Some(before), false) = (&one.before, letters(&one.text).is_empty()) else { return Ok(()) };
+        (st.scene_client.clone(), one.olhar.clone(), before.clone(), one.text.clone())
+    };
+    let Some(olhar) = Antes::le(shared).await.olhar().filter(|now| field.same_field(now)) else { return Ok(()) };
+    let mut read = 0;
+    let says = loop {
+        read += 1;
+        let Some(now) = tokio::time::timeout(SAYS_IN, client.text_at(&olhar)).await.ok().flatten() else { break None };
+        let is = tem(&before, &text, &now);
+        if matches!(is, Tem::Igual | Tem::Calado) || began.elapsed() >= COMES_IN {
+            break Some(is);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let name = match says {
+        Some(Tem::Igual) => "same",
+        Some(Tem::Parte) => "part",
+        Some(Tem::Outro) => "other",
+        Some(Tem::Calado) => "silent",
+        None => "untold",
+    };
+    trace::emit("direct.text", json!({ "is": name, "reads": read, "ms": began.elapsed().as_millis() as u64 }));
+    if matches!(says, Some(Tem::Parte | Tem::Outro)) { Err(OTHER_TEXT.into()) } else { Ok(()) }
+}
+
+/// What the user reads when `why` ends the task.
+pub(crate) fn acaba(why: &str) -> Option<&'static str> {
+    why.contains(OTHER_TEXT).then_some(NOT_SENT)
+}
+
+fn letters(text: &str) -> Vec<char> {
+    crate::risk::plain(text).chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// `text` without the numbers that begin its lines: an editor makes a list of them.
+fn without_numbers(text: &str) -> String {
+    let line = |line: &str| {
+        let rest = line.trim_start().trim_start_matches(|c: char| c.is_ascii_digit());
+        let is_one = rest.len() < line.trim_start().len();
+        rest.strip_prefix(['.', ')']).filter(|_| is_one).unwrap_or(line).to_string()
+    };
+    text.lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// What `now` is to a field that held `before` and got `text`.
+fn tem(before: &str, text: &str, now: &str) -> Tem {
+    let (was, is) = (letters(before), letters(now));
+    if was == is {
+        return Tem::Calado;
+    }
+    let holds = |text: &str| {
+        let wrote = letters(text);
+        // Alone or in one place of what was there. A program may show more beside it, as what it would write next, and a short text is found in
+        // any talk.
+        let is_in = || is.windows(wrote.len()).any(|part| part == wrote);
+        let fills = || is.len() == was.len() + wrote.len() && (0..=was.len()).any(|at| is[..at] == was[..at] && is[at..at + wrote.len()] == wrote[..] && is[at + wrote.len()..] == was[at..]);
+        !wrote.is_empty() && if wrote.len() < SHORT { is.starts_with(&wrote) || fills() } else { is_in() }
+    };
+    let either = |text: &str| holds(text) || holds(&without_numbers(text));
+    // Where a line break sends, only what came after the last one is there.
+    let last = text.rsplit_once('\n').map_or("", |(_, last)| last);
+    match () {
+        () if either(text) || either(last) => Tem::Igual,
+        () if is.len() < was.len() + letters(text).len() => Tem::Parte,
+        () => Tem::Outro,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_is_the_same_by_its_letters_wherever_it_stands() {
+        for (name, before, text, now, is) in [
+            ("alone", "", "oi, tudo bem?", "oi, tudo bem?", Tem::Igual),
+            ("spaces", "", "oi, tudo bem?", "Oi,\u{a0}tudo\n\nbem ?\u{200b}", Tem::Igual),
+            ("a-sign-for-a-smile", "", "chego já :)", "chego ja \u{fffc}", Tem::Igual),
+            ("a-hint", "Digite uma mensagem", "oi", "oi", Tem::Igual),
+            ("a-draft-before", "Ana,", "chego às 18h", "Ana, chego às 18h", Tem::Igual),
+            ("a-draft-after", "Abraço", "chego às 18h", "chego às 18h Abraço", Tem::Igual),
+            ("a-draft-around", "Ana, abraço", "chego às 18h", "Ana, chego às 18h abraço", Tem::Igual),
+            ("a-list", "", "1. pão\n2) leite", "pão\nleite", Tem::Igual),
+            ("a-list-with-numbers", "", "1. pão\n2) leite", "1. pão\n2. leite", Tem::Igual),
+            ("a-price", "", "são R$ 1.250,00 às 14:30", "São R$\u{a0}1.250,00 às 14:30", Tem::Igual),
+            ("each-line-was-sent", "", "oi\ntudo bem?", "tudo bem?", Tem::Igual),
+            ("shows-nothing", "Digite uma mensagem", "oi", "Digite uma mensagem", Tem::Calado),
+            ("lost-its-end", "", "o pagamento sai na sexta", "o pagamento sai", Tem::Parte),
+            ("lost-a-letter", "", "vou", "vo", Tem::Parte),
+            ("lost-the-draft", "Ana, abraço", "oi", "Ana, abra", Tem::Parte),
+            ("another", "", "sim, pode pagar", "não, espera um pouco aí", Tem::Outro),
+            ("another-hand", "", "sim, pode pagar", "sim, não pode pagar", Tem::Outro),
+            ("a-digit", "", "R$ 100", "R$ 900", Tem::Outro),
+            ("what-it-would-write-next", "", "o relatório vai amanhã", "o relatório vai amanhã de manhã", Tem::Igual),
+            ("short-with-more-behind", "", "ok", "ok, combinado", Tem::Igual),
+            ("short-in-another", "", "ok", "tudo ok por aqui", Tem::Outro),
+            ("two-lines-and-a-short-one", "", "o relatório vai amanhã\nok", "o relatório vai amanhã\nok", Tem::Igual),
+            ("the-last-line-lost-its-end", "", "oi\no pagamento sai na sexta", "o pagamento sai", Tem::Parte),
+        ] {
+            assert_eq!(tem(before, text, now), is, "{name}");
+        }
+    }
+
+    use crate::scene::tests::{LETTERS, OLHAR, SAYS, element, mostra};
+    use crate::scene::{Element, Scene};
+    use crate::{actions, confirm, direct, direto, porta, trava};
+
+    /// How a task ends that writes, is asked about its Enter and gets a yes: `says` is what the field holds by what was typed so far and how
+    /// long the yes is ago. The end, and how many Enters went out.
+    async fn sends(name: &str, reply: &str, says: impl Fn(&str, Option<Duration>) -> Option<String> + 'static) -> (String, usize) {
+        const SITE: &str = "https://conversa.com/a";
+        let name = format!("escrito-{name}");
+        let (_cli, mind) = direct::tests::writes(&name, &[&[reply], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"]], false);
+        let (shared, seen, task) = direct::tests::turn_of(&name, "manda isso", mind).await;
+        let mut cards = {
+            let mut st = shared.lock().await;
+            st.config.asks = lume_dive_core::config::Asks::Always;
+            confirm::tests::cards(&st)
+        };
+        let lines = u64::from(name.ends_with("lines")) << crate::scene::STATE_MULTI_LINE;
+        let field = move || Element { id: 1, role: "entry", states: 1 << crate::scene::STATE_EDITABLE | 1 << crate::scene::STATE_FOCUSED | lines, page: Some(1.0), ..element("Mensagem", 100.0, 100.0, false) };
+        actions::tests::describe_app(move || {
+            let mut cena = Scene::empty(1, None, "");
+            (cena.window_id, cena.app_id, cena.elements) = ("1".into(), "firefox".into(), vec![field()]);
+            cena
+        });
+        OLHAR.set(Some(Box::new(move |id| Some(mostra(id, Some(SITE), Some(&field()), &[])))));
+        crate::scene::tests::ADDRESS.set(Some(SITE));
+        let yes = std::rc::Rc::new(std::cell::Cell::new(None::<Instant>));
+        let (said, sent) = (std::rc::Rc::clone(&yes), Arc::clone(&seen));
+        SAYS.set(Some(Box::new(move || {
+            let typed: String = direct::tests::sent(&sent).iter().filter_map(direct::tests::typed).collect();
+            says(&typed, said.get().map(|at| at.elapsed()))
+        })));
+        LETTERS.set(Some(Box::new(|| Some(0))));
+        let answers = async {
+            while let Ok(Some((_, answer))) = tokio::time::timeout(Duration::from_secs(8), cards.recv()).await {
+                tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
+                yes.set(Some(Instant::now()));
+                answer.send(true).unwrap();
+            }
+        };
+        let summary = tokio::select! {
+            (_, _, summary) = direto::tests::ends(&shared, task) => summary,
+            () = answers => panic!("{name}: it goes on for too long"),
+        };
+        (SAYS.take(), OLHAR.take(), LETTERS.take());
+        crate::scene::tests::ADDRESS.set(None);
+        actions::tests::describe_screen(None);
+        let enters = direct::tests::sent(&seen).iter().filter(|op| op["type"] == "key_combo" && op["keys"][0] == "Return").count();
+        (summary, enters)
+    }
+
+    #[tokio::test]
+    async fn an_enter_sends_only_what_the_user_said_yes_to() {
+        const TEXT: &str = "type \"o pagamento sai na sexta\"\npress enter\n";
+        type Says = fn(&str, Option<Duration>) -> Option<String>;
+        let cases: [(&str, &str, Says, usize); 9] = [
+            ("same", TEXT, |typed, _| Some(typed.into()), 1),
+            ("draft", TEXT, |typed, _| Some(format!("Ana, {typed}")), 1),
+            ("untold", TEXT, |_, _| None, 1),
+            ("silent", TEXT, |_, _| Some("Mensagem".into()), 1),
+            ("late", TEXT, |typed, yes| Some(if yes.is_some_and(|yes| yes > Duration::from_millis(150)) { typed.into() } else { typed.chars().take(9).collect() }), 1),
+            ("lost-its-end", TEXT, |typed, yes| Some(if yes.is_some() { typed.chars().take(12).collect() } else { typed.into() }), 0),
+            ("another", TEXT, |typed, yes| Some(if yes.is_some() { "não paga ninguém ainda".into() } else { typed.into() }), 0),
+            ("another-hand", TEXT, |typed, yes| Some(if yes.is_some() { typed.replace("sai", "não sai") } else { typed.into() }), 0),
+            // A key of the model may have erased it all.
+            ("a-key-since", "type \"o pagamento sai na sexta\"\npress backspace\npress enter\n", |typed, _| Some(typed.chars().take(4).collect()), 1),
+        ];
+        for (name, reply, says, enters) in cases {
+            let (summary, sent) = sends(name, reply, says).await;
+            assert_eq!(sent, enters, "{name}: {summary}");
+            assert_eq!(summary == NOT_SENT, enters == 0, "{name}: {summary}");
+        }
+    }
+
+    /// The yes comes before the text where the text ends with its own Enter.
+    #[tokio::test]
+    async fn the_enter_at_the_end_of_a_text_is_held_back_too() {
+        const TEXT: &str = "type \"o pagamento sai na sexta\\n\"\n";
+        assert_eq!(sends("own-same", TEXT, |typed, _| Some(typed.into())).await.1, 1);
+        assert_eq!(sends("own-lost", TEXT, |typed, _| Some(typed.chars().take(12).collect())).await, (NOT_SENT.into(), 0));
+        // In a talk each line is sent by itself.
+        const LINES: &str = "type \"primeiro isto aqui\\ndepois aquilo ali\\n\"\n";
+        assert_eq!(sends("own-lines", LINES, |typed, _| Some(typed.replace("primeiro isto aqui", ""))).await.1, 2);
+    }
+
+    #[test]
+    fn a_key_or_a_click_since_ends_the_comparison_and_an_enter_begins_anew() {
+        let combo = |keys: &[&str]| vec![DiveInputOp::KeyCombo { keys: keys.iter().map(|key| key.to_string()).collect() }];
+        let click = vec![DiveInputOp::PointerClick { x: Some(1.0), y: Some(1.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+        for (ops, is) in [(combo(&["Return"]), None), (combo(&["ctrl", "Return"]), None), (combo(&["shift", "Return"]), Some(true)), (combo(&["ctrl", "a"]), Some(false)), (combo(&["BackSpace"]), Some(false)), (click, Some(false))] {
+            let mut st = SharedState::new(lume_dive_core::config::DiveConfig::default(), tokio::sync::broadcast::channel(1).0);
+            st.escrito = Some(Escrito { turn: 0, olhar: mostra("1", None, None, &[]), before: Some(String::new()), text: "oi".into(), is_known: true });
+            trava::sai(&mut st, &Vai::Entrada { ops: &ops, presas: &porta::Presas::default(), janela: "1" }, porta::De::Ia);
+            assert_eq!(st.escrito.map(|one| one.is_known), is, "{ops:?}");
+        }
+    }
+}
