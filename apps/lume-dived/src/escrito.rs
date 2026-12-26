@@ -138,6 +138,37 @@ pub(crate) async fn confere(shared: &Arc<Mutex<SharedState>>) -> Result<(), Stri
     if matches!(says, Some(Tem::Parte | Tem::Outro)) { Err(OTHER_TEXT.into()) } else { Ok(()) }
 }
 
+/// The field that the Dive wrote in, when it holds just what went out there beside what it held before: each letter and each sign once, in its
+/// order. One that completes what is written, or says nothing, proves nothing. From then on it is known again what it holds.
+pub(crate) async fn prova(shared: &Arc<Mutex<SharedState>>) -> Option<Olhar> {
+    let began = Instant::now();
+    let (client, field, before, text) = {
+        let st = shared.lock().await;
+        let one = st.escrito.as_ref().filter(|one| one.turn == st.turns)?;
+        (st.scene_client.clone(), one.olhar.clone(), one.before.clone()?, one.text.clone())
+    };
+    loop {
+        let now = tokio::time::timeout(SAYS_IN, client.text_at(&field)).await.ok().flatten()?;
+        if is_just(&before, &text, &now) {
+            break;
+        }
+        if began.elapsed() >= COMES_IN {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shared.lock().await.escrito.as_mut()?.is_known = true;
+    Some(field)
+}
+
+/// Whether `now` is `text` alone, or `before` with it in one place. An editor writes some spaces in another way, and ends with a line of its own.
+fn is_just(before: &str, text: &str, now: &str) -> bool {
+    let signs = |text: &str| text.chars().filter(|c| !matches!(c, '\u{200b}' | '\u{feff}')).map(|c| if c == '\u{a0}' { ' ' } else { c }).collect::<Vec<char>>();
+    let (was, wrote, is) = (signs(before.trim_end_matches('\n')), signs(text), signs(now.trim_end_matches('\n')));
+    let is_put_in = || is.len() == was.len() + wrote.len() && (0..=was.len()).any(|at| is[..at] == was[..at] && is[at..at + wrote.len()] == wrote[..] && is[at + wrote.len()..] == was[at..]);
+    !wrote.is_empty() && (is == wrote || is_put_in())
+}
+
 /// What the user reads when `why` ends the task.
 pub(crate) fn acaba(why: &str) -> Option<&'static str> {
     why.contains(OTHER_TEXT).then_some(NOT_SENT)
@@ -184,6 +215,28 @@ fn tem(before: &str, text: &str, now: &str) -> Tem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_all_of_a_text_once_and_in_its_order_is_a_proof() {
+        for (name, before, text, now, is) in [
+            ("alone", "", "oi, tu", "oi, tu", true),
+            ("a-hint", "Digite uma mensagem", "oi", "oi", true),
+            ("behind", "Ana,", " chego", "Ana, chego", true),
+            ("amid", "Ana, abraço", "chego ", "Ana, chego abraço", true),
+            ("a-space-at-the-end", "", "oi ", "oi\u{a0}\n", true),
+            ("a-letter-less", "", "chego", "cheg", false),
+            ("a-sign-less", "", "oi, tu", "oi tu", false),
+            ("a-letter-more", "", "chego", "chegoo", false),
+            ("twice", "", "oi", "oioi", false),
+            ("in-another-order", "", "chego", "cheog", false),
+            ("completed", "", "rela", "relatório", false),
+            ("lost-the-draft", "Ana, abraço", "oi", "Anaoi", false),
+            ("nothing-yet", "Digite uma mensagem", "oi", "Digite uma mensagem", false),
+            ("nothing-went-out", "Ana", "", "Ana", false),
+        ] {
+            assert_eq!(is_just(before, text, now), is, "{name}");
+        }
+    }
 
     #[test]
     fn a_text_is_the_same_by_its_letters_wherever_it_stands() {

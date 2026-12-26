@@ -135,6 +135,16 @@ impl Mudou {
     }
 }
 
+/// Whether what broke off for `why` did so because a box came up.
+pub(crate) fn is_of_a_box(why: &str) -> bool {
+    why == Mudou::Caixa.says()
+}
+
+/// The same because the keyboard went elsewhere.
+pub(crate) fn is_of_the_keyboard(why: &str) -> bool {
+    why == Mudou::Foco.says()
+}
+
 /// What became of a text that broke off, or may have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Caiu {
@@ -204,6 +214,16 @@ impl Antes {
 
     pub(crate) fn olhar(self) -> Option<Olhar> {
         self.olhar
+    }
+
+    /// Whether only a box may be what came since: the window and its page are the same.
+    pub(crate) fn is_the_same_page(&self, now: &Self) -> bool {
+        self.janela == now.janela && self.olhar.as_ref().zip(now.olhar.as_ref()).is_some_and(|(was, now)| !was.is_of_another_page(now))
+    }
+
+    /// Whether `field`, of this window, has the keyboard in `now`.
+    pub(crate) fn still_has(&self, field: &Olhar, now: &Self) -> bool {
+        self.janela == now.janela && now.olhar.as_ref().is_some_and(|now| field.same_field(now))
     }
 
     pub(crate) fn has_a_field(&self) -> bool {
