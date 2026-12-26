@@ -2509,12 +2509,12 @@ impl Olhar {
 
     /// Whether the same page is there, without a box that was not. A menu of the app is no matter for a scene, which opens some.
     /// `takes`: what goes out goes to the field with the keyboard, also with a list of suggestions below it.
-    pub(crate) fn compara(&self, now: &Self, is_scene: bool, takes: Toma) -> Result<(), crate::trava::Mudou> {
+    pub(crate) fn compara(&self, now: &Self, is_scene: bool, takes: Toma, beside: bool) -> Result<(), crate::trava::Mudou> {
         use crate::trava::Mudou;
         // A page may never tell its address. What is for the keyboard, where nothing says that it has it, is asked about: the window and its
         // title are the same then.
         let both_are_silent = || !is_scene && takes != Toma::Clique && [self, now].iter().all(|olhar| olhar.pagina.is_none() && olhar.foco.is_empty());
-        if self.is_browser && (self.pagina != now.pagina || now.pagina.is_none() && !both_are_silent()) {
+        if self.is_browser && (self.pagina != now.pagina || now.pagina.is_none() && !beside && !both_are_silent()) {
             return Err(Mudou::Pagina);
         }
         let is_for_the_field = |list: &Caixa| {
