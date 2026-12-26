@@ -154,7 +154,8 @@ where
         _state: &Tree,
         _cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
-        iced_accessibility::A11yTree::default()
+        // lume: it did not say, which is not that there is nothing.
+        iced_accessibility::A11yTree::unsaid()
     }
 
     /// Returns the id of the widget

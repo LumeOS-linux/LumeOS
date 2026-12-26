@@ -149,3 +149,18 @@ fn a_tip_by_the_pointer_hides_nothing() {
     };
     assert_eq!(told(view(), 100.0, over).unwrap().0.len(), 1);
 }
+
+/// Room and lines are nothing left unsaid; a widget that is silent is.
+#[test]
+fn a_window_knows_whether_all_of_it_is_told() {
+    let is_partial = |view: Element<'static, &'static str>| {
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+        let mut ui = UserInterface::build(view, Size::new(300.0, 100.0), Cache::default(), &mut renderer);
+        ui.a11y_described(&renderer, mouse::Cursor::Unavailable).unwrap().0.is_partial()
+    };
+    let with = |other: Element<'static, &'static str>| widget::scrollable(widget::column::with_children(vec![block("save"), other])).into();
+    assert!(!is_partial(with(widget::Space::new().height(10).into())));
+    // It says nothing of itself yet (25/12): when it does, take another here.
+    assert!(is_partial(with(widget::text_input("name", "").into())));
+}

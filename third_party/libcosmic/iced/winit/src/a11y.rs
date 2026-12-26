@@ -2,7 +2,7 @@ use crate::Control;
 use crate::futures::futures::channel::mpsc;
 
 use iced_accessibility::accesskit::{
-    ActivationHandler, Node, NodeId, Role, Tree, TreeId, TreeUpdate,
+    ActivationHandler, Node, NodeId, Rect, Role, Tree, TreeId, TreeUpdate,
 };
 use iced_accessibility::accesskit_winit::Adapter;
 use iced_runtime::core;
@@ -19,6 +19,8 @@ pub(crate) struct Said {
     windows: HashMap<core::window::Id, Window>,
     /// The last number given to a thing: none is given twice.
     next: u64,
+    /// How many times a window told all there is on it.
+    readings: u64,
 }
 
 struct Window {
@@ -27,6 +29,17 @@ struct Window {
     last: Option<TreeUpdate>,
     numbers: iced_accessibility::Numbers,
     is_wrong: bool,
+}
+
+/// The window that is told of.
+pub(crate) struct Frame<'a> {
+    pub title: &'a str,
+    /// In the program's own points.
+    pub size: core::Size,
+    /// How many points of the surface one of the program's is: more than one
+    /// where it draws itself larger. What is told is in the surface's, from its
+    /// top left corner; the monitor's scale is the compositor's to count.
+    pub scale: f64,
 }
 
 /// What is on a window, and which widget has the keyboard. `None` when
@@ -69,16 +82,25 @@ impl Said {
     pub fn tell(
         &mut self,
         id: core::window::Id,
-        title: &str,
-        size: core::Size,
+        frame: &Frame<'_>,
         tree: Seen,
     ) -> Option<TreeUpdate> {
-        let (update, _) = self.read(id, title, size, tree)?;
+        let (mut update, _) = self.read(id, frame, tree)?;
         let window = self.windows.get_mut(&id)?;
         if window.last.as_ref() == Some(&update) {
             return None;
         }
         window.last = Some(update.clone());
+        // Counted after they were compared: a new number alone is no news.
+        let window = &mut update.nodes[0].1;
+        if window.author_id().is_some() {
+            self.readings += 1;
+            window.set_author_id(format!(
+                "{}:{}",
+                iced_accessibility::COMPLETE,
+                self.readings
+            ));
+        }
         Some(update)
     }
 
@@ -86,13 +108,12 @@ impl Said {
     fn read(
         &mut self,
         id: core::window::Id,
-        title: &str,
-        size: core::Size,
+        frame: &Frame<'_>,
         tree: Seen,
     ) -> Option<(TreeUpdate, HashMap<NodeId, NodeId>)> {
         let window = self.windows.get_mut(&id).filter(|_| self.is_on)?;
         let root = window.root;
-        let bare = || (iced_accessibility::bare(root, title), HashMap::new());
+        let bare = || (iced_accessibility::bare(root, frame.title), HashMap::new());
         let Some((tree, focus)) = tree else {
             return Some(bare());
         };
@@ -100,12 +121,23 @@ impl Said {
         Some(
             match iced_accessibility::described(
                 root,
-                title,
-                (f64::from(size.width), f64::from(size.height)),
+                frame.title,
+                (f64::from(frame.size.width), f64::from(frame.size.height)),
                 tree,
                 focus.as_ref(),
             ) {
-                Ok(update) => {
+                Ok(mut update) => {
+                    for (_, node) in &mut update.nodes {
+                        if let Some(b) = node.bounds() {
+                            let by = frame.scale;
+                            node.set_bounds(Rect::new(
+                                b.x0 * by,
+                                b.y0 * by,
+                                b.x1 * by,
+                                b.y1 * by,
+                            ));
+                        }
+                    }
                     window.numbers.put(update, &names, &mut self.next)
                 }
                 Err(wrong) => {
@@ -127,12 +159,11 @@ impl Said {
     pub fn whose(
         &mut self,
         id: core::window::Id,
-        title: &str,
-        size: core::Size,
+        frame: &Frame<'_>,
         tree: Seen,
         asked: NodeId,
     ) -> Option<NodeId> {
-        self.read(id, title, size, tree)?.1.get(&asked).copied()
+        self.read(id, frame, tree)?.1.get(&asked).copied()
     }
 }
 
@@ -245,11 +276,15 @@ impl iced_accessibility::accesskit::DeactivationHandler
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iced_accessibility::accesskit::Rect;
     use iced_accessibility::{A11yNode, A11yTree};
 
     const ROOT: u64 = 9_000_000_000;
-    const SIZE: core::Size = core::Size::new(100.0, 100.0);
+    const W: Frame<'static> = Frame {
+        title: "w",
+        size: core::Size::new(100.0, 100.0),
+        scale: 1.0,
+    };
+    const OTHER: Frame<'static> = Frame { title: "other", ..W };
 
     fn tree(ids: &[u64]) -> Seen {
         let nodes = ids.iter().map(|id| {
@@ -269,20 +304,40 @@ mod tests {
     #[test]
     fn nothing_is_told_until_asked_nor_twice() {
         let (mut said, id) = open();
-        assert_eq!(said.tell(id, "w", SIZE, tree(&[2])), None);
+        assert_eq!(said.tell(id, &W, tree(&[2])), None);
         said.turn(true);
-        let first = said.tell(id, "w", SIZE, tree(&[2])).expect("all of it");
+        let first = said.tell(id, &W, tree(&[2])).expect("all of it");
         assert_eq!(first.nodes.len(), 2);
         for _ in 0..1000 {
-            assert_eq!(said.tell(id, "w", SIZE, tree(&[2])), None);
+            assert_eq!(said.tell(id, &W, tree(&[2])), None);
         }
-        assert!(said.tell(id, "w", SIZE, tree(&[2, 3])).is_some());
-        assert!(said.tell(id, "other", SIZE, tree(&[2, 3])).is_some());
+        assert!(said.tell(id, &W, tree(&[2, 3])).is_some());
+        assert!(said.tell(id, &OTHER, tree(&[2, 3])).is_some());
         // Off and on: from the beginning, and the same window.
         said.turn(false);
-        assert_eq!(said.tell(id, "w", SIZE, tree(&[2])), None);
+        assert_eq!(said.tell(id, &W, tree(&[2])), None);
         said.turn(true);
-        assert_eq!(said.tell(id, "w", SIZE, tree(&[2])), Some(first));
+        let again = said.tell(id, &W, tree(&[2])).expect("all of it");
+        assert_eq!(again.nodes[1..], first.nodes[1..]);
+        // Another reading, and it says so.
+        let reading = |update: &TreeUpdate| {
+            update.nodes[0].1.author_id().unwrap().to_string()
+        };
+        assert!(reading(&first).starts_with(iced_accessibility::COMPLETE));
+        assert_ne!(reading(&again), reading(&first));
+    }
+
+    /// A program that draws itself larger is clicked where it is seen.
+    #[test]
+    fn places_are_in_the_points_of_the_surface() {
+        let (mut said, id) = open();
+        said.turn(true);
+        let larger = Frame { scale: 1.25, ..W };
+        let update = said.tell(id, &larger, tree(&[2])).unwrap();
+        assert_eq!(
+            update.nodes[1].1.bounds(),
+            Some(Rect::new(0.0, 0.0, 12.5, 12.5))
+        );
     }
 
     /// The rows of a list with no names: each its words and its button.
@@ -304,32 +359,32 @@ mod tests {
     fn what_was_asked_of_a_row_is_not_done_to_the_one_in_its_place() {
         let (mut said, id) = open();
         said.turn(true);
-        let first = said.tell(id, "w", SIZE, rows(&["a", "b"])).unwrap();
+        let first = said.tell(id, &W, rows(&["a", "b"])).unwrap();
         let delete_a = first.nodes.iter().find(|(_, n)| n.role() == Role::Button).unwrap().0;
-        assert_eq!(said.whose(id, "w", SIZE, rows(&["a", "b"]), delete_a), Some(NodeId(2)));
+        assert_eq!(said.whose(id, &W, rows(&["a", "b"]), delete_a), Some(NodeId(2)));
         // Gone since it was told, with no frame in between.
-        assert_eq!(said.whose(id, "w", SIZE, rows(&["b"]), delete_a), None);
-        assert!(said.tell(id, "w", SIZE, rows(&["b"])).is_some());
-        assert_eq!(said.whose(id, "w", SIZE, rows(&["b"]), delete_a), None);
+        assert_eq!(said.whose(id, &W, rows(&["b"]), delete_a), None);
+        assert!(said.tell(id, &W, rows(&["b"])).is_some());
+        assert_eq!(said.whose(id, &W, rows(&["b"]), delete_a), None);
     }
 
     #[test]
     fn nothing_is_asked_of_what_is_covered() {
         let (mut said, id) = open();
         said.turn(true);
-        let first = said.tell(id, "w", SIZE, tree(&[2])).unwrap();
+        let first = said.tell(id, &W, tree(&[2])).unwrap();
         let button = first.nodes[1].0;
-        assert_eq!(said.whose(id, "w", SIZE, tree(&[2]), button), Some(NodeId(2)));
+        assert_eq!(said.whose(id, &W, tree(&[2]), button), Some(NodeId(2)));
         // Something over the window, then a tree that is none.
         for silent in [None, tree(&[2, 2])] {
-            assert_eq!(said.whose(id, "w", SIZE, silent.clone(), button), None);
-            let update = said.tell(id, "w", SIZE, silent);
+            assert_eq!(said.whose(id, &W, silent.clone(), button), None);
+            let update = said.tell(id, &W, silent);
             assert!(update.is_none_or(|update| update.nodes.len() == 1));
         }
         said.turn(false);
-        assert_eq!(said.whose(id, "w", SIZE, tree(&[2]), button), None);
+        assert_eq!(said.whose(id, &W, tree(&[2]), button), None);
         said.turn(true);
         said.keep(|_| false);
-        assert_eq!(said.tell(id, "w", SIZE, tree(&[2])), None);
+        assert_eq!(said.tell(id, &W, tree(&[2])), None);
     }
 }

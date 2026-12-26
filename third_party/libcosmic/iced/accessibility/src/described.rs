@@ -44,6 +44,7 @@ impl A11yTree {
             }
             Some((number(n.id()), n))
         };
+        let is_partial = self.is_partial();
         let root: Vec<_> =
             self.root().iter().cloned().filter_map(seen).collect();
         let mut children: Vec<_> =
@@ -81,12 +82,18 @@ impl A11yTree {
             root.into_iter().map(without_the_gone).collect(),
             children.into_iter().map(without_the_gone).collect(),
         )
+        .in_part(is_partial)
     }
 }
 
 pub(crate) fn number(id: &A11yId) -> NodeId {
     id.clone().into()
 }
+
+/// What the window's `author_id` begins with when every widget on it said what
+/// it is. The number of the reading comes after it: read before and after the
+/// rest, and the same both times, the rest is of one moment.
+pub const COMPLETE: &str = "org.lumeos.complete";
 
 /// The window `root` called `title`, with nothing said of what is in it.
 #[must_use]
@@ -107,6 +114,7 @@ pub fn described(
     focus: Option<&Id>,
 ) -> Result<TreeUpdate, Wrong> {
     let tree = tree.seen_through((0.0, 0.0), Rect::new(0.0, 0.0, size.0, size.1));
+    let is_complete = !tree.is_partial();
     let tops: Vec<NodeId> = tree.root().iter().map(|n| number(n.id())).collect();
     let nodes: Vec<(NodeId, Node)> = tree.into();
 
@@ -139,7 +147,11 @@ pub fn described(
         .map(|id| number(&A11yId::from(id.clone())))
         .filter(|id| reached.contains(id))
         .unwrap_or(root);
-    Ok(of_window(root, title, tops, nodes, focus))
+    let mut update = of_window(root, title, tops, nodes, focus);
+    if is_complete {
+        update.nodes[0].1.set_author_id(COMPLETE);
+    }
+    Ok(update)
 }
 
 fn of_window(
@@ -253,6 +265,26 @@ mod tests {
         assert_eq!(focus(list(&[(2, 0.0)]), 8), ROOT, "one that says nothing");
         assert_eq!(bare(ROOT, "w").focus, ROOT);
         assert_eq!(bare(ROOT, "w").nodes.len(), 1);
+    }
+
+    #[test]
+    fn a_window_is_complete_only_if_nothing_in_it_is_silent() {
+        let is_complete = |tree| {
+            let update = described(ROOT, "w", SIZE, tree, None).unwrap();
+            update.nodes[0].1.author_id() == Some(COMPLETE)
+        };
+        let rows = || list(&[(2, 0.0), (3, 30.0)]);
+        assert!(is_complete(rows()) && is_complete(A11yTree::default()));
+        assert_eq!(bare(ROOT, "w").nodes[0].1.author_id(), None);
+        // However deep it is, and whatever became of what is around it.
+        let with = |tree| A11yTree::join([rows(), tree].into_iter());
+        assert!(!is_complete(with(A11yTree::unsaid())));
+        let card = A11yTree::node_with_child_tree(
+            node(7, 60.0),
+            with(A11yTree::unsaid()),
+        );
+        let view = Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert!(!is_complete(card.seen_through((0.0, 0.0), view)));
     }
 
     /// A widget of several nodes gave its own id as a set, and the program

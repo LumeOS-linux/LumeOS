@@ -1811,7 +1811,7 @@ where
             accesskit::{Node, NodeId, Rect, Role},
         };
         if !matches!(state.state, tree::State::Some(_)) {
-            return A11yTree::default();
+            return A11yTree::unsaid();
         }
         let window = layout.bounds();
         let is_hovered = cursor.is_over(window);

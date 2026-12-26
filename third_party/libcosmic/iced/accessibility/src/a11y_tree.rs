@@ -7,19 +7,45 @@ pub struct A11yTree {
     root: Vec<A11yNode>,
     /// The children of a widget and its children
     children: Vec<A11yNode>,
+    /// lume: something in it did not say what it is.
+    is_partial: bool,
 }
 
 impl A11yTree {
     /// Create a new A11yTree
     /// XXX if you use this method, you will need to manually add the children of the root nodes
     pub fn new(root: Vec<A11yNode>, children: Vec<A11yNode>) -> Self {
-        Self { root, children }
+        Self {
+            root,
+            children,
+            is_partial: false,
+        }
+    }
+
+    /// lume: of a widget that says nothing of itself, nor of what is in it.
+    /// All it is in is then known to be told in part.
+    pub fn unsaid() -> Self {
+        Self {
+            is_partial: true,
+            ..Self::default()
+        }
+    }
+
+    /// lume: whether something in it said nothing.
+    pub fn is_partial(&self) -> bool {
+        self.is_partial
+    }
+
+    pub(crate) fn in_part(mut self, is_partial: bool) -> Self {
+        self.is_partial |= is_partial;
+        self
     }
 
     pub fn leaf<T: Into<A11yId>>(node: accesskit::Node, id: T) -> Self {
         Self {
             root: vec![A11yNode::new(node, id)],
             children: vec![],
+            is_partial: false,
         }
     }
 
@@ -30,6 +56,7 @@ impl A11yTree {
         );
         Self {
             root: vec![root],
+            is_partial: child_tree.is_partial,
             children: child_tree
                 .children
                 .into_iter()
@@ -40,7 +67,8 @@ impl A11yTree {
 
     /// Joins multiple trees into a single tree
     pub fn join<T: Iterator<Item = Self>>(trees: T) -> Self {
-        trees.fold(Self::default(), |mut acc, A11yTree { root, children }| {
+        trees.fold(Self::default(), |mut acc, A11yTree { root, children, is_partial }| {
+            acc.is_partial |= is_partial;
             acc.root.extend(root);
             acc.children.extend(children);
             acc

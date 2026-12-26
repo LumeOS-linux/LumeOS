@@ -680,7 +680,7 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
         // TODO why is state None sometimes?
         if matches!(state.state, iced_core::widget::tree::State::None) {
             tracing::info!("Button state is missing.");
-            return A11yTree::default();
+            return A11yTree::unsaid();
         }
 
         let child_layout = layout.children().next().unwrap();

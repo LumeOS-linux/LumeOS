@@ -79,6 +79,17 @@ where
         layout::atomic(limits, self.width, self.height)
     }
 
+    /// lume: nothing to tell, and that is all of it.
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(
+        &self,
+        _layout: Layout<'_>,
+        _tree: &Tree,
+        _cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        iced_accessibility::A11yTree::default()
+    }
+
     fn draw(
         &self,
         _tree: &Tree,

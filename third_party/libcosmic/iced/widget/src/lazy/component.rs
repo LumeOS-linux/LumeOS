@@ -515,7 +515,7 @@ where
                     cursor,
                 )
             } else {
-                iced_accessibility::A11yTree::default()
+                iced_accessibility::A11yTree::unsaid()
             }
         })
     }

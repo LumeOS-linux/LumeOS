@@ -951,6 +951,24 @@ async fn run_instance<P>(
         }};
     }
 
+    // lume: tells what is on the window now, if it is not what was told last.
+    #[cfg(feature = "a11y")]
+    macro_rules! tell {
+        ($id:expr, $window:expr, $interface:expr) => {
+            let tree = seen!($id, $window, $interface);
+            let frame = a11y::Frame {
+                title: &$window.state.title,
+                size: $window.state.logical_size(),
+                scale: $window.state.scale_factor()
+                    / $window.raw.scale_factor(),
+            };
+            if let Some(update) = said.tell($id, &frame, tree) {
+                _ = control_sender
+                    .start_send(Control::A11yTree($id, Box::new(update)));
+            }
+        };
+    }
+
     // lume: the frame did not get through. The clock brings the next one, see
     // `Retry`.
     macro_rules! retry {
@@ -1416,16 +1434,7 @@ async fn run_instance<P>(
                 // lume: what was just drawn is what is told, if anybody asks.
                 #[cfg(feature = "a11y")]
                 if said.is_on() {
-                    let tree = seen!(id, window, interface);
-                    if let Some(update) = said.tell(
-                        id,
-                        &window.state.title,
-                        window.state.logical_size(),
-                        tree,
-                    ) {
-                        _ = control_sender
-                            .start_send(Control::A11yTree(id, Box::new(update)));
-                    }
+                    tell!(id, window, interface);
                 }
                 let frame_drawn = Instant::now();
                 let frame_size = (physical_size.width, physical_size.height);
@@ -1986,8 +1995,12 @@ async fn run_instance<P>(
                 let tree = seen!(id, window, interface);
                 let Some(widget) = said.whose(
                     id,
-                    &window.state.title,
-                    window.state.logical_size(),
+                    &a11y::Frame {
+                        title: &window.state.title,
+                        size: window.state.logical_size(),
+                        scale: window.state.scale_factor()
+                            / window.raw.scale_factor(),
+                    },
                     tree,
                     action_request.target_node,
                 ) else {
@@ -2013,9 +2026,14 @@ async fn run_instance<P>(
             Event::AccessibilityEnabled(enabled) => {
                 said.keep(|id| window_manager.get(id).is_some());
                 said.turn(enabled);
+                // At once, not with the next frame: a window at rest, or one
+                // that is not seen, may have none for a long time.
                 if enabled {
-                    for (_, window) in window_manager.iter_mut() {
-                        window.raw.request_redraw();
+                    for (id, window) in window_manager.iter_mut() {
+                        wake!(id, window);
+                        if let Some(interface) = user_interfaces.get_mut(&id) {
+                            tell!(id, window, interface);
+                        }
                     }
                 }
             }
