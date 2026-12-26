@@ -271,8 +271,8 @@ impl Focus {
     }
 }
 
-/// What a field is. The one that a page searches with may take more than one line, and Enter there searches all the same. `of_browser`: it is the browser's own and in no page, and whether it is known to be the bar for an address or the one
-/// that finds in the page.
+/// What a field is. The one that a page searches with may take more than one line, and Enter there searches all the same. `of_browser`: it is
+/// the browser's own and in no page, and whether it is known to be the bar for an address or the one that finds in the page.
 fn of_field(target: &Target, of_browser: Option<bool>) -> Focus {
     let looks_up = of_browser.unwrap_or_else(|| risk::is_search(target) && !risk::speaks_of_commands(target.name));
     match () {
@@ -934,7 +934,7 @@ pub(crate) mod tests {
         assert_eq!(of_field(&field("Pesquisar", "entry", true), None), Focus::Search);
         assert_eq!(of_field(&field("Pesquise ou digite um comando", "entry", true), None), Focus::Line, "it may run it");
         // The one of Google is a text area that is a combo box too.
-        for role in ["entry", "combo box"] {
+        for role in ["entry", "combo"] {
             assert_eq!(enter(of_field(&field("Pesquisar", role, false), None)), Weight::Goes, "{role}");
         }
         // What is for others to read, or runs, asks with many lines too.
