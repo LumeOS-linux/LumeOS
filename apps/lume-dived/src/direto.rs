@@ -36,7 +36,7 @@ use crate::scene::{Element, Field, PageNow, Scene, Still};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
 use crate::worker_pool::Thinks;
-use crate::{doing, keyper, refusal, sistema, tecla, terminals, trace, trava};
+use crate::{doing, keyper, lumeos_apps, refusal, sistema, tecla, terminals, trace, trava};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
 const TELLS_EVERY: usize = 25;
@@ -138,7 +138,7 @@ type "text"               (types into the focused field; \n for newline)
 type 120wpm "text"        (the same at a given speed, only when the user asks for one)
 press KEY[+KEY]           (e.g. press ctrl+f, press enter, press ctrl+shift+t)
 hold KEY | release KEY    (modifiers only, release what you hold)
-hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags)
+hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags; never in Files or the picture viewer, where one whole drag does it)
 wait MS                   (max 10000)
 open "https://example.com" | open "Name"         (an address, or an app by its name)
 say "short text"          (shown to the user)
@@ -1392,7 +1392,7 @@ impl Moving {
         if did {
             self.turned_down = (0, None);
         }
-        let says = broken.and_then(|why| [(crate::muda::MUTE, crate::muda::SAYS_MUTE)].into_iter().find_map(|(is, says)| why.contains(is).then_some(says)));
+        let says = broken.and_then(|why| [(crate::muda::MUTE, crate::muda::SAYS_MUTE), (crate::pergunta::NO_HOLD, crate::pergunta::SAYS_NO_HOLD)].into_iter().find_map(|(is, says)| why.contains(is).then_some(says)));
         if says.is_some() {
             self.turned_down = (self.turned_down.0 + 1, says);
         }
@@ -2404,7 +2404,15 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             }
             // First only the pointer, which tells the window. Then the press, for that one alone.
             refresh_windows(shared).await;
-            let windows = takers(&mut *shared.lock().await, &[], Some(at))?;
+            let windows = {
+                let mut st = shared.lock().await;
+                let windows = takers(&mut st, &[], Some(at))?;
+                // To let go over a thing there always needs a yes, which nobody can give with the button down.
+                if windows.first().and_then(|id| st.wm_state.windows.iter().find(|w| w.id == *id)).is_some_and(|w| lumeos_apps::is_files(w) || lumeos_apps::is_viewer(w)) {
+                    return Err(crate::pergunta::NO_HOLD.into());
+                }
+                windows
+            };
             let window = on_the_heap(|| send_to(shared, vec![DiveInputOp::PointerMoveAbs { x: at.0, y: at.1 }], windows, De::Ia)).await?;
             hands.on_a_leash(shared).await?;
             // Noted before it goes: what may be down is let go of.
@@ -4362,6 +4370,35 @@ pub(crate) mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// Where to let go always needs a yes, the button does not go down. Everywhere else it does as ever.
+    #[tokio::test]
+    async fn an_app_where_nothing_can_be_let_go_of_takes_no_button_that_is_held() {
+        use crate::pergunta::SAYS_NO_HOLD;
+        const STEPS: &str = "move 60 55\nhold mouse\nmove 60 105\nrelease mouse\n";
+        const DONE: &str = "done \"Feito.\"\n";
+        for (name, app, replies, goes, reads) in [
+            ("files", "test:lume-files", vec![STEPS, STEPS], false, Some(SAYS_NO_HOLD)),
+            ("files-once", "test:lume-files", vec![STEPS], false, None),
+            ("viewer", "test:lume-viewer", vec![STEPS, "move 60 55\nhold mouse right\n"], false, Some(SAYS_NO_HOLD)),
+            ("another", "org.app", vec![STEPS], true, None),
+        ] {
+            let name = format!("segura-{name}");
+            let next: Vec<[&str; 1]> = replies.into_iter().map(|one| [one]).collect();
+            let replies: Vec<&[&str]> = next.iter().map(|one| &one[..]).chain([&[DONE][..], &[DONE], &[DONE]]).collect();
+            let (cli, mind) = direct::tests::writes(&name, &replies, false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "arrasta a foto", mind).await;
+            shared.lock().await.wm_state = WmState { focused_window: Some("1".into()), windows: vec![daemon::tests::window("1", app, (0, 0, 800, 600), true)], ..WmState::default() };
+            let mut cards = crate::confirm::tests::cards(&*shared.lock().await);
+            let (_, ok, summary) = ends(&shared, task).await;
+            let down = direct::tests::sent(&seen).iter().filter(|op| op["type"] == "pointer_button" && op["pressed"] == true).count();
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!(down, usize::from(goes), "{name}: {summary}: {asked}");
+            assert!(cards.try_recv().is_err(), "{name}: nobody is asked");
+            assert_eq!(!ok && summary == SAYS_NO_HOLD, reads.is_some(), "{name}: {summary}");
+            assert_eq!(asked.contains("Write one whole `drag"), !goes, "{name}: {asked}");
+        }
     }
 
     /// The paper of a document of Google takes nothing from the Dive: the first act there ends the request, and the model is not asked again.
