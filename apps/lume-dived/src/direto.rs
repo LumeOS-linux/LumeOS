@@ -574,6 +574,9 @@ impl Hands {
             _ => None,
         });
         let held = if with.is_some() { std::mem::take(&mut self.keys) } else { Vec::new() };
+        // This stroke is what the key was held for, so to let go of it here is not to press it alone. The program may show its menu for it all
+        // the same, and what the stroke meets is compared as ever.
+        shared.lock().await.presas.alt_so = false;
         for (i, key) in held.iter().enumerate() {
             if let Err(why) = send(shared, vec![DiveInputOp::KeySym { keysym: key.clone(), pressed: false }], None).await {
                 self.keys = held[i..].to_vec();
