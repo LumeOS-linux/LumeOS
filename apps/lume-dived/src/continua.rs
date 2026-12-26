@@ -308,7 +308,7 @@ fn vez_de(before: &[Vec<char>; 2], whole: &str, went: usize, text: &str, says: &
         return Vez::Toda;
     }
     let (wants, all) = (bare(text), bare(whole));
-    let there = before.iter().filter_map(|before| is.strip_prefix(&before[..])).find(|there| !there.is_empty() && there.len() <= went + ON_ITS_WAY && all.starts_with(there));
+    let there = before.iter().filter_map(|before| is.strip_prefix(&before[..])).find(|there| !there.is_empty() && (there.len() <= went + ON_ITS_WAY && all.starts_with(there) || there[..] == all[..]));
     let Some(there) = there else { return if is_of(text, whole, went) { Vez::Alheio } else { Vez::Toda } };
     let rest = &all[there.len()..];
     let as_text = || rest.iter().collect::<String>();
@@ -340,6 +340,9 @@ mod tests {
             ("less-than-went-out", "", "chego às seis", 7, "chego às seis", "chego", so(" às seis")),
             ("one-on-its-way", "", "chego às seis", 6, "chego às seis", "chego à", so("s seis")),
             ("all-is-there", "", "chego", 5, "chego", "chego", Vez::La),
+            // The user wrote the end of it.
+            ("all-by-hand", "", "chego às seis", 7, "chego às seis", "chego às seis", Vez::La),
+            ("behind-all-by-hand", "", "chego às seis", 7, "bom dia", "chego às seis", Vez::Solta("chego às seis".into())),
             ("begins-as-it", "", "chego às seis", 7, "chego às sete", "chego à", Vez::Outra("s seis".into())),
             ("a-letter-less-of-the-rest", "", "chego às seis", 7, " seis", "chego à", Vez::Outra("s seis".into())),
             ("empty-again", "", "chego às seis", 7, "chego às seis", "", Vez::Toda),

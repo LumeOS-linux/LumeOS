@@ -547,11 +547,14 @@ async fn the_request_after_one_that_ended_with_a_key_down_writes() {
         }
         let before = seen.lock().unwrap().len();
         let mut events = shared.lock().await.events_tx.subscribe();
+        // The user took away what the first one left there. In a field that does not tell nothing goes behind the half of a text, see `continua.rs`.
+        crate::scene::tests::SAYS.set(Some(Box::new(|| Some(String::new()))));
         assert!(start_prompt_turn(&shared, "escreve oi".into(), None, None).await.ok, "{what}");
         let (ok, end) = finished(&mut events).await;
         // The browser of this test tells nothing, so where the space was is not known.
         let end = end.replace(&format!("{} ", of_before(crate::brake::MAY_HAVE)), "");
         let typed: String = seen.lock().unwrap()[before..].iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap()).filter_map(|op| op["text"].as_str().map(String::from)).collect();
+        crate::scene::tests::SAYS.take();
         assert_eq!((ok, end.as_str(), typed.as_str()), (true, "Escrevi.", "oi"), "{what}");
     }
     crate::actions::tests::describe_screen(None);

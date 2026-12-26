@@ -1468,6 +1468,11 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn turn_of(name: &str, request: &str, mind: Mind) -> (Arc<Mutex<SharedState>>, Arc<std::sync::Mutex<Vec<serde_json::Value>>>, tokio::task::JoinHandle<()>) {
+        turn_numbered(name, request, mind, 1).await
+    }
+
+    /// The same, where others came before it. What ends with another number than it began with tells nobody.
+    pub(crate) async fn turn_numbered(name: &str, request: &str, mind: Mind, number: u64) -> (Arc<Mutex<SharedState>>, Arc<std::sync::Mutex<Vec<serde_json::Value>>>, tokio::task::JoinHandle<()>) {
         STANDS_IN.set(true);
         let picture = CapturedFrame { width: 400, height: 300, logical_width: 800, logical_height: 600, ..CapturedFrame::default() };
         crate::capture::PICTURE.set(Some(picture));
@@ -1475,7 +1480,7 @@ pub(crate) mod tests {
         let shared = daemon::tests::acting(&sock);
         let (number, epoch) = {
             let mut st = shared.lock().await;
-            (st.turns, st.turn_open, st.direct) = (1, true, Some(1));
+            (st.turns, st.turn_open, st.direct) = (number, true, Some(number));
             st.turn_gen = st.halt.load(std::sync::atomic::Ordering::Acquire);
             (st.turns, st.turn_gen)
         };
