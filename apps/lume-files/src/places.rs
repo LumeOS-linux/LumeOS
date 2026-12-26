@@ -522,6 +522,7 @@ pub fn view<'a>(
             .push(
                 cosmic::iced::widget::stack![
                     widget::mouse_area(widget::Space::new().width(Length::Fill).height(LIGHTS_ROOM))
+                        .begins_a_drag()
                         .on_press(Message::Drag),
                     widget::container(lights).padding([LIGHTS_AT, 0.0, 0.0, LIGHTS_AT]),
                 ]

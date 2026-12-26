@@ -853,7 +853,7 @@ impl App {
         let top = widget::mouse_area(
             widget::container(top_bar).padding([8.0, NAV_PAD_X, 14.0, 9.0]).width(Length::Fill),
         )
-        .on_press(Message::Drag);
+        .begins_a_drag().on_press(Message::Drag);
 
         let mut col = widget::column::with_capacity(4);
         if !widgets::nevoa() {
@@ -1089,14 +1089,14 @@ impl App {
         let strip = widget::row::with_children(vec![
             nav.into(),
             title,
-            widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill)).on_press(Message::Drag).into(),
+            widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill)).begins_a_drag().on_press(Message::Drag).into(),
             win_menu.into(),
         ])
         .spacing(12)
         .height(STRIP_H)
         .align_y(Alignment::Center)
         .padding([0.0, 10.0, 0.0, 24.0 - SIDEBAR_INSET]);
-        let header: Element<'_, Message> = widget::mouse_area(strip).on_press(Message::Drag).into();
+        let header: Element<'_, Message> = widget::mouse_area(strip).begins_a_drag().on_press(Message::Drag).into();
 
         // Tahoe 84 px smooth cubic top fade (no divider line, no solid bar):
         // painted beneath `header` in the same layer so scrolled cards melt

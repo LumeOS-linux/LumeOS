@@ -663,6 +663,7 @@ fn list_header<'a>(sort: SortSpec, cols: Columns, place: Place) -> Element<'a, M
         // dragging it left widens the column (the Name column gives way).
         let grip = cosmic::iced::widget::mouse_area(widget::Space::new().width(RESIZE_GRIP_W).height(20.0))
             .interaction(cosmic::iced::mouse::Interaction::ResizingHorizontally)
+            .begins_a_drag()
             .on_press(Message::ColumnResizeStart(col));
         if look::nevoa() {
             // The title starts where the column's values do, and the grip is

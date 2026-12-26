@@ -1183,7 +1183,7 @@ impl Page {
                 state,
                 selected: i == self.selected,
             });
-            let hit = mouse_area(widget::Space::new().width(w).height(h)).on_press(Msg::Press(i)).interaction(mouse::Interaction::Grab);
+            let hit = mouse_area(widget::Space::new().width(w).height(h)).begins_a_drag().on_press(Msg::Press(i)).interaction(mouse::Interaction::Grab);
             layers = layers.push(pin(hit).x(x).y(y));
         }
         let held_bar = self.drag.as_ref().filter(|d| d.menu_bar).map(|_| self.cursor);

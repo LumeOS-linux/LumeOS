@@ -473,8 +473,13 @@ fn what_can_be_clicked_says_so_and_answers() {
     let roles: Vec<_> = nodes(card()).iter().filter(|n| n.supports_action(Action::Click)).map(Node::role).collect();
     assert_eq!(roles, [Role::Group, Role::Button]);
     assert_eq!(asked(card(), 2, 1, Action::Click), ["save"]);
-    // One click on these does nothing.
-    for idle in [row("one").on_enter("in"), row("one").on_double_click("twice"), row("one").on_right_press("menu")] {
+    // Whatever they are: a field, or a button that is off.
+    let sheet = |of: Element<'static, &'static str>| nodes(widget::mouse_area(widget::column::with_children(vec![text("Name it").into(), of])).on_press("kept").into());
+    for of in [widget::text_input("name", "").on_input(|_| "typed").into(), named("save").into(), widget::toggler(true).into()] {
+        assert_eq!(sheet(of)[0].role(), Role::Group);
+    }
+    // One click on these does nothing, or takes what nobody would let go.
+    for idle in [row("one").begins_a_drag().on_press("take"), row("one").on_enter("in"), row("one").on_double_click("twice"), row("one").on_right_press("menu")] {
         assert!(nodes(idle.into()).iter().all(|n| n.role() != Role::Button));
     }
 }

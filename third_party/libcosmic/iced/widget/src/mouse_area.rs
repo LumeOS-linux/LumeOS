@@ -38,13 +38,30 @@ pub struct MouseArea<
     interaction: Option<mouse::Interaction>,
     #[cfg(feature = "a11y")]
     id: crate::core::widget::Id,
+    #[cfg(feature = "a11y")]
+    begins_a_drag: bool,
 }
 
 impl<'a, Message, Theme, Renderer> MouseArea<'a, Message, Theme, Renderer> {
     /// lume: whether one click on it does something.
     #[cfg(feature = "a11y")]
     fn answers_a_click(&self) -> bool {
-        self.on_press.is_some() || self.on_release.is_some()
+        !self.begins_a_drag
+            && (self.on_press.is_some() || self.on_release.is_some())
+    }
+
+    /// lume: a press on it takes something, that goes with the pointer until
+    /// it is let go: to whoever asks for a click it is not one that can be
+    /// clicked, or what is taken would never be let go.
+    #[must_use]
+    pub fn begins_a_drag(mut self) -> Self {
+        #[cfg(feature = "a11y")]
+        {
+            self.begins_a_drag = true;
+        }
+        #[cfg(not(feature = "a11y"))]
+        let _ = &mut self;
+        self
     }
 
     /// The message to emit when a drag is initiated.
@@ -205,6 +222,8 @@ impl<'a, Message, Theme, Renderer> MouseArea<'a, Message, Theme, Renderer> {
             interaction: None,
             #[cfg(feature = "a11y")]
             id: crate::core::widget::Id::unique(),
+            #[cfg(feature = "a11y")]
+            begins_a_drag: false,
         }
     }
 }
@@ -409,13 +428,20 @@ where
             return inside;
         }
         // lume: it is a button, called by the words in it. Around others that
-        // can be clicked it is what they are on (a card, a dialog that keeps
-        // the clicks on it), and all the words there are no name for it.
+        // are used it is what they are on (a card, a dialog that keeps the
+        // clicks on it), and all the words there are no name for it.
         let is_around_others = inside
             .root()
             .iter()
             .chain(inside.children())
-            .any(|n| n.node().supports_action(Action::Click));
+            .any(|n| {
+                let n = n.node();
+                n.supports_action(Action::Click)
+                    || n.supports_action(Action::Focus)
+                    || n.is_disabled()
+                    || n.toggled().is_some()
+                    || n.role() == Role::Slider
+            });
         let b = layout.bounds();
         let mut node = Node::new(if is_around_others {
             Role::Group

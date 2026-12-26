@@ -66,6 +66,7 @@ fn new_chip<'a>(id: &str, label: &'static str, dot: Color, dragged: bool, look: 
     let plate = if dragged { Relief { wire: look.accent, ..plate } } else { plate };
     mouse_area(relief(container(says).padding([0, 10]).center_y(26), plate, set.control.radius_small))
         .interaction(if dragged { mouse::Interaction::Grabbing } else { mouse::Interaction::Grab })
+        .begins_a_drag()
         .on_press(Msg::OrbDragStart(id.to_string()))
         .on_enter(Msg::OrbDragOver(id.to_string()))
         .into()
@@ -577,6 +578,7 @@ impl Page {
             let id_over = id.to_string();
             mouse_area(chip)
                 .interaction(if is_dragged { mouse::Interaction::Grabbing } else { mouse::Interaction::Grab })
+                .begins_a_drag()
                 .on_press(Msg::OrbDragStart(id_owned))
                 .on_enter(Msg::OrbDragOver(id_over))
                 .into()

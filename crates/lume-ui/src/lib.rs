@@ -270,7 +270,7 @@ fn bar<'a, M: Clone + 'static>(
             ..Default::default()
         }
     })));
-    widget::mouse_area(bar).on_press(on_drag).into()
+    widget::mouse_area(bar).begins_a_drag().on_press(on_drag).into()
 }
 
 /// Tabs as in macOS Tahoe's Finder: one capsule across the whole width,
