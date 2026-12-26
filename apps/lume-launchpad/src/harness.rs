@@ -1234,7 +1234,7 @@ fn told_opened(told: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<S
 fn enter_opens_what_the_arrows_chose_however_late_the_launcher_answers() {
     for case in 0..20usize {
         let mut b = Bench::new(Some("tiny-skia"));
-        b.fill(2);
+        b.fill(4);
         let (say, mut told) = tokio::sync::mpsc::unbounded_channel();
         b.app.backend = Some(crate::backend::BackendTx(say));
         b.settle();
