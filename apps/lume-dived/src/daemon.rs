@@ -278,6 +278,8 @@ pub(crate) struct SharedState {
     pub(crate) escrito: Option<crate::escrito::Escrito>,
     /// The turn in which the Dive pressed what opens the launcher.
     pub(crate) lancador: Option<u64>,
+    /// And nothing went out since: the next text is for that.
+    pub(crate) lancador_vem: bool,
     /// The windows of a browser that never told of the page they show, each with its title, see `muda.rs`.
     pub(crate) mudas: HashSet<(String, String)>,
     /// The turn whose model was asked anew in another process: that one only read what was done, and may do it again.
@@ -527,6 +529,7 @@ impl SharedState {
             vazio: None,
             escrito: None,
             lancador: None,
+            lancador_vem: false,
             mudas: HashSet::new(),
             begun_anew: None,
             entrou: None,

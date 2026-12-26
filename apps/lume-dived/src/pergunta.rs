@@ -52,7 +52,7 @@ pub(crate) const NO_LINE: &str = "refused: other buttons on the screen have the 
 /// What this module turns down by itself. The model reads these.
 pub(crate) const HELD: &str = "refused: this needs the user's yes, and nobody can answer while the Dive holds a key or a button down. Everything was let go. \
      Do it with one click, one whole `drag`, or one whole shortcut, such as ctrl+x and then ctrl+v to move something";
-pub(crate) const NO_HOLD: &str = "refused: in this app the Dive cannot let go of what it drags by steps, so it takes no `hold mouse`. Nothing was moved. Write one whole `drag X1 Y1 X2 Y2` from the thing to its place";
+pub(crate) const NO_HOLD: &str = "não foi feito: in this app the Dive cannot let go of what it drags by steps, so it takes no `hold mouse`. Nothing was moved. Write one whole `drag X1 Y1 X2 Y2` from the thing to its place";
 /// What the user reads when the model insists on that.
 pub(crate) const SAYS_NO_HOLD: &str = "Parei: neste programa não arrasto por partes, e nada foi movido. Peça de novo, dizendo o que mover e para onde.";
 pub(crate) const TOGETHER: &str = "refused: two things in one step need the user's yes. Nothing was sent; do them one at a time";
