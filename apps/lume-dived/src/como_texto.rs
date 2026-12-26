@@ -513,6 +513,8 @@ pub(crate) mod tests {
         Clicked,
         ClickedLate,
         ClickedElsewhere,
+        /// And the window did not say whether the text came.
+        ClickedUnsure,
     }
 
     #[derive(Default)]
@@ -544,7 +546,7 @@ pub(crate) mod tests {
         daemon::tests::puts_text(&sock, move |op| {
             let clicks = match does {
                 Does::Clicked => (op["type"] == "prepare_text").then_some("1"),
-                Does::ClickedLate => (op["type"] == "insert_text").then_some("1"),
+                Does::ClickedLate | Does::ClickedUnsure => (op["type"] == "insert_text").then_some("1"),
                 Does::ClickedElsewhere => Some("2"),
                 _ => None,
             };
@@ -584,6 +586,9 @@ pub(crate) mod tests {
                 Does::Glues => page.holds.push_str(&text.replace('\n', "")),
                 _ => page.holds.push_str(text),
             }
+            if does == Does::ClickedUnsure {
+                return json!({ "ok": false, "error": "refused: the app did not confirm the input in time", "reason": "not_confirmed", "ops_done": 1, "typed": 0 });
+            }
             json!({ "ok": true, "inserted": text.chars().count(), "ops_done": 1, "typed": 0 })
         });
         let at = Arc::clone(&page);
@@ -605,6 +610,15 @@ pub(crate) mod tests {
         IS_ON.set(false);
         (OLHAR.take(), CURSOR.take(), SAYS.take());
         (went, ways(&seen))
+    }
+
+    /// The text went out, the window did not say that it came, and the hand of the user was there meanwhile: nobody says that nothing was done.
+    #[tokio::test]
+    async fn a_text_that_nobody_confirmed_behind_the_hand_is_not_called_undone() {
+        let (went, ways) = writes("unsure-hand", "org.gnome.Notes", "", "bom dia", Does::ClickedUnsure, None).await;
+        let why = went.unwrap_err();
+        assert!(!why.contains("não foi feito") && crate::mao::ends_with(&why).is_some_and(|says| says.contains("pode ter caído")), "{why}");
+        assert_eq!(ways, ["prepare", "bom dia"]);
     }
 
     fn ways(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<String> {

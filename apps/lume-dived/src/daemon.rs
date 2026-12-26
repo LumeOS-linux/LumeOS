@@ -284,7 +284,8 @@ pub(crate) struct SharedState {
     pub(crate) disse_sim: bool,
     /// The windows where the hand of the user ends what the Dive does.
     pub(crate) maos: Vec<crate::mao::Mao>,
-    /// The window in front when the last picture was taken, with the count of then: turn, window, count.
+    /// The windows where it was asked for right before the last picture, with the turn of that one.
+    pub(crate) mao_vista: Option<(u64, Vec<String>)>,
     /// The act that they were asked about sends a text that nobody could read: what they read when it went out.
     pub(crate) sem_ver: Option<String>,
     /// The text that has to be whole in its field before an Enter goes there.
@@ -549,6 +550,7 @@ impl SharedState {
             por_enviar: None,
             disse_sim: false,
             maos: Vec::new(),
+            mao_vista: None,
             sem_ver: None,
             primeiro: None,
             meio: None,
@@ -5443,7 +5445,8 @@ async fn deliver(shared: &Arc<Mutex<SharedState>>, mut lease: HeldLease, ops: &[
             times::mine(shared).await.acted(sent_at);
         }
         let hers = match &sent {
-            Err(err) => mao::recusa(shared, &mut lease, err, id, hand, mao::Did::Nothing).await,
+            // The text may be there, and nobody says that nothing was done.
+            Err(err) => mao::recusa(shared, &mut lease, err, id, hand, mao::Did::Nothing).await.map(|why| if is_out && !mao::is_untold(&why) { mao::no_meio() } else { why }),
             Ok(()) => None,
         };
         let went = match &sent {
@@ -5569,20 +5572,33 @@ pub(crate) async fn drag_direct(
     let sent_at = Instant::now();
     let half = in_flight(shared, de).await;
     shared.lock().await.went_out();
-    let went = lume_wm::drag::drag(lease, id, points, hold, pace, halted(shared, epoch)).await;
+    // Once the button is down lume-comp would let go of what is dragged wherever it is by then. So it goes on to the place that was meant, and the
+    // request ends after it. Of a stroke only the rest of the line is missing.
+    let mut went = if matches!(de, porta::De::Cena) {
+        lume_wm::drag::stroke(lease, id, points, hold, pace, halted(shared, epoch)).await
+    } else {
+        lume_wm::drag::drag(lease, id, points, hold, pace, halted(shared, epoch)).await
+    };
     lands(shared, de, half || matches!(&went, Err(Broke::Stopped | Broke::TooLong | Broke::Failed(_)))).await;
     if went.is_ok() {
         times::mine(shared).await.acted(sent_at);
     }
     // The lease is gone with it, and what else the hand of the user broke off shows in the next picture.
     let is_hers = |err: &io::Error| InputRefused::reason_of(err) == Some(DiveReason::UserInWindow);
+    // Their hand may have been there on the way.
+    let on_the_way = match &mut went {
+        Ok(client) if hand.is_some() && !matches!(de, porta::De::Cena) => client.hand_in(id).await.is_ok_and(|now| Some(now) != hand),
+        _ => false,
+    };
     let hers = match &went {
+        _ if on_the_way => Some(mao::parou(shared, id, mao::Did::Pressed).await),
         Err(Broke::NotBegun(err)) if is_hers(err) => Some(mao::parou(shared, id, mao::Did::Nothing).await),
         Err(Broke::Failed(err)) if is_hers(err) => Some(mao::parou(shared, id, mao::Did::Pressed).await),
         _ => None,
     };
     let mut st = shared.lock().await;
-    if went.is_ok() {
+    // One that broke off may have pressed as well.
+    if !matches!(&went, Err(Broke::Nowhere | Broke::NotBegun(_))) {
         mao::foi(&mut st, id, de, true, passe.sim);
     }
     st.presas.ponteiro = points.last().copied();
@@ -5726,7 +5742,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (lumeos_apps::NAME_IT, "não consigo ver qual item está selecionado no Files. Diga o nome que eu abro"),
     (lumeos_apps::NOT_THE_NAME, "o Enter daria a isso um nome que você não disse. Diga o nome que eu dou"),
     (lumeos_apps::OWN_LOCK, "o Dive não muda as próprias configurações nem o que o mantém desligado"),
-    (lumeos_apps::TOO_LONG, "nas Settings eu pergunto antes de escrever, e esse texto é comprido demais para mostrar inteiro"),
+    (lumeos_apps::TOO_LONG, "eu pergunto antes de escrever ali, e esse texto é comprido demais para mostrar inteiro"),
     (lumeos_apps::KEEPS_THE_TEXT, "não seleciono o texto inteiro do editor sem você pedir para trocar, apagar ou copiar tudo"),
     // By how it begins: it is on two lines there, and a test reads only the first.
     ("refused: after that click nobody knows whether the keyboard", "não sei se o teclado está no texto do Editor, então não digitei. É preciso clicar no texto antes"),

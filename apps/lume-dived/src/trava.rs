@@ -563,7 +563,8 @@ const APART: Duration = Duration::from_millis(20);
 /// one did and whether the keyboard is where it was. If not, all is read anew. One that does not say so in time gets no key.
 ///
 /// A browser tells of a box some time after it opened: of 122 that it did not tell of at first, half were 2 ms old and three were 15. So this look
-/// begins no sooner than [`APART`] after the one before it did, and the key goes as soon as it is over.
+/// begins no sooner than [`APART`] after the one before it was over, and the key goes as soon as it is. When that one began does not serve: it may
+/// begin late, and what is between the two is less.
 async fn de_perto(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) -> Result<(), String> {
     const TRIES: usize = 3;
     for _ in 0..TRIES {
@@ -572,7 +573,7 @@ async fn de_perto(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) -
             (st.scene_client.clone(), st.visto.as_ref().filter(|visto| visto.turn == st.turns).and_then(|visto| visto.lido.clone().zip(visto.leu)))
         };
         // The app tells nothing of itself.
-        let Some((lido, (read_at, _))) = read else { return Ok(()) };
+        let Some((lido, (_, read_at))) = read else { return Ok(()) };
         tokio::time::sleep_until((read_at + APART).into()).await;
         let began = Instant::now();
         let is_so = client.is_as_it_was(&lido).await;
@@ -1414,7 +1415,7 @@ pub(crate) mod tests {
     }
 
     /// An Enter and a Tab act as they go down, and a window takes a while to be read: what came up meanwhile is seen by a last look, which begins some
-    /// time after the reading did. Nothing else waits for it.
+    /// time after the reading, however late the app began with that. Nothing else waits for it.
     #[tokio::test]
     async fn a_box_that_comes_up_while_the_window_is_read_gets_no_enter() {
         use crate::scene::tests::{LAST_LOOK, OLHAR};
@@ -1435,13 +1436,15 @@ pub(crate) mod tests {
                 let (read_at, looks) = (std::rc::Rc::new(std::cell::Cell::new(None)), std::rc::Rc::new(std::cell::Cell::new(0)));
                 let (shows, reads) = (Arc::clone(&tela), std::rc::Rc::clone(&read_at));
                 OLHAR.set(Some(Box::new(move |_| {
+                    // The app takes a while until it begins to answer.
+                    std::thread::sleep(Duration::from_millis(10));
                     reads.set(Some(Instant::now()));
                     shows.lock().unwrap().clone()
                 })));
                 let (reads, count) = (std::rc::Rc::clone(&read_at), std::rc::Rc::clone(&looks));
                 LAST_LOOK.set(Some(Box::new(move || {
                     let since = reads.get().unwrap().elapsed();
-                    assert!(since >= APART - Duration::from_millis(2), "only {since:?} after the reading began");
+                    assert!(since >= APART, "only {since:?} after the window was read");
                     count.set(count.get() + 1);
                     match then {
                         Then::Same => Some(true),

@@ -105,19 +105,31 @@ const APART: f64 = 6.0;
 
 /// Drags in `window` through `points`, which are of the whole screen as `lume-comp` counts it, until `stop` is ready. The lease comes
 /// back only when the button is known to be up. Otherwise it is gone, and the next step takes another.
-pub async fn drag(
+///
+/// What [`DiveLeaseClient::only_after`] says is for the press alone. `lume-comp` lets go of what it turns down, and on the way that would leave what is
+/// dragged over whatever is there.
+pub async fn drag(lease: DiveLeaseClient, window: &str, points: &[(f64, f64)], hold: Option<Hold>, pace: Pace, stop: impl Future<Output = ()>) -> Result<DiveLeaseClient, Broke> {
+    goes(lease, window, points, hold, pace, false, stop).await
+}
+
+/// The same for a line of a drawing, which may end anywhere: what `only_after` says is for all of it.
+pub async fn stroke(lease: DiveLeaseClient, window: &str, points: &[(f64, f64)], hold: Option<Hold>, pace: Pace, stop: impl Future<Output = ()>) -> Result<DiveLeaseClient, Broke> {
+    goes(lease, window, points, hold, pace, true, stop).await
+}
+
+async fn goes(
     mut lease: DiveLeaseClient,
     window: &str,
     points: &[(f64, f64)],
     hold: Option<Hold>,
     pace: Pace,
+    may_end_anywhere: bool,
     stop: impl Future<Output = ()>,
 ) -> Result<DiveLeaseClient, Broke> {
     let parts = along(points, hold, pace.stride).ok_or(Broke::Nowhere)?;
     // Before the press: without someone who watches it nothing goes down.
     let held = Held::watch(&lease).map_err(Broke::Failed)?;
     let last = parts.len() - 1;
-    // For all of it, and not only for its first part.
     let hand = lease.meant();
     let all = async {
         let mut rests = false;
@@ -126,7 +138,7 @@ pub async fn drag(
                 tokio::time::sleep(if at == last { pace.after } else if at == 1 { pace.before } else if rests { pace.rests } else { pace.every }).await;
             }
             rests = corner;
-            lease.only_after(hand);
+            lease.only_after(hand.filter(|_| at == 0 || may_end_anywhere));
             lease.send_input_to(part, window).await.map_err(|err| {
                 let only_moved = at == 0 && InputRefused::of(&err).is_some_and(|refused| refused.counted && refused.ops_done <= 1);
                 if only_moved { Broke::NotBegun(err) } else { Broke::Failed(err) }

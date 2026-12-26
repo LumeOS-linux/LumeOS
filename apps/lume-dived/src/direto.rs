@@ -526,8 +526,8 @@ impl Hands {
     }
 
     /// The button goes up where the pointer is. A place that may take what is dragged there away, or send it, needs the word of the user, and
-    /// nobody can answer with the button down: then it goes up where it went down, and nothing was dragged. An `Err` with the button still
-    /// down says that it did not go up.
+    /// nobody can answer with the button down: then it goes up where it went down, and nothing was dragged. So it does once the hand of the
+    /// user was there. An `Err` with the button still down says that it did not go up.
     async fn drops(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
         let Some((button, window)) = self.button.clone() else { return Ok(()) };
         let mut may = Ok(());
@@ -535,6 +535,10 @@ impl Hands {
             && at != from
         {
             may = crate::pergunta::solta(shared, at, &window).await;
+            // Last, for that took a while.
+            if let Err(why) = Box::pin(crate::mao::ainda(shared, &window)).await {
+                may = Err(why);
+            }
             if may.is_err() {
                 send_to(shared, vec![DiveInputOp::PointerMoveAbs { x: from.0, y: from.1 }], vec![window.clone()], De::Ia).await?;
                 self.at = Some(from);
@@ -579,8 +583,14 @@ impl Hands {
                     DiveInputOp::PointerMoveAbs { x: from.0 + (to.0 - from.0) * part, y: from.1 + (to.1 - from.1) * part }
                 })
                 .collect();
+            let window = window.clone();
             for two in way.chunks(2) {
+                // Once their hand was there it goes to no other place: `drops` takes it back from where it is.
+                Box::pin(crate::mao::ainda(shared, &window)).await?;
                 send_to(shared, two.to_vec(), vec![window.clone()], De::Ia).await?;
+                if let Some(DiveInputOp::PointerMoveAbs { x, y }) = two.last() {
+                    self.at = Some((*x, *y));
+                }
                 tokio::time::sleep(FRAME).await;
             }
         } else {
@@ -793,6 +803,7 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
         Ok::<_, String>(Lista::le(shared, &wm).await)
     };
     let mut listou = lists().await?;
+    let mut anew = 0;
     loop {
         refresh_when_nothing_fades(shared).await;
         shows_nothing_private(shared).await?;
@@ -803,6 +814,10 @@ async fn look(shared: &Arc<Mutex<SharedState>>, before: Option<&CapturedFrame>) 
         refresh_windows(shared).await;
         if shared.lock().await.arrivals.fades().is_some() {
             // It went away right before the picture, which goes to nobody.
+            continue;
+        }
+        if !crate::mao::viu(shared, &wm).await && anew < 2 {
+            anew += 1;
             continue;
         }
         tries += 1;
