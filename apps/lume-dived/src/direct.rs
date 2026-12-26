@@ -842,17 +842,16 @@ async fn off_the_button(shared: &Arc<Mutex<SharedState>>, id: &str, was: &Olhar)
         (st.scene_client.clone(), st.wm_state.clone())
     };
     let keeps_it = async |most: Duration| {
-        let by = Instant::now() + most;
-        loop {
-            let now = tokio::time::timeout_at(by.into(), client.olha_de_novo(was)).await.ok().flatten()?;
-            if !was.keeps_the_keyboard(&now) {
-                return Some(false);
-            }
-            if Instant::now() >= by {
-                return Some(true);
+        let (by, mut last) = (Instant::now() + most, None);
+        // The time is over in the middle of a look, and then it is what the one before told.
+        while let Ok(Some(now)) = tokio::time::timeout_at(by.into(), client.olha_de_novo(was)).await {
+            last = Some(was.keeps_the_keyboard(&now));
+            if last == Some(false) || Instant::now() >= by {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        last
     };
     match keeps_it(GOES_ON_IN).await {
         Some(true) => {}

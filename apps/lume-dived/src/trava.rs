@@ -1281,7 +1281,7 @@ pub(crate) mod tests {
     /// becomes of that. With it the task ends.
     #[tokio::test]
     async fn a_button_that_keeps_the_keyboard_loses_it_to_the_page() {
-        use crate::scene::tests::{LETTERS, TAKES};
+        use crate::scene::tests::{LETTERS, LOOKS_FOR, TAKES};
         use std::cell::Cell;
         use std::rc::Rc;
         let ops = |seen: &std::sync::Mutex<Vec<serde_json::Value>>| -> Vec<String> {
@@ -1293,12 +1293,15 @@ pub(crate) mod tests {
             ("page", false, Some(true), true, 1),
             ("page-says-no", false, Some(false), false, 1),
             ("page-is-mute", false, None, false, 1),
+            // Each look takes a while, as those of a real app do.
+            ("page-of-a-slow-one", false, Some(true), true, 1),
             ("nothing-helps", false, Some(true), false, 1),
         ] {
             let field = || Some(mostra("1", SITE, Some(&campo()), &[]));
             let (shared, tela, _sock, seen) = vista(&format!("keeps-{name}"), field()).await;
             let button = |has: bool| Some(mostra("1", SITE, Some(&botao()).filter(|_| has), &["/caixa"]));
             LETTERS.set(Some(Box::new(|| Some(2))));
+            LOOKS_FOR.set(name.contains("slow").then_some(Duration::from_millis(7)));
             let (asks, sent, takes) = (Rc::new(Cell::new(0)), Arc::clone(&seen), Arc::clone(&tela));
             let count = Rc::clone(&asks);
             TAKES.set(Some(Box::new(move || {
@@ -1329,7 +1332,7 @@ pub(crate) mod tests {
             });
             let went = daemon::as_task(&shared, crate::direct::write(&shared, "bo dia", None, false)).await;
             let down = times.await.unwrap();
-            (LETTERS.take(), TAKES.take());
+            (LETTERS.take(), TAKES.take(), LOOKS_FOR.take());
             assert_eq!((ops(&seen), asks.get()), (["bo", "space true", TAB, "space false"].map(String::from).to_vec(), asked), "{name}: {went:?}");
             assert!(went.as_ref().is_err_and(|why| crate::direct::ends_with(why).is_some()), "{name}: {went:?}");
             assert!(down < Duration::from_millis(230), "{name}: {down:?}");

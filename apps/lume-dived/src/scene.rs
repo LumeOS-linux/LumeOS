@@ -1481,6 +1481,9 @@ impl SceneClient {
     pub(crate) async fn olha_de_novo(&self, was: &Olhar) -> Option<Olhar> {
         #[cfg(test)]
         if let Some(said) = tests::olhar(&was.frame.path) {
+            if let Some(takes) = tests::LOOKS_FOR.get() {
+                tokio::time::sleep(takes).await;
+            }
             return said;
         }
         #[cfg(test)]
@@ -3456,6 +3459,11 @@ pub(crate) mod tests {
     thread_local! {
         /// How many letters each field of a test holds. Without it the bus is asked.
         pub(crate) static LETTERS: std::cell::RefCell<Option<Box<dyn Fn() -> Option<i32>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// How long an app of a test takes to say once more what it shows.
+        pub(crate) static LOOKS_FOR: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     }
 
     thread_local! {
