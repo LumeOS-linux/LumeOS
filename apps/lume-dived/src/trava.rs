@@ -823,7 +823,7 @@ pub(crate) mod tests {
             crate::scene::tests::ADDRESS.set(SITE);
             let answers = async {
                 let Ok(Some((question, says))) = tokio::time::timeout(Duration::from_secs(8), cards.recv()).await else { return false };
-                assert!(question.line().contains("Enter"), "{name}: {}", question.line());
+                assert!(question.line().starts_with("Envio o que está em «Nome»?"), "{name}: {}", question.line());
                 if let Some(go) = answer {
                     tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
                     says.send(go).unwrap();
