@@ -1160,12 +1160,10 @@ impl Seen {
         if hands.all && (focus == Focus::Lines || editor) {
             return self.own(InApp::ChangeAll, Kind::Erase, (self.title(), String::new(), None), &op, None).await.map(Some);
         }
-        if has_lines(all) && !editor {
+        // In such a field of a page they are a part of the text, and no key that may send it.
+        let only_lines = self.is_of_the_web() && focus == Focus::Lines && como_texto::has_only_inner_breaks(all);
+        if has_lines(all) && !editor && !only_lines {
             let count = all.lines().filter(|line| !line.trim().is_empty()).count().max(1);
-            // There they are a part of the text, and no key that may send it.
-            if self.is_of_the_web() && focus == Focus::Lines && como_texto::has_only_inner_breaks(all) {
-                return self.own(InApp::WriteInLines, Kind::Other, (self.title(), count.to_string(), Some(all.into())), &op, None).await.map(Some);
-            }
             return self.own(InApp::WriteLines, Kind::Send, (self.title(), count.to_string(), Some(all.into())), &op, None).await.map(Some);
         }
         // Without a field each letter may be a shortcut, of the page or of an app that tells nothing of itself.
@@ -1857,7 +1855,7 @@ pub(crate) mod tests {
         assert!(asked("abc", &fresh, Focus::Mute).await.unwrap().contains("atalho"), "an app that never tells");
         assert!(asked("e", &fresh, Focus::Mute).await.is_some());
         como_texto::tests::IS_ON.set(true);
-        assert_eq!(asked("Bom dia\n\nAté logo", &fresh, Focus::Lines).await.unwrap(), "Escrevo 2 linhas em «Correio»? O texto: «Bom dia Até logo».", "there a line break sends nothing");
+        assert_eq!(asked("Bom dia\n\nAté logo", &fresh, Focus::Lines).await, None, "there a line break sends nothing");
         assert!(asked("Bom dia\n\nAté logo", &fresh, Focus::Line).await.unwrap().contains("pode enviar"));
         como_texto::tests::IS_ON.set(false);
         let all = Hands { all: true, ..fresh };

@@ -116,6 +116,21 @@ const WORD_ROLES: &[u32] = &[26, 27, 29, 56, 64, 73, 83, 85, 116];
 const MAX_NEW_WORDS: usize = 40;
 /// Icon and image.
 const PICTURE_ROLES: &[u32] = &[26, 27];
+/// What stands in lines of its own: a list and its points, a cell, a panel, a table, a paragraph, a heading, a section, a row, a quote, an article.
+const LINE_ROLES: &[u32] = &[31, 32, 39, 55, 56, 73, 83, 85, 90, 105, 109];
+
+/// The parts of a text, each with whether it stands in lines of its own.
+fn in_lines(parts: Vec<(String, bool)>) -> String {
+    let mut all = String::new();
+    let mut before = None;
+    for (part, is_a_line) in parts {
+        if let Some(was_a_line) = before.replace(is_a_line) {
+            all.push(if was_a_line || is_a_line { '\n' } else { ' ' });
+        }
+        all.push_str(&part);
+    }
+    all
+}
 /// Menu and popup menu.
 const MENU_ROLES: &[u32] = &[33, 41];
 /// Filler, layered pane, panel, root pane: views that only hold other views.
@@ -3197,7 +3212,13 @@ fn text_of<'a>(conn: &'a zbus::Connection, obj: ObjRef, left: &'a std::sync::ato
                 None => PICTURE_ROLES.contains(&read_role(conn, &obj).await?).then(String::new),
             };
         }
-        let parts = join_all(kids.into_iter().map(|kid| text_of(conn, kid, left, deep - 1))).await.into_iter().collect::<Option<Vec<_>>>()?.join(" ");
+        let is_one = kids.len() == 1;
+        let part = |kid: ObjRef| async move {
+            let role = async { if is_one { None } else { read_role(conn, &kid).await } };
+            let (says, role) = tokio::join!(text_of(conn, kid.clone(), left, deep - 1), role);
+            Some((says?, role.is_some_and(|role| LINE_ROLES.contains(&role))))
+        };
+        let parts = in_lines(join_all(kids.into_iter().map(part)).await.into_iter().collect::<Option<Vec<_>>>()?);
         let letters = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).count();
         own.is_none_or(|own| letters(&own) <= letters(&parts)).then_some(parts)
     })
@@ -3990,6 +4011,14 @@ pub(crate) mod tests {
         let (left, _, took) = asks(&[99], true).await;
         assert!(left == 1 && took < WAKES * 2 / 3, "{left} {took:?}");
         assert_eq!(asks(&[2, 4], true).await.0, 0, "one that is late still comes");
+    }
+
+    #[test]
+    fn the_parts_of_a_text_are_in_lines_where_they_stand_so() {
+        let of = |parts: &[(&str, bool)]| in_lines(parts.iter().map(|(says, is)| (says.to_string(), *is)).collect());
+        assert_eq!(of(&[("um", true), ("dois", true)]), "um\ndois");
+        assert_eq!(of(&[("um", false), ("dois", false), ("três", true)]), "um dois\ntrês");
+        assert_eq!((of(&[("um", true)]), of(&[])), ("um".into(), String::new()));
     }
 
     #[test]

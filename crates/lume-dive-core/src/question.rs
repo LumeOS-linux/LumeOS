@@ -71,8 +71,6 @@ pub enum InApp {
     RunLine,
     /// `text`, of `near` lines, goes to `what`, where a line break may send.
     WriteLines,
-    /// Lines that go in as they are, and no break of them presses anything.
-    WriteInLines,
     /// `text` goes to `what`, which does not say that a field has the keyboard.
     WriteBlind,
     /// `text` or `keys` go to `what`, a page that does not say whether a terminal has the keyboard. Neither: what was copied is pasted there.
@@ -385,9 +383,6 @@ pub mod pt {
                     (Some(keys), Some(text)) => format!("Aperto {keys} em {place} Eu escrevi: «{text}». Confira na tela.{}", site_of(question)),
                     (keys, None) => format!("Aperto {} em {place} Não sei o que está na linha: confira na tela.{}", keys.unwrap_or_else(|| "uma tecla".into()), site_of(question)),
                 }
-            }
-            InApp::WriteInLines => {
-                format!("Escrevo {} linhas em {}? O texto: «{}».{}", quoted(&question.near, TITLE_MAX), named("um campo sem nome"), both_ends(question.text.as_deref().unwrap_or_default()), site_of(question))
             }
             InApp::WriteLines => {
                 let lines = match question.near.as_str() {

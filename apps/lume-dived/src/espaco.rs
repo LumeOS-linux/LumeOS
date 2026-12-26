@@ -104,7 +104,9 @@ pub(crate) async fn confere(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> 
             let st = shared.lock().await;
             (st.scene_client.clone(), st.wm_state.clone())
         };
-        if !como_texto::takes_keys(&wm, id) {
+        if como_texto::takes_keys(&wm, id) {
+            como_texto::may_break(&wm, id, None, tudo)?;
+        } else {
             // It presses nothing there, so any program will do that takes a text. It is read again once it went out.
             let Some(window) = wm.windows.iter().find(|w| w.id == id) else { return Ok(()) };
             if !cursor::tells(&client, window, &wm).await {
@@ -163,7 +165,7 @@ pub(crate) fn takes(w: &WmWindow) -> bool {
     lumeos(w).is_some_and(|name| APPS.contains(&name)) || TERMINALS && runs_commands(w)
 }
 
-fn lumeos(w: &WmWindow) -> Option<&'static str> {
+pub(crate) fn lumeos(w: &WmWindow) -> Option<&'static str> {
     #[cfg(test)]
     if let Some(name) = APPS.iter().chain(&["lume-edit", "lume-files", "lume-settings"]).copied().find(|name| w.app_id.strip_prefix("test:") == Some(*name)) {
         return Some(name);

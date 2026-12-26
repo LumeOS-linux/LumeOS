@@ -515,20 +515,60 @@ fn without_numbers(text: &str) -> String {
     text.lines().map(line).collect::<Vec<_>>().join("\n")
 }
 
-/// How often all words of `text` stand in `says`, one behind the other and apart as in the text, and so do its lines. An editor makes a paragraph or a
-/// point of a list of each line, and leaves an empty one out. The numbers that begin them may be its own by then. Signs do not count.
+/// A letter of a text or of a field, with what stands around it.
+struct Letra {
+    is: char,
+    /// 0: right behind the one before. 1: something else is between them. 2: a line break is.
+    apart: u8,
+    /// The signs of a number that touch it.
+    before: String,
+    after: String,
+}
+
+fn letras(text: &str) -> Vec<Letra> {
+    const OF_NUMBERS: [char; 12] = [',', '.', '-', '\u{2212}', '\u{2013}', '+', '/', '%', ':', '\u{b0}', '\u{ba}', '\u{aa}'];
+    let mut all: Vec<Letra> = Vec::new();
+    let (mut apart, mut before, mut touches) = (0, String::new(), false);
+    for c in text.chars() {
+        // Accents that come as signs of their own, and what hides inside a word.
+        if matches!(c, '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}' | '\u{ad}' | '\u{2060}' | '\u{feff}' | '\u{fe0f}') {
+            continue;
+        }
+        if OF_NUMBERS.contains(&c) {
+            apart = apart.max(1);
+            before.push(c);
+            if let Some(last) = all.last_mut().filter(|_| touches) {
+                last.after.push(c);
+            }
+            continue;
+        }
+        let folded = letters(c.encode_utf8(&mut [0; 4]));
+        touches = !folded.is_empty();
+        for is in folded {
+            all.push(Letra { is, apart: std::mem::take(&mut apart), before: std::mem::take(&mut before), after: String::new() });
+        }
+        if !touches {
+            apart = apart.max(if matches!(c, '\n' | '\r' | '\u{b}' | '\u{2028}' | '\u{2029}') { 2 } else { 1 });
+            before.clear();
+        }
+    }
+    all
+}
+
+/// How often all words of `text` stand in `says`, one behind the other and apart as in the text, with a break where a line begins. An editor makes a
+/// paragraph or a point of a list of each line, and may leave an empty one out. The numbers that begin them may be its own by then. What touches a
+/// digit has to be the same: a comma less makes another amount of it. No other sign counts.
 pub(crate) fn times_in_lines(text: &str, says: &str) -> usize {
-    // Each letter, and whether something else stands before it.
-    let marked = |text: &str| {
-        let mut is_apart = false;
-        crate::risk::plain(text).chars().filter_map(|c| if c.is_alphanumeric() { Some((c, std::mem::take(&mut is_apart))) } else { is_apart = true; None }).collect::<Vec<_>>()
-    };
-    let says = marked(says);
+    let says = letras(says);
     let times = |text: &str| {
-        // Only where a word begins it has to be so.
-        let wants: Vec<(char, bool)> = text.split_whitespace().flat_map(|word| letters(word).into_iter().enumerate().map(|(at, c)| (c, at == 0))).collect();
-        let stands = |part: &[(char, bool)]| part.iter().zip(&wants).enumerate().all(|(at, ((is, apart), (want, begins)))| is == want && (at == 0 || !begins || *apart));
-        if wants.is_empty() { 0 } else { says.windows(wants.len()).filter(|part| stands(part)).count() }
+        let wants = letras(text);
+        let is_one = |at: usize, is: &Letra, want: &Letra| {
+            // What stands around the text is not of it.
+            let (is_first, is_last) = (at == 0, at + 1 == wants.len());
+            let touched = || (is_first && want.before.is_empty() || is.before == want.before) && (is_last && want.after.is_empty() || is.after == want.after);
+            is.is == want.is && (is_first || is.apart >= want.apart) && (!is.is.is_numeric() || touched())
+        };
+        if wants.is_empty() { 0 } else { says.windows(wants.len()).filter(|part| part.iter().zip(&wants).enumerate().all(|(at, (is, want))| is_one(at, is, want))).count() }
     };
     times(text).max(times(&without_numbers(text)))
 }
@@ -625,6 +665,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_number_is_the_same_only_with_its_signs() {
+        for (text, says, is) in [
+            ("são R$ 1.250,00 às 14:30", "São R$\u{a0}1.250,00 às 14:30", true),
+            ("são 1,5 kg", "são 15 kg", false),
+            ("são 1,5 kg", "são 1.5 kg", false),
+            ("são -5 graus", "são 5 graus", false),
+            ("são 15% a mais", "são 15 a mais", false),
+            ("em 26/12", "em 2612", false),
+            ("em 26/12", "em 26-12", false),
+            ("ligue (11) 99999-0000", "ligue (11) 99999-0000", true),
+            ("ligue (11) 99999-0000", "ligue (11) 999990000", false),
+            ("chego às 18.", "chego às 18. Abraço", true),
+            ("chego às 18", "chego às 18.", true),
+            ("são 5", "são 5,0", true),
+            ("- 5 maçãs\n- 2 peras", "5 maçãs\n2 peras", true),
+            ("1. 5 maçãs\n2. 2 peras", "5 maçãs\n2 peras", true),
+            ("sim, pode :)", "Sim pode \u{fffc}", true),
+        ] {
+            assert_eq!(times_in_lines(text, says) > 0, is, "{text:?} in {says:?}");
+        }
+    }
+
     /// A text that was seen in its field, and what the field holds once the model says that all is done or wants it sent.
     #[tokio::test]
     async fn a_text_that_is_not_in_its_field_any_more_is_told() {
@@ -633,10 +696,11 @@ mod tests {
         let shared = crate::daemon::tests::acting(&sock);
         for (name, was_there, is_known, says, gone) in [
             ("whole", true, true, Some("o pagamento sai\nna sexta"), false),
-            ("more-around", true, true, Some("Ana, o pagamento sai na sexta. Abraço"), false),
+            ("more-around", true, true, Some("Ana, o pagamento sai\nna sexta. Abraço"), false),
             ("cut", true, true, Some("o pagamento sai"), true),
             ("sent-or-erased", true, true, Some(""), true),
-            ("another-word", true, true, Some("o pagamento cai na sexta"), true),
+            ("another-word", true, true, Some("o pagamento cai\nna sexta"), true),
+            ("one-line-of-two", true, true, Some("o pagamento sai na sexta"), true),
             ("untold", true, true, None, false),
             ("never-seen", false, true, Some(""), false),
             ("another-act-since", true, false, Some(""), false),
@@ -1015,7 +1079,7 @@ mod tests {
         let click = vec![DiveInputOp::PointerClick { x: Some(1.0), y: Some(1.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
         for (ops, is) in [(combo(&["Return"]), None), (combo(&["ctrl", "Return"]), None), (combo(&["shift", "Return"]), Some(true)), (combo(&["ctrl", "a"]), Some(false)), (combo(&["BackSpace"]), Some(false)), (click, Some(false))] {
             let mut st = SharedState::new(lume_dive_core::config::DiveConfig::default(), tokio::sync::broadcast::channel(1).0);
-            st.escrito = Some(Escrito { turn: 0, olhar: mostra("1", None, None, &[]), before: Some(String::new()), text: "oi".into(), is_known: true });
+            st.escrito = Some(Escrito { turn: 0, olhar: mostra("1", None, None, &[]), before: Some(String::new()), text: "oi".into(), is_known: true, was_there: false });
             trava::sai(&mut st, &Vai::Entrada { ops: &ops, presas: &porta::Presas::default(), janela: "1" }, porta::De::Ia);
             assert_eq!(st.escrito.map(|one| one.is_known), is, "{ops:?}");
         }

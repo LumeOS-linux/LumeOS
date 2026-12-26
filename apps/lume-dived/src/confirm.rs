@@ -1323,7 +1323,7 @@ fn question(id: u64, subject: &Subject) -> Question {
         // `fits` let nothing through that would be cut here.
         // What a line runs or sends may stand at its end, so `question.rs` gets all of it and shows how it begins and ends.
         let whole = match (&subject.text, app.does) {
-            (Text::Read { fields, .. }, Does::InApp(InApp::RunLine | InApp::WriteLines | InApp::WriteInLines | InApp::WriteBlind | InApp::MayBeTerminal)) => fields.first().map(|field| field.text.clone()),
+            (Text::Read { fields, .. }, Does::InApp(InApp::RunLine | InApp::WriteLines | InApp::WriteBlind | InApp::MayBeTerminal)) => fields.first().map(|field| field.text.clone()),
             _ => subject.text.shown(),
         };
         return Question { does: app.does, what: quoted(&subject.name, FILE_NAME_MAX), near: quoted(&subject.about, FILE_NAME_MAX), text: whole, ..bare(id, subject) };

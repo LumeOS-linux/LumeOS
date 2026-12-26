@@ -80,6 +80,10 @@ pub(crate) const BREAKS_STAY_OUT: &str = HAS_BREAKS;
 /// Why an Enter that may send does not go to a page.
 pub(crate) const ENTER_STAYS_OUT: &str = NO_ENTER;
 
+/// The programs that take a text with line breaks, beside the pages of a browser. One comes in here only once it was measured with such a text. In the
+/// Editor they go on keys, as its letters do, and there no key presses anything.
+const TAKES_LINES: [&str; 1] = ["lume-edit"];
+
 /// How a line break inside of a text goes to a window. The one that ends a text is an Enter anywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Breaks {
@@ -92,9 +96,8 @@ pub(crate) enum Breaks {
 
 pub(crate) fn breaks(wm: &WmState, id: &str) -> Breaks {
     match wm.windows.iter().find(|w| w.id == id) {
-        // What is written there goes on keys, and no key of it presses anything.
-        Some(window) if crate::espaco::takes(window) => Breaks::ByEnter,
-        // In no terminal, where each line may run, and in no program that was not measured: so far none was.
+        Some(window) if crate::espaco::lumeos(window).is_some_and(|name| TAKES_LINES.contains(&name)) => Breaks::ByEnter,
+        // In no terminal, where each line may run.
         Some(window) if pages_take_breaks() && crate::actions::is_browser(&window.app_id) && !crate::pergunta::runs_commands(window) => Breaks::InTheText,
         _ => Breaks::Nowhere,
     }
@@ -248,7 +251,7 @@ fn stands_behind(was: &[Caret], now: &[Caret], text: &str) -> bool {
     // An editor puts accents and makes signs of its own.
     let words = escrito::letters(text);
     let long = words.len();
-    let ends = |says: &str| if words.is_empty() { signs(says).ends_with(&signs(text)) } else { escrito::letters(says).ends_with(&words) };
+    let ends = |says: &str| if words.is_empty() { signs(says).ends_with(&signs(text)) } else { escrito::letters(says).ends_with(&words) && escrito::times_in_lines(text, says) > 0 };
     now.iter().any(|one| !was.contains(one) && usize::try_from(one.caret).is_ok_and(|caret| caret >= long) && ends(&one.says))
 }
 
@@ -342,8 +345,11 @@ pub(crate) mod tests {
         SwapsInParagraphs,
         /// Its beginning is not there.
         Eats,
-        /// The breaks of the lines are not there.
+        /// The breaks of the lines are not there, or a space is there for each.
         Glues,
+        Spaces,
+        /// A comma less, and it is another amount.
+        LosesAComma,
         /// The page went on to another field.
         GoesOn,
         /// The field is another one so many times by the time that the text comes.
@@ -426,6 +432,8 @@ pub(crate) mod tests {
                 Does::Swaps => page.holds.push_str(&text.replace("dia", "tio")),
                 Does::SwapsInParagraphs => page.holds = text.replace("dia", "tio"),
                 Does::Eats => page.holds.extend(text.chars().skip(4)),
+                Does::Spaces => page.holds.push_str(&text.replace('\n', " ")),
+                Does::LosesAComma => page.holds.push_str(&text.replace(',', "")),
                 Does::Glues => page.holds.push_str(&text.replace('\n', "")),
                 _ => page.holds.push_str(text),
             }
@@ -513,9 +521,16 @@ pub(crate) mod tests {
         assert_eq!((went, ways.join("|")), (Ok(()), "prepare|bom dia\ntudo bem?".into()), "with a break in it, whatever its pace: a break by itself is lost");
         let (went, ways) = writes("program", "org.gnome.Notes", "", "bom dia", Does::Takes, None).await;
         assert_eq!((went, ways.join("|")), (Ok(()), "prepare|bom dia".into()));
-        // No program was measured.
-        let (went, ways) = writes("lines-program", "org.gnome.Notes", "", "bom dia\ntudo bem?", Does::Takes, None).await;
-        assert_eq!((crate::espaco::says(&went.unwrap_err()).as_deref(), ways.len()), (Some(SAYS_HAS_BREAKS), 0));
+        // The programs that were measured are in a list, and no other one gets a letter or an Enter of it.
+        for app in ["org.gnome.Notes", "teams-for-linux", "nobody.knows.it", "foot", "test:lume-files", "test:lume-settings", "lume-edit"] {
+            let (went, ways) = writes(&format!("lines-{app}"), app, "", "bom dia\ntudo bem?", Does::Takes, None).await;
+            assert_eq!(ways, [""; 0], "{app}: {went:?}");
+            assert!(went.is_err(), "{app}");
+        }
+        let (went, ways) = writes("lines-editor", "test:lume-edit", "", "oi\ntu", Does::Takes, None).await;
+        assert_eq!((went, ways.join("|")), (Ok(()), "keys oi|Return|keys tu".into()));
+        let at = |app: &str| WmState { windows: vec![crate::daemon::tests::window("1", app, (0, 0, 800, 600), true)], ..WmState::default() };
+        assert_eq!([breaks(&at("nobody.knows.it"), "1"), breaks(&at("foot"), "1"), breaks(&at("firefox"), SCREEN), breaks(&at("test:lume-edit"), "1")], [Breaks::Nowhere, Breaks::Nowhere, Breaks::Nowhere, Breaks::ByEnter]);
         let (went, ways) = writes("paragraphs", "google-chrome", "", "bom dia", Does::InParagraphs, None).await;
         assert_eq!((went, ways.join("|")), (Ok(()), "prepare|bom dia".into()), "an editor that tells nothing of the whole");
         let (went, ways) = writes("pace", "google-chrome", "", "a b", Does::Takes, Some(600)).await;
@@ -567,24 +582,25 @@ pub(crate) mod tests {
     fn lines_that_went_in_together_are_all_looked_for() {
         for (name, was, now, is) in [
             ("came", "", "um\ndois", true),
-            ("as-paragraphs", "olá", "olá um dois", true),
-            ("as-a-list", "", "• um • dois", true),
+            ("as-paragraphs", "olá", "olá\num\ndois", true),
+            ("as-a-list", "", "• um\n• dois", true),
+            ("a-space-for-the-break", "", "um dois", false),
             ("only-the-last", "", "dois", false),
             ("only-the-first", "", "um", false),
-            ("stood-there", "um dois", "um dois", false),
-            ("once-more", "um dois", "um dois um dois", true),
+            ("stood-there", "um\ndois", "um\ndois", false),
+            ("once-more", "um\ndois", "um\ndois um\ndois", true),
         ] {
             assert_eq!(has_come(Some(was), Some(now), "um\ndois"), is, "{name}");
         }
         for (name, text, now, is) in [
             // CKEditor makes one new paragraph of it.
-            ("empty-line-left-out", "um\n\ndois três", "um dois três", true),
+            ("empty-line-left-out", "um\n\ndois três", "um\ndois três", true),
             ("line-missing", "um\n\ndois três", "um", false),
-            ("word-missing", "um\n\ndois três", "um dois", false),
-            ("word-missing-amid", "um dois\n\ntrês", "um três", false),
+            ("word-missing", "um\n\ndois três", "um\ndois", false),
+            ("word-missing-amid", "um dois\n\ntrês", "um\ntrês", false),
             ("break-lost", "um\ndois", "umdois", false),
-            ("a-list", "1. um\n2. dois", "um dois", true),
-            ("words-glued", "um grande\ndois", "umgrande dois", false),
+            ("a-list", "1. um\n2. dois", "um\ndois", true),
+            ("words-glued", "um grande\ndois", "umgrande\ndois", false),
         ] {
             assert_eq!(has_come(Some(""), Some(now), text), is, "{name}");
         }
@@ -604,6 +620,8 @@ pub(crate) mod tests {
             ("swapped-in-a-paragraph", "", "bom dia a todos os colegas", Does::SwapsInParagraphs),
             ("eaten", "olá, ", "bom dia a todos os colegas", Does::Eats),
             ("glued", "olá, ", "bom dia\ntudo bem?", Does::Glues),
+            ("a-space-for-the-break", "", "bom dia\ntudo bem?", Does::Spaces),
+            ("another-amount", "", "são 1,5 kg", Does::LosesAComma),
             ("eaten-lines", "", "bom dia\ntudo bem?", Does::Eats),
         ] {
             TERMINAL.set(Some(crate::scene::Terminal::No));
