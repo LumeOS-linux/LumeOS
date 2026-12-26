@@ -818,7 +818,11 @@ pub(crate) mod tests {
     }
 
     fn janelas(front: &str) -> WmState {
-        let window = |id: &str| daemon::tests::window(id, "firefox", (0, 0, 800, 600), id == front);
+        janelas_de("firefox", front)
+    }
+
+    fn janelas_de(app: &str, front: &str) -> WmState {
+        let window = |id: &str| daemon::tests::window(id, app, (0, 0, 800, 600), id == front);
         WmState { windows: vec![window("1"), window("2")], focused_window: Some(front.into()), ..WmState::default() }
     }
 
@@ -826,14 +830,19 @@ pub(crate) mod tests {
 
     /// A window with a field and a button, as the model has seen it. What it shows from then on is what is put in the second.
     pub(crate) async fn vista(name: &str, was: Option<Olhar>) -> (Arc<Mutex<SharedState>>, Tela, std::path::PathBuf, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        vista_de("firefox", name, was).await
+    }
+
+    /// The same with windows of `app`.
+    pub(crate) async fn vista_de(app: &str, name: &str, was: Option<Olhar>) -> (Arc<Mutex<SharedState>>, Tela, std::path::PathBuf, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
         let (sock, seen) = daemon::tests::fake_comp(&format!("trava-{name}"), "ok");
         let shared = daemon::tests::acting(&sock);
-        shared.lock().await.wm_state = janelas("1");
-        daemon::tests::after_inputs(&sock, 0, janelas("1"));
+        shared.lock().await.wm_state = janelas_de(app, "1");
+        daemon::tests::after_inputs(&sock, 0, janelas_de(app, "1"));
         let tela: Tela = Arc::new(std::sync::Mutex::new(was));
         let shows = Arc::clone(&tela);
         crate::scene::tests::OLHAR.set(Some(Box::new(move |_| shows.lock().unwrap().clone())));
-        let win: WmWindow = janelas("1").windows[0].clone();
+        let win: WmWindow = janelas_de(app, "1").windows[0].clone();
         let mut cena = Scene::empty(1, Some(&win), "");
         cena.elements = vec![campo(), botao()];
         let antes = Antes::le(&shared).await;
@@ -1327,7 +1336,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_space_comes_up_only_where_the_field_got_it() {
         for (name, tells, opens) in [("in", true, false), ("in-and-not-told", false, false), ("box", true, true), ("box-and-not-told", false, true)] {
-            let (shared, tela, _sock, seen) = vista(&format!("space-{name}"), Some(mostra("1", SITE, Some(&campo()), &[]))).await;
+            let (shared, tela, _sock, seen) = vista_de("google-chrome", &format!("space-{name}"), Some(mostra("1", SITE, Some(&campo()), &[]))).await;
             let sent = Arc::clone(&seen);
             let letters = move || crate::direct::tests::sent(&sent).iter().filter_map(crate::direct::tests::typed).map(|text| text.len()).sum::<usize>();
             let field = letters.clone();
@@ -1381,7 +1390,7 @@ pub(crate) mod tests {
             ("nothing-helps", false, (Takes::Yes, NEVER), (Takes::Yes, NEVER), false, 550, 800),
         ] {
             let field = || Some(mostra("1", SITE, Some(&campo()), &[]));
-            let (shared, tela, _sock, seen) = vista(&format!("keeps-{name}"), field()).await;
+            let (shared, tela, _sock, seen) = vista_de("google-chrome", &format!("keeps-{name}"), field()).await;
             let button = |has: bool| Some(mostra("1", SITE, Some(&botao()).filter(|_| has), &["/caixa"]));
             LETTERS.set(Some(Box::new(|| Some(2))));
             let at: Rc<RefCell<std::collections::HashMap<Exit, Instant>>> = Rc::default();

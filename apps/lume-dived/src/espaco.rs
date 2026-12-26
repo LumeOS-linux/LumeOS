@@ -15,7 +15,7 @@ use lume_dive_core::keys;
 use lume_wm::{DiveInputOp, WmState, WmWindow};
 use tokio::sync::Mutex;
 
-use crate::actions;
+use crate::{actions, cursor};
 use crate::daemon::{SharedState, app_of_lumeos};
 use crate::direct::SCREEN;
 use crate::pergunta::{Act, acts_of, as_shortcuts, runs_commands};
@@ -47,6 +47,10 @@ const NO_PAGE: &str = "não foi feito: this window of the browser tells the Dive
      In a box to open, save or print the user has to write the name. A browser that was open for long has to be closed and opened again. Tell the user so with say, and stop";
 /// What the user reads when the model insists on that.
 const SAYS_NO_PAGE: &str = "Não escrevi: esta janela do navegador não me mostra uma página. Se é a caixa de abrir, salvar ou imprimir, escreva você o nome. Se é uma página, feche o navegador por completo, abra-o e peça de novo.";
+/// The same for a field that does not say where its caret is, see `cursor.rs`.
+const NO_CARET: &str = "não foi feito: the field with the keyboard does not let the Dive read what stands before its caret, so a text with a space does not go there, in whole or in parts. Nothing was typed. \
+     If it was no field that has the keyboard, click in one first. Otherwise tell the user so with say, and stop";
+const SAYS_NO_CARET: &str = "Não escrevi: não consigo ler este campo, e um espaço podia apertar um botão sem eu ver. Escreva você neste campo.";
 pub(crate) const NO_LAUNCHER: &str = "não foi feito: no letter goes to the bar, the switcher or a launcher that the Dive did not open for this task. Nothing was typed there. To open an app write open \"Name\", or press super+space first";
 /// The shortcut closes one that is open, and a letter that was for it would go into the window behind it.
 const NOT_THERE: &str = "não foi feito: the launcher that was to take this did not come up, or it is closed, and nothing was chosen in it. Nothing was typed. Look at the new picture. To open an app write open \"Name\". To write in the window that is there, click in its field first";
@@ -65,6 +69,9 @@ pub(crate) fn says(why: &str) -> Option<String> {
     }
     if why.contains(NO_PAGE) {
         return Some(SAYS_NO_PAGE.into());
+    }
+    if why.contains(NO_CARET) {
+        return Some(SAYS_NO_CARET.into());
     }
     let (_, app) = why.split_once(NO_SPACE)?;
     Some(format!("Não escrevi nada em {}: ali um espaço pode apertar um botão que abra a meio. Escrevo frases no navegador, no Editor e no lançador; se houver o mesmo serviço numa página, peça para abri-la no navegador.", app.trim()))
@@ -102,7 +109,8 @@ pub(crate) async fn confere(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> 
         return Ok(());
     }
     if actions::is_browser(&window.app_id) && browses(&client, window, &wm).await {
-        return Ok(());
+        // A key by itself is asked about as such.
+        return if is_a_key || cursor::tells(&client, window, &wm).await { Ok(()) } else { Err(NO_CARET.into()) };
     }
     if is_a_key && client.olha(window, &wm).await.is_some_and(|olhar| olhar.campo().is_none()) {
         // It is told of no field, so this is a key like any other, and asked about as ever.

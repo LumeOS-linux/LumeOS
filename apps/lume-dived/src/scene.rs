@@ -1782,6 +1782,52 @@ impl SceneClient {
         tokio::time::timeout(MOVES_IN, looks).await.ok().flatten().unwrap_or(false)
     }
 
+    /// Whether anybody may be asked where a caret is: most tests have no app.
+    pub(crate) async fn tells_of_carets(&self) -> bool {
+        #[cfg(test)]
+        if !self.has_app().await {
+            return tests::CURSOR.with_borrow(Option::is_some);
+        }
+        true
+    }
+
+    /// The caret in that field, with the few letters before it, in each part that it is in: a paragraph, and what holds that. Where something is
+    /// selected, as what a bar adds to what is typed, it is where that begins. Nothing of a password, and nothing where the field does not tell.
+    pub(crate) async fn before_the_caret(&self, olhar: &Olhar) -> Vec<Caret> {
+        const MOST: usize = 1000;
+        const LETTERS: i32 = 16;
+        let Some((field, _)) = olhar.campo().filter(|_| olhar.foco.iter().all(|has| has.role != ROLE_PASSWORD)) else { return Vec::new() };
+        #[cfg(test)]
+        if let Some(says) = tests::CURSOR.with_borrow(|says| says.as_ref().map(|says| says())) {
+            return says.map(|(caret, says)| Caret { obj: field, caret, says }).into_iter().collect();
+        }
+        let Ok(conn) = self.connection().await else { return Vec::new() };
+        let conn = &conn;
+        let (mut level, mut read, mut all) = (vec![field], 0, Vec::new());
+        while !level.is_empty() && read < MOST {
+            read += level.len();
+            let looks = level.into_iter().map(|obj| async move {
+                let selection = async { call(conn, &obj, TEXT, "GetSelection", &(0i32,)).await?.body().deserialize::<(i32, i32)>().ok() };
+                let (caret, selected, kids) = tokio::join!(number(conn, &obj, "CaretOffset"), selection, call(conn, &obj, ACCESSIBLE, "GetChildren", &()));
+                let caret = caret.filter(|caret| *caret >= 0);
+                let at = caret.map(|caret| selected.filter(|(from, to)| *from >= 0 && from < to).map_or(caret, |(from, _)| from));
+                let says = match at {
+                    Some(at @ 1..) => call(conn, &obj, TEXT, "GetText", &((at - LETTERS).max(0), at)).await.and_then(|says| says.body().deserialize::<String>().ok()),
+                    Some(_) => Some(String::new()),
+                    None => None,
+                };
+                let kids = kids.and_then(|kids| kids.body().deserialize::<Vec<(String, OwnedObjectPath)>>().ok());
+                (at.zip(says).map(|(caret, says)| Caret { obj, caret, says }), kids)
+            });
+            let answers = join_all(looks).await;
+            // What holds the part with the caret has it as well. The field itself may not say so.
+            let is_first = read == 1;
+            level = answers.iter().filter(|(caret, _)| caret.is_some() || is_first).filter_map(|(_, kids)| kids.clone()).flat_map(to_refs).collect();
+            all.extend(answers.into_iter().filter_map(|(caret, _)| caret));
+        }
+        all
+    }
+
     pub(crate) async fn letters_of(&self, obj: &ObjRef) -> Option<i32> {
         #[cfg(test)]
         if let Some(letters) = tests::LETTERS.with_borrow(|letters| letters.as_ref().map(|letters| letters())) {
@@ -3582,6 +3628,14 @@ pub fn scene_event(scene: &Scene, trigger: &str) -> Value {
     })
 }
 
+/// Where the caret is in a part of a field, and the letters right before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Caret {
+    pub(crate) obj: ObjRef,
+    pub(crate) caret: i32,
+    pub(crate) says: String,
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -3692,6 +3746,8 @@ pub(crate) mod tests {
         pub(crate) static BESIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Whether the caret goes to the end of the field in a test. Without it the bus is asked.
         pub(crate) static CARET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        /// Where the caret of the field is in a test and what is before it. Without it nobody asks, and a space comes up as in the Editor.
+        pub(crate) static CURSOR: std::cell::RefCell<Option<Box<dyn Fn() -> Option<(i32, String)>>>> = const { std::cell::RefCell::new(None) };
         /// What the field with the keyboard holds in a test. Without it the bus is asked.
         pub(crate) static SAYS: std::cell::RefCell<Option<Box<dyn Fn() -> Option<String>>>> = const { std::cell::RefCell::new(None) };
     }

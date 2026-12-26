@@ -17,6 +17,7 @@ mod capture;
 mod cena;
 mod confirm;
 mod continua;
+mod cursor;
 mod daemon;
 mod deal;
 mod direct;

@@ -22,7 +22,7 @@ use crate::scene::{Element, Olhar, SceneClient};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
 use crate::worker_pool::WarmWorkerPool;
-use crate::{doing, escrito, espaco, porta, refusal, sistema, tecla, trace, trava};
+use crate::{cursor::Cursor, doing, escrito, espaco, porta, refusal, sistema, tecla, trace, trava};
 
 /// After this many rounds the user reads that it still goes on, and again each time as many went by.
 const TELLS_EVERY: usize = 25;
@@ -694,6 +694,7 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
     // One for all of it.
     let mut passe: Option<Arc<Passe>> = None;
     let mut entram: Option<tecla::Entram> = None;
+    let mut cursor: Option<Cursor> = None;
     // What closed may have opened something, and what is in front then has none of these letters.
     let broke_off = |at: usize, window: Option<&str>, why: &str| {
         let place = if window == Some(SCREEN) { TO_THE_LAUNCHER } else { "" };
@@ -719,6 +720,9 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
         }
         // A space that a button got presses it once the key comes up. So it goes down, and comes up when it is known where it went.
         let is_space = !is_of_a_scene && letters[at] == ' ';
+        if let Some(cursor) = cursor.as_mut().filter(|_| is_space && at > 0) {
+            cursor.looks().await;
+        }
         let (ops, count) = if is_space { (vec![space(true)], 1) } else { piece(&letters[at..], together) };
         if !is_of_a_scene && at > 0 && matches!(letters[at], '\n' | '\t') {
             // Such a key does what it does when it goes down. The letters before it may have opened something that nobody tells of yet.
@@ -755,8 +759,9 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
         let went = match to {
             Ok(to) => match &passe {
                 Some(passe) => first_of(shared, ops, to, if is_of_a_scene { De::TextoDaCena(passe) } else { De::Texto(passe) }).await,
-                None => first_part(shared, text, ops, to, is_of_a_scene).await.map(|(id, one, all)| {
-                    entram = all;
+                None => first_part(shared, text, ops, to, is_of_a_scene).await.map(|(id, one, (all, caret))| {
+                    (entram, cursor) = (all, caret);
+                    cursor.iter_mut().for_each(|cursor| cursor.is_a_race = wpm.is_some());
                     let one = Arc::new(one);
                     race.iter_mut().for_each(|race| race.passe = Some(Arc::clone(&one)));
                     passe = Some(one);
@@ -783,7 +788,7 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
             }
         }
         if let (true, Some(one), Some(id)) = (is_space, &passe, &window)
-            && let Err(why) = lets_go_of_the_space(shared, one, id, entram.as_mut(), Instant::now()).await
+            && let Err(why) = lets_go_of_the_space(shared, one, id, entram.as_mut(), cursor.as_mut().map(|cursor| (cursor, &letters[..at])), Instant::now()).await
         {
             (record.end, record.error) = ("refused", Some(why.clone()));
             let mut st = shared.lock().await;
@@ -795,6 +800,9 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
         if !is_of_a_scene {
             escrito::foram(shared, &letters[at..at + count]).await;
         }
+        if let Some(cursor) = cursor.as_mut().filter(|_| matches!(letters[at], '\n' | '\t')) {
+            cursor.forgets();
+        }
         at += count;
         record.sent += count;
         record.last = Some(record.began.elapsed());
@@ -803,6 +811,9 @@ pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Opt
             match race.takes_back(shared, &letters, at, window.as_deref().unwrap_or_default()).await {
                 Ok(from) => {
                     record.again += 1;
+                    if let Some(cursor) = &mut cursor {
+                        cursor.forgets();
+                    }
                     escrito::mexeu(&mut *shared.lock().await);
                     at = from;
                     start = Instant::now().checked_sub(gaps(at)).unwrap_or_else(Instant::now);
@@ -846,6 +857,9 @@ const DOWN_FOR: Duration = Duration::from_millis(150);
 /// How long after a Tab the button may still say that it has the keyboard.
 const GOES_ON_IN: Duration = Duration::from_millis(30);
 const TOO_SLOW: &str = "the window did not say in time what it shows now";
+/// How long the space may be down until its field shows it, see `cursor.rs`.
+const SEEN_IN: Duration = Duration::from_millis(200);
+const NOT_SEEN: &str = "the field did not show the space in time";
 
 /// Off what may have got a space, before the key comes up.
 pub(crate) fn off_the_space() -> [DiveInputOp; 2] {
@@ -881,22 +895,48 @@ pub(crate) fn touches_the_space(ops: &[DiveInputOp]) -> Option<bool> {
     })
 }
 
-/// The space that went down at `sent` comes up. Where the field does not show it, the window has to be as it was. If it is not, the space may
-/// be on a button that nobody saw: the keyboard goes on to the next thing first, and that one the key does not press.
-async fn lets_go_of_the_space(shared: &Arc<Mutex<SharedState>>, passe: &Passe, id: &str, entram: Option<&mut tecla::Entram>, sent: Instant) -> Result<(), String> {
-    let is_in = match entram {
-        Some(all) => all.um(sent).await,
-        None => false,
-    };
-    let stands = if is_in {
-        Ok(())
+/// Whether the space that went down at `sent` may come up, as the field shows it behind the letters `before`. The window is looked at once
+/// meanwhile, as something that is seen there ends it sooner. That it looks the same is no answer: so does a page that stands still.
+async fn is_seen(cursor: &mut Cursor, before: &[char], sent: Instant, looks: impl Future<Output = Result<(), String>>) -> Result<(), String> {
+    let by = sent + SEEN_IN;
+    let mut looks = Some(looks);
+    loop {
+        if tokio::time::timeout_at(by.into(), cursor.shows_it(before)).await == Ok(true) {
+            return Ok(());
+        }
+        if sent.elapsed() >= SHOWS_UP_LATE
+            && let Some(looks) = looks.take()
+            && let Ok(went) = tokio::time::timeout_at(by.into(), looks).await
+        {
+            went?;
+        }
+        if Instant::now() >= by {
+            return Err(NOT_SEEN.into());
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// The space that went down at `sent` comes up. In a browser its field has to show it. Elsewhere, where the field does not, the window has to be
+/// as it was. If it is not, the space may be on a button that nobody saw: the keyboard goes on to the next thing first, and that one the key does
+/// not press. `cursor`: with the letters before the space.
+async fn lets_go_of_the_space(
+    shared: &Arc<Mutex<SharedState>>, passe: &Passe, id: &str, entram: Option<&mut tecla::Entram>, cursor: Option<(&mut Cursor, &[char])>, sent: Instant,
+) -> Result<(), String> {
+    let presas = shared.lock().await.presas.clone();
+    let vai = Vai::Entrada { ops: &[DiveInputOp::TypeText { text: " ".into() }], presas: &presas, janela: id };
+    let looks = trava::deixa(shared, &vai, De::Texto(passe));
+    let (by, stands) = if let Some((cursor, before)) = cursor {
+        ("caret", is_seen(cursor, before, sent, looks).await)
+    } else if let Some(all) = entram
+        && all.um(sent).await
+    {
+        ("count", Ok(()))
     } else {
         // An app that tells nothing of itself says so no better later on.
         let tells = shared.lock().await.visto.as_ref().and_then(trava::Visto::olhar).is_some();
         tokio::time::sleep_until((sent + if tells { SHOWS_UP_LATE } else { SHOWS_UP }).into()).await;
-        let presas = shared.lock().await.presas.clone();
-        let vai = Vai::Entrada { ops: &[DiveInputOp::TypeText { text: " ".into() }], presas: &presas, janela: id };
-        tokio::time::timeout_at((sent + DOWN_FOR).into(), trava::deixa(shared, &vai, De::Texto(passe))).await.unwrap_or_else(|_| Err(TOO_SLOW.into()))
+        ("window", tokio::time::timeout_at((sent + DOWN_FOR).into(), looks).await.unwrap_or_else(|_| Err(TOO_SLOW.into())))
     };
     let goes = async |ops: Vec<DiveInputOp>| first_of(shared, ops, vec![id.to_string()], De::Larga(passe)).await;
     let [tab, up] = off_the_space();
@@ -918,6 +958,8 @@ async fn lets_go_of_the_space(shared: &Arc<Mutex<SharedState>>, passe: &Passe, i
             tabbed.and(went)
         }
     };
+    // Of what stands in the field nothing is told.
+    trace::emit("direct.space", json!({ "by": by, "came": stands.is_ok(), "unseen": stands.as_ref().is_err_and(|why| why == NOT_SEEN), "down_ms": sent.elapsed().as_millis() as u64 }));
     stands.map_err(|why| format!("{SPACE_AWAY}{}: {why}", if is_kept { SPACE_KEPT } else { "" }))?;
     went.map(|_| ())
 }
@@ -931,7 +973,10 @@ const SPACE_KEPT: &str = ", which kept the keyboard";
 
 /// What the user reads when `why` ends the task.
 pub(crate) fn ends_with(why: &str) -> Option<&'static str> {
-    why.contains(SPACE_AWAY).then_some(if why.contains(SPACE_KEPT) {
+    why.contains(SPACE_AWAY).then_some(if why.contains(NOT_SEEN) {
+        // Whether there was a box at all nobody knows.
+        "Parei: não sei se o último espaço entrou no texto. Se um aviso tinha acabado de abrir, ele pode ter sido aceito. Confira na tela."
+    } else if why.contains(SPACE_KEPT) {
         "Parei, mas não consegui tirar o teclado do aviso que abriu; ele pode ter sido aceito. Confira na tela."
     } else if why.contains(TOO_SLOW) {
         "Parei: a janela demorou a responder enquanto eu escrevia, e não sei onde caíram as últimas letras. Confira na tela."
@@ -941,16 +986,22 @@ pub(crate) fn ends_with(why: &str) -> Option<&'static str> {
 }
 
 /// The first part of `text`, and which window took it, with the pass for the rest.
-async fn first_part(shared: &Arc<Mutex<SharedState>>, text: &str, ops: Vec<DiveInputOp>, windows: Vec<String>, is_of_a_scene: bool) -> Result<(String, Passe, Option<tecla::Entram>), String> {
+async fn first_part(shared: &Arc<Mutex<SharedState>>, text: &str, ops: Vec<DiveInputOp>, windows: Vec<String>, is_of_a_scene: bool) -> Result<(String, Passe, (Option<tecla::Entram>, Option<Cursor>)), String> {
     let mut went = Err(NOBODY_THERE.to_string());
     for id in windows {
         let presas = shared.lock().await.presas.clone();
         let vai = if is_of_a_scene { Vai::Cena { janela: &id } } else { Vai::Texto { tudo: text, presas: &presas, janela: &id } };
         let passe = porta::passes(shared, &vai).await?;
-        // One asks how many letters the field holds, and the other which.
-        let entram = if is_of_a_scene { None } else { tokio::join!(tecla::escreve(shared), escrito::comeca(shared)).0 };
+        // One asks how many letters the field holds, one which, and one where its caret is.
+        let reads = if is_of_a_scene {
+            (None, None)
+        } else {
+            let cursor = async { if text.contains(' ') { Cursor::de(shared, &id).await } else { None } };
+            let (entram, (), cursor) = tokio::join!(tecla::escreve(shared), escrito::comeca(shared), cursor);
+            (entram, cursor)
+        };
         let (sent, elsewhere) = daemon::send_direct(shared, ops.clone(), &id, &passe, if is_of_a_scene { De::TextoDaCena(&passe) } else { De::Texto(&passe) }).await;
-        went = sent.map(|()| (id, passe, entram));
+        went = sent.map(|()| (id, passe, reads));
         if !elsewhere {
             break;
         }
