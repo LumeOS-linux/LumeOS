@@ -125,6 +125,17 @@ pub(crate) async fn antes(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena:
     .await
 }
 
+/// Whether to let go of a drag at `ponto` would be asked about only because nobody tells what is there, as with a stroke on a board that
+/// this Dive does not know.
+pub(crate) async fn nao_se_sabe(shared: &Arc<Mutex<SharedState>>, ponto: (f64, f64), janela: &str) -> bool {
+    let when = shared.lock().await.config.asks;
+    if when == When::Never {
+        return false;
+    }
+    let seen = Seen::of(shared, janela, None).await.kept_out(when == When::AlwaysNeverTerminal);
+    seen.may_reach().is_ok() && seen.drop_on(ponto).await.is_some_and(|name| name.trim().is_empty())
+}
+
 /// Before a drag that went out step by step lets go at `ponto`, where the button is still down and nobody can be asked: an `Err` says that
 /// it needs a yes. Then the porta sends Esc, lets go and refuses.
 pub(crate) async fn solta(shared: &Arc<Mutex<SharedState>>, ponto: (f64, f64), janela: &str) -> Result<(), String> {

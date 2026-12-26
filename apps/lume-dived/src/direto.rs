@@ -916,6 +916,9 @@ fn is_full_screen(wm: &WmState) -> bool {
 /// The model heard it too, and drew nothing next to what is there.
 const TAKEN: &str = "Não desenhei: o quadro parece já ter algo, um desenho ou a grade, e não consegui desenhar ao lado. Abra um quadro vazio, sem grade, e peça de novo.";
 
+/// The tenth question about a stroke helps nobody.
+const NO_BOARD: &str = "Ainda não sei desenhar neste programa, e parei antes do primeiro traço. No Excalidraw, pelo navegador, eu consigo.";
+
 /// Maximizes the window `id`. Once: the same double click takes a maximized one back. When it grew, it waits until the window and the
 /// screen are at rest, for the model takes its places from the picture that comes next.
 async fn gives_room(shared: &Arc<Mutex<SharedState>>, id: &str, at: (f64, f64)) {
@@ -1207,9 +1210,33 @@ struct Round {
     of_scene: Vec<String>,
     /// Those of the scene of this request that is on the board already, all of it: one that comes again is left out, and nothing failed.
     drawn: HashSet<String>,
+    /// The request is to make a drawing.
+    to_draw: bool,
+    /// The request ends here, and the user reads this.
+    cannot: Option<&'static str>,
 }
 
 impl Round {
+    /// Whether the user would be asked about the stroke `act` for no more than that nobody tells what is under it. That is so with each
+    /// stroke of a drawing by hand, and then the first one is not begun. After a scene that was drawn it is one of the little that is left.
+    async fn is_a_blind_stroke(&self, shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &Hands, scale: Scale) -> bool {
+        let of = |&(x, y): &(i64, i64)| scale.screen((x as f64, y as f64));
+        let (from, to) = match act {
+            _ if !self.to_draw || !self.drawn.is_empty() => return false,
+            Act::Drag { x1, y1, x2, y2 } => (of(&(*x1, *y1)), of(&(*x2, *y2))),
+            Act::Path { points } => (points.first().and_then(of), points.last().and_then(of)),
+            Act::HoldMouse { .. } => (hands.at, hands.at),
+            _ => return false,
+        };
+        let Some((from, to)) = from.zip(to) else { return false };
+        refresh_windows(shared).await;
+        let window = direct::aims(&shared.lock().await.wm_state, Some(from)).into_iter().next();
+        match window {
+            Some(window) => crate::pergunta::nao_se_sabe(shared, to, &window).await,
+            None => false,
+        }
+    }
+
     /// The lines after this one are for what was opened since `at`, if anything was.
     async fn waits_for(&mut self, shared: &Arc<Mutex<SharedState>>, (before, pages): (WmState, HashMap<String, String>), at: Instant) {
         if let Some(app) = shared.lock().await.opened_since(at) {
@@ -1440,7 +1467,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             format!("{picture}Windows:\n{}{}{earlier}{before}{noted}{takes}{told}Task: {request}", look.windows, elements(look.scene.as_deref(), scale))
         };
         let mut again = false;
-        let mut this = Round { drawn: drawn.clone(), is_taken, ..Round::default() };
+        let mut this = Round { drawn: drawn.clone(), is_taken, to_draw: is_to_draw(request), ..Round::default() };
         let mut spent = Spent::default();
         // Told at once, and then it gets the few seconds that a tunnel takes to come back.
         if !crate::session::keyper_takes_calls().await {
@@ -1519,7 +1546,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 drop(_time);
                 quiet.lock().unwrap().begins();
                 heard = Instant::now();
-                if undone.is_none() && this.is_over() {
+                if undone.is_none() && this.is_over() || this.cannot.is_some() {
                     // Nothing that comes after it counts.
                     break;
                 }
@@ -1535,7 +1562,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                     break Some(Err(NO_ANSWER.into()));
                 }
                 again = true;
-                this = Round { drawn: drawn.clone(), ..Round::default() };
+                this = Round { drawn: drawn.clone(), is_taken, to_draw: is_to_draw(request), ..Round::default() };
                 doing::waits(shared, ASKS_AGAIN).await;
                 now = match Talk::take(config).await {
                     Ok(talk) => talk,
@@ -1567,6 +1594,9 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 "failed": this.broken.is_some(), "let_go": this.let_go.is_some(), "done": this.done.is_some(), "end": failed.as_deref().map(refusal::class),
             }),
         );
+        if let Some(why) = this.cannot {
+            return ended(false, why);
+        }
         moving.follows(this.broken.as_deref(), !this.ran.is_empty(), this.keyed);
         history.append(&mut this.ran.clone());
         of_scene.append(&mut this.of_scene);
@@ -1762,6 +1792,11 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
     // Nothing else goes to the app while a scene is drawn: it is safe only as long as the view stays where it is.
     if cena.as_ref().is_some_and(Cena::began) {
         this.skipped += 1;
+        return;
+    }
+    if this.is_a_blind_stroke(shared, &line.act, hands, scale).await {
+        this.broken = Some(format!("{:?} failed: não foi feito: {}", line.said, if cena.is_some() { "this board takes a scene: draw with the lines of a scene, and not stroke by stroke" } else { "nobody can draw here" }));
+        this.cannot = Some(if this.is_taken { TAKEN } else { NO_BOARD }).filter(|_| cena.is_none());
         return;
     }
     if let Some(shown) = shown(&line.act, scene) {
@@ -3010,6 +3045,51 @@ pub(crate) mod tests {
         // On a place that takes nothing away it is dropped where it was brought.
         let (at, asked) = ends_with("move 60 155\nrelease mouse").await;
         assert!((at - 310.0).abs() < 1.0 && !asked.contains("needs the user's yes"), "{at}: {asked}");
+    }
+
+    /// Where a drawing by hand would be one question after another, not one stroke begins and nobody is asked.
+    #[tokio::test]
+    async fn a_drawing_by_hand_where_nobody_tells_what_is_there_ends_before_its_first_stroke() {
+        use crate::scene::{Element, tests::element};
+        const PATH: &str = "path 60 55 90 80 60 105";
+        const STEPS: &str = "move 60 55\nhold mouse\nmove 60 105\nrelease mouse";
+        let item = |name: &str| Element { role: "item", ..element(name, 100.0, 200.0, false) };
+        let blank = || Scene::empty(1, None, "");
+        for (name, request, reply, there, never, ends_so) in [
+            ("untold", "desenha um gato", PATH, blank(), false, true),
+            ("drag", "desenha um gato", "drag 60 55 60 105", blank(), false, true),
+            ("steps", "desenha um gato", STEPS, blank(), false, true),
+            // An app that tells of itself, but not of its board.
+            ("nameless", "desenha um gato", PATH, Scene { elements: vec![item("")], ..blank() }, false, true),
+            ("named", "desenha um gato", PATH, Scene { elements: vec![item("Lixeira")], ..blank() }, false, false),
+            ("no-drawing", "arrasta a foto", PATH, blank(), false, false),
+            ("asks-never", "desenha um gato", PATH, blank(), true, false),
+        ] {
+            let name = format!("by-hand-{name}");
+            let reply = format!("{reply}\n");
+            let (cli, mind) = direct::tests::writes(&name, &[&[reply.as_str()], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, request, mind).await;
+            let mut cards = crate::confirm::tests::cards(&*shared.lock().await);
+            if !never {
+                shared.lock().await.config.asks = lume_dive_core::config::Asks::Always;
+            }
+            crate::actions::tests::describe_screen(Some(Scene { window_id: "1".into(), ..there }));
+            let stop = task.abort_handle();
+            let ended = tokio::select! {
+                ended = ends(&shared, task) => Some(ended),
+                // The question of ever, which nobody answers here.
+                Some(_) = cards.recv() => None,
+            };
+            stop.abort();
+            crate::actions::tests::describe_screen(None);
+            let pressed = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").any(|r| r["ops"].to_string().contains("pointer_button"));
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap().lines().filter(|line| !line.is_empty()).count();
+            match ended {
+                Some((_, ok, summary)) if ends_so => assert_eq!((ok, summary.as_str(), asked, pressed), (false, NO_BOARD, 1, false), "{name}"),
+                Some((.., summary)) => assert!(never && pressed && summary != NO_BOARD, "{name}: {summary}"),
+                None => assert!(!ends_so && !never && !pressed, "{name}: a question"),
+            }
+        }
     }
 
     fn private(app_id: &str, title: &str) -> WmWindow {
