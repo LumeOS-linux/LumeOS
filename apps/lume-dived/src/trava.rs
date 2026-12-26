@@ -58,12 +58,29 @@ pub(crate) enum Mudou {
     Caixa,
     Foco,
     Alvo,
+    /// The same where nothing of the list is, by the picture.
+    Lugar,
     Calado,
     /// The picture of an app that tells nothing of itself.
     Imagem,
     /// Letters are commands with the key that is held.
     Presa,
     NuncaVisto,
+}
+
+const OTHER_LOOKS: &str = "the window does not look as in your picture, and its app tells nothing of itself";
+const OTHER_PLACE: &str = "it does not look as in your picture any more in that place";
+
+/// What went on moving. A video, a clock or a game never looks as in the picture that the model wrote for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mexe {
+    Janela,
+    Lugar,
+}
+
+/// Whether `why` is that something looks other than in the picture, and nothing else is known to have changed.
+pub(crate) fn mexe(why: &str) -> Option<Mexe> {
+    if why.contains(OTHER_LOOKS) { Some(Mexe::Janela) } else { why.contains(OTHER_PLACE).then_some(Mexe::Lugar) }
 }
 
 impl Mudou {
@@ -75,6 +92,7 @@ impl Mudou {
             Self::Caixa => "box",
             Self::Foco => "keyboard",
             Self::Alvo => "target",
+            Self::Lugar => "place",
             Self::Calado => "not_told",
             Self::Imagem => "picture",
             Self::Presa => "held_key",
@@ -90,8 +108,9 @@ impl Mudou {
             Self::Caixa => "a box or a menu came up after your picture",
             Self::Foco => "the keyboard is somewhere else than in your picture",
             Self::Alvo => "what is there now is not what your picture has in that place",
+            Self::Lugar => OTHER_PLACE,
             Self::Calado => "the app does not tell any more what it shows",
-            Self::Imagem => "the window does not look as in your picture, and its app tells nothing of itself",
+            Self::Imagem => OTHER_LOOKS,
             Self::Presa => "a key is held down that makes commands of the letters: release it first, and for a shortcut use press",
             Self::NuncaVisto => "there is no picture that it was written for",
         };
@@ -365,7 +384,7 @@ async fn compara(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, de: De<'_>) ->
         };
     }
     // Nothing of the list is there, so the picture has to tell.
-    parece(shared, foto, Mudou::Alvo, |was, now| was.is_alike_around(now, at)).await
+    parece(shared, foto, Mudou::Lugar, |was, now| was.is_alike_around(now, at)).await
 }
 
 /// Whether the screen looks as in the picture, by `is`.
