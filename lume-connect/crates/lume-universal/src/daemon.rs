@@ -10,6 +10,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -106,7 +108,7 @@ fn check_comp_peer(stream: &UnixStream, extra: &[PathBuf]) -> Result<(), String>
         return Err(format!("peer uid {} is not ours", cred.uid()));
     }
     let pid = cred.pid().ok_or("peer pid unknown")?;
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|e| e.to_string())?;
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|e| format!("cannot see which program it is: {e}"))?;
     if comp_exe_allowed(&exe, extra) {
         Ok(())
     } else {
@@ -122,6 +124,37 @@ fn comp_exe_allowed(exe: &std::path::Path, extra: &[PathBuf]) -> bool {
     let raw = exe.as_os_str().as_bytes();
     let exe = std::path::Path::new(std::ffi::OsStr::from_bytes(raw.strip_suffix(b" (deleted)").unwrap_or(raw)));
     extra.iter().any(|e| e == exe) || exe.file_name().is_some_and(|n| n == "lume-comp")
+}
+
+/// The compositor refused by [`check_comp_peer`], until one is accepted: it is asked again every
+/// [`COMP_RETRY`], and the user is told once for each reason.
+struct CompRefused {
+    why: String,
+    /// In a row, for that reason.
+    times: u32,
+    told: Arc<AtomicBool>,
+}
+
+/// One alone is not told: a compositor on its way out can look like it.
+const REFUSED_BEFORE_TOLD: u32 = 2;
+
+/// Counts a refusal; `tell` shows the text, and takes the flag back if it could not (at login the
+/// notifications may come up later than this): the next refusal tries again.
+fn comp_refused(last: &mut Option<CompRefused>, why: &str, tell: fn(String, Arc<AtomicBool>)) {
+    if last.as_ref().is_none_or(|l| l.why != why) {
+        *last = Some(CompRefused { why: why.to_string(), times: 0, told: Arc::default() });
+    }
+    let Some(l) = last else { return };
+    l.times = l.times.saturating_add(1);
+    if l.times >= REFUSED_BEFORE_TOLD && !l.told.swap(true, Ordering::Relaxed) {
+        tell(refused_text(why), l.told.clone());
+    }
+}
+
+fn refused_text(why: &str) -> String {
+    format!(
+        "The mouse and the keyboard cannot go to your devices: Lume did not trust the desktop it found ({why}). Sign out and in again; if it goes on, it needs fixing."
+    )
 }
 
 enum Internal {
@@ -428,6 +461,9 @@ struct Daemon {
     comp_gen: u64,
     comp_retry: Option<Instant>,
     comp_lost: bool,
+    comp_refused: Option<CompRefused>,
+    /// Shows a refusal. Another one only in tests.
+    tell_refused: fn(String, Arc<AtomicBool>),
     devs: HashMap<String, Dev>,
     lives: u64,
     on_cable: Vec<UsbDevice>,
@@ -622,6 +658,8 @@ impl Daemon {
             comp_gen: 0,
             comp_retry: None,
             comp_lost: false,
+            comp_refused: None,
+            tell_refused: notify_refused,
             devs: HashMap::new(),
             lives: 0,
             on_cable: Vec::new(),
@@ -1428,6 +1466,7 @@ impl Daemon {
                 Ok(()) => Ok(stream),
                 Err(why) => {
                     warn!(why, "refusing the compositor socket");
+                    comp_refused(&mut self.comp_refused, &why, self.tell_refused);
                     Err(())
                 }
             },
@@ -1436,6 +1475,7 @@ impl Daemon {
         match stream {
             Ok(stream) => {
                 self.comp_retry = None;
+                self.comp_refused = None;
                 self.comp_gen += 1;
                 let gen_ = self.comp_gen;
                 let (mut r, w) = stream.into_split();
@@ -2559,12 +2599,26 @@ fn notify_no_overlay(device: &str) {
     ));
 }
 
-fn notify(text: &str) {
-    let _ = std::process::Command::new("notify-send")
-        .args(["-a", "Lume", "-i", "phone", "Lume", text])
+fn notify_command(text: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("notify-send");
+    cmd.args(["-a", "Lume", "-i", "phone", "Lume", text])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd
+}
+
+/// For [`comp_refused`]: not shown, `told` is taken back.
+fn notify_refused(text: String, told: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        if !notify_command(&text).status().is_ok_and(|s| s.success()) {
+            told.store(false, Ordering::Relaxed);
+        }
+    });
+}
+
+fn notify(text: &str) {
+    let _ = notify_command(text)
         .spawn()
         .map(|mut c| std::thread::spawn(move || c.wait()));
 }
@@ -2735,6 +2789,57 @@ mod tests {
         let (a, _b) = UnixStream::pair().unwrap();
         assert!(check_comp_peer(&a, &[]).is_err());
         assert!(check_comp_peer(&a, &[std::env::current_exe().unwrap()]).is_ok());
+    }
+
+    /// A compositor that is refused is told to the user: not the first time, once for each reason,
+    /// again if the notice did not show, and anew after one was accepted.
+    #[test]
+    fn a_refusal_is_told_once_for_each_reason() {
+        static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        fn shown(text: String, _: Arc<AtomicBool>) {
+            TOLD.lock().unwrap().push(text);
+        }
+        fn not_shown(text: String, told: Arc<AtomicBool>) {
+            shown(text, told.clone());
+            told.store(false, Ordering::Relaxed);
+        }
+        let n = || TOLD.lock().unwrap().len();
+        let mut last = None;
+        comp_refused(&mut last, "denied", not_shown);
+        assert_eq!(n(), 0);
+        comp_refused(&mut last, "denied", not_shown);
+        comp_refused(&mut last, "denied", shown);
+        assert_eq!(n(), 2, "not shown: tried again");
+        for _ in 0..50 {
+            comp_refused(&mut last, "denied", shown);
+        }
+        assert_eq!(n(), 2);
+        comp_refused(&mut last, "another", shown);
+        assert_eq!(n(), 2);
+        comp_refused(&mut last, "another", shown);
+        assert_eq!(n(), 3);
+        assert!(TOLD.lock().unwrap()[0].contains("(denied)") && TOLD.lock().unwrap()[2].contains("(another)"));
+    }
+
+    /// The same through the socket, by a program that is not `lume-comp`: this test.
+    #[tokio::test]
+    async fn the_daemon_tells_that_it_refuses_the_compositor() {
+        static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let (mut d, path, _rx) = unit_daemon("refused", r#"{"devices":[]}"#);
+        d.tell_refused = |_, _| {
+            TOLD.fetch_add(1, Ordering::Relaxed);
+        };
+        d.opts.comp_socket = path.with_file_name("comp.sock");
+        let _ = std::fs::remove_file(&d.opts.comp_socket);
+        let _listener = tokio::net::UnixListener::bind(&d.opts.comp_socket).unwrap();
+        for told in [0, 1, 1] {
+            d.ensure_comp().await;
+            assert!(d.comp.is_none() && d.comp_retry.is_some());
+            assert_eq!(TOLD.load(Ordering::Relaxed), told);
+        }
+        d.opts.comp_exes = vec![std::env::current_exe().unwrap()];
+        d.ensure_comp().await;
+        assert!(d.comp.is_some() && d.comp_refused.is_none(), "accepted: what was refused is over");
     }
 
     /// The whole desktop path with a fake `adb` (shell script) and a fake
