@@ -855,8 +855,21 @@ async fn lets_go_of_the_space(shared: &Arc<Mutex<SharedState>>, passe: &Passe, i
         Err(_) => off_the_space(),
     };
     let went = first_of(shared, ops, vec![id.to_string()], De::Larga(passe)).await;
-    stands?;
+    stands.map_err(|why| format!("{SPACE_AWAY}: {why}"))?;
     went.map(|_| ())
+}
+
+/// For the model, and with it the task ends: where the next thing did not take the keyboard the key pressed what had it, and a box that closed
+/// with that is on no picture any more.
+const SPACE_AWAY: &str = "a space did not come to its field and may have pressed a button";
+
+/// What the user reads when `why` ends the task.
+pub(crate) fn ends_with(why: &str) -> Option<&'static str> {
+    why.contains(SPACE_AWAY).then_some(if why.contains(TOO_SLOW) {
+        "Parei: a janela demorou a responder enquanto eu escrevia, e não sei onde caíram as últimas letras. Confira na tela."
+    } else {
+        "Parei: abriu um aviso ou outra janela enquanto eu escrevia, e ele pode ter sido aceito. Algumas letras podem ter caído nele. Confira na tela."
+    })
 }
 
 /// The first part of `text`, and which window took it, with the pass for the rest.

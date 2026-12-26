@@ -1968,7 +1968,7 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
         }
     };
     // Every other act there would come to the same.
-    this.cannot = went.as_ref().err().and_then(|why| crate::pergunta::nobody_can(why).or(crate::escrito::acaba(why))).or(this.cannot);
+    this.cannot = went.as_ref().err().and_then(|why| crate::pergunta::nobody_can(why).or(crate::escrito::acaba(why)).or(direct::ends_with(why))).or(this.cannot);
     {
         // One that did not go out is none, and the last one that did is still the one before.
         let mut st = shared.lock().await;
@@ -3202,6 +3202,27 @@ pub(crate) mod tests {
             assert_eq!(sent, most, "{name}: {summary}");
             assert_eq!((ok, summary.contains("algumas letras podem ter caído nela")), (summary == "Enviei.", stops), "{name}: {summary}");
             assert_eq!(summary == PAGE_CHANGED, name.contains("talk"), "{name}: {summary}");
+        }
+    }
+
+    /// A box takes the space, is accepted with it and closes at once: the next picture shows nothing of it, and still nothing more is written.
+    #[tokio::test]
+    async fn a_box_that_the_space_closed_ends_the_task_all_the_same() {
+        use crate::scene::tests::{LETTERS, OLHAR, campo, mostra};
+        const SITE: Option<&str> = Some("https://chat.com/c/1");
+        for (name, closes) in [("closes", true), ("stays", false)] {
+            let name = format!("caixa-espaco-{name}");
+            let (_cli, mind) = direct::tests::writes(&name, &[&["type \"bo dia\"\n"], &["type \"mais isto\"\n"], &["done \"Escrevi.\"\n"]], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            let sent = Arc::clone(&seen);
+            let space = move |pressed: bool| direct::tests::sent(&sent).iter().any(|op| op["keysym"] == "space" && op["pressed"] == pressed);
+            LETTERS.set(Some(Box::new(|| Some(2))));
+            OLHAR.set(Some(Box::new(move |id| Some(if space(true) && !(closes && space(false)) { mostra(id, SITE, None, &["/aviso"]) } else { mostra(id, SITE, Some(&campo()), &[]) }))));
+            let (_, ok, summary) = ends(&shared, task).await;
+            (OLHAR.take(), LETTERS.take());
+            let text: String = direct::tests::sent(&seen).iter().filter_map(direct::tests::typed).collect();
+            assert_eq!((ok, text.as_str()), (false, "bo "), "{name}: {summary}");
+            assert!(summary.starts_with("Parei: abriu um aviso") && summary.contains("pode ter sido aceito"), "{name}: {summary}");
         }
     }
 
