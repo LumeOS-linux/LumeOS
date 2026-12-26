@@ -168,7 +168,7 @@ impl Admitted {
             return Err(if matches!(classify_dive_error(&err), DiveFailure::Refused(_)) { STOPPED } else { NOT_HEARD }.into());
         }
         self.brake.check()?;
-        Ok(Clear { brake: self.brake.clone(), at: Instant::now() })
+        Ok(Clear { brake: Some(self.brake.clone()), at: Instant::now() })
     }
 
     /// Asks the compositor for a window action of the turn. It hears of Esc twice before the Dive does, and turns down what
@@ -196,11 +196,17 @@ pub(crate) const CLEAR_FOR: Duration = Duration::from_millis(100);
 
 /// The turn went on a moment ago: what an app is opened with, and what the accessibility tree is asked for. It is for one act.
 pub(crate) struct Clear {
-    brake: Brake,
+    /// `None`: see [`Clear::to_leave`].
+    brake: Option<Brake>,
     at: Instant,
 }
 
 impl Clear {
+    /// For what [`leaves_the_space`] does once the task is over, and for nothing else: it takes the keyboard off a button.
+    pub(crate) fn to_leave() -> Self {
+        Self { brake: None, at: Instant::now() }
+    }
+
     /// Starts an app.
     pub(crate) fn start(self, cmd: &mut tokio::process::Command) -> Result<tokio::process::Child, String> {
         let gap = self.still_holds()?;
@@ -224,7 +230,7 @@ impl Clear {
 
     /// How old the answer is, while it counts.
     fn still_holds(&self) -> Result<Duration, String> {
-        self.brake.check()?;
+        self.brake.as_ref().map_or(Ok(()), Brake::check)?;
         let gap = self.at.elapsed();
         if gap <= CLEAR_FOR {
             return Ok(gap);
@@ -766,7 +772,7 @@ const AWAY_WITHIN: Duration = Duration::from_millis(100);
 /// whoever sent it was stopped, so the lease is given back before the connection closes.
 pub(crate) async fn leaves_the_space(mut lease: DiveLeaseClient, window: String) {
     let away = async {
-        let _ = lease.send_input_to(crate::direct::off_the_space(), &window).await;
+        let _ = lease.send_input_to(crate::direct::off_the_space().into(), &window).await;
         let _ = lease.release().await;
     };
     let _ = tokio::time::timeout(AWAY_WITHIN, away).await;

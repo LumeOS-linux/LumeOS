@@ -86,6 +86,11 @@ fn answer(call: &zbus::Message, all: &[Thing], searches: bool) -> zbus::Message 
         // What is in "/page/campo" says its name as its text.
         "GetText" if path.starts_with("/page/campo") && this.role != IMAGE => reply(h, &this.name),
         "GetExtents" => reply(h, &(this.at,)),
+        // To take the keyboard.
+        method if method.starts_with("Grab") => {
+            GRABBED.lock().unwrap().push(path);
+            reply(h, &true)
+        }
         "GetState" => reply(h, &vec![states(this) as u32, 0]),
         "GetAttributes" => reply(h, &HashMap::<&str, &str>::new()),
         "GetAttributeValue" if !this.address.is_empty() => reply(h, &this.address),
@@ -93,6 +98,7 @@ fn answer(call: &zbus::Message, all: &[Thing], searches: bool) -> zbus::Message 
             let (_, what): (String, String) = call.body().deserialize().unwrap();
             match what.as_str() {
                 "Name" => reply(h, &zbus::zvariant::Value::from(this.name.as_str())),
+                "ToolkitName" => reply(h, &zbus::zvariant::Value::from(this.name.as_str())),
                 // What has parts has a sign for each of them.
                 "CharacterCount" => reply(h, &zbus::zvariant::Value::from(match below(&path).len() {
                     0 => this.name.chars().count() as i32,
@@ -606,6 +612,27 @@ async fn a_page_that_changes_is_no_other_line_for_a_button_beside_it() {
     let (before, later, other) = (of("10 décimos", "Ana").await, of("11 décimos", "Ana").await, of("10 décimos", "Caio").await);
     assert_eq!((later.viu_at(&before, tab), later.viu_at(&before, row)), (Viu::Mesmo, Viu::Mesmo));
     assert_eq!((other.viu_at(&before, tab), other.viu_at(&before, row)), (Viu::Mesmo, Viu::Outro));
+}
+
+/// What was asked to take the keyboard, of all tests.
+static GRABBED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The page takes the keyboard, and no other one that the window has. Only Chromium is asked.
+#[tokio::test]
+async fn the_page_is_asked_to_take_the_keyboard() {
+    for (name, toolkit, asked) in [("chromium", "Chromium", true), ("firefox", "Gecko", false), ("untold", "", false)] {
+        let path = format!("/{name}_page");
+        let app = Thing { up: "/".into(), ..thing("/app", 75, toolkit, WHOLE) };
+        let all = vec![app, page(&path, "https://padaria.test/", WHOLE), Thing { name: "Omnibox Popup".into(), ..page("/lista", "chrome://omnibox-popup.top-chrome/", WHOLE) }, focused(thing(&format!("{path}/ok"), 43, "Aceitar", (100, 100, 80, 20)))];
+        let shared = browser("", "Padaria", all).await;
+        let (client, wm) = {
+            let st = shared.lock().await;
+            (st.scene_client.clone(), st.wm_state.clone())
+        };
+        let says = client.page_takes_the_keyboard(&wm.windows[0], &wm, async { Ok(crate::brake::Clear::to_leave()) }).await;
+        assert_eq!(says, Ok(asked.then_some(true)), "{name}");
+        assert_eq!(GRABBED.lock().unwrap().iter().filter(|grabbed| grabbed.starts_with(&format!("/{name}")) || *grabbed == "/lista").count(), usize::from(asked), "{name}");
+    }
 }
 
 /// What is in a field is read by its parts, in their order. Where the whole says more than its parts do nobody knows it by them.

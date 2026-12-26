@@ -17,7 +17,8 @@ use tokio::sync::Mutex;
 use crate::capture::{CapturedFrame, capture_screen};
 use crate::daemon::{self, SharedState, in_front, refresh_windows};
 use crate::porta::{De, Passe, Vai};
-use crate::scene::{Element, SceneClient};
+use crate::brake::{Action, Brake};
+use crate::scene::{Element, Olhar, SceneClient};
 use crate::times::{self, Part, Spent};
 use crate::volta::{Did, Volta};
 use crate::worker_pool::WarmWorkerPool;
@@ -820,11 +821,57 @@ fn space(pressed: bool) -> DiveInputOp {
 
 /// A key that is down longer types itself again: after 400 ms on this system, and never before 200 in any that is known.
 const DOWN_FOR: Duration = Duration::from_millis(150);
+/// And with what takes the keyboard off a button that keeps it.
+const DOWN_AT_MOST: Duration = Duration::from_millis(200);
+/// How long after a Tab the button may still say that it has the keyboard.
+const GOES_ON_IN: Duration = Duration::from_millis(30);
+/// And after the page was asked to take it: the app and the button.
+pub(crate) const PAGE_TAKES_IN: Duration = Duration::from_millis(60);
 const TOO_SLOW: &str = "the window did not say in time what it shows now";
 
 /// Off what may have got a space, before the key comes up.
-pub(crate) fn off_the_space() -> Vec<DiveInputOp> {
-    vec![DiveInputOp::KeyCombo { keys: vec!["Tab".into()] }, space(false)]
+pub(crate) fn off_the_space() -> [DiveInputOp; 2] {
+    [DiveInputOp::KeyCombo { keys: vec!["Tab".into()] }, space(false)]
+}
+
+/// After the Tab of [`off_the_space`]: a box may keep the keyboard on its one button, and then the page itself takes it, which no box holds back.
+/// Only where the button is seen to have it still. Whatever is not told in time is left as it is.
+async fn off_the_button(shared: &Arc<Mutex<SharedState>>, id: &str, was: &Olhar) -> &'static str {
+    let (client, wm) = {
+        let st = shared.lock().await;
+        (st.scene_client.clone(), st.wm_state.clone())
+    };
+    let keeps_it = async |most: Duration| {
+        let by = Instant::now() + most;
+        loop {
+            let now = tokio::time::timeout_at(by.into(), client.olha_de_novo(was)).await.ok().flatten()?;
+            if !was.keeps_the_keyboard(&now) {
+                return Some(false);
+            }
+            if Instant::now() >= by {
+                return Some(true);
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    match keeps_it(GOES_ON_IN).await {
+        Some(true) => {}
+        Some(false) => return "went",
+        None => return "untold",
+    }
+    let Some(window) = wm.windows.iter().find(|w| w.id == id) else { return "no_window" };
+    let by = Instant::now() + PAGE_TAKES_IN;
+    let asks = async {
+        let way = Brake::admit(shared, &Action::Lease).await?;
+        client.page_takes_the_keyboard(window, &wm, way.clear()).await
+    };
+    match tokio::time::timeout_at(by.into(), asks).await {
+        Ok(Ok(Some(true))) => {}
+        Ok(Ok(_)) => return "no_page",
+        Ok(Err(_)) => return "stopped",
+        Err(_) => return "too_slow",
+    }
+    if keeps_it(by.saturating_duration_since(Instant::now())).await == Some(false) { "page" } else { "stays" }
 }
 
 /// Whether the space is down after `ops`, when they are about it.
@@ -850,11 +897,22 @@ async fn lets_go_of_the_space(shared: &Arc<Mutex<SharedState>>, passe: &Passe, i
         let vai = Vai::Entrada { ops: &[DiveInputOp::TypeText { text: " ".into() }], presas: &presas, janela: id };
         tokio::time::timeout_at((sent + DOWN_FOR).into(), trava::deixa(shared, &vai, De::Texto(passe))).await.unwrap_or_else(|_| Err(TOO_SLOW.into()))
     };
-    let ops = match &stands {
-        Ok(()) => vec![space(false)],
-        Err(_) => off_the_space(),
+    let goes = async |ops: Vec<DiveInputOp>| first_of(shared, ops, vec![id.to_string()], De::Larga(passe)).await;
+    let [tab, up] = off_the_space();
+    let went = match &stands {
+        Ok(()) => goes(vec![up]).await,
+        Err(_) => match trava::o_que_ficou_com_ele(shared, id).await {
+            None => goes(vec![tab, up]).await,
+            Some(was) => {
+                let began = Instant::now();
+                let tabbed = goes(vec![tab]).await;
+                let off = if tabbed.is_err() { "no_tab" } else { tokio::time::timeout_at((sent + DOWN_AT_MOST).into(), off_the_button(shared, id, &was)).await.unwrap_or("too_slow") };
+                let went = goes(vec![up]).await;
+                trace::emit("direct.off_the_button", json!({ "by": off, "ms": began.elapsed().as_millis() as u64, "down_ms": sent.elapsed().as_millis() as u64 }));
+                tabbed.and(went)
+            }
+        },
     };
-    let went = first_of(shared, ops, vec![id.to_string()], De::Larga(passe)).await;
     stands.map_err(|why| format!("{SPACE_AWAY}: {why}"))?;
     went.map(|_| ())
 }

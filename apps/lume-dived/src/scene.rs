@@ -26,7 +26,7 @@ mod desenho;
 pub(crate) use desenho::{Site, Spot};
 
 use crate::actions::is_browser;
-use crate::brake::Admitted;
+use crate::brake::{Admitted, Clear};
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const COMPONENT: &str = "org.a11y.atspi.Component";
@@ -1357,6 +1357,24 @@ impl SceneClient {
         Ok(reply.is_some_and(|r| r.body().deserialize::<bool>().unwrap_or(false)))
     }
 
+    /// The page that `win` shows, looked for right now, takes the keyboard from whatever is in it, and nothing in it has it then. Whether the
+    /// app says that it did. `None`: it was not asked. Only in Chromium, where it was measured (26/12/2026).
+    pub(crate) async fn page_takes_the_keyboard(&self, win: &WmWindow, wm: &WmState, clear: impl Future<Output = Result<Clear, String>>) -> Result<Option<bool>, String> {
+        #[cfg(test)]
+        if let Some(takes) = tests::TAKES.with_borrow(|takes| takes.as_ref().map(|takes| takes())) {
+            return if let Some(takes) = takes { Ok(Some(takes)) } else { std::future::pending().await };
+        }
+        let page = async {
+            let conn = self.connection().await.ok()?;
+            let frame = find_frame(&conn, win, wm).await.ok()??;
+            let (toolkit, page) = tokio::join!(toolkit(&conn, &frame), outer_page(&conn, &frame));
+            page.filter(|_| toolkit.as_deref() == Some("Chromium")).map(|page| (conn, page))
+        };
+        let Some((conn, page)) = page.await else { return Ok(None) };
+        let reply = clear.await?.touch(call(&conn, &page, COMPONENT, "GrabFocus", &())).await?;
+        Ok(Some(reply.is_some_and(|r| r.body().deserialize::<bool>().unwrap_or(false))))
+    }
+
     /// Whether what a button opens is open.
     pub(crate) async fn is_open(&self, element: &Element) -> Option<bool> {
         Some(self.states_of(element).await? >> STATE_EXPANDED & 1 == 1)
@@ -2310,6 +2328,15 @@ impl Olhar {
     pub(crate) fn same_keyboard(&self, now: &Self) -> bool {
         self.foco.len() == now.foco.len()
             && self.foco.iter().zip(&now.foco).all(|(was, now)| (&was.obj, was.role, &was.name) == (&now.obj, now.role, &now.name) && (was.rect == now.rect || was.rect.intersect(&now.rect).is_some()))
+    }
+
+    pub(crate) fn has_a_keyboard(&self) -> bool {
+        !self.foco.is_empty()
+    }
+
+    /// Whether something that had the keyboard has it still, whatever else has it.
+    pub(crate) fn keeps_the_keyboard(&self, now: &Self) -> bool {
+        self.foco.iter().any(|was| now.foco.iter().any(|now| now.obj == was.obj))
     }
 
     pub(crate) fn has_an_address(&self) -> bool {
@@ -3429,6 +3456,11 @@ pub(crate) mod tests {
     thread_local! {
         /// How many letters each field of a test holds. Without it the bus is asked.
         pub(crate) static LETTERS: std::cell::RefCell<Option<Box<dyn Fn() -> Option<i32>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// Asks the page of a test to take the keyboard. `None`: it does not answer.
+        pub(crate) static TAKES: std::cell::RefCell<Option<Box<dyn Fn() -> Option<bool>>>> = const { std::cell::RefCell::new(None) };
     }
 
     thread_local! {

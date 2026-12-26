@@ -381,7 +381,20 @@ fn is_a_space(ops: &[DiveInputOp]) -> bool {
 
 /// Whether `ops` only take the keyboard away from what got a space, and let go of it.
 fn is_a_way_out(ops: &[DiveInputOp]) -> bool {
-    matches!(ops, [DiveInputOp::KeyCombo { keys }, DiveInputOp::KeySym { keysym, pressed: false }] if *keys == ["Tab"] && keysym == "space")
+    match ops {
+        [DiveInputOp::KeyCombo { keys }] => *keys == ["Tab"],
+        [DiveInputOp::KeyCombo { keys }, DiveInputOp::KeySym { keysym, pressed: false }] => *keys == ["Tab"] && keysym == "space",
+        _ => false,
+    }
+}
+
+/// What had the keyboard in the window `id`, a browser, as [`deixa`] found right before this that it is no more what it was. `None` where that
+/// was not told in time.
+pub(crate) async fn o_que_ficou_com_ele(shared: &Arc<Mutex<SharedState>>, id: &str) -> Option<Olhar> {
+    let st = shared.lock().await;
+    let visto = st.visto.as_ref().filter(|visto| visto.turn == st.turns && visto.janela.as_deref() == Some(id))?;
+    st.wm_state.windows.iter().find(|w| w.id == id).filter(|w| crate::actions::is_browser(&w.app_id))?;
+    visto.lido.clone().filter(Olhar::has_a_keyboard)
 }
 
 /// Whether nothing of `ops` is pressed or typed. The wheel is a key of its own with another one held.
@@ -1261,6 +1274,65 @@ pub(crate) mod tests {
             let ways: Vec<String> = crate::direct::tests::sent(&seen).iter().map(|op| op["text"].as_str().or(op["keys"][0].as_str()).map_or_else(|| format!("{} {}", op["keysym"].as_str().unwrap(), op["pressed"]), String::from)).collect();
             let wanted: &[&str] = if opens { &["bo", "space true", "Tab", "space false"] } else { &["bo", "space true", "space false", "di", "a"] };
             assert_eq!((went.is_ok(), ways.iter().map(String::as_str).collect::<Vec<_>>()), (!opens, wanted.to_vec()), "{name}: {went:?}");
+        }
+    }
+
+    /// A box may keep the keyboard on its one button, whatever Tab does. Then the page takes it, and the space comes up in good time whatever
+    /// becomes of that. With it the task ends.
+    #[tokio::test]
+    async fn a_button_that_keeps_the_keyboard_loses_it_to_the_page() {
+        use crate::scene::tests::{LETTERS, TAKES};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let ops = |seen: &std::sync::Mutex<Vec<serde_json::Value>>| -> Vec<String> {
+            crate::direct::tests::sent(seen).iter().map(|op| op["text"].as_str().or(op["keys"][0].as_str()).map_or_else(|| format!("{} {}", op["keysym"].as_str().unwrap(), op["pressed"]), String::from)).collect()
+        };
+        const TAB: &str = "Tab";
+        for (name, on_tab, answers, on_page, asked) in [
+            ("tab", true, Some(true), true, 0),
+            ("page", false, Some(true), true, 1),
+            ("page-says-no", false, Some(false), false, 1),
+            ("page-is-mute", false, None, false, 1),
+            ("nothing-helps", false, Some(true), false, 1),
+        ] {
+            let field = || Some(mostra("1", SITE, Some(&campo()), &[]));
+            let (shared, tela, _sock, seen) = vista(&format!("keeps-{name}"), field()).await;
+            let button = |has: bool| Some(mostra("1", SITE, Some(&botao()).filter(|_| has), &["/caixa"]));
+            LETTERS.set(Some(Box::new(|| Some(2))));
+            let (asks, sent, takes) = (Rc::new(Cell::new(0)), Arc::clone(&seen), Arc::clone(&tela));
+            let count = Rc::clone(&asks);
+            TAKES.set(Some(Box::new(move || {
+                count.set(count.get() + 1);
+                assert_eq!(ops(&sent).last().map(String::as_str), Some(TAB), "the space is down still");
+                if on_page {
+                    *takes.lock().unwrap() = button(false);
+                }
+                answers
+            })));
+            let sent = Arc::clone(&seen);
+            let times = tokio::spawn(async move {
+                let (mut down, mut up) = (None, None);
+                while up.is_none() {
+                    let now = ops(&sent);
+                    let has = |what: &str| now.iter().any(|op| op == what);
+                    if down.is_none() && has("space true") {
+                        down = Some(Instant::now());
+                        *tela.lock().unwrap() = button(true);
+                    }
+                    if on_tab && has(TAB) {
+                        *tela.lock().unwrap() = button(false);
+                    }
+                    up = has("space false").then(Instant::now);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                up.unwrap() - down.unwrap()
+            });
+            let went = daemon::as_task(&shared, crate::direct::write(&shared, "bo dia", None, false)).await;
+            let down = times.await.unwrap();
+            (LETTERS.take(), TAKES.take());
+            assert_eq!((ops(&seen), asks.get()), (["bo", "space true", TAB, "space false"].map(String::from).to_vec(), asked), "{name}: {went:?}");
+            assert!(went.as_ref().is_err_and(|why| crate::direct::ends_with(why).is_some()), "{name}: {went:?}");
+            assert!(down < Duration::from_millis(230), "{name}: {down:?}");
         }
     }
 
