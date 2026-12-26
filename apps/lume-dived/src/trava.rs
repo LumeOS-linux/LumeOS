@@ -232,6 +232,10 @@ impl Visto {
         self.olhar.clone()
     }
 
+    pub(crate) fn cena(&self) -> Option<Arc<Scene>> {
+        self.cena.clone()
+    }
+
     pub(crate) fn foto(&self) -> Option<Arc<CapturedFrame>> {
         self.foto.clone()
     }

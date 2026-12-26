@@ -128,7 +128,7 @@ click X Y [left|right|middle] [xN]
 double X Y
 drag X1 Y1 X2 Y2
 path X1 Y1 X2 Y2 X3 Y3 ...  (one drag through all these points: a curve, a freehand shape, an arrow with corners)
-scroll X Y DX DY          (DY > 0 scrolls down by about DY pixels)
+scroll X Y DX DY          (DY > 0 scrolls down by about DY pixels, no more than one screen at a time)
 type "text"               (types into the focused field; \n for newline)
 type 120wpm "text"        (the same at a given speed, only when the user asks for one)
 press KEY[+KEY]           (e.g. press ctrl+f, press enter, press ctrl+shift+t)
@@ -2132,7 +2132,9 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         }
         Act::Scroll { x, y, dx, dy } => {
             let at = place(*x, *y)?;
-            let scroll = DiveInputOp::PointerScroll { dx: *dx as f64, dy: *dy as f64 };
+            // Programs differ. What was measured of the web is a start for the others.
+            let each = shared.lock().await.visto.as_ref().and_then(|seen| seen.cena()).map_or(8.0, |scene| scene.pixels_per_wheel_unit());
+            let scroll = scale.wheel(*dx, *dy, each);
             on_the_heap(|| send(shared, vec![DiveInputOp::PointerMoveAbs { x: at.0, y: at.1 }, scroll], Some(at))).await?;
             hands.at = Some(at);
             Ok(())
@@ -2264,6 +2266,21 @@ pub(crate) mod tests {
             assert_eq!(keys, goes.iter().map(|key| key.to_lowercase()).collect::<Vec<_>>(), "{id} {title}: {sent:?}");
             assert_eq!((this.ran.len(), this.broken.is_some()), if id == "half" { (0, true) } else { (1, false) }, "{:?}", this.broken);
             assert!(!this.in_doubt && this.broken.is_none_or(|why| why.contains("still open")));
+        }
+    }
+
+    /// The model says pixels of its picture, and the compositor takes units of a wheel, of which one is several pixels.
+    #[tokio::test]
+    async fn the_wheel_turns_by_the_pixels_that_were_asked_for() {
+        for (picture, said, units) in [(800, 300, 37.5), (800, -300, -37.5), (400, 100, 25.0), (800, 5000, 75.0), (400, -5000, -75.0)] {
+            let (sock, seen) = daemon::tests::fake_comp(&format!("wheel-{picture}-{said}"), "ok");
+            let shared = daemon::tests::acting(&sock);
+            let scale = Scale::of(&CapturedFrame { width: picture, height: picture * 3 / 4, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
+            let line = Read::Act(lume_dive_lines::Line { act: Act::Scroll { x: 100, y: 100, dx: 0, dy: said }, said: "a line".into(), index: 0 });
+            let (mut this, mut hands) = (Round::default(), Hands::default());
+            daemon::as_task(&shared, carry_out(&shared, line, &mut this, &mut hands, &mut None, scale, None, 0, Instant::now())).await;
+            let sent = direct::tests::sent(&seen);
+            assert_eq!((&this.broken, sent.last().map(|op| op["dy"].as_f64())), (&None, Some(Some(units))), "{picture} {said}: {sent:?}");
         }
     }
 

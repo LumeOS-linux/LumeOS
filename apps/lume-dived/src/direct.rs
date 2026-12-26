@@ -400,6 +400,13 @@ impl Scale {
         ((0.0..self.of.0).contains(&x) && (0.0..self.of.1).contains(&y)).then_some((x, y))
     }
 
+    /// The wheel for so many pixels of the picture, in units that move a page by `each` pixels of the screen. No more than the picture shows
+    /// goes by at once, for nobody would see what was in between.
+    pub(crate) fn wheel(self, dx: i64, dy: i64, each: f64) -> DiveInputOp {
+        let units = |pixels: i64, of: f64, size: f64| (pixels as f64).clamp(-of, of) * size / of / each;
+        DiveInputOp::PointerScroll { dx: units(dx, self.of.0, self.size.0), dy: units(dy, self.of.1, self.size.1) }
+    }
+
     /// `None` for a point outside of the picture.
     pub(crate) fn screen(self, (x, y): (f64, f64)) -> Option<(f64, f64)> {
         let inside = (0.0..self.of.0).contains(&x) && (0.0..self.of.1).contains(&y);
