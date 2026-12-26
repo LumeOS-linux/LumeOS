@@ -31,7 +31,11 @@ pub(crate) enum App {
 
 impl App {
     fn of(front: &WmWindow) -> Option<Self> {
-        Some(match crate::daemon::app_of_lumeos(front)? {
+        let program = crate::daemon::app_of_lumeos(front);
+        // No test has the file of an app where it is installed.
+        #[cfg(test)]
+        let program = program.or_else(|| ["lume-edit", "lume-files", "lume-viewer"].into_iter().find(|name| front.app_id.strip_prefix("test:") == Some(*name)));
+        Some(match program? {
             // Its name is what it says of itself, and only makes it stricter.
             "lume-files" if low(&front.app_id).contains("chooser") => Self::Chooser,
             "lume-files" => Self::Files,

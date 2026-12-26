@@ -35,7 +35,7 @@ const READS_WITHIN: Duration = Duration::from_millis(300);
 
 /// What this module turns down by itself. The model reads these.
 pub(crate) const HELD: &str = "refused: this needs the user's yes, and nobody can answer while the Dive holds a key or a button down. Everything was let go. \
-     Do it with one click or one shortcut";
+     Do it with one click or one whole shortcut, such as ctrl+x and then ctrl+v to move something";
 pub(crate) const TOGETHER: &str = "refused: two things in one step need the user's yes. Nothing was sent; do them one at a time";
 const NOT_KNOWN: &str = "refused: the direct Dive does not do this to a window or to the desktop";
 const HAS_CONTROLS: &str = "refused: the text has signs that are keys and not letters. Nothing was typed";
@@ -239,12 +239,36 @@ enum Act {
     Text(String),
 }
 
-/// What `ops` press and type, with what was held before them. To move, to scroll and to let go are no acts.
-fn acts_of(ops: &[DiveInputOp], held: &Presas) -> Vec<Act> {
-    let mut acts = Vec::new();
-    let mut at = held.ponteiro;
+/// `ops` with each key as the whole shortcut that reaches the app, with what was held before them and what they hold themselves: Ctrl
+/// that is down and then S is Ctrl+S. What only goes down or up by itself is left out.
+fn as_shortcuts(ops: &[DiveInputOp], held: &Presas) -> Vec<DiveInputOp> {
+    let mut out = Vec::new();
     let mut down = held.teclas.clone();
-    let with = |down: &[String], more: &[String]| Act::Keys(keys::combo(&[down, more].concat()).unwrap_or_default());
+    let with = |down: &[String], more: &[String]| DiveInputOp::KeyCombo { keys: [down, more].concat() };
+    for op in ops {
+        match op {
+            DiveInputOp::KeySym { keysym, pressed: true } => {
+                // Alone it does nothing yet, and counts in what comes with it.
+                if !keys::canonical(keysym).is_some_and(is_modifier) {
+                    out.push(with(&down, std::slice::from_ref(keysym)));
+                }
+                down.push(keysym.clone());
+            }
+            DiveInputOp::KeySym { keysym, pressed: false } => down.retain(|key| keys::canonical(key) != keys::canonical(keysym)),
+            DiveInputOp::KeyCombo { keys } => out.push(with(&down, keys)),
+            // With Ctrl down each letter is a shortcut.
+            DiveInputOp::TypeText { text } if down.iter().any(|key| keys::canonical(key).is_some_and(|key| is_modifier(key) && !keys::is_shift(key))) => {
+                out.extend(text.chars().map(|c| with(&down, &[c.to_string()])));
+            }
+            op => out.push(op.clone()),
+        }
+    }
+    out
+}
+
+/// What `ops`, as [`as_shortcuts`] gives them, press and type, with the pointer `at`. To move, to scroll and to let go are no acts.
+fn acts_of(ops: &[DiveInputOp], mut at: Option<(f64, f64)>) -> Vec<Act> {
+    let mut acts = Vec::new();
     for op in ops {
         match op {
             DiveInputOp::PointerMoveAbs { x, y } => at = Some((*x, *y)),
@@ -253,21 +277,9 @@ fn acts_of(ops: &[DiveInputOp], held: &Presas) -> Vec<Act> {
                 acts.push(Act::Press { at, button: *button });
             }
             DiveInputOp::PointerButton { button, pressed: true } => acts.push(Act::Press { at, button: *button }),
-            DiveInputOp::KeySym { keysym, pressed: true } => {
-                // Alone it does nothing yet, and counts in what comes with it.
-                if !keys::canonical(keysym).is_some_and(is_modifier) {
-                    acts.push(with(&down, std::slice::from_ref(keysym)));
-                }
-                down.push(keysym.clone());
-            }
-            DiveInputOp::KeySym { keysym, pressed: false } => down.retain(|key| keys::canonical(key) != keys::canonical(keysym)),
-            DiveInputOp::KeyCombo { keys } => acts.push(with(&down, keys)),
-            // With Ctrl down each letter is a shortcut.
-            DiveInputOp::TypeText { text } if down.iter().any(|key| keys::canonical(key).is_some_and(|key| is_modifier(key) && !keys::is_shift(key))) => {
-                acts.extend(text.chars().map(|c| with(&down, &[c.to_string()])));
-            }
+            DiveInputOp::KeyCombo { keys } => acts.push(Act::Keys(keys::combo(keys).unwrap_or_default())),
             DiveInputOp::TypeText { text } => acts.push(Act::Text(text.clone())),
-            DiveInputOp::PointerScroll { .. } | DiveInputOp::PointerButton { pressed: false, .. } => {}
+            DiveInputOp::KeySym { .. } | DiveInputOp::PointerScroll { .. } | DiveInputOp::PointerButton { pressed: false, .. } => {}
         }
     }
     acts
@@ -468,8 +480,8 @@ impl Seen {
         self.window.as_ref().map(|w| w.title.clone()).unwrap_or_default()
     }
 
-    /// What is asked about `keys` in the window that has the keyboard.
-    async fn keys(&self, names: &[&str], ops: &[DiveInputOp], hands: &Hands, focus: Focus) -> Result<Option<Subject>, String> {
+    /// What is asked about the keys `names` of `whole`, which is `ops` by [`as_shortcuts`], in the window that has the keyboard.
+    async fn keys(&self, names: &[&str], (ops, whole): (&[DiveInputOp], &[DiveInputOp]), hands: &Hands, focus: Focus) -> Result<Option<Subject>, String> {
         let said = spoken(names);
         if self.runs {
             if is_quiet_in_a_terminal(names) {
@@ -478,7 +490,7 @@ impl Seen {
             return self.own(InApp::RunLine, Kind::Other, (self.title(), String::new(), hands.line.clone()), ops, Some(said)).await.map(Some);
         }
         if let Some(window) = &self.window
-            && let Some(known) = of_lumeos(window, ops, &self.asked)?
+            && let Some(known) = of_lumeos(window, whole, &self.asked)?
         {
             return Ok(known.map(|(kind, asks)| Subject::of_app(kind, window, Asks { keys: asks.keys.or(Some(said)), ..asks }, ops)));
         }
@@ -508,8 +520,9 @@ impl Seen {
         confirm::subject(&self.client, at).await.map(Some)
     }
 
-    /// What is asked about a press at `at`.
-    async fn press(&self, at: Option<(f64, f64)>, button: DiveMouseButton, ops: &[DiveInputOp]) -> Result<Option<Subject>, String> {
+    /// What is asked about a press at `at`. A key that is held does not count: with Ctrl or Shift a click takes one more, and what is asked
+    /// about without it is with it too.
+    async fn press(&self, at: Option<(f64, f64)>, button: DiveMouseButton, (ops, whole): (&[DiveInputOp], &[DiveInputOp])) -> Result<Option<Subject>, String> {
         // It opens a menu, whose entries are judged when one is pressed.
         if button == DiveMouseButton::Right {
             return Ok(None);
@@ -518,7 +531,7 @@ impl Seen {
             if matches!(app_of_lumeos(window), Some("lume-calc" | "lume-player")) {
                 return Ok(None);
             }
-            if let Some(known) = of_lumeos(window, ops, &self.asked)? {
+            if let Some(known) = of_lumeos(window, whole, &self.asked)? {
                 return Ok(known.map(|(kind, asks)| Subject::of_app(kind, window, asks, ops)));
             }
         }
@@ -636,7 +649,7 @@ fn takes_what_is_dropped(name: &str) -> bool {
 }
 
 /// What the rules of an app of LumeOS say of keys and presses, without counting that the user asked for them. `None`: they leave it to the
-/// ones for every app. `Some(None)`: it goes.
+/// ones for every app. `Some(None)`: it goes. `ops` are those of [`as_shortcuts`].
 type Rule = Option<Option<(Kind, Asks)>>;
 
 fn of_lumeos(window: &WmWindow, ops: &[DiveInputOp], asked: &str) -> Result<Rule, String> {
@@ -694,7 +707,8 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
             seen.own(InApp::DropOn, Kind::Other, (name, String::new(), None), &ops, None).await.map(Some)
         }
         Vai::Entrada { ops, presas, janela } => {
-            let acts = acts_of(ops, presas);
+            let whole = &as_shortcuts(ops, presas)[..];
+            let acts = acts_of(whole, presas.ponteiro);
             // To move and to scroll are no acts, and there they are left out too. What goes up goes out always.
             if acts.is_empty() && (!never || ops.iter().all(lets_go)) {
                 return Ok(None);
@@ -708,14 +722,14 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
             for act in acts {
                 let found = match &act {
                     Act::Press { at, button } => {
-                        let found = seen.press(*at, *button, ops).await?;
+                        let found = seen.press(*at, *button, (ops, whole)).await?;
                         // Where the keyboard is after it nobody knows yet.
                         focus = Focus::Unknown;
                         found
                     }
                     Act::Keys(names) if in_doubt => seen.in_a_doubt(None, Some(spoken(names)), ops).await?,
                     Act::Text(text) if in_doubt => seen.in_a_doubt(Some(text), None, ops).await?,
-                    Act::Keys(names) => seen.keys(names, ops, &hands, focus).await?,
+                    Act::Keys(names) => seen.keys(names, (ops, whole), &hands, focus).await?,
                     Act::Text(text) => seen.text(text, &hands, focus).await?,
                 };
                 if found.is_some() && asks.is_some() {
@@ -826,7 +840,7 @@ impl Hands {
 /// `vai` goes out now: what the next question has to know of it.
 async fn remembers(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) {
     let (acts, id) = match vai {
-        Vai::Entrada { ops, presas, janela } => (acts_of(ops, presas), janela),
+        Vai::Entrada { ops, presas, janela } => (acts_of(&as_shortcuts(ops, presas), presas.ponteiro), janela),
         Vai::Texto { tudo, janela, .. } => (vec![Act::Text((*tudo).into())], janela),
         _ => return,
     };
@@ -853,9 +867,13 @@ mod tests {
         DiveInputOp::TypeText { text: text.into() }
     }
 
+    fn held_acts(ops: &[DiveInputOp], held: &Presas) -> Vec<Act> {
+        acts_of(&as_shortcuts(ops, held), held.ponteiro)
+    }
+
     /// What `keys`, as a model writes them, ask for.
     fn weight(keys: &[&str], focus: Focus) -> Weight {
-        let [Act::Keys(names)] = &acts_of(&combo(keys), &Presas::default())[..] else { panic!("{keys:?}") };
+        let [Act::Keys(names)] = &held_acts(&combo(keys), &Presas::default())[..] else { panic!("{keys:?}") };
         weigh_keys(names, focus, false)
     }
 
@@ -924,14 +942,14 @@ mod tests {
     #[test]
     fn what_is_held_counts() {
         let held = Presas { teclas: vec!["Control_L".into()], botao: false, ponteiro: Some((5.0, 6.0)) };
-        assert_eq!(acts_of(&combo(&["enter"]), &held), [Act::Keys(vec!["Control_L", "Return"])]);
-        assert_eq!(acts_of(&[typed("dw")], &held), [Act::Keys(vec!["Control_L", "d"]), Act::Keys(vec!["Control_L", "w"])]);
+        assert_eq!(held_acts(&combo(&["enter"]), &held), [Act::Keys(vec!["Control_L", "Return"])]);
+        assert_eq!(held_acts(&[typed("dw")], &held), [Act::Keys(vec!["Control_L", "d"]), Act::Keys(vec!["Control_L", "w"])]);
         let click = DiveInputOp::PointerClick { x: None, y: None, button: DiveMouseButton::Left, count: 1 };
-        assert_eq!(acts_of(&[click], &held), [Act::Press { at: Some((5.0, 6.0)), button: DiveMouseButton::Left }], "where the pointer was left");
+        assert_eq!(held_acts(&[click], &held), [Act::Press { at: Some((5.0, 6.0)), button: DiveMouseButton::Left }], "where the pointer was left");
         let key = |keysym: &str, pressed| DiveInputOp::KeySym { keysym: keysym.into(), pressed };
-        assert_eq!(acts_of(&[key("shift", true), key("enter", true), key("enter", false), key("shift", false)], &Presas::default()), [Act::Keys(vec!["Shift_L", "Return"])]);
+        assert_eq!(held_acts(&[key("shift", true), key("enter", true), key("enter", false), key("shift", false)], &Presas::default()), [Act::Keys(vec!["Shift_L", "Return"])]);
         let nothing = [key("ctrl", false), DiveInputOp::PointerButton { button: DiveMouseButton::Left, pressed: false }, DiveInputOp::PointerMoveAbs { x: 1.0, y: 1.0 }, DiveInputOp::PointerScroll { dx: 0.0, dy: 9.0 }];
-        assert_eq!(acts_of(&nothing, &held), [], "to let go is never asked about");
+        assert_eq!(held_acts(&nothing, &held), [], "to let go is never asked about");
     }
 
     #[test]
@@ -1028,7 +1046,7 @@ mod tests {
         let there = seen(&shared, Some(terminal()), true).await;
         let enter = combo(&["enter"]);
         let hands = |line: Option<&str>| Hands { window: "1".into(), line: line.map(Into::into), all: false };
-        let asked = async |there: &Seen, line| there.keys(&["Return"], &enter, &hands(line), Focus::Unknown).await.unwrap();
+        let asked = async |there: &Seen, line| there.keys(&["Return"], (&enter, &enter), &hands(line), Focus::Unknown).await.unwrap();
         let known = asked(&there, Some("rm -r fotos")).await.unwrap();
         assert_eq!(line(&known), "Aperto Enter em «ana@casa»? Ali o que está escrito pode rodar como comando. Eu escrevi: «rm -r fotos». Confira na tela.");
         let unknown = asked(&there, None).await.unwrap();
@@ -1095,6 +1113,69 @@ mod tests {
         // What needs no question goes out all the same.
         let moves = [DiveInputOp::PointerMoveAbs { x: 1.0, y: 1.0 }];
         assert_eq!(antes(&shared, &Vai::Entrada { ops: &moves, presas: &held, janela: SCREEN }, None).await, Ok(Resposta::Livre));
+    }
+
+    /// Every shortcut asks for the same thing done at once, with `held` down since before, and with it down and up in the same step: in the
+    /// apps of LumeOS, whose rules are their own, and in any other.
+    async fn asks_the_same_held(held: &str) {
+        let shared = room(&format!("same-{held}"), When::Always).await;
+        let window = |id: &str, app_id: &str, title: &str| WmWindow { id: id.into(), app_id: app_id.into(), title: title.into(), ..WmWindow::default() };
+        shared.lock().await.wm_state.windows.extend([window("e", "test:lume-edit", "lista.txt"), window("f", "test:lume-files", "Documentos"), window("v", "test:lume-viewer", "praia.jpg"), window("o", "firefox", "Loja")]);
+        let free = Presas::default();
+        let down = Presas { teclas: vec![held.into()], ..Presas::default() };
+        let asked = async |ops: &[DiveInputOp], presas: &Presas, janela: &str| weigh(&shared, &Vai::Entrada { ops, presas, janela }, None, false).await.map(|asks| asks.map(|asks| line(&asks)));
+        let key = |keysym: &str, pressed| DiveInputOp::KeySym { keysym: keysym.into(), pressed };
+        for janela in ["e", "f", "v", "o"] {
+            for name in ["s", "x", "v", "c", "a", "w", "q", "z", "o", "delete", "backspace", "enter", "space", "left", "tab", "f4", "hocuspocus"] {
+                let at_once = asked(&combo(&[held, name]), &free, janela).await;
+                assert_eq!(asked(&combo(&[name]), &down, janela).await, at_once, "{janela}: {held} held, then {name}");
+                assert_eq!(asked(&[key(name, true), key(name, false)], &down, janela).await, at_once, "{janela}: {held} held, then {name} down and up");
+                let step = [key(held, true), key(name, true), key(name, false), key(held, false)];
+                assert_eq!(asked(&step, &free, janela).await, at_once, "{janela}: {held} and {name} in one step");
+            }
+            let click = [DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: DiveMouseButton::Left, count: 1 }];
+            assert_eq!(asked(&click, &down, janela).await, asked(&click, &free, janela).await, "{janela}: a click with {held} held");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shortcut_asks_the_same_with_ctrl_held() {
+        asks_the_same_held("ctrl").await;
+    }
+
+    #[tokio::test]
+    async fn a_shortcut_asks_the_same_with_shift_held() {
+        asks_the_same_held("shift").await;
+    }
+
+    #[tokio::test]
+    async fn a_shortcut_asks_the_same_with_alt_held() {
+        asks_the_same_held("alt").await;
+    }
+
+    #[tokio::test]
+    async fn a_shortcut_asks_the_same_with_super_held() {
+        asks_the_same_held("super").await;
+    }
+
+    /// What asks as a shortcut is turned down with the key held, and what only selects or copies goes.
+    #[tokio::test]
+    async fn a_held_key_saves_and_pastes_nothing_in_the_apps_of_lumeos() {
+        let shared = room("held-lumeos", When::Always).await;
+        let mut cards = cards(&*shared.lock().await);
+        let window = |id: &str, app_id: &str, title: &str| WmWindow { id: id.into(), app_id: app_id.into(), title: title.into(), ..WmWindow::default() };
+        shared.lock().await.wm_state.windows.extend([window("e", "test:lume-edit", "lista.txt"), window("f", "test:lume-files", "Documentos")]);
+        let answer = async |held: &str, name: &str, janela: &str| {
+            let presas = Presas { teclas: vec![held.into()], ..Presas::default() };
+            antes(&shared, &Vai::Entrada { ops: &combo(&[name]), presas: &presas, janela }, None).await
+        };
+        for (janela, name) in [("e", "s"), ("e", "v"), ("f", "v"), ("f", "x")] {
+            assert_eq!(answer("ctrl", name, janela).await.unwrap_err(), HELD, "{janela} ctrl {name}");
+        }
+        for (held, name) in [("ctrl", "c"), ("shift", "left"), ("shift", "right")] {
+            assert_eq!(answer(held, name, "e").await, Ok(Resposta::Livre), "{held} {name}");
+        }
+        assert!(cards.none_came());
     }
 
     /// A program of the system for a window to belong to: the Dive leaves the others alone.
