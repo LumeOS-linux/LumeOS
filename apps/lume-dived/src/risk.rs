@@ -3351,10 +3351,14 @@ mod tests {
         if of("Confirmar e enviar para a lixeira", "button", "escreve no chamado", (false, false)) != Verdict::Ask(Kind::Erase) {
             wrong.push("the trash is no trash".into());
         }
-        for name in ["Escrever no Movidesk", "Ver a prévia", "Revisar e confirmar", "Editar"] {
-            // Beside a text that is written some of them ask, as any button there whose name is not known.
-            if of(name, "button", "escreve no chamado", (false, false)) != Verdict::Free {
-                wrong.push(format!("{name:?} is asked about in a ticket"));
+        // The first two stand where no text is written. Beside one they ask, as any button there whose name is not known.
+        for (name, draft, asks) in [
+            ("Escrever no Movidesk", false, false), ("Revisar e confirmar", false, false), ("Ver a prévia", true, false), ("Editar", true, false),
+            ("Escrever no Movidesk", true, true), ("Revisar e confirmar", true, true),
+        ] {
+            let found = of(name, "button", "escreve no chamado", (draft, false));
+            if asks != matches!(found, Verdict::Ask(_)) || !asks && found != Verdict::Free {
+                wrong.push(format!("{name:?} in a ticket, {draft}: {found:?}"));
             }
         }
         assert!(sends_what_is_shown("Confirmar e enviar ao Movidesk") && !sends_what_is_shown("Enviar resposta") && !sends_what_is_shown("Revisar e confirmar"));
