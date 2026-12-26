@@ -650,6 +650,11 @@ async fn carry_out_one(shared: &Arc<Mutex<SharedState>>, act: &Act, scale: Scale
 /// Types `text` where the keyboard is: `wpm` words a minute, of five letters each, or as fast as programs keep up with. Each letter has
 /// its own time from the first one on, so what a send takes is not added to the pace.
 pub(crate) async fn write(shared: &Arc<Mutex<SharedState>>, text: &str, wpm: Option<u16>, is_of_a_scene: bool) -> Result<(), String> {
+    // Before the first letter: lume-comp leaves out what is no letter and says nothing, and a text that is not the one that was asked for
+    // would count as written.
+    if let Some(sign) = no_letter(text) {
+        return Err(format!("não foi feito: the text has a character that no key can write, U+{:04X}. Nothing of it was typed: write it without that one", u32::from(sign)));
+    }
     let letters: Vec<char> = text.chars().filter(|letter| *letter != '\r').collect();
     daemon::will_type(shared, text).await;
     if let Some(wpm) = wpm {
@@ -740,6 +745,19 @@ async fn first_part(shared: &Arc<Mutex<SharedState>>, text: &str, ops: Vec<DiveI
         }
     }
     went
+}
+
+/// The first sign in `text` that is neither a letter nor one of the two keys that a text may have. A return is a part of a line end, and by
+/// itself it is nothing.
+fn no_letter(text: &str) -> Option<char> {
+    let mut signs = text.chars().peekable();
+    while let Some(sign) = signs.next() {
+        let is_of_a_line_end = sign == '\r' && signs.peek() == Some(&'\n');
+        if sign.is_control() && !matches!(sign, '\n' | '\t') && !is_of_a_line_end {
+            return Some(sign);
+        }
+    }
+    None
 }
 
 /// The next part of a text and how many of its letters are in it. Line ends and tabs are the keys they are.
@@ -1144,6 +1162,24 @@ pub(crate) mod tests {
         assert!(read("I cannot do that").is_err() && read("{\"acts\":[{\"type\":\"fly\"}]}").is_err());
         let sistema = read("{\"acts\":[{\"type\":\"sistema\",\"nome\":\"brilho\",\"valor\":\"40%\"}],\"done\":true}").unwrap();
         assert!(matches!(&sistema.acts[0], Act::Sistema(act) if act.nome == "brilho" && act.valor == "40%"));
+    }
+
+    /// lume-comp would leave it out and say that all went well.
+    #[tokio::test]
+    async fn a_text_with_what_no_key_writes_is_turned_down_before_its_first_letter() {
+        for (name, text, sign) in [
+            ("bell", "bom dia\u{7}", "U+0007"), ("escape", "a\u{1b}[0m", "U+001B"), ("return", "um\rdois", "U+000D"), ("last-return", "um\r", "U+000D"),
+            ("delete", "a\u{7f}", "U+007F"), ("next-line", "a\u{85}b", "U+0085"),
+        ] {
+            let (sock, seen) = daemon::tests::fake_comp(&format!("no-letter-{name}"), "ok");
+            let shared = daemon::tests::acting(&sock);
+            let went = daemon::as_task(&shared, write(&shared, text, None, false)).await;
+            assert!(went.as_ref().is_err_and(|why| why.starts_with("não foi feito") && why.contains(sign) && !why.contains("bom dia")), "{name}: {went:?}");
+            assert_eq!(daemon::tests::inputs(&seen), 0, "{name}");
+        }
+        for text in ["ação, você, ü, €, \\, |", "um\r\ndois\n\ttrês", "日本語 🙂", ""] {
+            assert_eq!(no_letter(text), None, "{text:?}");
+        }
     }
 
     #[test]
