@@ -127,7 +127,11 @@ async fn nothing_but_a_click_on_that_button_with_nothing_running_lets_it() {
     assert!(!dispatch_request(ask, &shared).await.ok);
     let forged = r#"{"op":"update_config","config":{"let_act":{"machine":"x","told":1,"asks":"always_never_terminal"},"default_mode":"act"}}"#;
     let forged: ClientRequest = serde_json::from_str(forged).unwrap();
-    let _ = asks_as(&shared, Peer::Hud, &forged).await;
+    assert!(saved(&file).get("default_mode").is_none());
+    assert!(asks_as(&shared, Peer::Hud, &forged).await.ok);
+    let now = saved(&file);
+    assert!(now.get("default_mode").is_some(), "the settings were saved: {now}");
+    assert_eq!(now.get(let_act::FIELD), None, "and what they said of this was not");
     assert_eq!(let_act::read(&file, HERE), Lets::No);
     LET.set(false);
     crate::onde::SHUT.set(Vec::new());

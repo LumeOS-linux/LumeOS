@@ -3079,7 +3079,10 @@ mod tests {
         let (mut hud, status) = at_home();
         hud.settings_open = true;
         let _ = hud.update(Msg::ReadOfActs);
-        assert!(hud.letting.is_some() && !hud.settings_open && !hud.takes_keyboard());
+        assert!(hud.letting.is_some() && !hud.settings_open);
+        assert!(hud.takes_keyboard() && hud.question.is_none(), "the keyboard is of the field, which stays: a request there or Esc closes the text");
+        let sends = cosmic::iced::runtime::task::into_stream(hud.update(Msg::SubmitPrompt));
+        assert!(sends.is_none() && hud.letting.is_some(), "Enter there asks the daemon for nothing");
         let card = hud.interactive_rects()[1];
         assert!(card.y + card.height <= panel::size(false, hud.bubble_height()).height);
         let at = hud.letting.as_ref().unwrap().lets_at(panel::WIDTH, panel::TOP + PILL_H + 8.0);
