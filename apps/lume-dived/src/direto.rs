@@ -1603,6 +1603,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let mut listed_before = HashSet::new();
     let mut notes: Vec<String> = Vec::new();
     let earlier = shared.lock().await.before.tells();
+    told.push_str(&crate::continua::tells(shared, request).await);
     // The windows that got room for the drawing, or were to get it.
     let mut enlarged: Vec<String> = Vec::new();
     // An act of this request of which nobody knows whether it went out: from then on no question is asked twice.
@@ -4266,6 +4267,9 @@ pub(crate) mod tests {
                 same!(wrong, shared.lock().await.meio.is_some(), is_kept, "{name}: what is kept for the next one");
             }
             same!(wrong, asked.contains("the Enter at its end did NOT go out"), name.contains("its-enter"), "{name}: {asked}");
+            // The model of this request reads which text it was, before it writes a letter.
+            let first_question = asked.lines().next().unwrap_or_default();
+            same!(wrong, first_question.contains("broke off in its field in the last request") && first_question.contains("abcdefghi"), !is("later"), "{name}: {asked}");
             // Nor is it told to erase any of it.
             if !is("selected") {
                 same!(wrong, ["ctrl+a", "elect all", "ackspace"].iter().any(|what| asked.contains(what)), false, "{name}: {asked}");
