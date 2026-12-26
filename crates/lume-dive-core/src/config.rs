@@ -120,7 +120,7 @@ pub const SAFETY_VERSION: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiveConfig {
     /// When the direct Dive asks before it acts.
-    #[serde(default, deserialize_with = "asks_or_always")]
+    #[serde(default, deserialize_with = "asks_or_strictest")]
     pub asks: Asks,
     #[serde(default)]
     pub engine: DiveEngine,
@@ -213,15 +213,16 @@ pub struct DiveConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Asks {
-    #[default]
     Always,
-    /// As always does, and what gives the system a command is not asked about: it is turned down, in a terminal and in whatever has one.
+    /// As always does, and what gives the system a command is not asked about: it is turned down, in a terminal and in whatever has one. The only
+    /// one that the window has.
+    #[default]
     AlwaysNeverTerminal,
     Never,
 }
 
-/// A word that nobody knows here, or no word at all, does not turn the questions off.
-fn asks_or_always<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Asks, D::Error> {
+/// A word that nobody knows here, or no word at all, is the strictest one.
+fn asks_or_strictest<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Asks, D::Error> {
     let word = serde_json::Value::deserialize(from)?;
     Ok(serde_json::from_value(word).unwrap_or_default())
 }

@@ -1401,8 +1401,8 @@ pub(crate) mod tests {
         let read = |asks: serde_json::Value| serde_json::from_value::<DiveConfig>(serde_json::json!({ "asks": asks })).unwrap().asks;
         assert_eq!((read("never".into()), read("always_never_terminal".into())), (When::Never, When::AlwaysNeverTerminal));
         for odd in [serde_json::json!("nunca"), serde_json::json!(false), serde_json::json!(null), serde_json::json!(["never"]), serde_json::json!("Never")] {
-            assert_eq!(read(odd.clone()), When::Always, "{odd}");
+            assert_eq!(read(odd.clone()), When::AlwaysNeverTerminal, "{odd}");
         }
-        assert_eq!(serde_json::from_str::<DiveConfig>("{}").unwrap().asks, When::Always);
+        assert_eq!(serde_json::from_str::<DiveConfig>("{}").unwrap().asks, When::AlwaysNeverTerminal);
     }
 }
