@@ -269,15 +269,12 @@ pub(crate) async fn is_left(shared: &Arc<Mutex<SharedState>>) -> bool {
     shared.lock().await.meio.as_ref().is_some_and(|meio| meio.broke.is_some())
 }
 
-/// For the first question of a request that is about that text: the model that wrote it is another one by now, and would write it in other words.
-/// Never one for a password.
-pub(crate) async fn tells(shared: &Arc<Mutex<SharedState>>, request: &str) -> String {
+/// For the first question of the request after that text, whatever it asks for: the model that wrote it is another one by now, and would write it in
+/// other words. Never one for a password.
+pub(crate) async fn tells(shared: &Arc<Mutex<SharedState>>) -> String {
     let st = shared.lock().await;
     let Some((meio, _)) = st.meio.as_ref().and_then(|meio| meio.broke.as_ref().filter(|broke| !broke.field.is_a_password()).map(|broke| (meio, broke))) else { return String::new() };
-    if !crate::ficou::goes_on(request, false) {
-        return String::new();
-    }
-    format!("A text of yours broke off in its field in the last request. All of it was {:?}. If the task is to go on with that one, see that the keyboard is in that field, and write just that text once more, the same letter for letter: the Dive types only what is missing of it.\n", meio.text)
+    format!("For your information, and no order: a text of yours broke off in its field in the last request. All of it was {:?}. In any other task leave it alone and write none of it. Only if the user asks to go on with it, see that the keyboard is in that field, and write just that text once more, the same letter for letter: the Dive types only what is missing of it.\n", meio.text)
 }
 
 /// `text` is about to go out.
