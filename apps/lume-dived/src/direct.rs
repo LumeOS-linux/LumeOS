@@ -1463,6 +1463,16 @@ pub(crate) mod tests {
         assert_eq!(ways.iter().filter(|way| alt(way)).count(), 6, "{ways:?}");
     }
 
+    /// To let go of Super opens the launcher, whatever comes after it: then the stroke is not for what the model saw.
+    #[tokio::test]
+    async fn by_lines_a_drag_does_not_go_out_where_super_was_let_go_for_it() {
+        let (cli, mind) = writes("lines-super", &[&["hold super\nhold alt\npath 10 10 200 10 200 100\n"], &["done \"Feito.\""], &["done \"Feito.\""]], false);
+        let (_shared, seen, task) = turn_of("lines-super", "desenha", mind).await;
+        tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
+        assert!(!sent(&seen).iter().any(|op| op["type"] == "pointer_button"));
+        assert!(std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap().contains("may have changed the screen"));
+    }
+
     /// «Tente novamente» once ran at the usual speed: nothing told the model of the request before.
     #[tokio::test]
     async fn by_lines_the_first_question_tells_of_the_request_before_and_how_it_went_about_it() {
