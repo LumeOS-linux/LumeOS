@@ -386,6 +386,23 @@ impl<'a, Message: 'static + Clone, TopLevelMessage: 'static + Clone>
         )
     }
 
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        let c_layout = layout.children().next().unwrap();
+
+        self.content.as_widget().a11y_covers(
+            c_layout.with_virtual_offset(layout.virtual_offset()),
+            state,
+            out,
+        )
+    }
+
     fn id(&self) -> Option<Id> {
         Some(self.id.clone())
     }

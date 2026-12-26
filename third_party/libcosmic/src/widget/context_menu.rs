@@ -663,6 +663,18 @@ impl<Message: 'static + Clone> Widget<Message, crate::Theme, crate::Renderer>
         let c_state = &state.children[0];
         self.content.as_widget().a11y_nodes(layout, c_state, p)
     }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: iced_core::Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        let c_state = &state.children[0];
+        self.content.as_widget().a11y_covers(layout, c_state, out)
+    }
 }
 
 impl<'a, Message: Clone + 'static> From<ContextMenu<'a, Message>> for crate::Element<'a, Message> {

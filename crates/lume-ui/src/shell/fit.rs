@@ -146,6 +146,14 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Line<'_, M> {
         let parts = self.parts.iter().zip(&tree.children).zip(layout.children());
         cosmic::iced_accessibility::A11yTree::join(parts.map(|((part, tree), layout)| part.as_widget().a11y_nodes(layout, tree, cursor)))
     }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let parts = self.parts.iter().zip(&tree.children).zip(layout.children());
+        parts.map(|((part, tree), layout)| part.as_widget().a11y_covers(layout, tree, out))
+        .for_each(drop);
+    }
 }
 
 impl<'a, M: 'a> From<Line<'a, M>> for Element<'a, M> {

@@ -469,6 +469,17 @@ impl<'a> From<iced_container::StyleFn<'a, Theme>> for Container<'a> {
 impl iced_container::Catalog for Theme {
     type Class<'a> = Container<'a>;
 
+    fn is_drawn(class: &Self::Class<'_>) -> bool {
+        if matches!(class, Container::Transparent) {
+            return false;
+        }
+        let style = crate::theme::active().style(class);
+        style.background.is_some_and(|b| match b {
+            iced::Background::Color(color) => color.a > 0.0,
+            _ => true,
+        })
+    }
+
     fn default<'a>() -> Self::Class<'a> {
         Container::default()
     }

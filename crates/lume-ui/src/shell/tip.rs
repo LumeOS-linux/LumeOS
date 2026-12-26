@@ -258,6 +258,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Tip<'_, M> {
     fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
     }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.content.as_widget().a11y_covers(layout, &tree.children[0], out)
+    }
 }
 
 /// What the tips of `content` made by [`focus::tip_within`] keep to, across.
@@ -358,6 +364,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Banded<'_, M> {
     #[cfg(feature = "a11y")]
     fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         self.0.as_widget().a11y_nodes(layout, tree, cursor)
+    }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.0.as_widget().a11y_covers(layout, tree, out)
     }
 
     fn id(&self) -> Option<Id> {

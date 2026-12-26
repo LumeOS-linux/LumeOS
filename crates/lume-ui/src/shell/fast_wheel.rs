@@ -1347,6 +1347,30 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
             .seen_through((0.0, f64::from(offset)), within)
     }
 
+    /// lume: what shows of what is in it.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<cosmic::iced_accessibility::Over>,
+    ) {
+        let bounds = layout.bounds();
+        let content = layout.children().next().unwrap();
+        let max_offset = (content.bounds().height - bounds.height).max(0.0);
+        let offset = crate::scroll::snap_offset(state.state.downcast_ref::<State>().current_offset(max_offset));
+        let mut inside = Vec::new();
+        let content = content.with_virtual_offset(Vector::new(0.0, offset) + layout.virtual_offset());
+        self.content.as_widget().a11y_covers(content, &state.children[0], &mut inside);
+        let within = cosmic::iced_accessibility::accesskit::Rect::new(
+            f64::from(bounds.x),
+            f64::from(bounds.y),
+            f64::from(bounds.x + bounds.width),
+            f64::from(bounds.y + bounds.height),
+        );
+        out.extend(inside.into_iter().filter_map(|o| o.seen_through((0.0, f64::from(offset)), within)));
+    }
+
     fn draw(
         &self,
         tree: &Tree,

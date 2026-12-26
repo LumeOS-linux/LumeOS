@@ -158,6 +158,25 @@ where
         iced_accessibility::A11yTree::unsaid()
     }
 
+    /// lume: the places where it covers what is under it. Who does not say
+    /// is taken to be drawn all over its own.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        _state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        let b = layout.bounds();
+        out.push(iced_accessibility::Over::new(
+            b.x,
+            b.y,
+            b.width,
+            b.height,
+            iced_accessibility::Cover::Drawn,
+        ));
+    }
+
     /// Returns the id of the widget
     fn id(&self) -> Option<Id> {
         None

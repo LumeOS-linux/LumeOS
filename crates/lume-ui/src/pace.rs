@@ -300,6 +300,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Paced<'_, M> {
         self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
     }
 
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.content.as_widget().a11y_covers(layout, &tree.children[0], out)
+    }
+
     fn draw(
         &self,
         tree: &Tree,

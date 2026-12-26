@@ -336,6 +336,18 @@ impl<Message: Clone> Widget<Message, crate::Theme, Renderer> for ContextDrawer<'
         self.content.as_widget().a11y_nodes(layout, c_state, p)
     }
 
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        let c_state = &state.children[0];
+        self.content.as_widget().a11y_covers(layout, c_state, out)
+    }
+
     fn drag_destinations(
         &self,
         state: &Tree,

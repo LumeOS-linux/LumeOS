@@ -377,6 +377,42 @@ where
         );
         return ret;
     }
+
+    /// lume: all of it, where it hears a click; else what is in it.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        // Whichever button it hears, it is a click that is not of who is under.
+        if [
+            &self.on_drag,
+            &self.on_press,
+            &self.on_double_press,
+            &self.on_release,
+            &self.on_double_click,
+            &self.on_right_press,
+            &self.on_right_release,
+            &self.on_middle_press,
+            &self.on_middle_release,
+        ]
+        .into_iter()
+        .any(Option::is_some)
+        {
+            let b = layout.bounds();
+            out.push(iced_accessibility::Over::new(
+                b.x,
+                b.y,
+                b.width,
+                b.height,
+                iced_accessibility::Cover::Taken,
+            ));
+        } else if let Some(state) = state.children.first() {
+            self.content.as_widget().a11y_covers(layout, state, out);
+        }
+    }
 }
 
 impl<'a, Message, Theme, Renderer> From<MouseArea<'a, Message, Theme, Renderer>>

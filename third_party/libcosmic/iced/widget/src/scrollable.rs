@@ -1887,6 +1887,37 @@ where
         )
     }
 
+    /// lume: what shows of what is in it.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        let window = layout.bounds();
+        let content = layout.children().next().unwrap();
+        let by = state.state.downcast_ref::<State>().translation(
+            self.direction,
+            window,
+            content.bounds(),
+        );
+        let mut inside = Vec::new();
+        self.content.as_widget().a11y_covers(
+            content.with_virtual_offset(by + layout.virtual_offset()),
+            &state.children[0],
+            &mut inside,
+        );
+        let within = iced_accessibility::accesskit::Rect::new(
+            f64::from(window.x),
+            f64::from(window.y),
+            f64::from(window.x + window.width),
+            f64::from(window.y + window.height),
+        );
+        let by = (f64::from(by.x), f64::from(by.y));
+        out.extend(inside.into_iter().filter_map(|o| o.seen_through(by, within)));
+    }
+
     fn id(&self) -> Option<Id> {
         Some(Id(Internal::Set(vec![
             self.id.0.clone(),

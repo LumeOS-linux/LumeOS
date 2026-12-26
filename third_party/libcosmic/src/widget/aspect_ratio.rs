@@ -270,6 +270,17 @@ where
     ) -> iced_accessibility::A11yTree {
         self.container.a11y_nodes(layout, state, p)
     }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        self.container.a11y_covers(layout, state, out)
+    }
 }
 
 impl<'a, Message, Renderer> From<AspectRatio<'a, Message, Renderer>>

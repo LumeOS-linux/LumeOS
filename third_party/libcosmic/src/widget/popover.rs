@@ -314,6 +314,19 @@ where
             .as_widget()
             .a11y_nodes(layout, content_tree(state), p)
     }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        self.content
+            .as_widget()
+            .a11y_covers(layout, content_tree(state), out)
+    }
 }
 
 impl<'a, Message, Renderer> From<Popover<'a, Message, Renderer>>

@@ -15,7 +15,7 @@ pub fn motion<'a, Message, Theme, E>(content: E) -> Motion<'a, Message, Theme, c
 where
     E: Into<Element<'a, Message, Theme, crate::Renderer>>,
 {
-    Motion { content: content.into(), opacity: 1.0, offset: Vector::ZERO, scale: 1.0, moving: false }
+    Motion { content: content.into(), opacity: 1.0, offset: Vector::ZERO, scale: 1.0, moving: false, leaving: false }
 }
 
 #[allow(missing_debug_implementations)]
@@ -25,6 +25,7 @@ pub struct Motion<'a, Message, Theme, Renderer> {
     offset: Vector,
     scale: f32,
     moving: bool,
+    leaving: bool,
 }
 
 impl<Message, Theme, Renderer> Motion<'_, Message, Theme, Renderer> {
@@ -55,6 +56,21 @@ impl<Message, Theme, Renderer> Motion<'_, Message, Theme, Renderer> {
     pub fn moving(mut self, moving: bool) -> Self {
         self.moving = moving;
         self
+    }
+}
+
+impl<Message, Theme, Renderer> Motion<'_, Message, Theme, Renderer> {
+    /// Whether it is on its way out: whoever reads the window is no longer
+    /// told of what is in it, however much of it still shows.
+    #[must_use]
+    pub fn leaving(mut self, leaving: bool) -> Self {
+        self.leaving = leaving;
+        self
+    }
+
+    #[cfg(feature = "a11y")]
+    fn is_told(&self) -> bool {
+        self.opacity >= 0.5 && !self.leaving
     }
 }
 
@@ -200,7 +216,24 @@ where
         state: &Tree,
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
+        if !self.is_told() {
+            return iced_accessibility::A11yTree::default();
+        }
         self.content.as_widget().a11y_nodes(layout, state, cursor)
+    }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        let mut inside = Vec::new();
+        self.content.as_widget().a11y_covers(layout, state, &mut inside);
+        // Hardly seen, it still takes the clicks that are its own.
+        out.extend(inside.into_iter().filter(|o| self.is_told() || o.is_taken()));
     }
 }
 

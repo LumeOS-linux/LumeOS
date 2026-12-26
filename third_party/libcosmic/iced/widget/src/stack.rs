@@ -375,6 +375,54 @@ where
         }
     }
 
+    /// lume: its layers, without what others lie over.
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        let vo = layout.virtual_offset();
+        let layers = self
+            .children
+            .iter()
+            .zip(&state.children)
+            .zip(layout.children())
+            .enumerate();
+        iced_accessibility::A11yTree::layers(layers.map(
+            |(i, ((layer, state), layout))| {
+                let (layer, layout) =
+                    (layer.as_widget(), layout.with_virtual_offset(vo));
+                let mut covers = Vec::new();
+                if i > 0 {
+                    layer.a11y_covers(layout, state, &mut covers);
+                }
+                (layer.a11y_nodes(layout, state, cursor), covers)
+            },
+        ))
+    }
+
+    /// lume: what any of its layers covers.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        let vo = layout.virtual_offset();
+        for ((layer, state), layout) in
+            self.children.iter().zip(&state.children).zip(layout.children())
+        {
+            layer.as_widget().a11y_covers(
+                layout.with_virtual_offset(vo),
+                state,
+                out,
+            );
+        }
+    }
+
     fn drag_destinations(
         &self,
         state: &Tree,

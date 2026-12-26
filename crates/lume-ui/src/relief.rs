@@ -1148,6 +1148,17 @@ where
         self.content.as_widget().a11y_nodes(layout, state, cursor)
     }
 
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<cosmic::iced_accessibility::Over>,
+    ) {
+        self.content.as_widget().a11y_covers(layout, state, out)
+    }
+
     fn id(&self) -> Option<Id> {
         self.content.as_widget().id()
     }

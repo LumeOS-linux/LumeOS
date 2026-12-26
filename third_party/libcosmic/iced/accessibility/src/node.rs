@@ -4,6 +4,8 @@ use crate::A11yId;
 pub struct A11yNode {
     node: accesskit::Node,
     id: A11yId,
+    /// lume: how high it lies among what is on one another in a tree.
+    pub(crate) z: u32,
 }
 
 impl A11yNode {
@@ -11,6 +13,7 @@ impl A11yNode {
         Self {
             node,
             id: id.into(),
+            z: 0,
         }
     }
 

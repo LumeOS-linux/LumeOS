@@ -431,6 +431,32 @@ where
         )
     }
 
+    /// lume: its plate, if it has one, and what is in it.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        if Theme::is_drawn(&self.class) {
+            let b = layout.bounds();
+            out.push(iced_accessibility::Over::new(
+                b.x,
+                b.y,
+                b.width,
+                b.height,
+                iced_accessibility::Cover::Drawn,
+            ));
+        }
+        let c_layout = layout.children().next().unwrap();
+        self.content.as_widget().a11y_covers(
+            c_layout.with_virtual_offset(layout.virtual_offset()),
+            state,
+            out,
+        );
+    }
+
     fn drag_destinations(
         &self,
         state: &Tree,
@@ -714,6 +740,12 @@ pub trait Catalog {
 
     /// The [`Style`] of a class with the given status.
     fn style(&self, class: &Self::Class<'_>) -> Style;
+
+    /// lume: whether anything is drawn behind what is in it, in the theme
+    /// there is now. Who can not tell says that it is.
+    fn is_drawn(_class: &Self::Class<'_>) -> bool {
+        true
+    }
 }
 
 /// A styling function for a [`Container`].

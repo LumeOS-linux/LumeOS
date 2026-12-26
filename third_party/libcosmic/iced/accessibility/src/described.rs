@@ -45,6 +45,8 @@ impl A11yTree {
             Some((number(n.id()), n))
         };
         let is_partial = self.is_partial();
+        let overs = self.overs.iter().filter_map(|o| o.seen_through(by, within));
+        let overs = overs.collect();
         let root: Vec<_> =
             self.root().iter().cloned().filter_map(seen).collect();
         let mut children: Vec<_> =
@@ -78,11 +80,13 @@ impl A11yTree {
             }
             n
         };
-        Self::new(
+        let mut seen = Self::new(
             root.into_iter().map(without_the_gone).collect(),
             children.into_iter().map(without_the_gone).collect(),
         )
-        .in_part(is_partial)
+        .in_part(is_partial);
+        seen.overs = overs;
+        seen
     }
 }
 
@@ -113,7 +117,9 @@ pub fn described(
     tree: A11yTree,
     focus: Option<&Id>,
 ) -> Result<TreeUpdate, Wrong> {
-    let tree = tree.seen_through((0.0, 0.0), Rect::new(0.0, 0.0, size.0, size.1));
+    let tree = tree
+        .seen_through((0.0, 0.0), Rect::new(0.0, 0.0, size.0, size.1))
+        .uncovered();
     let is_complete = !tree.is_partial();
     let tops: Vec<NodeId> = tree.root().iter().map(|n| number(n.id())).collect();
     let nodes: Vec<(NodeId, Node)> = tree.into();

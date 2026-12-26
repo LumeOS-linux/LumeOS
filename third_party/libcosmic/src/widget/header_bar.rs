@@ -351,6 +351,22 @@ impl<'a, Message: Clone + 'static> Widget<Message, crate::Theme, crate::Renderer
                 .map(|((e, s), l)| e.as_widget().a11y_nodes(l, s, p)),
         )
     }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: iced_core::Layout<'_>,
+        state: &tree::Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        
+            self.elems()
+                .zip(&state.children)
+                .zip(layout.children())
+                .map(|((e, s), l)| e.as_widget().a11y_covers(l, s, out))
+        .for_each(drop);
+    }
 }
 
 impl<'a, Message: Clone + 'static> From<HeaderBarWidget<'a, Message>> for Element<'a, Message> {

@@ -90,6 +90,17 @@ where
         iced_accessibility::A11yTree::default()
     }
 
+    /// lume: room, and nothing in it.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        _layout: Layout<'_>,
+        _state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+
+    }
+
     fn draw(
         &self,
         _tree: &Tree,

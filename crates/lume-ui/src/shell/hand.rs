@@ -195,6 +195,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Hand<'_, M> {
     fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         self.rows.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
     }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.rows.as_widget().a11y_covers(layout, &tree.children[0], out)
+    }
 }
 
 #[cfg(test)]

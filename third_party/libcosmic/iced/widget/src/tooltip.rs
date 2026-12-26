@@ -333,6 +333,19 @@ where
             .a11y_nodes(layout, &tree.children[0], cursor)
     }
 
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        tree: &widget::Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        self.content
+            .as_widget()
+            .a11y_covers(layout, &tree.children[0], out)
+    }
+
     fn overlay<'b>(
         &'b mut self,
         tree: &'b mut widget::Tree,

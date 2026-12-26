@@ -299,6 +299,23 @@ where
             p,
         )
     }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        let c_layout = layout.children().next().unwrap();
+        let c_state = &state.children[0];
+        self.content.as_widget().a11y_covers(
+            c_layout.with_virtual_offset(layout.virtual_offset()),
+            c_state,
+            out,
+        )
+    }
 }
 
 impl<'a, Message, Theme, Renderer> From<Autosize<'a, Message, Theme, Renderer>>

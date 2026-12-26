@@ -404,6 +404,24 @@ mod tests {
         assert_eq!(said.whose(id, &W, rows(&["b"]), delete_a), None);
     }
 
+    /// Told before a menu opened over it, and asked for after.
+    #[test]
+    fn what_is_asked_of_a_button_under_a_menu_is_of_nobody() {
+        use iced_accessibility::{Cover, Over};
+        let (mut said, id) = open();
+        said.turn(true);
+        let first = said.tell(id, &W, tree(&[2])).unwrap();
+        let button = first.nodes[1].0;
+        let under = || {
+            let (below, focus) = tree(&[2])?;
+            let menu = vec![Over::new(0.0, 0.0, 50.0, 50.0, Cover::Taken)];
+            let layers = [(below, vec![]), (A11yTree::default(), menu)];
+            Some((A11yTree::layers(layers.into_iter()), focus))
+        };
+        assert_eq!(said.whose(id, &W, under(), button), None);
+        assert_eq!(said.tell(id, &W, under()).unwrap().nodes.len(), 1);
+    }
+
     #[test]
     fn nothing_is_asked_of_what_is_covered() {
         let (mut said, id) = open();

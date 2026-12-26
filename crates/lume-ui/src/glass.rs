@@ -394,6 +394,25 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Capsule<'_, M> {
         self.content.as_widget().a11y_nodes(layout.children().next().unwrap(), &tree.children[0], cursor)
     }
 
+    /// lume: its plate, and what is in it.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<cosmic::iced_accessibility::Over>,
+    ) {
+        let b = layout.bounds();
+        out.push(cosmic::iced_accessibility::Over::new(
+            b.x,
+            b.y,
+            b.width,
+            b.height,
+            cosmic::iced_accessibility::Cover::Drawn,
+        ));
+        self.content.as_widget().a11y_covers(layout.children().next().unwrap(), &state.children[0], out);
+    }
+
     fn draw(
         &self,
         tree: &Tree,

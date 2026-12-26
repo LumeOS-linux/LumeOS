@@ -420,6 +420,17 @@ where
         self.widget.a11y_nodes(_layout, _state, _cursor_position)
     }
 
+    /// lume: as what it is of.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        self.widget.a11y_covers(layout, state, out);
+    }
+
     fn id(&self) -> Option<Id> {
         self.widget.id()
     }

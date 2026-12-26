@@ -257,3 +257,120 @@ fn a_list_with_its_own_wheel_tells_what_shows() {
     assert_eq!(view(None), [row("one", 0.0, 40.0), row("two", 40.0, 80.0), row("three", 80.0, 100.0)]);
     assert_eq!(view(Some(50.0)), [row("two", 0.0, 30.0), row("three", 30.0, 70.0), row("four", 70.0, 100.0)]);
 }
+
+/// The buttons a window tells of, by name and place, and whether it is all of
+/// it. Each is then clicked where it is said to be, with the mouse there is,
+/// and has to be the one that answers.
+fn clicked(view: impl Fn() -> Element<'static, &'static str>, scrolled: f32) -> (Vec<(String, f64, f64)>, bool) {
+    use cosmic::iced::advanced::widget::operation::scrollable::{AbsoluteOffset, scroll_to};
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+    let size = Size::new(300.0, 200.0);
+    let mut ui = UserInterface::build(view(), size, Cache::default(), &mut renderer);
+    ui.operate(&renderer, &mut scroll_to::<()>(Id::new("list"), AbsoluteOffset { x: Some(0.0), y: Some(scrolled) }));
+    let (tree, focus) = ui.a11y_described(&renderer, mouse::Cursor::Unavailable).expect("no overlay");
+    let update = described(NodeId(9_000_000_000), "w", (300.0, 200.0), tree, focus.as_ref()).expect("a tree");
+    let is_whole = update.nodes[0].1.author_id().is_some();
+    let of = |id: &NodeId| update.nodes.iter().find(|(n, _)| n == id).map(|(_, n)| n);
+    let mut all = Vec::new();
+    for (_, node) in update.nodes.iter().filter(|(_, n)| n.role() == Role::Button) {
+        let name: String = node.children().iter().filter_map(of).filter_map(|c| c.value()).collect();
+        let b = node.bounds().unwrap();
+        let position = cosmic::iced::Point::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        let mut said = Vec::new();
+        for event in [mouse::Event::CursorMoved { position }, mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
+            let _ = ui.update(&[Event::Mouse(event)], mouse::Cursor::Available(position), &mut renderer, &mut clipboard::Null, &mut said);
+        }
+        assert_eq!(said, [name.as_str()], "clicked at {position:?}");
+        all.push((name, b.y0, b.y1));
+    }
+    all.sort_by(|a, b| a.1.total_cmp(&b.1));
+    (all, is_whole)
+}
+
+fn names(all: &[(String, f64, f64)]) -> Vec<&str> {
+    all.iter().map(|(name, ..)| name.as_str()).collect()
+}
+
+fn on_one_another(layers: Vec<Element<'static, &'static str>>) -> Element<'static, &'static str> {
+    cosmic::iced::widget::Stack::with_children(layers).into()
+}
+
+fn four() -> Element<'static, &'static str> {
+    widget::column::with_children(vec![block("one"), block("two"), block("three"), block("four")]).into()
+}
+
+/// What shuts a menu when it is clicked, as the programs make it: it hears the
+/// click, and gives the pointer no other shape.
+fn away() -> Element<'static, &'static str> {
+    use cosmic::iced::Length::Fill;
+    widget::mouse_area(widget::Space::new().width(Fill).height(Fill)).on_press("away").into()
+}
+
+#[test]
+fn behind_what_shuts_a_menu_there_is_nothing() {
+    let (all, is_whole) = clicked(|| on_one_another(vec![four(), away()]), 0.0);
+    assert!(all.is_empty() && is_whole, "{all:?}");
+}
+
+#[test]
+fn a_menu_over_half_a_list_hides_that_half() {
+    use cosmic::iced::widget::opaque;
+    let plate = || opaque(widget::Space::new().width(100).height(70));
+    let (all, is_whole) = clicked(move || on_one_another(vec![four(), plate()]), 0.0);
+    assert_eq!((names(&all), is_whole), (vec!["three", "four"], true));
+}
+
+/// A click may go through it, and what is under it may not be seen.
+#[test]
+fn under_a_plate_that_is_only_drawn_nothing_is_said_and_it_is_known() {
+    let drawn = |color: cosmic::iced::Color| {
+        let style = move |_: &cosmic::Theme| widget::container::Style { background: Some(color.into()), ..Default::default() };
+        let plate = widget::container(widget::Space::new().width(100).height(40));
+        plate.class(cosmic::style::Container::Custom(Box::new(style))).into()
+    };
+    let (all, is_whole) = clicked(|| on_one_another(vec![four(), drawn(cosmic::iced::Color::WHITE)]), 0.0);
+    assert_eq!((names(&all), is_whole), (vec!["two", "three", "four"], false));
+    let (all, is_whole) = clicked(|| on_one_another(vec![four(), drawn(cosmic::iced::Color::TRANSPARENT)]), 0.0);
+    assert_eq!((all.len(), is_whole), (4, true), "nothing is drawn");
+}
+
+#[test]
+fn what_is_covered_in_a_list_is_where_the_list_is_scrolled_to() {
+    use cosmic::iced::widget::opaque;
+    let view = || {
+        let plate = widget::column::with_children(vec![widget::Space::new().height(80).into(), opaque(widget::Space::new().width(100).height(40))]);
+        let rows = widget::column::with_children(vec![four(), four()]);
+        widget::scrollable(on_one_another(vec![rows.into(), plate.into()])).id(Id::new("list")).height(200).into()
+    };
+    let (all, is_whole) = clicked(view, 0.0);
+    assert_eq!((names(&all), is_whole), (vec!["one", "two", "four", "one"], true));
+    let (all, _) = clicked(view, 50.0);
+    assert_eq!(names(&all), ["two", "four", "one", "two", "three"]);
+    // Little of the first shows now, and its middle is where that is.
+    assert_eq!((all[0].1, all[0].2), (0.0, 30.0));
+}
+
+/// A window with a menu open: only its rows answer, and every one that is told.
+#[test]
+fn with_a_menu_open_every_button_told_is_the_one_that_answers() {
+    let menu = || {
+        let rows = widget::column::with_children(vec![block("copy"), block("paste")]);
+        let menu = cosmic::iced::widget::opaque(rows);
+        widget::container(menu).padding([90, 0, 0, 150]).into()
+    };
+    let (all, is_whole) = clicked(|| on_one_another(vec![four(), away(), menu()]), 0.0);
+    assert_eq!((names(&all), is_whole), (vec!["copy", "paste"], true));
+    // Without what shuts it, those beside it too.
+    let (all, _) = clicked(|| on_one_another(vec![four(), menu()]), 0.0);
+    assert_eq!(all.len(), 6, "{all:?}");
+}
+
+#[test]
+fn what_is_hardly_seen_or_leaves_is_not_told() {
+    let at = |opacity: f32, leaving: bool| {
+        let view = widget::motion(block("save")).opacity(opacity).leaving(leaving);
+        told(view.into(), 100.0, |_, _| ()).unwrap().0.len()
+    };
+    assert_eq!([at(1.0, false), at(0.5, false), at(0.4, false), at(0.0, false), at(0.9, true)], [1, 1, 0, 0, 0]);
+}

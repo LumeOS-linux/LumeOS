@@ -527,6 +527,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Held<'_, M> {
     fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
     }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        self.content.as_widget().a11y_covers(layout, &tree.children[0], out)
+    }
 }
 
 /// A place with its ×, seen while the pointer or the keyboard is on the place.
@@ -694,6 +700,14 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Closed<'_, M> {
     fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         let of = self.parts.iter().zip(both(layout)).zip(&tree.children);
         cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
+    }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let of = self.parts.iter().zip(both(layout)).zip(&tree.children);
+        of.map(|((part, at), tree)| part.as_widget().a11y_covers(at, tree, out))
+        .for_each(drop);
     }
 }
 

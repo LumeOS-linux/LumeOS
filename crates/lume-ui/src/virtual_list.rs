@@ -649,6 +649,22 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for VirtualList<'_, M> {
         )
     }
 
+    /// lume: its rows.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        state: &Tree,
+        out: &mut Vec<cosmic::iced_accessibility::Over>,
+    ) {
+        let vo = layout.virtual_offset();
+        for ((slot, state), layout) in self.slots.iter().zip(&state.children).zip(layout.children()) {
+            if slot.row.is_some() {
+                slot.element.as_widget().a11y_covers(layout.with_virtual_offset(vo), state, out);
+            }
+        }
+    }
+
     fn draw(
         &self,
         tree: &Tree,

@@ -707,6 +707,34 @@ where
             }
         }
 
+        #[cfg(feature = "a11y")]
+        fn a11y_nodes(
+            &self,
+            layout: Layout<'_>,
+            state: &Tree,
+            cursor: mouse::Cursor,
+        ) -> iced_accessibility::A11yTree {
+            self.content.as_widget().a11y_nodes(layout, state, cursor)
+        }
+
+        /// lume: no click goes through it.
+        #[cfg(feature = "a11y")]
+        fn a11y_covers(
+            &self,
+            layout: Layout<'_>,
+            _state: &Tree,
+            out: &mut Vec<iced_accessibility::Over>,
+        ) {
+            let b = layout.bounds();
+            out.push(iced_accessibility::Over::new(
+                b.x,
+                b.y,
+                b.width,
+                b.height,
+                iced_accessibility::Cover::Taken,
+            ));
+        }
+
         fn overlay<'b>(
             &'b mut self,
             state: &'b mut core::widget::Tree,

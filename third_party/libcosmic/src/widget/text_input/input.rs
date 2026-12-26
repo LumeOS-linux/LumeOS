@@ -1431,6 +1431,24 @@ where
         A11yTree::node_with_child_tree(A11yNode::new(node, self.id.clone()), icons)
     }
 
+    /// lume: a click there is its own, also when it is off.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(
+        &self,
+        layout: Layout<'_>,
+        _state: &Tree,
+        out: &mut Vec<iced_accessibility::Over>,
+    ) {
+        let b = layout.bounds();
+        out.push(iced_accessibility::Over::new(
+            b.x,
+            b.y,
+            b.width,
+            b.height,
+            iced_accessibility::Cover::Taken,
+        ));
+    }
+
     #[inline]
     fn id(&self) -> Option<Id> {
         Some(self.id.clone())

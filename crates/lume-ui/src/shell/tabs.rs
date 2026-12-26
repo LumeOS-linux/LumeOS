@@ -467,6 +467,14 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Grown<'_, M> {
         let of = self.parts.iter().zip(layout.children()).zip(&tree.children);
         cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
     }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let of = self.parts.iter().zip(layout.children()).zip(&tree.children);
+        of.map(|((part, at), tree)| part.as_widget().a11y_covers(at, tree, out))
+        .for_each(drop);
+    }
 }
 
 /// What is kept at each side of a tab's name in a track, and at its end with
@@ -639,6 +647,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Crossed<'_, M> {
         let of = self.parts.iter().zip(layout.children()).zip(&tree.children).take(shown);
         cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
     }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let shown = if tree.state.downcast_ref::<Held>().crossed(true) { 2 } else { 1 };
+        let of = self.parts.iter().zip(layout.children()).zip(&tree.children).take(shown);
+        of.map(|((part, at), tree)| part.as_widget().a11y_covers(at, tree, out))
+        .for_each(drop);
+    }
 }
 
 /// The name of a tab in a track: in the middle of it, and off it only as far
@@ -727,6 +744,13 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Titled<'_, M> {
     fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         let at = layout.children().next().unwrap_or(layout);
         self.name.as_widget().a11y_nodes(at, &tree.children[0], cursor)
+    }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let at = layout.children().next().unwrap_or(layout);
+        self.name.as_widget().a11y_covers(at, &tree.children[0], out)
     }
 }
 
@@ -1018,6 +1042,14 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Trail<'_, M> {
         let of = self.children.iter().zip(layout.children()).zip(&tree.children);
         cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
     }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let of = self.children.iter().zip(layout.children()).zip(&tree.children);
+        of.map(|((part, at), tree)| part.as_widget().a11y_covers(at, tree, out))
+        .for_each(drop);
+    }
 }
 
 /// How wide each tab is: all the same where they share `room`; else as wide
@@ -1189,6 +1221,14 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Line<'_, M> {
     fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
         let of = self.children.iter().zip(layout.children()).zip(&tree.children);
         cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
+    }
+
+    /// lume: what is in it covers, and it does not.
+    #[cfg(feature = "a11y")]
+    fn a11y_covers(&self, layout: Layout<'_>, tree: &Tree, out: &mut Vec<cosmic::iced_accessibility::Over>) {
+        let of = self.children.iter().zip(layout.children()).zip(&tree.children);
+        of.map(|((part, at), tree)| part.as_widget().a11y_covers(at, tree, out))
+        .for_each(drop);
     }
 }
 

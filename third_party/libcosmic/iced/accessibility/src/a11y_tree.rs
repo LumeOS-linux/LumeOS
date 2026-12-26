@@ -1,4 +1,4 @@
-use crate::{A11yId, A11yNode, IdEq};
+use crate::{A11yId, A11yNode, IdEq, Over};
 
 #[derive(Debug, Clone, Default)]
 /// Accessible tree of nodes
@@ -9,6 +9,8 @@ pub struct A11yTree {
     children: Vec<A11yNode>,
     /// lume: something in it did not say what it is.
     is_partial: bool,
+    /// lume: what lies over something in it.
+    pub(crate) overs: Vec<Over>,
 }
 
 impl A11yTree {
@@ -19,6 +21,7 @@ impl A11yTree {
             root,
             children,
             is_partial: false,
+            overs: vec![],
         }
     }
 
@@ -46,6 +49,7 @@ impl A11yTree {
             root: vec![A11yNode::new(node, id)],
             children: vec![],
             is_partial: false,
+            overs: vec![],
         }
     }
 
@@ -54,9 +58,12 @@ impl A11yTree {
         root.add_children(
             child_tree.root.iter().map(|n| n.id()).cloned().collect(),
         );
+        // What lies over something in it lies not over it.
+        root.z = child_tree.top();
         Self {
             root: vec![root],
             is_partial: child_tree.is_partial,
+            overs: child_tree.overs,
             children: child_tree
                 .children
                 .into_iter()
@@ -67,10 +74,11 @@ impl A11yTree {
 
     /// Joins multiple trees into a single tree
     pub fn join<T: Iterator<Item = Self>>(trees: T) -> Self {
-        trees.fold(Self::default(), |mut acc, A11yTree { root, children, is_partial }| {
+        trees.fold(Self::default(), |mut acc, A11yTree { root, children, is_partial, overs }| {
             acc.is_partial |= is_partial;
             acc.root.extend(root);
             acc.children.extend(children);
+            acc.overs.extend(overs);
             acc
         })
     }
