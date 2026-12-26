@@ -444,6 +444,9 @@ where
         _state: &Tree,
         out: &mut Vec<iced_accessibility::Over>,
     ) {
+        if self.interaction.is_none() {
+            return;
+        }
         let b = layout.bounds();
         out.push(iced_accessibility::Over::new(
             b.x,
