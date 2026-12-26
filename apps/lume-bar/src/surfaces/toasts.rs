@@ -323,9 +323,12 @@ impl Overlay for Toasts {
 
         // macOS Sequoia/Tahoe stacked deck when multiple notification groups are active.
         if keys.len() > 1 && !self.deck_expanded {
+            // Only the front card moves here, so only it asks for frames.
+            let mut busy = false;
             if let Some(key) = keys.first()
                 && let Some((toast, latest)) = self.toast_of(key)
             {
+                busy = self.revealing(toast, now);
                 let reveal = self.reveal(toast, now);
                 let total = self.total_count(&keys);
                 let front = pill::pill(
@@ -371,11 +374,11 @@ impl Overlay for Toasts {
                         .into(),
                 );
             }
-            return container(widget::column::with_children(col).width(width))
+            let body = container(widget::column::with_children(col).width(width))
                 .padding(Padding { top: self.top(output), right: SIDE, left: bleed(), bottom: 0.0 })
                 .width(Length::Fill)
-                .align_x(Alignment::End)
-                .into();
+                .align_x(Alignment::End);
+            return lume_ui::pace::paced(body, busy, |_| Msg::Tick);
         }
 
         if keys.len() > 1 && self.deck_expanded {
@@ -412,7 +415,6 @@ impl Overlay for Toasts {
             col.push(widget::Space::new().height(6).into());
         }
 
-        let enter_dur = Duration::from_millis(TOAST_IN_MS + 20);
         let expand_dur = Duration::from_millis(TOAST_EXPAND_MS + 20);
         let mut busy = false;
         // One under another, they cast what the centre's do.
@@ -420,11 +422,10 @@ impl Overlay for Toasts {
         for key in keys {
             let Some((toast, latest)) = self.toast_of(&key) else { continue };
             let Some(popup) = self.state.popups.iter().find(|p| p.key == key) else { continue };
-            if self.animations
-                && (now.duration_since(toast.born) < enter_dur
-                    || toast.exit_at.is_some()
-                    || now.duration_since(toast.expand_at) < expand_dur
-                    || toast.peek_at.is_some_and(|p| now.duration_since(p) < Duration::from_millis(200)))
+            if self.revealing(toast, now)
+                || self.animations
+                    && (now.duration_since(toast.expand_at) < expand_dur
+                        || toast.peek_at.is_some_and(|p| now.duration_since(p) < Duration::from_millis(200)))
             {
                 busy = true;
             }
@@ -636,6 +637,12 @@ impl Toasts {
 
     fn top(&self, _output: &str) -> f32 {
         SIDE
+    }
+
+    /// Whether [`Self::reveal`] has more frames to draw.
+    fn revealing(&self, t: &Toast, now: Instant) -> bool {
+        let entering = now.saturating_duration_since(t.born) < Duration::from_millis(TOAST_IN_MS + 20);
+        self.animations && (entering || t.exit_at.is_some())
     }
 
     fn reveal(&self, t: &Toast, now: Instant) -> f32 {
@@ -979,6 +986,97 @@ mod tests {
         assert!(t.toasts["a"].exit_at.is_some());
         t.reap(now + Duration::from_millis(5000 + TOAST_OUT_MS + 25));
         assert!(t.toasts.is_empty());
+    }
+
+    /// How many steps the window asks for when it is drawn.
+    fn frames_asked(t: &Toasts) -> usize {
+        use cosmic::iced::advanced::clipboard::Null;
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        use cosmic::iced::{Event, Size, mouse, window};
+
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let (sv, media) = (crate::services::Services::default(), lume_shell_core::media::State::default());
+        let shared =
+            Shared { look: crate::Look::current(), animations: true, config: Default::default(), sv: &sv, media: &media };
+        let mut ui = UserInterface::build(t.view("DP-1", &shared), Size::new(480.0, 900.0), Cache::default(), &mut renderer);
+        let mut messages = Vec::new();
+        let events = [Event::Window(window::Event::RedrawRequested(Instant::now()))];
+        let _ = ui.update(&events, mouse::Cursor::Unavailable, &mut renderer, &mut Null, &mut messages);
+        messages.iter().filter(|m| matches!(m, Msg::Tick)).count()
+    }
+
+    /// Two apps at once: the deck drew its front card at the very start of its
+    /// entrance, unseen, and asked for no other frame. Nothing showed until
+    /// something else drew the window (VM, 25/12: neither in four seconds).
+    #[test]
+    fn a_deck_plays_the_entrance_and_the_exit_of_its_front_card() {
+        let now = Instant::now();
+        let long_ago = now.checked_sub(Duration::from_secs(1)).unwrap();
+        let both = || vec![popup("a", 1, 2, 0), popup("b", 1, 1, 0)];
+
+        let mut alone = with(vec![popup("a", 1, 1, 0)]);
+        alone.sync(now + Duration::from_secs(60));
+        assert_eq!(frames_asked(&alone), 1, "one app");
+        let mut t = with(both());
+        t.sync(now + Duration::from_secs(60));
+        assert_eq!(frames_asked(&t), 1, "two apps at once");
+
+        let mut t = with(both());
+        t.sync(long_ago);
+        assert_eq!(frames_asked(&t), 0, "at rest");
+        t.toasts.get_mut("a").unwrap().exit_at = Some(now);
+        assert_eq!(frames_asked(&t), 1, "the front card leaves");
+        t.toasts.get_mut("a").unwrap().exit_at = None;
+        t.toasts.get_mut("b").unwrap().born = now + Duration::from_secs(60);
+        assert_eq!(frames_asked(&t), 0, "one behind it is not drawn");
+        t.animations = false;
+        t.toasts.get_mut("a").unwrap().born = now + Duration::from_secs(60);
+        assert_eq!(frames_asked(&t), 0, "no animations");
+    }
+
+    /// Three at once, and one that comes while the front one leaves: whoever
+    /// ends up in front is played, and is whole when the frames stop.
+    #[test]
+    fn a_deck_plays_who_comes_to_its_front() {
+        let now = Instant::now();
+        let (long_ago, coming) = (now.checked_sub(Duration::from_secs(1)).unwrap(), now + Duration::from_secs(60));
+        let whole = |t: &Toasts, key: &str| t.reveal(&t.toasts[key], Instant::now()) == 1.0;
+
+        // Newest first, as the service lists them.
+        let three = || vec![popup("c", 1, 3, 0), popup("b", 1, 2, 0), popup("a", 1, 1, 0)];
+        let mut t = with(three());
+        t.sync(coming);
+        assert_eq!(frames_asked(&t), 1, "three at once");
+        let mut t = with(three());
+        t.sync(long_ago);
+        assert!(frames_asked(&t) == 0 && whole(&t, "c"), "three, come in");
+
+        // "a" leaves as "b" arrives.
+        let mut t = with(vec![popup("a", 1, 1, 0)]);
+        t.sync(long_ago);
+        t.toasts.get_mut("a").unwrap().exit_at = Some(now);
+        t.state.popups.insert(0, popup("b", 1, 2, 0));
+        t.sync(coming);
+        assert_eq!(t.keys_on("DP-1"), ["b", "a"]);
+        assert_eq!(frames_asked(&t), 1, "one comes as another leaves");
+        // Gone before the other is in: it plays on, alone.
+        t.state.popups.retain(|p| p.key == "b");
+        t.sync(coming);
+        assert_eq!(t.keys_on("DP-1"), ["b"]);
+        assert_eq!(frames_asked(&t), 1, "the one that came, alone");
+
+        // The front one leaves with another behind it, never drawn: that one is
+        // whole as soon as it is in front.
+        let mut t = with(vec![popup("b", 1, 2, 0), popup("a", 1, 1, 0)]);
+        t.sync(long_ago);
+        t.toasts.get_mut("b").unwrap().exit_at = Some(now);
+        assert_eq!(frames_asked(&t), 1, "the front one leaves");
+        t.state.popups.retain(|p| p.key == "a");
+        t.sync(coming);
+        assert_eq!(t.keys_on("DP-1"), ["a"]);
+        assert!(whole(&t, "a"), "the one behind it");
     }
 
     #[test]
