@@ -34,7 +34,7 @@ impl App {
         let program = crate::daemon::app_of_lumeos(front);
         // No test has the file of an app where it is installed.
         #[cfg(test)]
-        let program = program.or_else(|| ["lume-edit", "lume-files", "lume-viewer"].into_iter().find(|name| front.app_id.strip_prefix("test:") == Some(*name)));
+        let program = program.or_else(|| ["lume-edit", "lume-files", "lume-viewer", "lume-settings", "lume-calc"].into_iter().find(|name| front.app_id.strip_prefix("test:").map(|id| id.trim_end_matches("-chooser")) == Some(*name)));
         Some(match program? {
             // Its name is what it says of itself, and only makes it stricter.
             "lume-files" if low(&front.app_id).contains("chooser") => Self::Chooser,
@@ -192,6 +192,39 @@ pub(crate) fn hint(front: &WmWindow) -> Option<String> {
 /// Never the viewer: a click there may be on what erases the picture.
 pub(crate) fn is_one(front: &WmWindow) -> bool {
     App::of(front).is_some_and(|app| app != App::Viewer)
+}
+
+/// Whether this is Settings, also by what the window says alone: one that was updated while it is open is told by nothing else, and the name
+/// only makes it stricter.
+pub(crate) fn is_settings(front: &WmWindow) -> bool {
+    App::of(front) == Some(App::Settings) || front.app_id.eq_ignore_ascii_case("org.lumeos.Settings")
+}
+
+/// Whether this is Files or its window that opens and saves for other apps: Enter there opens or names what was written, and may run it.
+pub(crate) fn is_files(front: &WmWindow) -> bool {
+    matches!(App::of(front), Some(App::Files | App::Chooser)) || low(&front.app_id).starts_with("org.lumeos.files")
+}
+
+pub(crate) fn is_chooser(front: &WmWindow) -> bool {
+    is_files(front) && low(&front.app_id).contains("chooser")
+}
+
+/// Whether what is written in `front` goes to a file that a shell, the session or a click runs, by the title. Of another program that is
+/// a guess, by the one word there that is such a name. A script whose name has no end that says so is not known.
+pub(crate) fn holds_what_runs(front: &WmWindow) -> bool {
+    if is_editor(front) || front.app_id.eq_ignore_ascii_case("org.lumeos.Edit") {
+        return starts_by_itself(front.title.trim_start_matches(['\u{2022}', ' ']));
+    }
+    if App::of(front).is_some() || crate::actions::is_browser(&front.app_id) {
+        return false;
+    }
+    const OF_A_SHELL: [&str; 9] = [".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile", ".profile", ".xinitrc", ".xprofile"];
+    low(&front.title).split_whitespace().any(|word| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '/' | '~' | '_' | '-'));
+        let name = word.rsplit('/').next().unwrap_or_default();
+        OF_A_SHELL.contains(&name) || ["/autostart/", "/systemd/"].iter().any(|folder| word.contains(folder))
+            || name.rsplit_once('.').is_some_and(|(stem, end)| !stem.is_empty() && ENDS_THAT_RUN.contains(&end))
+    })
 }
 
 /// Whether `front` is the editor, whose title says which file gets the text.
@@ -2366,13 +2399,14 @@ fn is_document(name: &str) -> bool {
     !name.starts_with('.') && name.rsplit_once('.').is_some_and(|(before, end)| !before.is_empty() && DOCUMENTS.contains(&end))
 }
 
+const ENDS_THAT_RUN: [&str; 14] =
+    ["sh", "bash", "zsh", "fish", "desktop", "service", "timer", "path", "socket", "conf", "py", "appimage", "run", "exe"];
+
 /// A name, or a path, that a session, a shell or a click runs.
-fn starts_by_itself(text: &str) -> bool {
-    const ENDS: [&str; 14] =
-        ["sh", "bash", "zsh", "fish", "desktop", "service", "timer", "path", "socket", "conf", "py", "appimage", "run", "exe"];
+pub(crate) fn starts_by_itself(text: &str) -> bool {
     let text = low(text);
     let name = text.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
-    name.starts_with('.') || text.contains("/.") || name.rsplit_once('.').is_some_and(|(_, end)| ENDS.contains(&end))
+    name.starts_with('.') || text.contains("/.") || name.rsplit_once('.').is_some_and(|(_, end)| ENDS_THAT_RUN.contains(&end))
 }
 
 fn is_own(text: &str) -> bool {
@@ -2392,7 +2426,7 @@ fn is_seen(c: char) -> bool {
 }
 
 /// A text as the user reads it in a question: all of it, and nothing that hides or turns around.
-fn shown(text: &str) -> String {
+pub(crate) fn shown(text: &str) -> String {
     text.chars()
         .map(|c| match c {
             '\n' | '\r' => '⏎',

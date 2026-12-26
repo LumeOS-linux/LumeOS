@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lume_dive_core::config::Asks as When;
-use lume_dive_core::question::{Does, InApp};
+use lume_dive_core::question::{Does, FORM_MAX, InApp, TEXT_MAX, quoted};
 use lume_dive_core::safety::{AGENTS_OFF, SETTINGS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_settings_file, is_terminal};
 use lume_dive_core::keys;
 use lume_wm::{DiveInputOp, DiveMouseButton, WmAction, WmState, WmWindow};
@@ -38,6 +38,10 @@ const READS_WITHIN: Duration = Duration::from_millis(300);
 pub(crate) const HELD: &str = "refused: this needs the user's yes, and nobody can answer while the Dive holds a key or a button down. Everything was let go. \
      Do it with one click or one whole shortcut, such as ctrl+x and then ctrl+v to move something";
 pub(crate) const TOGETHER: &str = "refused: two things in one step need the user's yes. Nothing was sent; do them one at a time";
+pub(crate) const LINE_UNSEEN: &str = "refused: Enter may run what is written there, and the Dive cannot show the user all of it. Write it anew: in the launcher after super+space, \
+     and in a field after ctrl+a; or click what is to open";
+pub(crate) const RUNS_LATER: &str = "refused: that is a file that the system runs by itself or as a program. The direct Dive neither writes nor names one; the user does that";
+pub(crate) const PASTE_UNSEEN: &str = "refused: what is pasted in Settings may be a command, and the Dive cannot show it to the user. Nothing was pasted; write the text";
 const NOT_KNOWN: &str = "refused: the direct Dive does not do this to a window or to the desktop";
 const HAS_CONTROLS: &str = "refused: the text has signs that are keys and not letters. Nothing was typed";
 
@@ -52,12 +56,17 @@ fn commanded_by(w: &WmWindow) -> Option<&'static str> {
     hands_off(w).filter(|why| matches!(*why, TERMINALS_OFF | AGENTS_OFF)).or_else(|| commands_agents(&w.app_id).then_some(AGENTS_OFF))
 }
 
+/// The routines of LumeOS, which run what is written in them later on.
+fn is_of_routines(name: &str) -> bool {
+    name.to_lowercase().rsplit('.').next().is_some_and(|name| matches!(name, "routines" | "lume-routines"))
+}
+
 /// The windows where one line runs a program. Most of these are no window, and then nobody can tell them from the bar.
 fn is_run_box(name: &str) -> bool {
     const NAMES: [&str; 14] =
         ["krunner", "rofi", "wofi", "fuzzel", "tofi", "bemenu", "dmenu", "gmrun", "xfrun4", "xfce4-appfinder", "lxqt-runner", "ulauncher", "albert", "walker"];
     let name = name.to_lowercase();
-    NAMES.iter().any(|known| name.rsplit('.').next() == Some(*known))
+    is_of_routines(&name) || NAMES.iter().any(|known| name.rsplit('.').next() == Some(*known))
 }
 
 /// Why nothing of the Dive goes to `w` where the user wants it out of terminals.
@@ -350,6 +359,71 @@ fn is_quiet_in_a_terminal(keys: &[&str]) -> bool {
     matches!(plain[..], [key] if bare && matches!(*key, "Up" | "Down" | "Left" | "Right" | "Home" | "End" | "BackSpace" | "Delete" | "Page_Up" | "Page_Down" | "Tab"))
 }
 
+/// What goes also where the text is of a file that the system runs: it moves, looks, copies or leaves, and writes nothing.
+fn is_only_reading(keys: &[&str]) -> bool {
+    let (held, plain): (Vec<&str>, Vec<&str>) = keys.iter().copied().partition(|key| is_modifier(key));
+    let ctrl = held.iter().any(|key| keys::is_ctrl(key));
+    if held.iter().any(|key| keys::is_super(key)) {
+        // It is for the desktop, and asked about.
+        return true;
+    }
+    !held.iter().any(|key| keys::is_alt(key))
+        && match plain[..] {
+            ["Escape" | "Up" | "Down" | "Left" | "Right" | "Home" | "End" | "Page_Up" | "Page_Down" | "F3" | "F11"] => true,
+            ["a" | "c" | "f" | "n" | "o" | "q" | "t" | "w" | "Tab" | "0" | "plus" | "minus" | "equal"] => ctrl,
+            _ => false,
+        }
+}
+
+fn is_paste(keys: &[&str]) -> bool {
+    let has = |is: fn(&str) -> bool| keys.iter().any(|key| is(key));
+    has(keys::is_ctrl) && keys.contains(&"v") || has(keys::is_shift) && keys.contains(&"Insert")
+}
+
+fn is_enter(keys: &[&str]) -> bool {
+    keys.iter().any(|key| matches!(*key, "Return" | "KP_Enter"))
+}
+
+/// All of `text` as the question shows it, with a sign for each one that would be left out of there. One that does not fit is refused.
+fn all_of(text: &str, most: usize) -> Result<String, String> {
+    let sign = |c: char| match c {
+        '"' | '“' | '”' => '″',
+        '«' => '‹',
+        '»' => '›',
+        c if !c.is_whitespace() && quoted(c.encode_utf8(&mut [0; 4]), 1).is_empty() => '\u{fffd}',
+        c => c,
+    };
+    let all: String = lumeos_apps::shown(text).chars().map(sign).collect();
+    if all.chars().count() > most { Err(lumeos_apps::TOO_LONG.into()) } else { Ok(all) }
+}
+
+/// Whether `text` in the bar of a browser, or given to what opens addresses, may be more than a page of the web or a search: `javascript:`, a
+/// file, another program. Free are http and https, an address without a scheme, with its port or not, "Nota: pão" and the words that a
+/// search knows. Whatever else has a word and a colon is asked about.
+fn is_odd_address(text: &str) -> bool {
+    const ODD: [&str; 32] = [
+        "javascript", "vbscript", "data", "file", "about", "blob", "view-source", "chrome", "edge", "brave", "opera", "vivaldi", "resource", "jar", "intent", "ftp", "mailto", "tel", "sms",
+        "vscode", "vscodium", "cursor", "windsurf", "zed", "claude", "codex", "steam", "slack", "zoommtg", "msteams", "ms-settings", "search-ms",
+    ];
+    const OF_A_SEARCH: [&str; 14] =
+        ["site", "inurl", "allinurl", "intitle", "allintitle", "intext", "allintext", "filetype", "ext", "cache", "related", "define", "before", "after"];
+    let shows = |c: &char| !c.is_control() && !quoted(c.encode_utf8(&mut [0; 4]), 1).is_empty();
+    let Some((before, after)) = text.split_once(':') else { return false };
+    // A browser leaves out what stands before the scheme, and the tabs and line breaks inside of it.
+    let scheme: String = before.trim_start_matches(|c: char| !shows(&c)).chars().filter(|c| *c == ' ' || shows(c)).collect::<String>().to_lowercase();
+    let scheme = scheme.trim();
+    if matches!(scheme, "http" | "https") {
+        return false;
+    }
+    if ODD.contains(&scheme.replace(' ', "").as_str()) {
+        return true;
+    }
+    let is_one = scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+    let port = after.split(['/', '?', '#']).next().unwrap_or_default().trim_end();
+    let has_port = (scheme.contains('.') || scheme == "localhost") && (1..=5).contains(&port.len()) && port.chars().all(|c| c.is_ascii_digit());
+    is_one && !has_port && !OF_A_SEARCH.contains(&scheme) && !after.starts_with(char::is_whitespace)
+}
+
 fn has_lines(text: &str) -> bool {
     text.contains(['\n', '\r', '\t'])
 }
@@ -379,7 +453,7 @@ impl Seen {
     }
 
     fn may_reach(&self) -> Result<(), String> {
-        match self.window.as_ref().filter(|_| self.never).and_then(takes_commands) {
+        match self.window.as_ref().filter(|w| self.never || is_of_routines(&w.app_id)).and_then(takes_commands) {
             Some(why) => Err(why.into()),
             None => Ok(()),
         }
@@ -399,7 +473,26 @@ impl Seen {
 
     /// The question about what goes to a page where a terminal may have the keyboard.
     async fn in_a_doubt(&self, text: Option<&str>, keys: Option<String>, ops: &[DiveInputOp]) -> Result<Option<Subject>, String> {
-        self.own(InApp::MayBeTerminal, Kind::Other, (self.title(), String::new(), text.map(Into::into)), ops, keys).await.map(Some)
+        let text = text.map(|text| all_of(text, FORM_MAX)).transpose()?;
+        self.own(InApp::MayBeTerminal, Kind::Other, (self.title(), String::new(), text), ops, keys).await.map(Some)
+    }
+
+    /// Whether what is written here is a name or a line that Enter opens: the launcher, and whatever else is no window, and Files.
+    fn opens_the_line(&self) -> bool {
+        self.window.as_ref().is_none_or(lumeos_apps::is_files)
+    }
+
+    /// The question about what runs or opens what the Dive wrote, `text` with it. It shows all of that, or nothing goes out.
+    async fn the_line(&self, text: &str, keys: Option<String>, hands: &Hands, ops: &[DiveInputOp]) -> Result<Option<Subject>, String> {
+        let all = format!("{}{text}", hands.before().ok_or(LINE_UNSEEN)?);
+        if all.trim().is_empty() {
+            return Err(LINE_UNSEEN.into());
+        }
+        if self.window.is_some() && all.lines().any(lumeos_apps::starts_by_itself) {
+            return Err(RUNS_LATER.into());
+        }
+        let place = if self.window.is_none() { "lançador ou barra".into() } else { self.title() };
+        self.own(InApp::RunLine, Kind::Other, (place, String::new(), Some(all_of(all.trim(), FORM_MAX)?)), ops, keys).await.map(Some)
     }
 
     async fn of(shared: &Arc<Mutex<SharedState>>, id: &str, scene: Option<Arc<Scene>>) -> Self {
@@ -473,10 +566,28 @@ impl Seen {
             if is_quiet_in_a_terminal(names) {
                 return Ok(None);
             }
-            return self.own(InApp::RunLine, Kind::Other, (self.title(), String::new(), hands.line.clone()), ops, Some(said)).await.map(Some);
+            let line = hands.line.as_deref().map(|line| all_of(line, FORM_MAX)).transpose()?;
+            if is_enter(names) && line.as_ref().is_none_or(|line| line.trim().is_empty()) {
+                return Err(LINE_UNSEEN.into());
+            }
+            return self.own(InApp::RunLine, Kind::Other, (self.title(), String::new(), line), ops, Some(said)).await.map(Some);
+        }
+        if self.window.as_ref().is_some_and(lumeos_apps::holds_what_runs) && !is_only_reading(names) {
+            return Err(RUNS_LATER.into());
+        }
+        // Space in the launcher writes, and on a button there it presses.
+        if self.opens_the_line() && (is_enter(names) || self.window.is_none() && names == ["space"]) {
+            return self.the_line("", Some(said), hands, ops).await;
+        }
+        if is_paste(names) && self.window.as_ref().is_some_and(lumeos_apps::is_settings) {
+            return Err(PASTE_UNSEEN.into());
         }
         if whole.iter().any(|op| self.may_answer_the_editor(op, hands)) {
             return self.own(InApp::PressInEditor, Kind::Other, (self.title(), String::new(), None), ops, Some(said)).await.map(Some);
+        }
+        if is_enter(names) && self.window.as_ref().is_some_and(lumeos_apps::is_settings) {
+            // It presses a button that nobody sees, and one of them makes a command run by a shortcut.
+            return self.own(InApp::PressBlind, Kind::Other, (self.title(), String::new(), None), ops, Some(said)).await.map(Some);
         }
         if let Some(window) = &self.window
             && let Some(known) = of_lumeos(window, whole, &self.asked)?
@@ -517,6 +628,12 @@ impl Seen {
             return Ok(None);
         }
         if let Some(window) = &self.window {
+            if button == DiveMouseButton::Middle && lumeos_apps::holds_what_runs(window) {
+                return Err(RUNS_LATER.into());
+            }
+            if button == DiveMouseButton::Middle && lumeos_apps::is_settings(window) {
+                return Err(PASTE_UNSEEN.into());
+            }
             if matches!(app_of_lumeos(window), Some("lume-calc" | "lume-player")) {
                 return Ok(None);
             }
@@ -605,9 +722,44 @@ impl Seen {
     async fn text(&self, all: &str, hands: &Hands, focus: Focus) -> Result<Option<Subject>, String> {
         let op = [DiveInputOp::TypeText { text: all.into() }];
         let whole = || (self.title(), String::new(), Some(all.to_string()));
+        let shows = |text: &str, most| all_of(text, most).map(|text| (self.title(), String::new(), Some(text)));
         if self.runs {
             // A line that is not run yet does nothing, and one key may answer what a program waits for.
-            return if !has_lines(all) && !is_one_key(all) { Ok(None) } else { self.own(InApp::RunLine, Kind::Other, whole(), &op, None).await.map(Some) };
+            return if !has_lines(all) && !is_one_key(all) { Ok(None) } else { self.own(InApp::RunLine, Kind::Other, shows(all, FORM_MAX)?, &op, None).await.map(Some) };
+        }
+        if self.window.as_ref().is_some_and(lumeos_apps::holds_what_runs) {
+            return Err(RUNS_LATER.into());
+        }
+        if self.opens_the_line() {
+            if has_lines(all) || self.window.is_none() && all.trim().is_empty() {
+                return self.the_line(all, None, hands, &op).await;
+            }
+            if let Some(window) = &self.window {
+                let before = hands.before();
+                // What is there already may make another name of it, and the button that saves shows none.
+                if before.is_none() && lumeos_apps::is_chooser(window) {
+                    return Err(LINE_UNSEEN.into());
+                }
+                if lumeos_apps::starts_by_itself(&format!("{}{all}", before.unwrap_or_default())) {
+                    return Err(RUNS_LATER.into());
+                }
+            }
+        }
+        if self.window.as_ref().is_some_and(lumeos_apps::is_settings) {
+            // It may be the command of a shortcut, so the user reads all of it.
+            return self.own(InApp::Write, Kind::Other, shows(all, TEXT_MAX)?, &op, None).await.map(Some);
+        }
+        if self.window.as_ref().is_some_and(|w| actions::is_browser(&w.app_id)) {
+            let line = format!("{}{all}", hands.line.as_deref().unwrap_or_default());
+            // In a field of the page it is only a text.
+            let in_page = async || match self.focused().filter(|_| matches!(focus, Focus::Line | Focus::Lines)) {
+                Some(field) => self.client.in_page(field).await,
+                None => false,
+            };
+            if [all, &line].into_iter().any(is_odd_address) && !in_page().await {
+                let text = if is_odd_address(&line) { &line } else { all };
+                return self.own(InApp::Write, Kind::Other, shows(text, TEXT_MAX)?, &op, None).await.map(Some);
+            }
         }
         if self.may_answer_the_editor(&op[0], hands) {
             return self.own(InApp::PressInEditor, Kind::Other, (self.title(), String::new(), None), &op, None).await.map(Some);
@@ -707,7 +859,8 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
             let seen = Seen::of(shared, janela, cena).await.kept_out(never);
             seen.may_reach()?;
             let in_doubt = acts.iter().any(|act| !matches!(act, Act::Press { .. })) && seen.may_type().await?;
-            let hands = shared.lock().await.confirm.hands(janela);
+            let mut hands = shared.lock().await.confirm.hands(janela);
+            hands.opens = seen.opens_the_line();
             let mut focus = seen.focus().await;
             let mut asks = None;
             for act in acts {
@@ -727,6 +880,9 @@ async fn weigh(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>, cena: Option<Arc
                     return Err(TOGETHER.into());
                 }
                 asks = asks.or(found);
+                // What stands in the line for the next one of them.
+                let next = hands.clone().after(&act);
+                (hands.line, hands.replaces) = (next.line, next.replaces);
             }
             Ok(asks)
         }
@@ -786,10 +942,7 @@ fn starts_a_command(bin: &str, args: &[String]) -> bool {
 /// Whether to start `bin` with `args` does more than to open an app, an address or a document.
 fn is_a_command(bin: &str, args: &[String]) -> bool {
     let name = bin.rsplit('/').next().unwrap_or(bin);
-    let odd = |arg: &String| match arg.split_once(':') {
-        Some((scheme, _)) if !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) => !matches!(scheme, "http" | "https" | "file"),
-        _ => false,
-    };
+    let odd = |arg: &String| arg.starts_with('-') && arg.contains(':') || is_odd_address(arg);
     is_terminal(name) && !args.is_empty() || args.iter().any(|arg| odd(arg) || runs_a_file(name, arg))
 }
 
@@ -800,6 +953,12 @@ pub(crate) struct Hands {
     /// `None`: keys went there that nobody can follow, so what stands in the line is not known.
     line: Option<String>,
     all: bool,
+    /// Here Enter opens what is written, see [`Seen::opens_the_line`].
+    opens: bool,
+    /// There, what is written next takes the place of all that is in the field.
+    replaces: bool,
+    /// The launcher opened: nothing is written there.
+    fresh: bool,
     /// The editor may be asking whether to save, in one of these.
     closing: Vec<Closing>,
 }
@@ -817,23 +976,37 @@ impl Hands {
     /// While it is not known whether what makes `now` of it goes out: what asks for care in either of the two.
     fn or(mut self, now: &Self) -> Self {
         self.all |= now.all;
+        self.replaces &= now.replaces;
         self.line = self.line.filter(|line| now.line.as_ref() == Some(line));
         self.closing.extend(now.closing.iter().filter(|closing| !self.closing.contains(closing)).cloned().collect::<Vec<_>>());
         self
     }
 
+    /// What the Dive wrote in the field where Enter opens it. `None`: more or something else may stand there.
+    fn before(&self) -> Option<&str> {
+        if self.replaces { Some("") } else { self.line.as_deref() }
+    }
+
     fn after(mut self, act: &Act) -> Self {
         self.all = false;
+        let replaces = std::mem::take(&mut self.replaces);
         match act {
             Act::Press { .. } => self.line = None,
             Act::Text(text) => match text.rsplit_once(['\n', '\r']) {
                 Some((_, last)) => self.line = Some(last.into()),
+                None if replaces => self.line = Some(text.clone()),
                 None => self.line.iter_mut().for_each(|line| line.push_str(text)),
             },
             Act::Keys(keys) => match keys[..] {
                 ["Return" | "KP_Enter"] => self.line = Some(String::new()),
                 ["BackSpace"] => self.line = self.line.and_then(|mut line| line.pop().map(|_| line)),
-                [ctrl, "a"] if keys::is_ctrl(ctrl) => (self.all, self.line) = (true, None),
+                [ctrl, "a"] if keys::is_ctrl(ctrl) => (self.all, self.line, self.replaces) = (true, None, self.opens),
+                [key] if keys::is_super(key) => (self.fresh, self.line) = (true, None),
+                [key, "space"] if keys::is_super(key) => (self.fresh, self.line) = (true, None),
+                // Files opens a field for a name or a path, with what is in it selected.
+                ["F2"] if self.opens && self.window != SCREEN => self.line = Some(String::new()),
+                [ctrl, "l"] if self.opens && self.window != SCREEN && keys::is_ctrl(ctrl) => self.line = Some(String::new()),
+                [a, b, "n"] if self.opens && self.window != SCREEN && [a, b].iter().any(|key| keys::is_ctrl(key)) && [a, b].iter().any(|key| keys::is_shift(key)) => self.line = Some(String::new()),
                 [ctrl, "c"] if keys::is_ctrl(ctrl) => {}
                 _ => self.line = None,
             },
@@ -861,7 +1034,8 @@ pub(crate) async fn remembers(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -
         }
         (st.confirm.clone(), st.wm_state.windows.iter().find(|w| w.id == *id).cloned())
     };
-    let was = desk.hands(id);
+    let opens = *id == SCREEN || front.as_ref().is_some_and(lumeos_apps::is_files);
+    let was = Hands { opens, fresh: false, ..desk.hands(id) };
     let mut now = acts.iter().fold(was.clone(), |hands, act| hands.after(act));
     if let Some(front) = front.filter(lumeos_apps::is_editor) {
         now.closing = Closing::after(&now.closing, &front, &whole).into_iter().collect();
@@ -872,7 +1046,12 @@ pub(crate) async fn remembers(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -
 
 /// All of the act that [`remembers`] gave `now` for went out.
 pub(crate) async fn foi(shared: &Arc<Mutex<SharedState>>, now: Hands) {
-    shared.lock().await.confirm.keeps(now);
+    let desk = shared.lock().await.confirm.clone();
+    let fresh = now.fresh;
+    desk.keeps(now);
+    if fresh {
+        desk.keeps(Hands::new(SCREEN));
+    }
 }
 
 #[cfg(test)]
@@ -1077,7 +1256,7 @@ pub(crate) mod tests {
         for (bin, args) in [("firefox", &["https://exemplo.com/a?b=c"][..]), ("lume-calc", &[]), ("/usr/bin/foot", &[]), ("lume-edit", &["/home/ana/lista.txt"])] {
             assert!(!is(bin, args), "{bin} {args:?}");
         }
-        for (bin, args) in [("foot", &["-e", "rm"][..]), ("xdg-open", &["mailto:ana@exemplo.com"]), ("xdg-open", &["steam://run/1"]), ("gio", &["launch", "/home/ana/jogo.appimage"])] {
+        for (bin, args) in [("foot", &["-e", "rm"][..]), ("xdg-open", &["mailto:ana@exemplo.com"]), ("xdg-open", &["file:///home/ana/a.html"]), ("xdg-open", &[" JavaScript:x"]), ("xdg-open", &["vscode://x"]), ("xdg-open", &["steam://run/1"]), ("gio", &["launch", "/home/ana/jogo.appimage"])] {
             assert!(is(bin, args), "{bin} {args:?}");
         }
     }
@@ -1113,17 +1292,22 @@ pub(crate) mod tests {
         let there = seen(&shared, Some(terminal()), true).await;
         let enter = combo(&["enter"]);
         let hands = |line: Option<&str>| Hands { window: "1".into(), line: line.map(Into::into), ..Hands::default() };
-        let asked = async |there: &Seen, line| there.keys(&["Return"], (&enter, &enter), &hands(line), Focus::Unknown).await.unwrap();
+        let tries = async |there: &Seen, line| there.keys(&["Return"], (&enter, &enter), &hands(line), Focus::Unknown).await;
+        let asked = async |there: &Seen, line| tries(there, line).await.unwrap();
         let known = asked(&there, Some("rm -r fotos")).await.unwrap();
         assert_eq!(line(&known), "Aperto Enter em «ana@casa»? Ali o que está escrito pode rodar como comando. Eu escrevi: «rm -r fotos». Confira na tela.");
-        let unknown = asked(&there, None).await.unwrap();
-        assert_eq!(line(&unknown), "Aperto Enter em «ana@casa»? Ali o que está escrito pode rodar como comando. Não sei o que está na linha: confira na tela.");
+        for unseen in [None, Some(""), Some(" ")] {
+            assert_eq!(tries(&there, unseen).await.err().as_deref(), Some(LINE_UNSEEN), "{unseen:?}");
+        }
+        // To stop what runs needs no line.
+        let stops = there.keys(&["Control_L", "c"], (&enter, &enter), &hands(None), Focus::Unknown).await.unwrap().unwrap();
+        assert!(line(&stops).contains("Aperto Ctrl+C em «ana@casa»?") && line(&stops).contains("Não sei o que está na linha"), "{}", line(&stops));
         // The yes for one line is none for another.
         assert!(!crate::confirm::tests::still_stands(&known, &asked(&there, Some("rm -r /")).await.unwrap()) && crate::confirm::tests::still_stands(&known, &known.clone()));
         // The end of a long one is where it may do its harm.
         let long = format!("echo {}; rm -r fotos", "a".repeat(400));
-        let long = line(&asked(&there, Some(&long)).await.unwrap());
-        assert!(long.contains("echo aaa") && long.contains("; rm -r fotos»") && long.contains("letras"), "{long}");
+        assert_eq!(tries(&there, Some(&long)).await.err().as_deref(), Some(lumeos_apps::TOO_LONG));
+        assert_eq!(there.text(&format!("{long}\n"), &hands(Some("")), Focus::Unknown).await.err().as_deref(), Some(lumeos_apps::TOO_LONG));
         assert!(there.text("rm -r fotos", &hands(Some("")), Focus::Unknown).await.unwrap().is_none(), "a line that does not run yet");
         for text in ["ls\n", "y", "a\tb"] {
             assert!(there.text(text, &hands(Some("")), Focus::Unknown).await.unwrap().is_some(), "{text:?}");
@@ -1309,6 +1493,231 @@ pub(crate) mod tests {
         set("lista.txt").await;
         does(&close, "e").await;
         all_ask("nothing to save", false).await;
+    }
+
+    /// One page of Settings keeps the commands of the shortcuts, and all of them can be reached with Tab and Enter.
+    #[tokio::test]
+    async fn settings_asks_before_each_text_and_each_enter() {
+        const COMMAND: &str = "sh -c \"rm -r fotos\"";
+        let window = |app_id: &str| WmWindow { id: "s".into(), app_id: app_id.into(), title: "Settings".into(), focused: true, ..WmWindow::default() };
+        let shows = async |name: &str, app_id: &str, when| {
+            let shared = room(&format!("settings-{name}"), when).await;
+            shared.lock().await.wm_state = WmState { windows: vec![window(app_id)], focused_window: Some("s".into()), ..WmState::default() };
+            shared
+        };
+        let free = Presas::default();
+        let held = Presas { teclas: vec!["Shift_L".into()], ..Presas::default() };
+        let keys = [combo(&["tab"]), combo(&["enter"]), combo(&["kp_enter"]), combo(&["shift", "enter"]), combo(&["down"]), combo(&["escape"])];
+        let key = |n: usize| Vai::Entrada { ops: &keys[n], presas: &free, janela: "s" };
+        let text = || Vai::Texto { tudo: COMMAND, presas: &free, janela: "s" };
+        // What goes out, and what the user reads before it.
+        let steps = [(text(), Some(COMMAND)), (key(0), None), (key(1), Some("Enter")), (key(4), None), (key(2), Some("Enter")), (key(3), Some("Enter")), (key(5), None)];
+        for (n, app_id) in ["test:lume-settings", "org.lumeos.Settings"].into_iter().enumerate() {
+            for (when, go) in [(When::AlwaysNeverTerminal, true), (When::Always, true), (When::Always, false)] {
+                for (step, (vai, reads)) in steps.iter().enumerate() {
+                    let name = format!("{n}-{when:?}-{go}-{step}");
+                    let shared = shows(&name, app_id, when).await;
+                    let mut cards = cards(&*shared.lock().await);
+                    let answers = async {
+                        let Some(reads) = reads else { return };
+                        let (question, answer) = tokio::time::timeout(Duration::from_secs(5), cards.recv()).await.unwrap_or_else(|_| panic!("{name}: a question")).unwrap();
+                        let said = question.line();
+                        assert!(said.contains(&reads.replace('"', "″")), "{name}: {said}");
+                        tokio::time::sleep(confirm::TOO_SOON + Duration::from_millis(20)).await;
+                        answer.send(go).unwrap();
+                    };
+                    let (went, ()) = tokio::join!(porta::passes(&shared, vai), answers);
+                    assert_eq!(went.is_ok(), go || reads.is_none(), "{name}: {:?}", went.err());
+                    assert!(cards.none_came(), "{name}: one question");
+                }
+            }
+        }
+        let shared = shows("others", "test:lume-settings", When::Always).await;
+        let turned_down = async |vai: Vai<'_>| weigh(&shared, &vai, None, false).await.err();
+        let long = "a".repeat(TEXT_MAX + 1);
+        assert_eq!(turned_down(Vai::Texto { tudo: &long, presas: &free, janela: "s" }).await.as_deref(), Some(lumeos_apps::TOO_LONG));
+        // What is pasted nobody can show.
+        let middle = vec![DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: DiveMouseButton::Middle, count: 1 }];
+        for ops in [combo(&["ctrl", "v"]), combo(&["shift", "insert"]), middle] {
+            assert_eq!(turned_down(Vai::Entrada { ops: &ops, presas: &free, janela: "s" }).await.as_deref(), Some(PASTE_UNSEEN), "{ops:?}");
+        }
+        // With a key held nobody can answer, and then it does not go.
+        assert!(antes(&shared, &Vai::Entrada { ops: &keys[1], presas: &held, janela: "s" }, None).await.is_err());
+        // The calculator adds up as ever.
+        let shared = shows("calc", "test:lume-calc", When::Always).await;
+        for vai in [Vai::Texto { tudo: "12+30", presas: &free, janela: "s" }, key(1), key(2)] {
+            assert_eq!(antes(&shared, &vai, None).await, Ok(Resposta::Livre));
+        }
+    }
+
+    /// What goes in one window, act after act as if each of them had gone out: the line of the question, or why it is turned down.
+    async fn one_after_another(shared: &Arc<Mutex<SharedState>>, acts: &[(&str, DiveInputOp)]) -> Vec<Result<Option<String>, String>> {
+        let free = Presas::default();
+        let mut said = Vec::new();
+        for (janela, op) in acts {
+            let ops = std::slice::from_ref(op);
+            let vai = match op {
+                DiveInputOp::TypeText { text } => Vai::Texto { tudo: text, presas: &free, janela },
+                _ => Vai::Entrada { ops, presas: &free, janela },
+            };
+            let asks = weigh(shared, &vai, None, false).await.map(|asks| asks.map(|asks| line(&asks)));
+            let went = asks.is_ok();
+            said.push(asks);
+            if went && let Some(now) = remembers(shared, &vai).await {
+                foi(shared, now).await;
+            }
+        }
+        said
+    }
+
+    fn key(keys: &[&str]) -> DiveInputOp {
+        combo(keys).remove(0)
+    }
+
+    fn asks_of(said: &Result<Option<String>, String>) -> &str {
+        said.as_ref().expect("a question").as_deref().expect("a question")
+    }
+
+    /// The launcher is no window, and Enter there opens what is written. The user reads all of it, or it does not go.
+    #[tokio::test]
+    async fn enter_in_the_launcher_shows_all_that_the_dive_wrote_there() {
+        const SHOWS: &str = "Aperto Enter em «lançador ou barra»? Ali o que está escrito pode rodar como comando. Eu escrevi: «firefox». Confira na tela.";
+        let (enter, click) = (key(&["enter"]), DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: DiveMouseButton::Left, count: 1 });
+        // The shortcut goes to the window in front, and what is typed after it to the launcher.
+        let shared = room("launcher", When::Always).await;
+        let said = one_after_another(&shared, &[("1", key(&["super", "space"])), (SCREEN, typed("fire")), (SCREEN, typed("fox")), (SCREEN, enter.clone()), (SCREEN, enter.clone())]).await;
+        assert_eq!((&said[1], &said[2], asks_of(&said[3])), (&Ok(None), &Ok(None), SHOWS));
+        assert_eq!(said[4], Err(LINE_UNSEEN.into()), "nothing was written since");
+        // One key at a time, and with more in one step.
+        for (n, (acts, wanted)) in [
+            (vec![click.clone(), typed("fox"), enter.clone()], Err(LINE_UNSEEN)),
+            (vec![typed("fire"), key(&["tab"]), enter.clone()], Err(LINE_UNSEEN)),
+            (vec![typed("fire"), key(&["ctrl", "v"]), enter.clone()], Err(LINE_UNSEEN)),
+            (vec![typed("fire"), key(&["tab"]), key(&["space"])], Err(LINE_UNSEEN)),
+            (vec![typed("fire"), key(&["ctrl", "a"]), typed("firefox"), enter.clone()], Ok(SHOWS)),
+            (vec![typed("fire"), key(&["ctrl", "a"]), enter.clone()], Err(LINE_UNSEEN)),
+            (vec![typed("firefox"), key(&["kp_enter"])], Ok(SHOWS)),
+            (vec![typed(&"a".repeat(FORM_MAX + 1)), enter.clone()], Err(lumeos_apps::TOO_LONG)),
+        ].into_iter().enumerate() {
+            let shared = room(&format!("launcher-{n}"), When::Always).await;
+            let acts: Vec<(&str, DiveInputOp)> = acts.into_iter().map(|op| (SCREEN, op)).collect();
+            let said = one_after_another(&shared, &acts).await.pop().unwrap();
+            match wanted {
+                Ok(wanted) => assert_eq!(asks_of(&said), wanted, "{n}"),
+                Err(why) => assert_eq!(said, Err(why.into()), "{n}"),
+            }
+        }
+        let shared = room("launcher-step", When::Always).await;
+        let free = Presas::default();
+        let step = [typed("fire"), typed("fox"), enter];
+        assert_eq!(line(&weigh(&shared, &Vai::Entrada { ops: &step, presas: &free, janela: SCREEN }, None, false).await.unwrap().unwrap()), SHOWS);
+        let said = one_after_another(&shared, &[(SCREEN, typed("firefox\n"))]).await;
+        assert!(asks_of(&said[0]).contains("«firefox⏎»") || asks_of(&said[0]).contains("«firefox»"), "{said:?}");
+    }
+
+    /// Files runs a program or an entry of an app that is opened, and its window that saves gives a file the name that is written.
+    #[tokio::test]
+    async fn files_opens_and_names_only_what_the_user_reads() {
+        let enter = key(&["enter"]);
+        let click = DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: DiveMouseButton::Left, count: 1 };
+        let shows = |name: &str, place: &str| format!("Aperto Enter em «{place}»? Ali o que está escrito pode rodar como comando. Eu escrevi: «{name}». Confira na tela.");
+        for (n, (acts, both, chooser)) in [
+            (vec![typed("Via"), typed("gem"), enter.clone()], Ok("Viagem"), Ok("Viagem")),
+            (vec![enter.clone()], Err(LINE_UNSEEN), Err(LINE_UNSEEN)),
+            (vec![key(&["down"]), enter.clone()], Err(LINE_UNSEEN), Err(LINE_UNSEEN)),
+            (vec![typed("notas."), typed("sh")], Err(RUNS_LATER), Err(RUNS_LATER)),
+            (vec![typed("~/.config/autostart/a.desktop")], Err(RUNS_LATER), Err(RUNS_LATER)),
+            (vec![typed(".zshrc\n")], Err(RUNS_LATER), Err(RUNS_LATER)),
+            (vec![click.clone(), typed("Viagem"), enter.clone()], Err(LINE_UNSEEN), Err(LINE_UNSEEN)),
+            (vec![click.clone(), key(&["ctrl", "a"]), typed("Viagem"), enter.clone()], Ok("Viagem"), Ok("Viagem")),
+            (vec![click.clone(), key(&["ctrl", "shift", "n"]), typed("Viagem"), enter.clone()], Ok("Viagem"), Ok("Viagem")),
+        ].into_iter().enumerate() {
+            for (app_id, title, wanted) in [("test:lume-files", "Documentos", both), ("test:lume-files-chooser", "chooser", chooser)] {
+                let shared = room(&format!("files-{n}-{title}"), When::Always).await;
+                let window = WmWindow { id: "f".into(), app_id: app_id.into(), title: title.into(), ..WmWindow::default() };
+                shared.lock().await.wm_state.windows.push(window);
+                let acts: Vec<(&str, DiveInputOp)> = acts.iter().map(|op| ("f", op.clone())).collect();
+                let said = one_after_another(&shared, &acts).await.pop().unwrap();
+                match wanted {
+                    Ok(name) => assert_eq!(asks_of(&said), shows(name, title), "{n} {title}"),
+                    Err(why) => assert_eq!(said, Err(why.into()), "{n} {title}"),
+                }
+            }
+        }
+    }
+
+    /// By its title, a file that a shell, the session or a click runs: nothing is written there, and nothing saved.
+    #[tokio::test]
+    async fn nothing_is_written_in_a_file_that_the_system_runs() {
+        let shared = room("runs-later", When::Always).await;
+        let window = |id: &str, app_id: &str, title: &str| WmWindow { id: id.into(), app_id: app_id.into(), title: title.into(), ..WmWindow::default() };
+        let run = [("test:lume-edit", "\u{2022} .zshrc"), ("test:lume-edit", "lume.service"), ("test:lume-edit", "abrir.desktop"), ("org.lumeos.Edit", "copia.sh"), ("org.gnome.gedit", "*.zshrc (~/) - gedit"), ("org.kde.kate", "jogo.desktop — Kate")];
+        let free = [("test:lume-edit", "lista.txt"), ("org.kde.kate", "lista.txt — Kate"), ("com.exemplo.Notas", "Notas... (3)"), ("firefox", "copia.sh - Firefox")];
+        let middle = DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: DiveMouseButton::Middle, count: 1 };
+        let writes = [typed("rm -r fotos"), typed("a"), key(&["enter"]), key(&["ctrl", "s"]), key(&["ctrl", "v"]), key(&["shift", "insert"]), key(&["a"]), key(&["space"]), key(&["delete"]), middle];
+        for (n, (app_id, title)) in run.iter().chain(&free).enumerate() {
+            let id = format!("w{n}");
+            shared.lock().await.wm_state.windows.push(window(&id, app_id, title));
+            for op in &writes {
+                let said = one_after_another(&shared, &[(id.as_str(), op.clone())]).await.remove(0);
+                assert_eq!(said == Err(RUNS_LATER.into()), n < run.len(), "{title}: {op:?}: {said:?}");
+            }
+            for keys in [&["down"][..], &["ctrl", "c"], &["escape"], &["shift", "right"]] {
+                assert_ne!(one_after_another(&shared, &[(id.as_str(), key(keys))]).await.remove(0), Err(RUNS_LATER.into()), "{title}: {keys:?}");
+            }
+        }
+        for name in ["org.lumeos.Routines", "lume-routines"] {
+            let id = name.to_string();
+            shared.lock().await.wm_state.windows.push(window(&id, name, "Routines"));
+            for op in &writes {
+                assert_eq!(one_after_another(&shared, &[(id.as_str(), op.clone())]).await.remove(0), Err(TERMINALS_OFF.into()), "{name}: {op:?}");
+            }
+        }
+    }
+
+    /// In the bar of a browser only a page of the web, an address without a scheme and a search go without a question.
+    #[tokio::test]
+    async fn an_address_that_is_more_than_a_page_is_shown_first() {
+        let free = [
+            "https://a.com", "HTTP://a.com/x?y=z:w", "a.com:8080/x", "localhost:3000", "a.com:443", "Nota: pão", "receita de pão", "receita: bolo", "receita de bolo:fácil", "site:vfr.com.br boleto", "10:30 em Lisboa", "www.a.com/x:y", "",
+        ];
+        let odd = [
+            "javascript:alert(1)", " JavaScript:x", "java\tscript:x", "\u{200b}javascript:x", "javascript :x", "javascript: x", "data:text/html,x", "vbscript:x", "file:///etc/passwd", "vscode://x", "VSCode://x", "claude:x", "view-source:https://a.com", "mailto:ana@a.com",
+            "outro://x", "outro:x", "outro:", "a.com:8080x", "localhost:123456", "about:config", "chrome://flags",
+        ];
+        for text in free {
+            assert!(!is_odd_address(text), "{text:?}");
+        }
+        for text in odd {
+            assert!(is_odd_address(text), "{text:?}");
+        }
+        let shared = room("address", When::Always).await;
+        let page = WmWindow { id: "2".into(), app_id: "firefox".into(), title: "Loja".into(), ..WmWindow::default() };
+        let there = seen(&shared, Some(page), false).await;
+        let fresh = Hands::new("2");
+        for focus in [Focus::Search, Focus::Line, Focus::Unknown, Focus::Mute] {
+            let asked = line(&there.text("javascript:alert(\"oi\")", &fresh, focus).await.unwrap().unwrap());
+            assert_eq!(asked, "Escrevo «javascript:alert(″oi″)» em «Loja»?", "{focus:?}");
+        }
+        for text in free {
+            assert!(there.text(text, &fresh, Focus::Search).await.unwrap().is_none(), "{text:?}");
+        }
+        // In pieces, where the Dive wrote the first one.
+        let hands = Hands { line: Some("java".into()), ..fresh.clone() };
+        assert!(line(&there.text("script:alert(1)", &hands, Focus::Search).await.unwrap().unwrap()).contains("«javascript:alert(1)»"));
+        let long = format!("javascript:{}", "a".repeat(TEXT_MAX));
+        assert_eq!(there.text(&long, &fresh, Focus::Search).await.err().as_deref(), Some(lumeos_apps::TOO_LONG));
+    }
+
+    /// Where a page may have a terminal the user reads all of the text too.
+    #[tokio::test]
+    async fn what_does_not_fit_in_the_question_does_not_go_to_a_page_with_a_terminal() {
+        let shared = room("long-in-a-page", When::Always).await;
+        let there = seen(&shared, Some(WmWindow { id: "2".into(), app_id: "firefox".into(), title: "Painel".into(), ..WmWindow::default() }), false).await;
+        let long = "a".repeat(FORM_MAX + 1);
+        assert_eq!(there.in_a_doubt(Some(&long), None, &[typed(&long)]).await.err().as_deref(), Some(lumeos_apps::TOO_LONG));
+        assert!(there.in_a_doubt(Some("ls"), None, &[typed("ls")]).await.unwrap().is_some());
+        assert_eq!(all_of("a \"b\" «c»\u{61c}\n", 40).unwrap(), "a ″b″ ‹c›\u{fffd}⏎", "nothing is left out in silence");
     }
 
     /// The door let it through, and then the lock turned it down: the box is still there, and so is what was selected.
