@@ -44,6 +44,25 @@ pub(crate) struct Escrito {
     is_known: bool,
 }
 
+impl Escrito {
+    /// What the Dive wrote in this field in the turn `turn`, until now.
+    pub(crate) fn so_far(&self, turn: u64) -> String {
+        if self.turn == turn { self.text.clone() } else { String::new() }
+    }
+
+    /// Of `whole`, which broke off in the turn `turn` after `prior` was written: its field, what that may have held before it, and how many of its
+    /// letters went out.
+    pub(crate) fn what_broke(&self, turn: u64, whole: &str, prior: &str) -> Option<(Olhar, [String; 2], usize)> {
+        if self.turn != turn {
+            return None;
+        }
+        // It may have been another field that got the one before.
+        let (prior, went) = self.text.strip_prefix(prior).filter(|went| whole.starts_with(went)).map_or(("", &self.text[..]), |went| (prior, went));
+        let before = format!("{}{prior}", self.before.as_deref().unwrap_or_default());
+        whole.starts_with(went).then(|| (self.olhar.clone(), [before, prior.into()], went.chars().count()))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tem {
     Igual,
@@ -161,9 +180,13 @@ pub(crate) async fn prova(shared: &Arc<Mutex<SharedState>>) -> Option<Olhar> {
     Some(field)
 }
 
+/// What `text` is made of, whatever kind of space an editor makes of one.
+pub(crate) fn signs(text: &str) -> Vec<char> {
+    text.chars().filter(|c| !matches!(c, '\u{200b}' | '\u{feff}')).map(|c| if c == '\u{a0}' { ' ' } else { c }).collect()
+}
+
 /// Whether `now` is `text` alone, or `before` with it in one place. An editor writes some spaces in another way, and ends with a line of its own.
 fn is_just(before: &str, text: &str, now: &str) -> bool {
-    let signs = |text: &str| text.chars().filter(|c| !matches!(c, '\u{200b}' | '\u{feff}')).map(|c| if c == '\u{a0}' { ' ' } else { c }).collect::<Vec<char>>();
     let (was, wrote, is) = (signs(before.trim_end_matches('\n')), signs(text), signs(now.trim_end_matches('\n')));
     let is_put_in = || is.len() == was.len() + wrote.len() && (0..=was.len()).any(|at| is[..at] == was[..at] && is[at..at + wrote.len()] == wrote[..] && is[at + wrote.len()..] == was[at..]);
     !wrote.is_empty() && (is == wrote || is_put_in())

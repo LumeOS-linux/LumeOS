@@ -478,6 +478,8 @@ struct Hands {
     /// that is gone.
     shown: HashSet<String>,
     known: HashSet<String>,
+    /// The last thing that went out selected all of a field: what is typed takes the place of it.
+    selected: bool,
     /// The frame that the list was read from was the one of another window once. That one may be gone, and the app still tell of it.
     is_of_another: bool,
 }
@@ -1309,7 +1311,7 @@ struct Rest {
     text: String,
 }
 
-const NOT_IN_ITS_FIELD: &str = "não foi feito: the field that took the first part of the text has not the keyboard, and a box may have it. No key goes out. Close the box, or click in that field behind the text, and go on from the new picture";
+pub(crate) const NOT_IN_ITS_FIELD: &str = "não foi feito: the field that took the first part of the text has not the keyboard, and a box may have it. No key goes out. Close the box, or click in that field behind the text, and go on from the new picture";
 
 impl Rest {
     /// `was`: what the text was for. A line break or a tab amid what is missing may do something by itself, so then it does not go on.
@@ -1580,6 +1582,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     let ended = |ok, say: &str| Ended { ok, say: say.into() };
     let mut hands = Hands::default();
     shared.lock().await.tecla = None;
+    crate::continua::begins(shared).await;
     // What was there before the request is not new.
     hands.meets(ids(&shared.lock().await.wm_state));
     let mut talk: Option<Talk> = None;
@@ -2189,6 +2192,12 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
         Ok(()) => {
             this.keyed |= matches!(line.act, Act::Type { .. } | Act::TypeItem { .. } | Act::Press { .. });
             this.did |= does_something(&line.act);
+            if does_something(&line.act) {
+                hands.selected = matches!(&line.act, Act::Press { keys } if selects_all(keys));
+            }
+            if matches!(line.act, Act::Type { .. } | Act::TypeItem { .. }) {
+                crate::continua::acaba(shared).await;
+            }
             this.wrote_last = matches!(line.act, Act::Type { .. } | Act::TypeItem { .. }) || this.wrote_last && !does_something(&line.act);
             this.sent_it = ends_in_its_enter(&line.act) || this.sent_it && !does_something(&line.act);
             this.moved |= matches!(line.act, Act::Move { .. });
@@ -2220,6 +2229,39 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
                 st.half |= st.sent() != before;
             }
             this.broken = Some(format!("{:?} failed: {why}", line.said));
+        }
+    }
+}
+
+fn selects_all(keys: &[String]) -> bool {
+    matches!(&keys.iter().map(|key| key.trim().to_lowercase()).collect::<Vec<_>>()[..], [ctrl, a] if ["ctrl", "control"].contains(&ctrl.as_str()) && a == "a")
+}
+
+/// What of `text` goes out where the keyboard is: all of it, or what is missing of the one that broke off in the request before, see `continua.rs`.
+async fn what_goes(shared: &Arc<Mutex<SharedState>>, text: &str, selected: bool, this: &mut Round) -> Result<String, String> {
+    use crate::continua::{self, Segue};
+    if this.rest.is_some() {
+        return Ok(text.into());
+    }
+    let next = continua::olha(shared, text, selected).await;
+    if let Segue::Atras(field) | Segue::So(_, _, field) = &next
+        && let Err(why) = continua::at_the_end(shared, field).await
+    {
+        this.cannot = Some(why);
+        return Err("não foi feito: the cursor is not at the end of what is in the field already".into());
+    }
+    match next {
+        Segue::Como | Segue::Atras(_) => {
+            continua::comeca(shared, text).await;
+            Ok(text.into())
+        }
+        Segue::So(rest, was, field) => {
+            this.rest = Some(Rest { was, field, text: rest.clone() });
+            Ok(rest)
+        }
+        Segue::Nada(why, ends) => {
+            this.cannot = ends.or(this.cannot);
+            Err(why)
         }
     }
 }
@@ -2364,14 +2406,25 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             hands.at = Some(at);
             Ok(())
         }
-        Act::Type { text, wpm } => on_the_heap(|| direct::write(shared, text, *wpm, false)).await,
+        Act::Type { text, wpm } => {
+            let text = on_the_heap(|| what_goes(shared, text, hands.selected, this)).await?;
+            on_the_heap(|| direct::write(shared, &text, *wpm, false)).await
+        }
         Act::TypeItem { item: n, text, wpm } => {
             let at = on_the_heap(|| item(*n)).await?;
             on_the_heap(|| hands.click(shared, at, DiveMouseButton::Left, 1)).await?;
             tokio::time::sleep(Duration::from_millis(80)).await;
-            on_the_heap(|| direct::write(shared, text, *wpm, false)).await
+            let text = on_the_heap(|| what_goes(shared, text, false, this)).await?;
+            on_the_heap(|| direct::write(shared, &text, *wpm, false)).await
         }
         Act::Press { keys } => {
+            if tecla::is_enter(keys) && this.rest.is_none() && crate::continua::is_half(shared).await {
+                return Err("não foi feito: only the beginning of the text of the last request is in this field. Write what is missing of it first".into());
+            }
+            if tecla::is_enter(keys) && crate::continua::is_mixed(shared).await {
+                this.cannot = Some(crate::continua::MIXED);
+                return Err("não foi feito: the field has a part of another text too, and no Enter goes to it".into());
+            }
             on_the_heap(|| tecla::antes(shared, keys, this.keyed)).await;
             let went = on_the_heap(|| send(shared, combo(keys.clone()), None)).await;
             if went.is_ok() {
@@ -3914,6 +3967,97 @@ pub(crate) mod tests {
                 assert!(heard.contains("A box came up while you wrote"), "{name}: {heard}");
                 assert_eq!(heard.contains(&format!("What is missing is \\\"{missing}\\\"")), typed.len() == 9, "{name}: {heard}");
             }
+        }
+    }
+
+    /// A text broke off, and the user asks once more. What of it is in the field counts by what the field says, and not by what the model remembers:
+    /// only what is missing goes out, behind it, and no Enter by itself. What proves nothing gets not one letter, and the user reads why.
+    #[tokio::test]
+    async fn the_request_after_a_text_that_broke_off_writes_only_what_is_missing_of_it() {
+        use crate::scene::tests::{ADDRESS, CARET, OLHAR, SAYS, element, mostra};
+        const SITE: &str = "https://chat.com/c/1";
+        const ALL: &str = "type \"abcdefghi\"\n";
+        const DONE: &str = "done \"Pronto.\"\n";
+        // How the first request goes, and the second: what the model writes in each (the first is stopped by a box at the seventh letter), what
+        // the field holds before the second, what is typed in the second, how many Enters it sends, and what the user reads.
+        for (name, first, there, second, (typed, enters), reads) in [
+            ("all", ALL, Some("abcdef"), vec![ALL], ("ghi", 0), "Pronto."),
+            ("the-rest", ALL, Some("abcdef"), vec!["type \"ghi\"\n"], ("ghi", 0), "Pronto."),
+            ("its-enter", "type \"abcdefghi\\n\"\n", Some("abcdef"), vec!["type \"abcdefghi\\n\"\n", "press enter\n"], ("ghi", 1), "Pronto."),
+            ("a-draft", ALL, Some("Ana, abcdef"), vec![ALL], ("ghi", 0), "Pronto."),
+            ("less", ALL, Some("abcd"), vec![ALL], ("efghi", 0), "Pronto."),
+            ("is-there", ALL, Some("abcdefghi"), vec![ALL, "press enter\n"], ("", 1), "Pronto."),
+            // It begins as what is there: the model hears so, once, and goes on in one of the two ways, or it is over.
+            ("otherwise", ALL, Some("abcdef"), vec!["type \"abcdefxyz\"\n", ALL], ("ghi", 0), "Pronto."),
+            ("selected", ALL, Some("abcdef"), vec!["press ctrl+a\n", "type \"abcdefxyz\"\n"], ("abcdefxyz", 1), "Pronto."),
+            ("insists", ALL, Some("abcdef"), vec!["type \"abcdefxyz\"\n", "type \"abcdefxyz\"\n"], ("", 0), crate::continua::OTHER_THERE),
+            // An Enter would send the half of it.
+            ("enter", ALL, Some("abcdef"), vec!["press enter\n", ALL], ("ghi", 0), "Pronto."),
+            // The user took it away, or it is about something else.
+            ("empty", ALL, Some(""), vec![ALL], ("abcdefghi", 0), "Pronto."),
+            // It has nothing to do with what is there: the model hears of that, and the same once more goes behind it. No Enter goes to the two of them.
+            ("another", ALL, Some("abcdef"), vec!["type \"bom\"\n"], ("", 0), "Pronto."),
+            ("another-again", ALL, Some("abcdef"), vec!["type \"bom\"\n", "type \"bom\"\n"], ("bom", 0), "Pronto."),
+            ("another-sent", ALL, Some("abcdef"), vec!["type \"bom\"\n", "type \"bom\"\n", "press enter\n"], ("bom", 0), crate::continua::MIXED),
+            ("another-with-enter", ALL, Some("abcdef"), vec!["type \"bom\\n\"\n", "type \"bom\\n\"\n"], ("", 0), crate::continua::MIXED),
+            ("elsewhere", ALL, Some("abcdef"), vec![ALL], ("abcdefghi", 0), "Pronto."),
+            ("later", ALL, Some("abcdef"), vec![ALL], ("abcdefghi", 0), "Pronto."),
+            // Something else is there, or nobody knows what or where in it, or a box has the keyboard.
+            ("changed", ALL, Some("abcdeX"), vec![ALL], ("", 0), crate::continua::OTHER_THERE),
+            ("untold", ALL, None, vec![ALL], ("", 0), crate::continua::NOT_TOLD),
+            ("caret", ALL, Some("abcdef"), vec![ALL], ("", 0), crate::continua::NO_END),
+            ("boxed", ALL, Some("abcdef"), vec![ALL], ("", 0), ""),
+        ] {
+            let name = format!("continua-{name}");
+            let is = |what: &str| name.ends_with(what);
+            let next: Vec<[&str; 1]> = second.into_iter().map(|one| [one]).collect();
+            let replies: Vec<&[&str]> = next.iter().map(|one| &one[..]).chain([&[DONE][..], &[DONE], &[DONE]]).collect();
+            let field = move || crate::scene::Element { id: 1, role: "entry", states: 1 << crate::scene::STATE_EDITABLE | 1 << crate::scene::STATE_FOCUSED, page: Some(1.0), ..element("Mensagem", 100.0, 100.0, false) };
+            let draft = if is("a-draft") { "Ana, " } else { "" };
+            let typed_now = |seen: &std::sync::Mutex<Vec<Value>>| direct::tests::sent(seen).iter().filter_map(direct::tests::typed).collect::<String>();
+            // The first request, which a box ends: the field does not say then what it holds.
+            let (_cli, mind) = direct::tests::writes(&format!("{name}-1"), &[&[first], &[DONE], &[DONE]], false);
+            let (shared, seen, task) = direct::tests::turn_of(&format!("{name}-1"), "escreve", mind).await;
+            let sent = Arc::clone(&seen);
+            SAYS.set(Some(Box::new(move || if typed_now(&sent).is_empty() { Some(draft.into()) } else { None })));
+            let sent = Arc::clone(&seen);
+            OLHAR.set(Some(Box::new(move |id| Some(mostra(id, Some(SITE), Some(&field()), if typed_now(&sent).len() >= 6 { &["/caixa"] } else { &[] })))));
+            let (_, _, summary) = ends(&shared, task).await;
+            assert_eq!((typed_now(&seen).as_str(), summary.as_str()), ("abcdef", BOX_CAME), "{name}");
+            let left = shared.lock().await.meio.take().expect("it is kept");
+            let wrote = shared.lock().await.escrito.take();
+            // The second one.
+            let (cli, mind) = direct::tests::writes(&name, &replies, false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "continua", mind).await;
+            {
+                let mut st = shared.lock().await;
+                st.turns = left.turn() + if is("later") { 2 } else { 1 };
+                (st.meio, st.escrito) = (Some(left), wrote);
+            }
+            let sent = Arc::clone(&seen);
+            let asked = format!("{}.asked", cli.bin);
+            SAYS.set(Some(Box::new(move || {
+                let typed = typed_now(&sent);
+                let is_over = direct::tests::sent(&sent).iter().any(|op| op["type"] == "key_combo" && op["keys"].as_array().is_some_and(|keys| keys.len() == 2));
+                there.map(|there| if is_over && !typed.is_empty() { typed } else { format!("{there}{typed}") })
+            })));
+            let (is_boxed, is_elsewhere) = (is("boxed"), is("elsewhere"));
+            OLHAR.set(Some(Box::new(move |id| Some(mostra(id, Some(if is_elsewhere { "https://chat.com/c/2" } else { SITE }), (!is_boxed).then(field).as_ref(), if is_boxed { &["/caixa"] } else { &[] })))));
+            CARET.set(Some(!is("caret")));
+            ADDRESS.set(Some(SITE));
+            let (_, ok, summary) = ends(&shared, task).await;
+            (OLHAR.take(), SAYS.take());
+            (CARET.set(None), ADDRESS.set(None));
+            let asked = std::fs::read_to_string(asked).unwrap();
+            let went = direct::tests::sent(&seen).iter().filter(|op| op["type"] == "key_combo").count();
+            assert_eq!((typed_now(&seen).as_str(), went), (typed, enters), "{name}: {summary}: {asked}");
+            if !reads.is_empty() {
+                assert_eq!((ok, summary.as_str()), (reads == "Pronto.", reads), "{name}: {asked}");
+                // Where two texts are in one field, the next request sends them no more than this one.
+                assert_eq!(shared.lock().await.meio.is_some(), is("another") || is("another-again") || is("another-sent"), "{name}");
+            }
+            // What stands in the field beside its own text goes to no model.
+            assert!(!asked.contains("abcdeX") && !asked.contains("Ana,"), "{name}: {asked}");
         }
     }
 
