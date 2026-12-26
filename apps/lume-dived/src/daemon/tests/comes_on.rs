@@ -279,11 +279,17 @@ async fn a_daemon_that_died_while_it_came_on_comes_back_on_for_real_or_off() {
     }
 }
 
-/// What the window was told of it, each time that it changed.
-fn told_of_coming(events: &mut broadcast::Receiver<DaemonEvent>) -> Vec<bool> {
-    let mut told: Vec<bool> = all_of(events).iter().filter_map(|e| if let DaemonEvent::Status { status } = e { Some(status.coming_on) } else { None }).collect();
-    told.dedup();
-    told
+/// What the window was told of it, each time that it changed from what it showed, which is `shown`. It is told of all that the Dive does,
+/// so the same may come again with something else.
+fn told_of_coming(events: &mut broadcast::Receiver<DaemonEvent>, shown: &mut bool) -> Vec<bool> {
+    let mut changes = Vec::new();
+    for event in all_of(events) {
+        let DaemonEvent::Status { status } = event else { continue };
+        if std::mem::replace(shown, status.coming_on) != status.coming_on {
+            changes.push(status.coming_on);
+        }
+    }
+    changes
 }
 
 #[tokio::test]
@@ -291,7 +297,7 @@ async fn the_window_is_told_that_it_comes_on_until_it_is_on_or_off() {
     for (name, late, last) in [("coming-on", 3, None), ("coming-never", NEVER, None), ("coming-off", NEVER, Some(false))] {
         let (shared, file, _) = off_with(name, late, json!(NAMES)).await;
         assert!(!shared.lock().await.status.coming_on, "{name}: off is off");
-        let mut events = shared.lock().await.events_tx.subscribe();
+        let (mut events, mut shown) = { let st = shared.lock().await; (st.events_tx.subscribe(), st.status.coming_on) };
         let on = clicks(&shared, true);
         is_waiting(&file).await;
         if late == NEVER {
@@ -304,7 +310,7 @@ async fn the_window_is_told_that_it_comes_on_until_it_is_on_or_off() {
         }
         let ok = tokio::time::timeout(LONG, on).await.expect("it ends").unwrap().ok;
         assert_eq!(ok, late != NEVER || last.is_some(), "{name}");
-        let told = told_of_coming(&mut events);
+        let told = told_of_coming(&mut events, &mut shown);
         if late == NEVER {
             assert_eq!(told, [true, false], "{name}");
             continue;
@@ -326,7 +332,7 @@ async fn the_window_is_told_that_it_comes_on_until_it_is_on_or_off() {
             tokio::time::timeout(LONG, says).await.expect("it says so");
             assert_eq!(shared.lock().await.deaf, coming, "{name}: it says what it does");
         }
-        assert_eq!(told_of_coming(&mut events), [false, true, false], "{name}: and tells the window");
+        assert_eq!(told_of_coming(&mut events, &mut shown), [false, true, false], "{name}: and tells the window");
         listens.abort();
     }
 }

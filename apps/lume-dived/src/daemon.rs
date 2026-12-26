@@ -18233,8 +18233,9 @@ sys.stdin.read()
             st.before.keep("abre a planilha de custos", "Fiz: abri a planilha.", "Pronto, abri.");
             (st.events_tx.subscribe(), st.screen_cache.clone())
         };
-        let picture = crate::capture::CapturedFrame { base64: "Rm90bw".into(), ..blank() };
-        screen.store(picture).await;
+        // Taken while the user spoke, of the windows that are still there.
+        let sight = Some(Sight::of(crate::actions::fresh_wm(&shared).await));
+        screen.store(crate::capture::CapturedFrame { base64: "Rm90bw".into(), sight, ..blank() }).await;
         assert!(start_prompt_turn(&shared, "pesquisa no jira e compara os dois projetos".into(), None, None).await.ok);
         let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
         assert!(ok, "{summary}");
@@ -18263,7 +18264,8 @@ sys.stdin.read()
 
     #[tokio::test]
     async fn without_the_tunnel_both_models_say_so_and_none_starts() {
-        let claude = FakeCli::new("no-tunnel");
+        // One comes up for the next request. It waits, and nobody asks it anything.
+        let claude = FakeCli::saying("no-tunnel", "IFS= read -r l && printf '%s\\n' \"$l\" >> \"$0.asked\"\necho '{\"type\":\"result\",\"result\":\"ok\"}'");
         for (path, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "pesquisa no jira e compara os dois projetos")] {
             crate::session::KEYPER_MISSES.with(|left| left.set(usize::MAX));
             let (sock, _) = fake_comp(&format!("no-tunnel-{path}"), "ok");
@@ -18279,7 +18281,9 @@ sys.stdin.read()
             assert!(!ok && summary.starts_with("Não consegui: o Keyper não respondeu"), "{path}: {summary}");
             assert!(began.elapsed() < Duration::from_secs(4), "{path}: {:?}", began.elapsed());
         }
-        assert_eq!(claude.count(), 0);
+        // Whatever is on its way comes meanwhile.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!Path::new(&format!("{}.asked", claude.bin)).exists(), "nothing of a request goes out");
     }
 
     #[tokio::test]
