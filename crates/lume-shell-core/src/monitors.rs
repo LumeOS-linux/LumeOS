@@ -1811,19 +1811,26 @@ pub fn pack_specs(current: &[Monitor], mut specs: Vec<Spec>) -> Vec<Spec> {
 /// Solves an interactive drag of `pending[idx]` toward `(target_x, target_y)`
 /// across all monitors via [`crate::monitor_solver::solve_drag`], returning the
 /// full updated `(x, y)` list (compacting remaining monitors if `idx` was a
-/// bridge monitor).
+/// bridge monitor). Those that are off hold nobody and are in nobody's way.
 pub fn solve_drag_pending(pending: &[Monitor], idx: usize, target_x: i32, target_y: i32) -> Vec<(i32, i32)> {
     if pending.is_empty() || idx >= pending.len() {
         return pending.iter().map(|m| (m.x, m.y)).collect();
     }
-    let boxes: Vec<crate::monitor_solver::MonitorBox> = pending
+    let among: Vec<usize> = (0..pending.len()).filter(|&i| i == idx || !pending[i].disabled).collect();
+    let boxes: Vec<crate::monitor_solver::MonitorBox> = among
         .iter()
-        .map(|m| {
+        .map(|&i| {
+            let m = &pending[i];
             let (w, h) = box_size(pending, m);
             crate::monitor_solver::MonitorBox::new(m.x, m.y, w.max(1), h.max(1))
         })
         .collect();
-    crate::monitor_solver::solve_drag(&boxes, idx, target_x, target_y)
+    let dragged = among.iter().position(|&i| i == idx).unwrap_or(0);
+    let mut out: Vec<(i32, i32)> = pending.iter().map(|m| (m.x, m.y)).collect();
+    for (&i, at) in among.iter().zip(crate::monitor_solver::solve_drag(&boxes, dragged, target_x, target_y)) {
+        out[i] = at;
+    }
+    out
 }
 
 /// Snaps monitor `idx` at `(x, y)` using [`crate::monitor_solver::solve_drag`],
@@ -1971,6 +1978,17 @@ mod edit_tests {
         set_enabled(&mut p, "HDMI-A-1", false);
         assert_eq!(p[0].mirror, None);
         assert!(p[1].disabled);
+    }
+
+    #[test]
+    fn one_that_is_off_is_in_nobodys_way() {
+        let mut p = vec![mon("eDP-1", 0, 1920), mon("HDMI-A-1", 1920, 2560), mon("DP-1", 0, 1920)];
+        p[2].y = 1080;
+        p[2].disabled = true;
+        // Another goes to its place, and it stays where it was.
+        assert_eq!(solve_drag_pending(&p, 1, 0, 1080), [(0, 0), (0, 1080), (0, 1080)]);
+        // It is dragged itself: beside the lit ones.
+        assert_eq!(solve_drag_pending(&p, 2, 1920, 1080), [(0, 0), (1920, 0), (1920, 1080)]);
     }
 
     #[test]

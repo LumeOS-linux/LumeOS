@@ -2375,6 +2375,84 @@ fn press_twice(b: &mut Bench, at: Point) -> Vec<Message> {
     messages
 }
 
+/// The Displays page with two lit and one off, which `lume-comp` tells with no
+/// size, in a place where another is.
+fn with_one_off() -> Bench {
+    let screen = |name: &str, x, width: u32, height: u32| lume_shell_core::monitors::Monitor {
+        name: name.into(),
+        x,
+        width,
+        height,
+        scale: 1.0,
+        mode: format!("{width}x{height}@60.00Hz"),
+        modes: vec![format!("{width}x{height}@60.00Hz")],
+        ..Default::default()
+    };
+    let off = lume_shell_core::monitors::Monitor { width: 0, height: 0, disabled: true, ..screen("DP-2", 1920, 1920, 1200) };
+    let mut b = Bench::new(Section::Displays);
+    let told = vec![screen("eDP-1", 0, 1920, 1200), screen("HDMI-A-1", 1920, 2560, 1440), off];
+    let _ = b.app.update(Message::Page(PageMsg::Displays(pages::displays::Msg::Read(told, None))));
+    let _ = b.draw();
+    b
+}
+
+/// What the window would do with `event`, which is not done.
+fn would(b: &mut Bench, event: Event) -> Vec<Message> {
+    let id = b.app.win.expect("window id");
+    let mut messages = Vec::new();
+    let mut ui = UserInterface::build(b.app.view_window(id), b.size, std::mem::take(&mut b.cache), &mut b.renderer);
+    let _ = ui.update(&[event], b.cursor, &mut b.renderer, &mut clipboard::Null, &mut messages);
+    b.cache = ui.into_cache();
+    messages
+}
+
+/// One that is off is seen in the arrangement, and pressed as the others are.
+#[test]
+fn a_screen_that_is_off_can_be_pressed() {
+    use pages::displays::Msg;
+    let mut b = with_one_off();
+    let mut room = [0; 3];
+    for y in (90..450).step_by(15) {
+        for x in (0..b.size.width as i32).step_by(15) {
+            b.cursor = mouse::Cursor::Available(Point::new(x as f32, y as f32));
+            for m in would(&mut b, Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))) {
+                if let Message::Page(PageMsg::Displays(Msg::Press(i))) = m {
+                    room[i] += 1;
+                }
+            }
+        }
+    }
+    assert!(room.iter().all(|n| *n >= 8), "points that press each: {room:?}");
+}
+
+/// It is turned on, and that is applied, with the keyboard alone.
+#[test]
+fn a_screen_that_is_off_is_turned_on_with_the_keyboard() {
+    let enter = || {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter),
+            modified_key: Key::Named(Named::Enter),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    let mut b = with_one_off();
+    for wants in [r#"TurnOn("DP-2")"#, "Displays(Apply)"] {
+        let found = (0..80).find_map(|_| {
+            b.focus_next();
+            would(&mut b, enter()).into_iter().find(|m| format!("{m:?}").contains(wants))
+        });
+        let found = found.unwrap_or_else(|| panic!("no Tab leads to {wants}"));
+        if wants.starts_with("TurnOn") {
+            let _ = b.app.update(found);
+            let _ = b.draw();
+        }
+    }
+}
+
 /// In the new look back and forward open the page's side of the bar, on every
 /// page and at any width. The rest of the bar is the window's, pressed
 /// twice to maximize it, but not an arrow that leads nowhere.
