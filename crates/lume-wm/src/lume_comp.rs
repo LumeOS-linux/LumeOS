@@ -853,6 +853,7 @@ pub struct DiveLeaseClient {
     lease_id: u64,
     mode: DiveMode,
     one_escape: bool,
+    asks_who_scrolls: bool,
     settled: Option<bool>,
 }
 
@@ -876,7 +877,7 @@ impl DiveLeaseClient {
             // The connection closes here, and the lease goes with it before anything was sent.
             return Err(io::Error::new(io::ErrorKind::Unsupported, "this lume-comp is too old for Dive"));
         }
-        Ok(Self { reader, writer, lease_id, mode, one_escape: names(&answer, "one_escape"), settled: None })
+        Ok(Self { reader, writer, lease_id, mode, one_escape: names(&answer, "one_escape"), asks_who_scrolls: names(&answer, "pointer_settled"), settled: None })
     }
 
     /// Asks for a lease and gives back the line that answers it, and its connection.
@@ -966,6 +967,11 @@ impl DiveLeaseClient {
     /// Whether one Esc stops a turn of this `lume-comp`. Without that it takes two.
     pub const fn one_escape(&self) -> bool {
         self.one_escape
+    }
+
+    /// Whether this `lume-comp` keeps the pointer where it scrolled until the program says that it read all that came before.
+    pub const fn asks_who_scrolls(&self) -> bool {
+        self.asks_who_scrolls
     }
 
     /// What the last batch that went out whole was answered about itself: see [`WmResponse::settled`].

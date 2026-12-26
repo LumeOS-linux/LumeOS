@@ -1944,6 +1944,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         is_to_draw_now |= this.no_scene;
         remember(&mut notes, &this.notes);
         undone = match (&this.broken, this.ran.is_empty() || this.no_scene) {
+            // It went out, and `tecla::sinal` tells whether anything came of it.
+            (Some(why), _) if why.contains(daemon::UNANSWERED) => None,
             (Some(_), false) => Some(Undone::InPart),
             (Some(_), true) => Some(undone.filter(|undone| *undone != Undone::InPart).unwrap_or(Undone::Nothing)),
             (None, false) => None,
@@ -3473,6 +3475,41 @@ pub(crate) mod tests {
             };
             assert!(tokio::time::timeout(Duration::from_secs(5), runs).await.is_ok(), "{name}: {summary}");
         }
+    }
+
+    /// The app did not say that it read a click. The rest of that reply does not go out, the model hears that it is to look, and the user reads
+    /// no bare «Feito.» unless the screen shows something of it.
+    #[tokio::test]
+    async fn a_click_that_the_app_did_not_answer_to_is_no_done_by_itself() {
+        use crate::scene::tests::{OLHAR, mostra};
+        const LOST: &str = "Cliquei, mas não sei se o programa recebeu o clique, e não vi a tela mudar. Confira na tela antes de pedir de novo.";
+        const DONE: &str = "done \"Feito.\"\n";
+        let mut wrong = Vec::new();
+        for (name, shows, reads) in [("lost", false, (false, LOST)), ("came", true, (true, "Feito."))] {
+            let name = format!("{}-silent-{name}", daemon::tests::KEEPS_THE_POINTER);
+            let (cli, mind) = direct::tests::writes(&name, &[&["click 100 50\nmove 60 60\n"], &[DONE], &[DONE], &[DONE]], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "aperta o botão", mind).await;
+            shared.lock().await.wm_state = WmState { focused_window: Some("1".into()), windows: vec![daemon::tests::window("1", "org.app", (0, 0, 800, 600), true)], ..WmState::default() };
+            crate::capture::PICTURE.set(Some(tecla::tests::drawn(&[])));
+            OLHAR.set(Some(Box::new(|id| Some(mostra(id, None, None, &[])))));
+            let sent = Arc::clone(&seen);
+            let paints = tokio::spawn(async move {
+                while !shows || daemon::tests::inputs(&sent) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                crate::capture::PICTURE.set(Some(tecla::tests::drawn(&[5, 6])));
+            });
+            let (_, ok, summary) = ends(&shared, task).await;
+            paints.abort();
+            OLHAR.take();
+            crate::capture::PICTURE.set(None);
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            let hears = asked.lines().nth(1).is_some_and(|heard| heard.contains("nobody knows whether it took it") && heard.contains("1 after it were skipped"));
+            if (daemon::tests::inputs(&seen), hears, asked.contains("done does not count")) != (1, true, false) || (ok, summary.as_str()) != reads {
+                wrong.push(format!("{name}: {ok} {summary}: {asked}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     /// A box with a field comes up between two texts for a page. It is no part of what they are for.

@@ -2353,7 +2353,7 @@ fn is_alone(shown: &str, text: &str) -> bool {
 
 /// Whether a window is of a program built on Chromium, which reads 16 bits of a key and shows another sign for
 /// what is above them.
-fn is_chromium(w: &WmWindow) -> bool {
+pub(crate) fn is_chromium(w: &WmWindow) -> bool {
     let exe = std::fs::read_link(format!("/proc/{}/exe", w.pid)).unwrap_or_default();
     let beside = format!("/proc/{}/root{}", w.pid, exe.with_file_name("chrome_100_percent.pak").display());
     ["chrom", "brave", "vivaldi", "edge", "opera"].iter().any(|name| w.app_id.to_lowercase().contains(name)) || std::fs::exists(beside).unwrap_or(false)

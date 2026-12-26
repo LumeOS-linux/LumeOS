@@ -284,6 +284,12 @@ impl Visto {
         self.foto.clone()
     }
 
+    /// The picture and what the window said right before it, as long as nothing went out since.
+    pub(crate) fn sem_nada_a_sair(&self) -> Option<(Antes, Arc<CapturedFrame>)> {
+        let antes = Antes { janela: self.janela.clone(), olhar: self.olhar.clone() };
+        self.foto.clone().filter(|_| !self.saiu).map(|foto| (antes, foto))
+    }
+
     /// The picture that the model gets, what the window said right before it, and the list that was read with it.
     pub(crate) async fn de(shared: &Arc<Mutex<SharedState>>, antes: Antes, cena: Option<Arc<Scene>>, foto: Option<CapturedFrame>) {
         let mut st = shared.lock().await;

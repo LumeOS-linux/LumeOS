@@ -2120,6 +2120,60 @@ pub(crate) mod tests {
         (went, to)
     }
 
+    /// lume-comp gives the pointer back right after a click, and some apps ask where it is only when they read that. A wheel that turns by nothing
+    /// follows in the same batch, and for that one the pointer waits. No click goes out twice, whatever the answer is.
+    #[tokio::test]
+    async fn the_pointer_stays_until_the_app_has_read_a_click() {
+        use crate::daemon::tests::KEEPS_THE_POINTER;
+        use DiveMouseButton::{Left, Middle, Right};
+        crate::capture::PICTURE.set(Some(crate::tecla::tests::drawn(&[])));
+        let mut wrong = Vec::new();
+        // The app, the click, how many wheels follow it, how it ends, and whether nobody knows if the app took it.
+        for (name, app, button, count, wheels, ends, in_doubt) in [
+            ("reads", "org.app", Left, 1, 1, Ok(()), false),
+            ("double", "org.app", Left, 2, 1, Ok(()), false),
+            ("nameless", "", Left, 1, 1, Ok(()), false),
+            ("firefox", "firefox", Left, 1, 1, Ok(()), false),
+            ("right", "org.app", Right, 1, 0, Ok(()), false),
+            ("middle", "org.app", Middle, 1, 0, Ok(()), false),
+            // It takes the place from the click.
+            ("chrome", "google-chrome", Left, 1, 0, Ok(()), false),
+            // Here the wheel is what would be turned down.
+            ("older", "org.app", Left, 1, 0, Ok(()), false),
+            ("silent", "org.app", Left, 1, 1, Err(daemon::UNANSWERED), true),
+            ("astray", "org.app", Left, 1, 1, Err(daemon::UNANSWERED), true),
+            ("hand", "org.app", Left, 1, 1, Err(daemon::TAKEN_UNCONFIRMED), false),
+            ("closes", "org.app", Left, 1, 1, Ok(()), false),
+        ] {
+            let of = if name == "older" { "gives-it-back" } else { KEEPS_THE_POINTER };
+            let (sock, seen) = daemon::tests::fake_comp(&format!("{of}-{name}"), "ok");
+            let shared = daemon::tests::acting(&sock);
+            let behind = |focused| daemon::tests::window("2", "org.other", (0, 0, 800, 600), focused);
+            shared.lock().await.wm_state = WmState {
+                windows: vec![daemon::tests::window("1", app, (0, 0, 800, 600), true), behind(false)],
+                focused_window: Some("1".into()),
+                ..WmState::default()
+            };
+            if name == "closes" {
+                daemon::tests::after_inputs(&sock, 1, WmState { windows: vec![behind(true)], focused_window: Some("2".into()), ..WmState::default() });
+            }
+            let frame = CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() };
+            let epoch = shared.lock().await.halt.load(std::sync::atomic::Ordering::Acquire);
+            let act = Act::Click { x: 400.0, y: 10.0, button, count };
+            let went = daemon::in_task(epoch, carry_out_one(&shared, &act, Scale::of(&frame), &mut Volta::default(), epoch)).await.map(drop);
+            let to: Vec<_> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].clone()).collect();
+            let ops = sent(&seen);
+            let turned: Vec<_> = ops.iter().filter(|op| op["type"] == "pointer_scroll").map(|op| (op["dx"].as_f64(), op["dy"].as_f64())).collect();
+            let st = shared.lock().await;
+            let is = (to == ["1"], ops.len() - turned.len(), turned == vec![(Some(0.0), Some(0.0)); wheels], went.as_ref().map(|()| ()).map_err(String::as_str), st.tecla.is_some());
+            if is != (true, 1, true, ends, in_doubt) || st.half != went.is_err() {
+                wrong.push(format!("{name}: {is:?}, half {}: {to:?} {ops:?}", st.half));
+            }
+        }
+        crate::capture::PICTURE.set(None);
+        assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
     #[tokio::test]
     async fn what_no_window_takes_is_for_the_bar_or_the_desktop() {
         let click = || Act::Click { x: 400.0, y: 10.0, button: DiveMouseButton::Left, count: 1 };

@@ -5248,7 +5248,7 @@ const NOT_FOR_THIS: &str = "não foi feito: this was let out for another window"
 
 /// Sends one batch of the direct Dive to `id`, a window or [`crate::direct::SCREEN`], with nothing asked and nothing looked at first. Also whether lume-comp
 /// turned it down because the point or the keyboard is of something else: then nothing was pressed.
-pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, id: &str, passe: &porta::Passe, de: porta::De<'_>) -> (Result<(), String>, bool) {
+pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, mut ops: Vec<DiveInputOp>, id: &str, passe: &porta::Passe, de: porta::De<'_>) -> (Result<(), String>, bool) {
     if !passe.serve(id) {
         return (Err(NOT_FOR_THIS.into()), false);
     }
@@ -5259,13 +5259,21 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveI
         Ok(lease) => lease,
         Err(err) => return (Err(err.to_string()), false),
     };
-    let presas = shared.lock().await.presas.clone();
+    let (presas, waits) = {
+        let st = shared.lock().await;
+        let waits = matches!(de, porta::De::Ia) && lease.client().asks_who_scrolls() && may_be_lost(&st, &ops, id);
+        (st.presas.clone(), waits.then(|| crate::tecla::before_a_click(&st)))
+    };
     if let Err(why) = trava::ainda(shared, &porta::Vai::Entrada { ops: &ops, presas: &presas, janela: id }, de, began).await {
         return_lease(shared, Some(lease)).await;
         return (Err(why), false);
     }
     let sent_at = Instant::now();
     let told = ops.clone();
+    if waits.is_some() {
+        // It turns by nothing. The pointer stays for it until the app has read the click before it.
+        ops.push(DiveInputOp::PointerScroll { dx: 0.0, dy: 0.0 });
+    }
     // Whoever stops it meanwhile leaves it so.
     let half = in_flight(shared, de).await;
     {
@@ -5274,10 +5282,18 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveI
         crate::tecla::sai(&mut st);
     }
     let sent = lease.send(ops, &Pinned::anywhere(id)).await;
+    // The click went out, and what is turned down is the wait for the app. It may be that the click closed the window.
+    let refused = sent.as_ref().err().and_then(InputRefused::of).filter(|refused| waits.is_some() && refused.counted && refused.ops_done >= told.len() as u64);
+    let by_hand = refused.is_some_and(|refused| refused.error == HAND_IN_BETWEEN);
+    let closed = refused.is_some() && !by_hand && refresh_windows(shared).await && !shared.lock().await.wm_state.windows.iter().any(|w| w.id == id);
+    let unsure = refused.filter(|_| !closed).map(|_| if by_hand { TAKEN_UNCONFIRMED } else { UNANSWERED });
+    if let (Some(UNANSWERED), Some(before)) = (unsure, waits) {
+        Box::pin(crate::tecla::clicked(shared, before)).await;
+    }
     // Only its own numbers say that nothing of it went out.
-    let nothing = |err: &io::Error| is_elsewhere(err, id) || InputRefused::of(err).is_some_and(|refused| refused.counted && refused.ops_done == 0 && refused.typed == 0);
-    lands(shared, de, half || sent.as_ref().is_err_and(|err| !nothing(err))).await;
-    if sent.is_ok() {
+    let nothing = |err: &io::Error| unsure.is_none() && is_elsewhere(err, id) || InputRefused::of(err).is_some_and(|refused| refused.counted && refused.ops_done == 0 && refused.typed == 0);
+    lands(shared, de, half || !closed && sent.as_ref().is_err_and(|err| !nothing(err))).await;
+    if sent.is_ok() || closed {
         shared.lock().await.presas.follows(&told);
         // A text went out once its last part did, see `direct::write`.
         if matches!(de, porta::De::Ia) {
@@ -5287,8 +5303,26 @@ pub(crate) async fn send_direct(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveI
     }
     let elsewhere = sent.as_ref().err().is_some_and(|err| is_elsewhere(err, id));
     settle_lease(shared, lease, &sent).await;
-    (sent.map_err(|err| why_not(&err, id, elsewhere)), elsewhere)
+    match unsure {
+        _ if closed => (Ok(()), false),
+        // For no other window: it would be a second click.
+        Some(why) => (Err(why.into()), false),
+        None => (sent.map_err(|err| why_not(&err, id, elsewhere)), elsewhere),
+    }
 }
+
+/// Whether `ops` end in a click that an app may lose: lume-comp gives the pointer back at once after the left button, and an app that asks
+/// where it is by the time it reads the click finds it gone. Those built on Chromium take the place from the click.
+fn may_be_lost(st: &SharedState, ops: &[DiveInputOp], id: &str) -> bool {
+    matches!(ops.last(), Some(DiveInputOp::PointerClick { button: lume_wm::DiveMouseButton::Left, .. }))
+        && st.presas.is_empty()
+        && id != crate::direct::SCREEN
+        && !st.wm_state.windows.iter().any(|w| w.id == id && crate::actions::is_chromium(w))
+}
+
+/// For the model, of a click that went out to an app that did not say in time that it read it.
+pub(crate) const UNANSWERED: &str = "the click went out, but the app did not answer in time, and nobody knows whether it took it. Look at the new picture: if it shows what the click \
+     was for, go on from there. If it does not, wait and look once more before you click there again, for it may still come";
 
 /// An act of the model goes out from here on. Gives back whether one before it was left in doubt. A scene tells of itself how far it came.
 async fn in_flight(shared: &Arc<Mutex<SharedState>>, de: porta::De<'_>) -> bool {
@@ -9812,6 +9846,9 @@ pub(crate) mod tests {
     use lume_wm::{WmWindow, WmWorkspace};
     use serde_json::Value;
 
+    /// In the name of a fake that asks the app whether it read what came before a wheel.
+    pub(crate) const KEEPS_THE_POINTER: &str = "keeps-the-pointer";
+
     /// A `lume-comp` that answers `dive_*` and writes down every request. `acquire` is its answer
     /// to `dive_acquire` ("ok" or an error); an op with "bad" in it is turned down, and one with
     /// "dies" ends the connection. "comp25" gives the lease and does not say what it can do.
@@ -10076,10 +10113,28 @@ pub(crate) mod tests {
                                 json!({ "ok": true, "lease_id": id, "features": features })
                             }
                             Some("dive_acquire") if acquire != "ok" => json!({ "ok": false, "error": acquire }),
+                            Some("dive_acquire") if socket.to_string_lossy().contains(KEEPS_THE_POINTER) => {
+                                let features: Vec<&str> = lume_wm::lume_comp::NEEDED.into_iter().chain(["pointer_settled"]).collect();
+                                json!({ "ok": true, "lease_id": id, "features": features })
+                            }
                             Some("dive_acquire") => json!({ "ok": true, "lease_id": id, "features": lume_wm::lume_comp::NEEDED }),
                             // as lume-comp 26 does
                             Some("dive_input") if !req["target_window_id"].is_string() || req["target_pinned"] != true => {
                                 json!({ "ok": false, "error": "refused: the target window was not pinned by the step", "reason": "target_not_pinned" })
+                            }
+                            // the click went out, and then the app says nothing, closes, or the user comes between
+                            Some("dive_input") if socket.to_string_lossy().contains(KEEPS_THE_POINTER) && req["ops"].to_string().contains("pointer_scroll") => {
+                                let (name, all) = (socket.to_string_lossy(), req["ops"].as_array().map_or(0, Vec::len));
+                                let refused = match () {
+                                    () if name.contains("-hand") => Some((HAND_IN_BETWEEN, "not_confirmed", all)),
+                                    () if name.contains("-astray") => Some(("refused: the pointer is not on the target window", "pointer_elsewhere", all - 1)),
+                                    () if name.contains("-silent") || name.contains("-closes") => Some(("refused: the app did not confirm the input in time", "not_confirmed", all)),
+                                    () => None,
+                                };
+                                match refused {
+                                    Some((error, reason, done)) => json!({ "ok": false, "error": error, "reason": reason, "ops_done": done, "typed": 0 }),
+                                    None => json!({ "ok": true, "settled": false }),
+                                }
                             }
                             // turned down as well, and part of it may have gone out
                             // it is told that the turn of this lease is over, whichever of the two came first
