@@ -4146,7 +4146,8 @@ pub(crate) mod tests {
             same!(wrong, (ok, summary.as_str()), (is_done, reads), "{name}: {asked}");
             // The question before the Enter is a new one, and reads the field anew. The others are of the click, and of the text that had its own Enter.
             let of_the_enter = |line: &&String| line.starts_with("Envio o que está em «Mensagem»");
-            let others = usize::from(name.ends_with("keyboard") || name.ends_with("clicked") || first.contains("\\n"));
+            // To write all of it anew is asked about as well.
+            let others = usize::from(name.ends_with("keyboard") || name.ends_with("clicked") || name.ends_with("anew") || first.contains("\\n"));
             if !name.ends_with("tab") {
                 same!(wrong, (asked_of.iter().filter(of_the_enter).count(), asked_of.len()), (enters, enters + others), "{name}: {asked_of:?}");
             }
@@ -4235,10 +4236,10 @@ pub(crate) mod tests {
             let wrote = shared.lock().await.escrito.take();
             // The second one.
             let (cli, mind) = direct::tests::writes(&name, &replies, false);
-            let (shared, seen, task) = direct::tests::turn_of(&name, "continua", mind).await;
+            let number = left.turn() + if is("later") { 2 } else { 1 };
+            let (shared, seen, task) = direct::tests::turn_numbered(&name, "continua", mind, number).await;
             {
                 let mut st = shared.lock().await;
-                st.turns = left.turn() + if is("later") { 2 } else { 1 };
                 (st.meio, st.escrito) = (Some(left), wrote);
             }
             let sent = Arc::clone(&seen);
@@ -4284,7 +4285,6 @@ pub(crate) mod tests {
         const FOUND: &str = "https://chat.com/achados";
         const SEARCH: &str = "type \"abcd\\n\"\nclick 100 50\n";
         const TWO: &str = "type \"abcd\\ncd\\n\"\nclick 100 50\n";
-        const IN_PART_SO: &str = "Não terminei: o último passo pode ter saído em parte. Confira na tela antes de pedir de novo.";
         // What the model writes; the page, the boxes and the window in front after how many inputs (two letters are one, and so is an Enter); whether
         // the user is asked, and says what; how many inputs go out for the text, whether the click of the second reply does, and what is read.
         for (name, reply, (page, boxes, window), from, asks, (inputs, clicks), reads) in [
@@ -4294,7 +4294,8 @@ pub(crate) mod tests {
             ("window", SEARCH, (SITE, &[][..], "2"), 3, None, (3, true), "Abri."),
             ("page-before", SEARCH, (FOUND, &[][..], "1"), 2, None, (2, false), BOX_CAME),
             ("box-before", SEARCH, (SITE, &["/caixa"][..], "1"), 2, None, (2, false), BOX_CAME),
-            ("window-before", SEARCH, (SITE, &[][..], "2"), 2, None, (2, false), IN_PART_SO),
+            // All of it but the Enter went out, and that much is told.
+            ("window-before", SEARCH, (SITE, &[][..], "2"), 2, None, (2, false), crate::ficou::NO_ENTER_MAYBE),
             ("amid", SEARCH, (FOUND, &[][..], "1"), 1, None, (1, false), BOX_CAME),
             // A line break amid the text sends the first half, and the other half is for the page that was there.
             ("two-breaks", TWO, (FOUND, &[][..], "1"), 3, None, (3, false), BOX_CAME),
