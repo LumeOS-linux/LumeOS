@@ -418,7 +418,8 @@ where
                 iced_accessibility::accesskit::ActionRequest { action, .. },
             ) => {
                 let state = tree.state.downcast_mut::<State>();
-                if let Some(Some(on_press)) = (self.id == *event_id
+                // lume: what comes has the number alone, also for an id with a name.
+                if let Some(Some(on_press)) = (crate::core::id::IdEq::eq(&self.id, event_id)
                     && matches!(
                         action,
                         iced_accessibility::accesskit::Action::Click

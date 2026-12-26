@@ -6,6 +6,8 @@
 //! theme cannot say: layout, and a header bar of our own (the apps run with
 //! libcosmic's header turned off).
 
+#[cfg(all(test, feature = "a11y"))]
+mod a11y_tests;
 pub mod anim;
 pub mod backing;
 pub mod frame;

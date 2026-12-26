@@ -797,7 +797,7 @@ impl State {
 /// accordingly.
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 pub fn update<'a, Message: Clone>(
-    _id: Id,
+    #[cfg_attr(not(feature = "a11y"), allow(unused_variables))] id: Id,
     event: &Event,
     layout: Layout<'_>,
     cursor: mouse::Cursor,
@@ -855,13 +855,16 @@ pub fn update<'a, Message: Clone>(
             }
         }
         #[cfg(feature = "a11y")]
-        Event::A11y(_event_id, iced_accessibility::accesskit::ActionRequest { action, .. }) => {
-            let state = state();
+        // lume: every button on the way is given it, so only the one asked for
+        // answers. What comes has the number alone, also for an id with a name.
+        Event::A11y(event_id, iced_accessibility::accesskit::ActionRequest { action, .. })
+            if iced_core::id::IdEq::eq(&id, event_id) =>
+        {
             if let Some(on_press) = matches!(action, iced_accessibility::accesskit::Action::Click)
                 .then_some(on_press)
                 .flatten()
             {
-                state.is_pressed = false;
+                state().is_pressed = false;
                 let msg = (on_press)(layout.virtual_offset(), layout.bounds());
 
                 shell.publish(msg);
