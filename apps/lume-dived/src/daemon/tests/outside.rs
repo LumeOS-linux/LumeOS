@@ -9,8 +9,12 @@ fn begins(name: &str) -> (Arc<Mutex<SharedState>>, Arc<std::sync::Mutex<Vec<Valu
     (acting(&sock), seen)
 }
 
-#[tokio::test]
-async fn no_program_outside_acts_and_it_reads_why() {
+#[test]
+fn no_program_outside_acts_and_it_reads_why() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::outside::no_program_outside_acts_and_it_reads_why", no_program_outside_acts_and_it_reads_why_now);
+}
+
+async fn no_program_outside_acts_and_it_reads_why_now() {
     let (shared, seen) = begins("outside-acts");
     let steps = |step: Value| ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: Some("global".into()) };
     for act in [
@@ -34,8 +38,12 @@ async fn no_program_outside_acts_and_it_reads_why() {
     }
 }
 
-#[tokio::test]
-async fn nothing_in_the_settings_lets_a_program_act() {
+#[test]
+fn nothing_in_the_settings_lets_a_program_act() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::outside::nothing_in_the_settings_lets_a_program_act", nothing_in_the_settings_lets_a_program_act_now);
+}
+
+async fn nothing_in_the_settings_lets_a_program_act_now() {
     let (shared, seen) = begins("outside-settings");
     // whatever is in the file, and whoever writes there
     let written = json!({ "enabled": true, "enabled_for": 1, "default_mode": "act", "outside_may_act": true, "allow_outside": true });
@@ -50,8 +58,12 @@ async fn nothing_in_the_settings_lets_a_program_act() {
     assert_eq!(inputs(&seen), 0);
 }
 
-#[tokio::test]
-async fn the_window_and_the_voice_of_the_user_act() {
+#[test]
+fn the_window_and_the_voice_of_the_user_act() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::outside::the_window_and_the_voice_of_the_user_act", the_window_and_the_voice_of_the_user_act_now);
+}
+
+async fn the_window_and_the_voice_of_the_user_act_now() {
     let (shared, seen) = begins("outside-window");
     assert!(asks_as(&shared, Peer::Hud, &a_prompt("rola pra baixo")).await.ok);
     until_sent(&seen, 1).await;
@@ -70,8 +82,12 @@ async fn the_window_and_the_voice_of_the_user_act() {
     }
 }
 
-#[tokio::test]
-async fn the_model_of_the_turn_acts_and_only_while_it_goes_on() {
+#[test]
+fn the_model_of_the_turn_acts_and_only_while_it_goes_on() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::outside::the_model_of_the_turn_acts_and_only_while_it_goes_on", the_model_of_the_turn_acts_and_only_while_it_goes_on_now);
+}
+
+async fn the_model_of_the_turn_acts_and_only_while_it_goes_on_now() {
     let (shared, seen) = begins("outside-model");
     shared.lock().await.config.claude_bin = Some(FakeCli::mute("outside-model").bin);
     turn_that_waits(&shared).await;
@@ -94,8 +110,12 @@ async fn the_model_of_the_turn_acts_and_only_while_it_goes_on() {
 }
 
 /// There is nobody to stop, so the window says nothing of it, and nothing is listened for.
-#[tokio::test]
-async fn esc_twice_leaves_no_word_about_programs_that_could_not_act() {
+#[test]
+fn esc_twice_leaves_no_word_about_programs_that_could_not_act() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::outside::esc_twice_leaves_no_word_about_programs_that_could_not_act", esc_twice_leaves_no_word_about_programs_that_could_not_act_now);
+}
+
+async fn esc_twice_leaves_no_word_about_programs_that_could_not_act_now() {
     let (shared, _) = begins("outside-esc");
     on_aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape, None);
     let st = shared.lock().await;

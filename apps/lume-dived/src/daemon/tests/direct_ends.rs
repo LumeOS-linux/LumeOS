@@ -48,8 +48,12 @@ fn stands_in() {
     crate::capture::PICTURE.set(Some(crate::capture::CapturedFrame { width: 400, height: 300, logical_width: 800, logical_height: 600, ..Default::default() }));
 }
 
-#[tokio::test]
-async fn however_a_direct_request_ends_the_next_esc_is_for_the_app() {
+#[test]
+fn however_a_direct_request_ends_the_next_esc_is_for_the_app() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::direct_ends::however_a_direct_request_ends_the_next_esc_is_for_the_app", however_a_direct_request_ends_the_next_esc_is_for_the_app_now);
+}
+
+async fn however_a_direct_request_ends_the_next_esc_is_for_the_app_now() {
     stands_in();
     for how in [How::Done, How::Asks, How::HasAsked, How::Fails, How::Stopped, How::Escaped, How::Lost, How::TurnedOff] {
         let name = format!("turn-direct-{how:?}").to_lowercase();
@@ -94,8 +98,12 @@ async fn however_a_direct_request_ends_the_next_esc_is_for_the_app() {
 }
 
 /// The task itself breaks off, as in a panic.
-#[tokio::test]
-async fn a_direct_request_that_breaks_off_ends_its_turn_too() {
+#[test]
+fn a_direct_request_that_breaks_off_ends_its_turn_too() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::direct_ends::a_direct_request_that_breaks_off_ends_its_turn_too", a_direct_request_that_breaks_off_ends_its_turn_too_now);
+}
+
+async fn a_direct_request_that_breaks_off_ends_its_turn_too_now() {
     stands_in();
     let (sock, seen) = fake_comp("turn-direct-panics", "ok");
     let shared = acting(&sock);
@@ -114,8 +122,12 @@ async fn a_direct_request_that_breaks_off_ends_its_turn_too() {
 }
 
 /// The user reads the Esc that lume-comp hears, for what is under way and once it stopped.
-#[tokio::test]
-async fn the_user_reads_how_many_escapes_it_takes() {
+#[test]
+fn the_user_reads_how_many_escapes_it_takes() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::direct_ends::the_user_reads_how_many_escapes_it_takes", the_user_reads_how_many_escapes_it_takes_now);
+}
+
+async fn the_user_reads_how_many_escapes_it_takes_now() {
     stands_in();
     for (name, acquire, known, said, stops) in [
         ("turn-direct-two", "ok", false, "Parei: você apertou Esc duas vezes.", "Esc duas vezes para"),

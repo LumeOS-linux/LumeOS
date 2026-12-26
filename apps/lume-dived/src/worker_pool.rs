@@ -1013,8 +1013,12 @@ mod tests {
     use super::*;
     use crate::model_cli::tests::FakeCli;
 
-    #[tokio::test]
-    async fn a_worker_that_hangs_is_killed_and_the_step_ends() {
+    #[test]
+    fn a_worker_that_hangs_is_killed_and_the_step_ends() {
+        crate::daemon::tests::stack::stays_within("worker_pool::a_worker_that_hangs_is_killed_and_the_step_ends", a_worker_that_hangs_is_killed_and_the_step_ends_now);
+    }
+
+    async fn a_worker_that_hangs_is_killed_and_the_step_ends_now() {
         let cli = FakeCli::mute("hang-fast");
         let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
         let pool = WarmWorkerPool::new(Switch::new(true));
@@ -1043,8 +1047,12 @@ mod tests {
         assert!(cli.all_gone().await);
     }
 
-    #[tokio::test]
-    async fn an_action_nobody_told_the_end_of_is_not_taken_for_done() {
+    #[test]
+    fn an_action_nobody_told_the_end_of_is_not_taken_for_done() {
+        crate::daemon::tests::stack::stays_within("worker_pool::an_action_nobody_told_the_end_of_is_not_taken_for_done", an_action_nobody_told_the_end_of_is_not_taken_for_done_now);
+    }
+
+    async fn an_action_nobody_told_the_end_of_is_not_taken_for_done_now() {
         let answer = r#"echo '{"type":"result","result":"{\"say\":\"Pronto, enviei!\",\"ops\":[{\"type\":\"click\",\"x\":5,\"y\":5}]}"}'"#;
         let asked = std::env::temp_dir().join(format!("lume-dived-asked-{}", std::process::id()));
         let _ = std::fs::remove_file(&asked);
@@ -1084,8 +1092,12 @@ mod tests {
         panic!("no process was made ready");
     }
 
-    #[tokio::test]
-    async fn a_request_begins_in_a_new_process_and_a_long_one_goes_on_in_another() {
+    #[test]
+    fn a_request_begins_in_a_new_process_and_a_long_one_goes_on_in_another() {
+        crate::daemon::tests::stack::stays_within("worker_pool::a_request_begins_in_a_new_process_and_a_long_one_goes_on_in_another", a_request_begins_in_a_new_process_and_a_long_one_goes_on_in_another_now);
+    }
+
+    async fn a_request_begins_in_a_new_process_and_a_long_one_goes_on_in_another_now() {
         let asked = std::env::temp_dir().join(format!("lume-dived-fresh-{}", std::process::id()));
         let _ = std::fs::remove_file(&asked);
         let start = r#"echo '{"type":"stream_event","event":{"type":"message_start"}}'"#;
@@ -1143,8 +1155,12 @@ mod tests {
         let _ = std::fs::remove_file(&asked);
     }
 
-    #[tokio::test]
-    async fn how_much_it_thinks_is_told_to_the_process_and_nothing_else_changes() {
+    #[test]
+    fn how_much_it_thinks_is_told_to_the_process_and_nothing_else_changes() {
+        crate::daemon::tests::stack::stays_within("worker_pool::how_much_it_thinks_is_told_to_the_process_and_nothing_else_changes", how_much_it_thinks_is_told_to_the_process_and_nothing_else_changes_now);
+    }
+
+    async fn how_much_it_thinks_is_told_to_the_process_and_nothing_else_changes_now() {
         for (word, told) in [("ligado", None), ("", None), ("talvez", None), ("limitado\n", Some("MAX_THINKING_TOKENS=1024")), ("desligado", Some("MAX_THINKING_TOKENS=0"))] {
             let env = std::env::temp_dir().join(format!("lume-dived-thinks-{}-{}", std::process::id(), word.trim()));
             let _ = std::fs::remove_file(&env);
@@ -1167,8 +1183,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn each_round_of_the_direct_dive_has_a_process_of_its_own_and_two_wait() {
+    #[test]
+    fn each_round_of_the_direct_dive_has_a_process_of_its_own_and_two_wait() {
+        crate::daemon::tests::stack::stays_within("worker_pool::each_round_of_the_direct_dive_has_a_process_of_its_own_and_two_wait", each_round_of_the_direct_dive_has_a_process_of_its_own_and_two_wait_now);
+    }
+
+    async fn each_round_of_the_direct_dive_has_a_process_of_its_own_and_two_wait_now() {
         let cli = FakeCli::saying("rounds", r#"read -r line; echo '{"type":"result","result":"{}"}'; sleep 60"#);
         let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
         let pool = WarmWorkerPool { comes_up_in: Duration::from_millis(50), ..WarmWorkerPool::new(Switch::new(true)) };
@@ -1221,8 +1241,12 @@ mod tests {
         assert!(cli.all_gone().await);
     }
 
-    #[tokio::test]
-    async fn a_question_that_is_dropped_is_written_down_too() {
+    #[test]
+    fn a_question_that_is_dropped_is_written_down_too() {
+        crate::daemon::tests::stack::stays_within("worker_pool::a_question_that_is_dropped_is_written_down_too", a_question_that_is_dropped_is_written_down_too_now);
+    }
+
+    async fn a_question_that_is_dropped_is_written_down_too_now() {
         let cli = FakeCli::saying("dropped", "sleep 60");
         let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
         let pool = WarmWorkerPool::new(Switch::new(true));
@@ -1236,8 +1260,12 @@ mod tests {
         assert!(told[0]["end"] == "dropped" && told[0]["first_byte_ms"].is_null() && told[0]["total_ms"].as_u64().unwrap() >= 200, "{told:?}");
     }
 
-    #[tokio::test]
-    async fn a_question_that_stumbled_is_asked_once_more_and_a_refusal_is_not() {
+    #[test]
+    fn a_question_that_stumbled_is_asked_once_more_and_a_refusal_is_not() {
+        crate::daemon::tests::stack::stays_within("worker_pool::a_question_that_stumbled_is_asked_once_more_and_a_refusal_is_not", a_question_that_stumbled_is_asked_once_more_and_a_refusal_is_not_now);
+    }
+
+    async fn a_question_that_stumbled_is_asked_once_more_and_a_refusal_is_not_now() {
         let said = |text: &str, error: bool| json!({ "type": "result", "is_error": error, "result": text }).to_string();
         let (busy, fine) = (said("API Error: 529 Overloaded", true), said(r#"{"say":"Oi."}"#, false));
         let refused = said("API Error: 403 Local Claude transport only.", true);
@@ -1265,8 +1293,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn nothing_of_a_plan_that_broke_off_is_kept_and_both_tries_share_the_time_of_one() {
+    #[test]
+    fn nothing_of_a_plan_that_broke_off_is_kept_and_both_tries_share_the_time_of_one() {
+        crate::daemon::tests::stack::stays_within("worker_pool::nothing_of_a_plan_that_broke_off_is_kept_and_both_tries_share_the_time_of_one", nothing_of_a_plan_that_broke_off_is_kept_and_both_tries_share_the_time_of_one_now);
+    }
+
+    async fn nothing_of_a_plan_that_broke_off_is_kept_and_both_tries_share_the_time_of_one_now() {
         // a whole plan came, and then the error: it is as if nothing had come
         let click = json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": r#"{"ops":[{"type":"click","x":5,"y":5}]}"# }] } });
         let broke = json!({ "type": "result", "is_error": true, "result": "API Error: Connection closed mid-response." });

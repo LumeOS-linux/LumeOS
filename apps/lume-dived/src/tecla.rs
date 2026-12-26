@@ -294,8 +294,12 @@ mod tests {
     }
 
     /// lume-comp says `ok` and the key is lost: whatever the model makes of it, the user does not read that it is done.
-    #[tokio::test]
-    async fn a_key_that_showed_nothing_ends_no_task_as_done() {
+    #[test]
+    fn a_key_that_showed_nothing_ends_no_task_as_done() {
+        crate::daemon::tests::stack::stays_within("tecla::a_key_that_showed_nothing_ends_no_task_as_done", a_key_that_showed_nothing_ends_no_task_as_done_now);
+    }
+
+    async fn a_key_that_showed_nothing_ends_no_task_as_done_now() {
         const ENTER: &str = "Apertei Enter, mas não vi a tela mudar. Confira na tela antes de pedir de novo.";
         const WRITES: &[&str] = &["type \"oi\"\npress enter\n"];
         const SENT: &[&str] = &["done \"Enviei.\"\n"];
@@ -340,8 +344,12 @@ mod tests {
     }
 
     /// Before a key there may be a question. Where the answer is no the key never went out, and nobody reads that it was pressed.
-    #[tokio::test]
-    async fn a_key_that_was_denied_is_not_told_as_pressed() {
+    #[test]
+    fn a_key_that_was_denied_is_not_told_as_pressed() {
+        crate::daemon::tests::stack::stays_within("tecla::a_key_that_was_denied_is_not_told_as_pressed", a_key_that_was_denied_is_not_told_as_pressed_now);
+    }
+
+    async fn a_key_that_was_denied_is_not_told_as_pressed_now() {
         let (ok, summary, sent, asked) = ends("denied", &[&["press enter\n"], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"]], &[]).await;
         assert_eq!(sent, 0, "{summary}");
         assert!(!ok && !summary.contains("Apertei"), "{summary}");
@@ -349,8 +357,12 @@ mod tests {
     }
 
     /// The one before may have been taken all the same, by a program that shows nothing of it.
-    #[tokio::test]
-    async fn an_enter_that_showed_nothing_is_not_pressed_again() {
+    #[test]
+    fn an_enter_that_showed_nothing_is_not_pressed_again() {
+        crate::daemon::tests::stack::stays_within("tecla::an_enter_that_showed_nothing_is_not_pressed_again", an_enter_that_showed_nothing_is_not_pressed_again_now);
+    }
+
+    async fn an_enter_that_showed_nothing_is_not_pressed_again_now() {
         const WRITES: &[&str] = &["type \"oi\"\npress enter\n"];
         let (lost, taken): (Shows, Shows) = (&[(1, &[1])], &[(1, &[1]), (2, &[0]), (3, &[2])]);
         for (name, again, shows, inputs) in [

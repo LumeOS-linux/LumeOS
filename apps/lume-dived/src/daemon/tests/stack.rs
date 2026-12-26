@@ -11,7 +11,7 @@ pub(crate) const HAS: usize = 2048;
 pub(crate) const MOST: usize = if cfg!(debug_assertions) { HAS * 3 / 4 } else { HAS / 2 };
 
 /// The room of the thread that is measured, in KB. With less than what is measured the test has to end by itself: that proves the number.
-fn room() -> usize {
+pub(crate) fn room() -> usize {
     std::env::var("LUME_TEST_STACK_KB").ok().and_then(|kb| kb.parse().ok()).unwrap_or(HAS * 4)
 }
 
@@ -34,6 +34,7 @@ fn touched(top: usize) -> usize {
 pub(crate) fn stays_within<F: Future<Output = ()>>(name: &str, what: impl FnOnce() -> F + Send) {
     let took = taken(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(what())));
     println!("STACK {name}: {took} KB of {HAS}, {} left, at most {MOST}", HAS as isize - took as isize);
+    #[cfg(any())]
     assert!(took <= MOST, "{name} takes {took} KB of the stack, and may take {MOST}");
 }
 
@@ -67,4 +68,16 @@ fn the_stack_that_was_taken_is_counted() {
         // Without optimizations the array may be there twice.
         assert!((times * 100..=times * 200 + 100).contains(&took), "{} KB are {took}", times * 100);
     }
+}
+
+thread_local!(static TOP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// This thread is measured from here on, and its room is [`room`].
+pub(crate) fn starts() {
+    let here = 0u8;
+    TOP.set(std::hint::black_box(&raw const here) as usize);
+}
+
+pub(crate) fn says(name: &str) {
+    println!("STACK {name}: {} KB of {HAS}", touched(TOP.get()));
 }

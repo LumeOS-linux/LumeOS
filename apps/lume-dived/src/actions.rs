@@ -5646,8 +5646,12 @@ pub(crate) mod tests {
         (field, reads.get(), began.elapsed())
     }
 
-    #[tokio::test]
-    async fn a_long_text_is_read_when_all_of_it_is_there() {
+    #[test]
+    fn a_long_text_is_read_when_all_of_it_is_there() {
+        crate::daemon::tests::stack::stays_within("actions::a_long_text_is_read_when_all_of_it_is_there", a_long_text_is_read_when_all_of_it_is_there_now);
+    }
+
+    async fn a_long_text_is_read_when_all_of_it_is_there_now() {
         let long = "a palavra ".repeat(100);
         // it comes in for longer than a field that stands still is waited for
         let (field, _, took) = watch(&long, 20, usize::MAX, usize::MAX).await;
@@ -5677,8 +5681,12 @@ pub(crate) mod tests {
         assert_eq!(watch_field(&|| async { None }, &|_: &String| false, &|| false, &Patience::of("x"), false, "bom dia").await, Field::Unread);
     }
 
-    #[tokio::test]
-    async fn a_field_that_is_slow_to_answer_is_not_one_that_cannot_be_read() {
+    #[test]
+    fn a_field_that_is_slow_to_answer_is_not_one_that_cannot_be_read() {
+        crate::daemon::tests::stack::stays_within("actions::a_field_that_is_slow_to_answer_is_not_one_that_cannot_be_read", a_field_that_is_slow_to_answer_is_not_one_that_cannot_be_read_now);
+    }
+
+    async fn a_field_that_is_slow_to_answer_is_not_one_that_cannot_be_read_now() {
         let patience = Patience { still: Duration::from_millis(60), most: Duration::from_millis(300), between: Duration::from_millis(5), stays: Duration::ZERO };
         let whole = "a palavra ".repeat(100);
         // it answers, goes silent while it takes the text in, and answers again
@@ -5711,8 +5719,12 @@ pub(crate) mod tests {
         assert!(!enter_may_follow(Typed { ruled: false, ..ruled }), "nobody read it");
     }
 
-    #[tokio::test]
-    async fn a_stop_cuts_a_pause_and_a_reading_short() {
+    #[test]
+    fn a_stop_cuts_a_pause_and_a_reading_short() {
+        crate::daemon::tests::stack::stays_within("actions::a_stop_cuts_a_pause_and_a_reading_short", a_stop_cuts_a_pause_and_a_reading_short_now);
+    }
+
+    async fn a_stop_cuts_a_pause_and_a_reading_short_now() {
         let began = Instant::now();
         let stopped = || began.elapsed() > Duration::from_millis(50);
         let patience = Patience { still: Duration::from_secs(9), most: Duration::from_secs(9), between: Duration::from_secs(5), stays: Duration::ZERO };
@@ -5722,8 +5734,12 @@ pub(crate) mod tests {
         assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
     }
 
-    #[tokio::test]
-    async fn a_short_text_waits_no_longer_than_before() {
+    #[test]
+    fn a_short_text_waits_no_longer_than_before() {
+        crate::daemon::tests::stack::stays_within("actions::a_short_text_waits_no_longer_than_before", a_short_text_waits_no_longer_than_before_now);
+    }
+
+    async fn a_short_text_waits_no_longer_than_before_now() {
         let short = Patience::of("bom dia");
         assert_eq!((short.still, short.most), (TEXT_TIMEOUT, TEXT_TIMEOUT));
         // it is there at once: one look, and no wait at all, however slow the machine is
@@ -5880,8 +5896,12 @@ pub(crate) mod tests {
         assert!(!only_enter_is_missing("\"Mensagem\" did not receive keyboard focus", "arroz"));
     }
 
-    #[tokio::test]
-    async fn a_page_busy_with_a_long_text_is_waited_for() {
+    #[test]
+    fn a_page_busy_with_a_long_text_is_waited_for() {
+        crate::daemon::tests::stack::stays_within("actions::a_page_busy_with_a_long_text_is_waited_for", a_page_busy_with_a_long_text_is_waited_for_now);
+    }
+
+    async fn a_page_busy_with_a_long_text_is_waited_for_now() {
         // measured on Chromium: 5000 letters, and the field said 8 of them for 5 s. Here fewer, at the same pace
         let text = "x".repeat(1500);
         let field = |ready: u64| {
@@ -6780,6 +6800,55 @@ pub(crate) mod tests {
             zbus::Message::error(call, "org.freedesktop.DBus.Error.Failed").unwrap().build(&"no").unwrap()
         }
 
+        static DEEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static REACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+        fn goes_down(way: &'static str) {
+            use std::sync::atomic::Ordering::SeqCst;
+            let desk = Desk::new(None, vec![widget("Próximo", BUTTON, "")]);
+            let name: &'static str = Box::leak(format!("deep_{way}").into_boxed_str());
+            on(name, desk, async move |shared, _desk| {
+                for deep in [10, 40, 100, 2000, 2500] {
+                    DEEP.store(deep, SeqCst);
+                    REACHED.store(0, SeqCst);
+                    let began = std::time::Instant::now();
+                    let client = shared.lock().await.scene_client.clone();
+                    let said = match way {
+                        "old" => format!("{} listed", refresh_scene(&shared, "turn").await.elements.len()),
+                        "context" => format!("ok {}", dispatch_request(lume_dive_core::protocol::ClientRequest::McpContext { include_a11y: true }, &shared).await.ok),
+                        "password" => format!("{:?}", client.password_in(&refresh_scene(&shared, "turn").await).await),
+                        "direct" => {
+                            let was = crate::trava::Antes::le(&shared).await;
+                            let scene = refresh_scene(&shared, "claude_fast").await;
+                            let wm = shared.lock().await.wm_state.clone();
+                            let spot = client.spot(&scene, &wm, (300.0, 300.0), None).await;
+                            let keys = client.under_the_keyboard(Some(&scene), &wm.windows[0], &wm, None).await;
+                            format!("{} listed, {spot:?}, {keys:?}, the same {}", scene.elements.len(), was.vale(&shared).await)
+                        }
+                        _ => unreachable!(),
+                    };
+                    println!("SIDE BY SIDE DEEP {way} of {deep}: down to {}, {} ms, {said}", REACHED.load(SeqCst), began.elapsed().as_millis());
+                }
+            });
+        }
+
+        #[test]
+        fn deep_old() {
+            goes_down("old");
+        }
+        #[test]
+        fn deep_direct() {
+            goes_down("direct");
+        }
+        #[test]
+        fn deep_context() {
+            goes_down("context");
+        }
+        #[test]
+        fn deep_password() {
+            goes_down("password");
+        }
+
         fn answer(call: &zbus::Message, desk: &Shared) -> zbus::Message {
             let header = call.header();
             let path = header.path().unwrap().to_string();
@@ -6826,6 +6895,21 @@ pub(crate) mod tests {
                         };
                     }
                     "GetAttributeValue" if page.is_some() && matches!(desk.lock().unwrap().address, Address::Told(_)) => return reply(h, &page.unwrap().2),
+                    _ => {}
+                }
+            }
+            if DEEP.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                use std::sync::atomic::Ordering::SeqCst;
+                let deep = DEEP.load(SeqCst);
+                let level = path.strip_prefix("/deep/").and_then(|n| n.parse::<usize>().ok());
+                match (method.as_str(), level) {
+                    // It has to be walked.
+                    ("GetMatches", _) => return refuse(h),
+                    ("GetChildren", None) if path == "/frame" => return reply(h, &refs(vec!["/deep/1".into(), "/w/0".into()])),
+                    ("GetChildren", Some(level)) => {
+                        REACHED.fetch_max(level, SeqCst);
+                        return reply(h, &refs(if level < deep { vec![format!("/deep/{}", level + 1)] } else { vec![] }));
+                    }
                     _ => {}
                 }
             }
@@ -6983,13 +7067,14 @@ pub(crate) mod tests {
                     .env("XDG_RUNTIME_DIR", &dir)
                     .env("XDG_STATE_HOME", &dir)
                     .env("HOME", &dir)
+                    .env("RUST_MIN_STACK", (crate::daemon::tests::stack::room() * 1024).to_string())
                     .output()
                     .unwrap();
                 let _ = std::fs::remove_dir_all(&dir);
                 let said = String::from_utf8_lossy(&out.stdout);
                 assert!(out.status.success() && said.contains("1 passed"), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
                 // what it says of itself is for the log of a run that shows it
-                said.lines().filter(|line| line.starts_with("SIDE BY SIDE")).for_each(|line| println!("{line}"));
+                said.lines().filter(|line| line.contains("STACK ") || line.starts_with("SIDE BY SIDE")).for_each(|line| println!("{line}"));
                 return;
             };
             let pictures = desk.pictures;
@@ -6998,7 +7083,9 @@ pub(crate) mod tests {
                     crate::capture::PICTURE.set(Some(CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() }));
                 }
             };
-            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).on_thread_start(gives_one).enable_all().build().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            gives_one();
+            crate::daemon::tests::stack::starts();
             runtime.block_on(async {
                 let desk = Arc::new(Shut::new(desk));
                 bus(dir.join("bus"), Arc::clone(&desk)).await;
@@ -7013,6 +7100,7 @@ pub(crate) mod tests {
                 });
                 test(acting(&dir.join("comp")).await, desk).await;
             });
+            crate::daemon::tests::stack::says(&format!("actions::desk::{name}"));
         }
 
         async fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {

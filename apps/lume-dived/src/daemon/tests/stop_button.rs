@@ -8,8 +8,12 @@ use super::*;
 #[path = "../../../../lume-dive/src/wire.rs"]
 pub(super) mod wire;
 
-#[tokio::test]
-async fn the_stop_button_ends_a_prompt_that_waits_for_the_dive_to_wake_up() {
+#[test]
+fn the_stop_button_ends_a_prompt_that_waits_for_the_dive_to_wake_up() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::stop_button::the_stop_button_ends_a_prompt_that_waits_for_the_dive_to_wake_up", the_stop_button_ends_a_prompt_that_waits_for_the_dive_to_wake_up_now);
+}
+
+async fn the_stop_button_ends_a_prompt_that_waits_for_the_dive_to_wake_up_now() {
     for pressed in [true, false] {
         let (sock, seen) = fake_comp(&format!("button-{pressed}"), "ok");
         let shared = acting(&sock);

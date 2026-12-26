@@ -190,8 +190,12 @@ fn long() -> String {
     format!("Início {} fim", "ação ".repeat(2000))
 }
 
-#[tokio::test]
-async fn a_long_text_goes_once_and_its_enter_waits_for_all_of_it() {
+#[test]
+fn a_long_text_goes_once_and_its_enter_waits_for_all_of_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_long_text_goes_once_and_its_enter_waits_for_all_of_it", a_long_text_goes_once_and_its_enter_waits_for_all_of_it_now);
+}
+
+async fn a_long_text_goes_once_and_its_enter_waits_for_all_of_it_now() {
     // it still grows long after a short text would be there, and it is silent for a while
     for (name, app) in [("grows", SLOW), ("silent", App { silent: Duration::from_millis(1500), ..SLOW })] {
         let text = long();
@@ -207,8 +211,12 @@ async fn a_long_text_goes_once_and_its_enter_waits_for_all_of_it() {
     }
 }
 
-#[tokio::test]
-async fn half_a_text_is_never_sent_nor_typed_again() {
+#[test]
+fn half_a_text_is_never_sent_nor_typed_again() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::half_a_text_is_never_sent_nor_typed_again", half_a_text_is_never_sent_nor_typed_again_now);
+}
+
+async fn half_a_text_is_never_sent_nor_typed_again_now() {
     let text = long();
     // it stops in the middle, or it is so slow that nobody can wait for it
     for (name, app) in [("stops", App { most: 9000, ..SLOW }), ("crawls", App { pace: 0.05, ..SLOW })] {
@@ -220,8 +228,12 @@ async fn half_a_text_is_never_sent_nor_typed_again() {
     }
 }
 
-#[tokio::test]
-async fn a_short_text_does_not_send_the_one_in_doubt_that_it_was_added_to() {
+#[test]
+fn a_short_text_does_not_send_the_one_in_doubt_that_it_was_added_to() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_short_text_does_not_send_the_one_in_doubt_that_it_was_added_to", a_short_text_does_not_send_the_one_in_doubt_that_it_was_added_to_now);
+}
+
+async fn a_short_text_does_not_send_the_one_in_doubt_that_it_was_added_to_now() {
     // the first one is still coming in when nobody waits for it any more, and what is added is read at once
     for (empties, enters) in [(false, 0), (true, 1)] {
         let typing = Typing::into_an(App { pace: 0.05, empties, ..SLOW }, &format!("added-{empties}"));
@@ -231,8 +243,12 @@ async fn a_short_text_does_not_send_the_one_in_doubt_that_it_was_added_to() {
     }
 }
 
-#[tokio::test]
-async fn the_window_that_took_its_place_gets_neither_the_rest_nor_the_enter() {
+#[test]
+fn the_window_that_took_its_place_gets_neither_the_rest_nor_the_enter() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::the_window_that_took_its_place_gets_neither_the_rest_nor_the_enter", the_window_that_took_its_place_gets_neither_the_rest_nor_the_enter_now);
+}
+
+async fn the_window_that_took_its_place_gets_neither_the_rest_nor_the_enter_now() {
     let typing = Typing::into_an(SLOW, "moved");
     after_inputs(&typing.sock, 1, in_front_is("2"));
     let text = long();
@@ -244,8 +260,12 @@ async fn the_window_that_took_its_place_gets_neither_the_rest_nor_the_enter() {
     assert!(typing.sent().iter().all(|r| r["target_window_id"] == "1"), "nothing for the other window");
 }
 
-#[tokio::test]
-async fn whatever_was_to_come_next_never_goes_to_another_window() {
+#[test]
+fn whatever_was_to_come_next_never_goes_to_another_window() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::whatever_was_to_come_next_never_goes_to_another_window", whatever_was_to_come_next_never_goes_to_another_window_now);
+}
+
+async fn whatever_was_to_come_next_never_goes_to_another_window_now() {
     for (moves, texts) in [(Moves::BeforeTheText, 0), (Moves::BeforeTheSecondTry, 1), (Moves::BeforeTheEnter, 1)] {
         let most = if moves == Moves::BeforeTheSecondTry { 3 } else { usize::MAX };
         let typing = Typing::into_an(App { most, moves: Some(moves), ..SLOW }, &format!("{moves:?}"));
@@ -256,8 +276,12 @@ async fn whatever_was_to_come_next_never_goes_to_another_window() {
     }
 }
 
-#[tokio::test]
-async fn a_text_after_a_click_stays_in_the_window_of_the_click() {
+#[test]
+fn a_text_after_a_click_stays_in_the_window_of_the_click() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_text_after_a_click_stays_in_the_window_of_the_click", a_text_after_a_click_stays_in_the_window_of_the_click_now);
+}
+
+async fn a_text_after_a_click_stays_in_the_window_of_the_click_now() {
     let click = || json!({ "type": "click", "target": "Mensagem" });
     let text = || json!({ "type": "type_text", "text": "bom dia", "submit": true });
     for (moves, texts, enters) in [(None, 1, 1), (Some(Moves::AfterTheClick), 0, 0), (Some(Moves::BeforeTheText), 0, 0), (Some(Moves::BeforeTheEnter), 1, 0)] {
@@ -268,8 +292,12 @@ async fn a_text_after_a_click_stays_in_the_window_of_the_click() {
     }
 }
 
-#[tokio::test]
-async fn nobody_waits_for_a_field_of_a_window_that_is_not_in_front() {
+#[test]
+fn nobody_waits_for_a_field_of_a_window_that_is_not_in_front() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::nobody_waits_for_a_field_of_a_window_that_is_not_in_front", nobody_waits_for_a_field_of_a_window_that_is_not_in_front_now);
+}
+
+async fn nobody_waits_for_a_field_of_a_window_that_is_not_in_front_now() {
     let steps = || vec![json!({ "type": "click", "target": "Mensagem" }), json!({ "type": "type_text", "text": "bom dia" })];
     for (moves, said) in [(Some(Moves::AfterTheClick), FRONT_CHANGED), (None, "\"Mensagem\" did not receive keyboard focus")] {
         let typing = Typing::into_an(App { moves, ..SLOW }, &format!("waits-{moves:?}"));
@@ -281,8 +309,12 @@ async fn nobody_waits_for_a_field_of_a_window_that_is_not_in_front() {
     }
 }
 
-#[tokio::test]
-async fn a_stop_while_it_comes_in_leaves_the_enter_out() {
+#[test]
+fn a_stop_while_it_comes_in_leaves_the_enter_out() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_stop_while_it_comes_in_leaves_the_enter_out", a_stop_while_it_comes_in_leaves_the_enter_out_now);
+}
+
+async fn a_stop_while_it_comes_in_leaves_the_enter_out_now() {
     let typing = Typing::into_an(SLOW, "stop");
     let (shared, seen) = (Arc::clone(&typing.shared), Arc::clone(&typing.seen));
     let stop = async {
@@ -308,8 +340,12 @@ async fn after_enter(after: AfterEnter, text: &str) -> (String, Duration) {
     (reply.payload.unwrap()["changed"].as_str().unwrap().to_string(), began.elapsed())
 }
 
-#[tokio::test]
-async fn a_field_that_gave_the_text_away_says_that_it_was_sent() {
+#[test]
+fn a_field_that_gave_the_text_away_says_that_it_was_sent() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_field_that_gave_the_text_away_says_that_it_was_sent", a_field_that_gave_the_text_away_says_that_it_was_sent_now);
+}
+
+async fn a_field_that_gave_the_text_away_says_that_it_was_sent_now() {
     let (changed, took) = after_enter(AfterEnter::Leaves, "bom dia").await;
     assert_eq!(changed, GIVEN);
     assert!(took < Duration::from_millis(1500), "the wait ends with it: {took:?}");
@@ -332,8 +368,12 @@ async fn a_field_that_gave_the_text_away_says_that_it_was_sent() {
     }
 }
 
-#[tokio::test]
-async fn an_empty_field_beside_a_refusal_is_not_a_text_that_was_sent() {
+#[test]
+fn an_empty_field_beside_a_refusal_is_not_a_text_that_was_sent() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::an_empty_field_beside_a_refusal_is_not_a_text_that_was_sent", an_empty_field_beside_a_refusal_is_not_a_text_that_was_sent_now);
+}
+
+async fn an_empty_field_beside_a_refusal_is_not_a_text_that_was_sent_now() {
     let refusals = [("Não foi possível enviar", false), ("Mensagem inválida: tente de novo", false), ("Message not sent", false), ("Erro", false), ("Confira os dados", true)];
     for (said, notice) in refusals {
         let (changed, _) = after_enter(AfterEnter::Says(said, notice), "bom dia").await;
@@ -354,8 +394,12 @@ async fn an_empty_field_beside_a_refusal_is_not_a_text_that_was_sent() {
     assert_eq!(crate::proof::fate_of_change(GIVEN_AND_TOLD), Fate::Ran, "nobody saw it work");
 }
 
-#[tokio::test]
-async fn a_field_that_this_enter_did_not_empty_says_nothing() {
+#[test]
+fn a_field_that_this_enter_did_not_empty_says_nothing() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_field_that_this_enter_did_not_empty_says_nothing", a_field_that_this_enter_did_not_empty_says_nothing_now);
+}
+
+async fn a_field_that_this_enter_did_not_empty_says_nothing_now() {
     for after in [AfterEnter::Stays, AfterEnter::ComesBack, AfterEnter::AnotherBatch, AfterEnter::FieldLeaves, AfterEnter::OtherWindow] {
         let (changed, _) = after_enter(after, "bom dia").await;
         assert!(!changed.starts_with(GIVEN) && !changed.starts_with(GIVEN_AND_TOLD), "{after:?}: {changed}");
@@ -365,8 +409,12 @@ async fn a_field_that_this_enter_did_not_empty_says_nothing() {
     assert!(!changed.starts_with(GIVEN), "{changed}");
 }
 
-#[tokio::test]
-async fn a_password_is_never_read_and_its_empty_field_says_nothing() {
+#[test]
+fn a_password_is_never_read_and_its_empty_field_says_nothing() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_password_is_never_read_and_its_empty_field_says_nothing", a_password_is_never_read_and_its_empty_field_says_nothing_now);
+}
+
+async fn a_password_is_never_read_and_its_empty_field_says_nothing_now() {
     let typing = Typing::into_an(SLOW, "password");
     let mut scene = Scene::empty(1, Some(&window("1", "firefox", PLACE, true)), "");
     scene.elements = vec![Element { id: 8, role: "password", states: 1 << 7 | 1 << 12 | 1 << 26, ..element("Senha", 80.0, 200.0, false) }];
@@ -411,8 +459,12 @@ async fn request(name: &str, after: AfterEnter) -> (usize, bool, String) {
     (fs::read_to_string(&asked).unwrap().lines().count(), ok, summary)
 }
 
-#[tokio::test]
-async fn a_message_that_left_its_field_takes_one_question() {
+#[test]
+fn a_message_that_left_its_field_takes_one_question() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_message_that_left_its_field_takes_one_question", a_message_that_left_its_field_takes_one_question_now);
+}
+
+async fn a_message_that_left_its_field_takes_one_question_now() {
     let (asked, ok, said) = request("sent-once", AfterEnter::Leaves).await;
     assert_eq!((asked, ok, said.as_str()), (1, true, "Enviei o texto. O campo ficou vazio depois do Enter."));
     // The other way round nobody says that it was sent. The model says that it is done, and the user reads that nobody could tell.
@@ -424,8 +476,12 @@ async fn a_message_that_left_its_field_takes_one_question() {
 }
 
 /// A compositor that carries out the Enter and never says so, and the request after it.
-#[tokio::test]
-async fn an_enter_nobody_confirmed_is_told_to_the_user_and_to_the_next_request() {
+#[test]
+fn an_enter_nobody_confirmed_is_told_to_the_user_and_to_the_next_request() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::an_enter_nobody_confirmed_is_told_to_the_user_and_to_the_next_request", an_enter_nobody_confirmed_is_told_to_the_user_and_to_the_next_request_now);
+}
+
+async fn an_enter_nobody_confirmed_is_told_to_the_user_and_to_the_next_request_now() {
     let typing = Typing::into_an(SLOW, "enter-lost");
     SILENT_ENTER.lock().unwrap().push(typing.sock.clone());
     let asked = typing.sock.with_file_name("asked");
@@ -471,8 +527,12 @@ async fn an_enter_nobody_confirmed_is_told_to_the_user_and_to_the_next_request()
     assert!(asked[1].contains("you may do it, also when it is alike or the same") && !asked[1].contains("Do NOT do it again"), "{}", asked[1]);
 }
 
-#[tokio::test]
-async fn a_field_that_took_only_a_part_is_told_as_written_and_not_sent() {
+#[test]
+fn a_field_that_took_only_a_part_is_told_as_written_and_not_sent() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_field_that_took_only_a_part_is_told_as_written_and_not_sent", a_field_that_took_only_a_part_is_told_as_written_and_not_sent_now);
+}
+
+async fn a_field_that_took_only_a_part_is_told_as_written_and_not_sent_now() {
     for (submit, told) in [
         (true, "Escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi. Confira e envie você mesmo."),
         // nobody asked to send it
@@ -497,8 +557,12 @@ async fn a_field_that_took_only_a_part_is_told_as_written_and_not_sent() {
     }
 }
 
-#[tokio::test]
-async fn a_text_of_many_lines_is_not_sent_in_pieces() {
+#[test]
+fn a_text_of_many_lines_is_not_sent_in_pieces() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_text_of_many_lines_is_not_sent_in_pieces", a_text_of_many_lines_is_not_sent_in_pieces_now);
+}
+
+async fn a_text_of_many_lines_is_not_sent_in_pieces_now() {
     let keys = |typing: &Typing| -> Vec<Vec<String>> {
         let ops = typing.sent().into_iter().flat_map(|r| r["ops"].as_array().unwrap().clone());
         ops.filter(|op| op["type"] == "key_combo").map(|op| serde_json::from_value(op["keys"].clone()).unwrap()).collect()
@@ -562,8 +626,12 @@ async fn reads_last(name: &str, prompt: &str, after: AfterEnter, then: impl Asyn
     (said, typing.enters(), looked.get())
 }
 
-#[tokio::test]
-async fn a_refusal_that_comes_after_the_answer_takes_it_back() {
+#[test]
+fn a_refusal_that_comes_after_the_answer_takes_it_back() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_refusal_that_comes_after_the_answer_takes_it_back", a_refusal_that_comes_after_the_answer_takes_it_back_now);
+}
+
+async fn a_refusal_that_comes_after_the_answer_takes_it_back_now() {
     let sent = (true, "Enviei o texto. O campo ficou vazio depois do Enter.".to_string());
     let back = (false, "Parece que não foi enviado: confira na tela.".to_string());
     let later = |said, notice| AfterEnter::Later(Some((said, notice)));
@@ -585,8 +653,12 @@ async fn a_refusal_that_comes_after_the_answer_takes_it_back() {
 
 const MESSAGE: &str = "manda bom dia na conversa";
 
-#[tokio::test]
-async fn nobody_looks_at_a_screen_that_the_user_went_away_from() {
+#[test]
+fn nobody_looks_at_a_screen_that_the_user_went_away_from() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::nobody_looks_at_a_screen_that_the_user_went_away_from", nobody_looks_at_a_screen_that_the_user_went_away_from_now);
+}
+
+async fn nobody_looks_at_a_screen_that_the_user_went_away_from_now() {
     let sent = || vec![(true, "Enviei o texto. O campo ficou vazio depois do Enter.".to_string())];
     let back = AfterEnter::Later(None);
     let stop = async |typing: &Typing| assert!(dispatch_request(ClientRequest::Stop, &typing.shared).await.ok);
@@ -602,8 +674,12 @@ async fn nobody_looks_at_a_screen_that_the_user_went_away_from() {
     assert_eq!(reads_last("away-locked", MESSAGE, back, locked).await, (sent(), 1, false));
 }
 
-#[tokio::test]
-async fn a_correction_denies_only_what_was_said() {
+#[test]
+fn a_correction_denies_only_what_was_said() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_correction_denies_only_what_was_said", a_correction_denies_only_what_was_said_now);
+}
+
+async fn a_correction_denies_only_what_was_said_now() {
     let said = vec![
         (true, "Digitei o texto e apertei Enter. O campo aceitou o texto.".to_string()),
         (false, "Parece que o campo não aceitou o texto: confira na tela.".to_string()),
@@ -611,8 +687,12 @@ async fn a_correction_denies_only_what_was_said() {
     assert_eq!(reads_last("later-tag", "põe urgente nas etiquetas", AfterEnter::Later(None), async |_| {}).await, (said, 1, true));
 }
 
-#[tokio::test]
-async fn a_field_that_turns_a_text_into_a_tag_did_not_send_it() {
+#[test]
+fn a_field_that_turns_a_text_into_a_tag_did_not_send_it() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_field_that_turns_a_text_into_a_tag_did_not_send_it", a_field_that_turns_a_text_into_a_tag_did_not_send_it_now);
+}
+
+async fn a_field_that_turns_a_text_into_a_tag_did_not_send_it_now() {
     let plan = |text: &str| line_of(json!({ "ops": [{ "type": "type_text", "text": text, "submit": true }] }));
     for (i, (prompt, text)) in [("põe urgente nas etiquetas", "urgente"), ("manda oi pra ana", "ana@loja.test")].into_iter().enumerate() {
         let typing = Typing::into_an(App { after: AfterEnter::Leaves, field: "Etiquetas", ..SLOW }, &format!("tag-field-{i}"));
@@ -642,8 +722,12 @@ fn line_of(plan: Value) -> String {
     format!("cat <<'END'\n{}\nEND\n", json!({ "type": "result", "result": plan.to_string() }))
 }
 
-#[tokio::test]
-async fn an_enter_by_shortcut_that_nobody_confirmed_is_told_too() {
+#[test]
+fn an_enter_by_shortcut_that_nobody_confirmed_is_told_too() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::an_enter_by_shortcut_that_nobody_confirmed_is_told_too", an_enter_by_shortcut_that_nobody_confirmed_is_told_too_now);
+}
+
+async fn an_enter_by_shortcut_that_nobody_confirmed_is_told_too_now() {
     // where nobody has to be asked about an Enter
     let typing = Typing::into_an(App { field: "Buscar", ..SLOW }, "reflex-lost");
     SILENT_ENTER.lock().unwrap().push(typing.sock.clone());
@@ -660,8 +744,12 @@ async fn an_enter_by_shortcut_that_nobody_confirmed_is_told_too() {
 }
 
 /// What the VM showed: the button is looked for by its name, on whatever window is in front by then.
-#[tokio::test]
-async fn a_button_that_was_pressed_is_not_pressed_when_the_user_comes_back() {
+#[test]
+fn a_button_that_was_pressed_is_not_pressed_when_the_user_comes_back() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_button_that_was_pressed_is_not_pressed_when_the_user_comes_back", a_button_that_was_pressed_is_not_pressed_when_the_user_comes_back_now);
+}
+
+async fn a_button_that_was_pressed_is_not_pressed_when_the_user_comes_back_now() {
     let typing = Typing::into_an(SLOW, "pressed-twice");
     FIELD.set(None);
     let mut scene = Scene::empty(1, Some(&in_front_is("1").windows[0]), "");
@@ -690,8 +778,12 @@ async fn a_button_that_was_pressed_is_not_pressed_when_the_user_comes_back() {
 }
 
 /// The model decided while another window was in front, so nothing before the button is found could tell that it was pressed.
-#[tokio::test]
-async fn a_button_that_was_pressed_is_known_when_it_is_found_again() {
+#[test]
+fn a_button_that_was_pressed_is_known_when_it_is_found_again() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_button_that_was_pressed_is_known_when_it_is_found_again", a_button_that_was_pressed_is_known_when_it_is_found_again_now);
+}
+
+async fn a_button_that_was_pressed_is_known_when_it_is_found_again_now() {
     for (name, there, clicks) in [("found-again", "Enviar", 0), ("found-other", "Ver detalhes", 1)] {
         let typing = Typing::into_an(SLOW, name);
         FIELD.set(None);
@@ -710,8 +802,12 @@ async fn a_button_that_was_pressed_is_known_when_it_is_found_again() {
 
 /// The page takes the text and empties its field, as a race or a chat that sends by itself. Typed again it would be there
 /// twice, so the model is told, and one that insists does not get it typed either.
-#[tokio::test]
-async fn a_field_that_went_empty_is_not_typed_into_again() {
+#[test]
+fn a_field_that_went_empty_is_not_typed_into_again() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_field_that_went_empty_is_not_typed_into_again", a_field_that_went_empty_is_not_typed_into_again_now);
+}
+
+async fn a_field_that_went_empty_is_not_typed_into_again_now() {
     for (name, shows, times) in [
         ("gone-at-once", &[""][..], 1), ("gone-half", &["bom", "bom d", ""], 1), ("gone-part", &["bom dia a tod", "bom"], 1),
         // it empties in the middle, at every comma, and the last word is left in it; or it sends at the sixth number
@@ -774,8 +870,12 @@ async fn a_field_that_went_empty_is_not_typed_into_again() {
 
 /// A text that was there and is not of this request does not go to anybody. The hint of a field is none, and is gone with the
 /// first letter; what the request asks to go on with, or wrote itself, goes.
-#[tokio::test]
-async fn a_draft_that_nobody_asked_for_is_not_sent() {
+#[test]
+fn a_draft_that_nobody_asked_for_is_not_sent() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_draft_that_nobody_asked_for_is_not_sent", a_draft_that_nobody_asked_for_is_not_sent_now);
+}
+
+async fn a_draft_that_nobody_asked_for_is_not_sent_now() {
     #[derive(Clone, Copy, PartialEq)]
     enum Old { Draft, Hint, Late }
     const LINES: u64 = 1 << 17;
@@ -851,8 +951,12 @@ async fn a_draft_that_nobody_asked_for_is_not_sent() {
 }
 
 /// C2: an Enter that is a step of its own does not go after a text that the page took either.
-#[tokio::test]
-async fn the_enter_of_the_next_step_waits_for_the_text_to_stay() {
+#[test]
+fn the_enter_of_the_next_step_waits_for_the_text_to_stay() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::the_enter_of_the_next_step_waits_for_the_text_to_stay", the_enter_of_the_next_step_waits_for_the_text_to_stay_now);
+}
+
+async fn the_enter_of_the_next_step_waits_for_the_text_to_stay_now() {
     for (name, shows, enters) in [("key-gone", &["bom dia a todos", ""][..], 0), ("key-stays", &["bom dia a todos"], 1)] {
         let typing = Typing::into_an(App { moves: Some(Moves::BeforeTheSecondTry), ..SLOW }, name);
         let (sent, mut at) = (Arc::clone(&typing.seen), 0);
@@ -868,8 +972,12 @@ async fn the_enter_of_the_next_step_waits_for_the_text_to_stay() {
 
 /// The user drags the window as the Enter comes. It goes once the window is let go, and only while the field still shows what was
 /// read back: a text that changed meanwhile, or that nobody can read, is not sent.
-#[tokio::test]
-async fn an_enter_that_waited_for_the_window_goes_only_after_the_same_text() {
+#[test]
+fn an_enter_that_waited_for_the_window_goes_only_after_the_same_text() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::an_enter_that_waited_for_the_window_goes_only_after_the_same_text", an_enter_that_waited_for_the_window_goes_only_after_the_same_text_now);
+}
+
+async fn an_enter_that_waited_for_the_window_goes_only_after_the_same_text_now() {
     const TEXT: &str = "bom dia a todos";
     for (name, meanwhile, enters) in [("same", Some(TEXT), 4), ("more", Some("bom dia a todos e a mais alguém"), 1), ("empty", Some(""), 1), ("unread", None, 1)] {
         for apart in [false, true] {
@@ -902,8 +1010,12 @@ async fn an_enter_that_waited_for_the_window_goes_only_after_the_same_text() {
 
 /// A field that has something already. One line of a program of its own that says nothing of its lines, as Qt does, gets the
 /// new value alone. A document, a field of a page and a draft are never emptied, and what stuck to them is told so.
-#[tokio::test]
-async fn a_text_that_was_added_is_not_told_as_the_only_one() {
+#[test]
+fn a_text_that_was_added_is_not_told_as_the_only_one() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_text_that_was_added_is_not_told_as_the_only_one", a_text_that_was_added_is_not_told_as_the_only_one_now);
+}
+
+async fn a_text_that_was_added_is_not_told_as_the_only_one_now() {
     const LINE: u64 = 1 << 26;
     const LINES: u64 = 1 << 17;
     for (name, lines, high, page, old, replaced) in [
@@ -942,8 +1054,12 @@ async fn a_text_that_was_added_is_not_told_as_the_only_one() {
 }
 
 /// What is left is the first box of a code, a mask, or a word that the text also begins with.
-#[tokio::test]
-async fn what_a_field_shows_after_it_took_the_text_is_no_reason_to_type_again() {
+#[test]
+fn what_a_field_shows_after_it_took_the_text_is_no_reason_to_type_again() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::what_a_field_shows_after_it_took_the_text_is_no_reason_to_type_again", what_a_field_shows_after_it_took_the_text_is_no_reason_to_type_again_now);
+}
+
+async fn what_a_field_shows_after_it_took_the_text_is_no_reason_to_type_again_now() {
     for (name, text, shows) in [
         ("box", "123456", &["1"][..]), ("mask", "123456", &["___-___"]), ("mask-seen", "123456", &["12_-___", "___-___"]), ("money", "50,00", &["R$ 0,00"]), ("commas", "sim, sim", &["sim"]),
     ] {
@@ -959,8 +1075,12 @@ async fn what_a_field_shows_after_it_took_the_text_is_no_reason_to_type_again() 
 }
 
 /// The first letter takes longer than most texts do, and the last one longer still: it is waited for, and typed once.
-#[tokio::test]
-async fn a_short_text_that_comes_late_is_waited_for() {
+#[test]
+fn a_short_text_that_comes_late_is_waited_for() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_short_text_that_comes_late_is_waited_for", a_short_text_that_comes_late_is_waited_for_now);
+}
+
+async fn a_short_text_that_comes_late_is_waited_for_now() {
     for (name, first, each) in [("late", 600, 0), ("late-slow", 0, 60)] {
         let typing = Typing::into_an(App { moves: Some(Moves::BeforeTheSecondTry), ..SLOW }, name);
         let (sent, mut began) = (Arc::clone(&typing.seen), None);
@@ -978,8 +1098,12 @@ async fn a_short_text_that_comes_late_is_waited_for() {
 }
 
 /// To type "in" a button presses it too, and what did run is not told as undone.
-#[tokio::test]
-async fn a_button_that_was_pressed_is_not_pressed_to_type() {
+#[test]
+fn a_button_that_was_pressed_is_not_pressed_to_type() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_button_that_was_pressed_is_not_pressed_to_type", a_button_that_was_pressed_is_not_pressed_to_type_now);
+}
+
+async fn a_button_that_was_pressed_is_not_pressed_to_type_now() {
     for (name, steps, told) in [
         ("types-in", vec![json!({ "type": "type_text", "text": "oi", "target": "Comentar" })], 0),
         ("after-one", vec![json!({ "type": "click", "target": "Ver detalhes" }), json!({ "type": "click", "target": "Comentar" })], 1),
@@ -1004,8 +1128,12 @@ async fn a_button_that_was_pressed_is_not_pressed_to_type() {
 
 /// A site calls both of them "Comentar": the one that brings up the field, and the one that sends what is written in it. Only
 /// what is known to have done no more than that is pressed once more, for a text, and then never again.
-#[tokio::test]
-async fn a_button_that_only_opened_the_field_is_pressed_once_more_for_its_text() {
+#[test]
+fn a_button_that_only_opened_the_field_is_pressed_once_more_for_its_text() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_button_that_only_opened_the_field_is_pressed_once_more_for_its_text", a_button_that_only_opened_the_field_is_pressed_once_more_for_its_text_now);
+}
+
+async fn a_button_that_only_opened_the_field_is_pressed_once_more_for_its_text_now() {
     let (opened, sent) = (crate::actions::opened_by(&crate::risk::plain("Comentar")), crate::risk::plain("Comentar"));
     for (name, told, writes, goes) in [
         ("opened", vec![opened.clone()], Some("1"), true),
@@ -1040,8 +1168,12 @@ async fn a_button_that_only_opened_the_field_is_pressed_once_more_for_its_text()
 
 /// The text is meant for a field, and its place turns out to be that button: pressed for the keyboard, it would send what is
 /// written already.
-#[tokio::test]
-async fn a_button_that_only_opened_the_field_is_not_pressed_to_type() {
+#[test]
+fn a_button_that_only_opened_the_field_is_not_pressed_to_type() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_button_that_only_opened_the_field_is_not_pressed_to_type", a_button_that_only_opened_the_field_is_not_pressed_to_type_now);
+}
+
+async fn a_button_that_only_opened_the_field_is_not_pressed_to_type_now() {
     let typing = Typing::into_an(SLOW, "opened-types-in");
     FIELD.set(None);
     let mut scene = Scene::empty(1, Some(&in_front_is("1").windows[0]), "");
@@ -1059,8 +1191,12 @@ async fn a_button_that_only_opened_the_field_is_not_pressed_to_type() {
 }
 
 /// A press that comes after a text may have sent it, also where the tree lists no field that holds it.
-#[tokio::test]
-async fn a_button_that_is_pressed_after_a_text_did_not_only_open_the_field() {
+#[test]
+fn a_button_that_is_pressed_after_a_text_did_not_only_open_the_field() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::a_button_that_is_pressed_after_a_text_did_not_only_open_the_field", a_button_that_is_pressed_after_a_text_did_not_only_open_the_field_now);
+}
+
+async fn a_button_that_is_pressed_after_a_text_did_not_only_open_the_field_now() {
     for (sent, opened) in [(false, false), (true, true)] {
         let (sock, _) = fake_comp(&format!("opened-after-{sent}"), "ok");
         let shared = acting(&sock);
@@ -1078,8 +1214,12 @@ async fn a_button_that_is_pressed_after_a_text_did_not_only_open_the_field() {
 }
 
 /// Pointing at something is for what it shows: a tip, which is no control, or a menu.
-#[tokio::test]
-async fn pointing_at_something_says_whether_anything_came_up() {
+#[test]
+fn pointing_at_something_says_whether_anything_came_up() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::typing_together::pointing_at_something_says_whether_anything_came_up", pointing_at_something_says_whether_anything_came_up_now);
+}
+
+async fn pointing_at_something_says_whether_anything_came_up_now() {
     let tip = || WORDS.set(Some(Box::new(|| vec![says("Bom dia!", false), says("Salva o rascunho", false)])));
     let menu = || {
         let mut scene = Scene::empty(1, Some(&window("1", "firefox", PLACE, true)), "");

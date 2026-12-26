@@ -40,8 +40,12 @@ fn noted(note: &Path) -> Value {
     serde_json::from_str(&fs::read_to_string(note).unwrap()).unwrap()
 }
 
-#[tokio::test]
-async fn the_dive_turns_it_on_and_off_it_offers_to_take_it_back() {
+#[test]
+fn the_dive_turns_it_on_and_off_it_offers_to_take_it_back() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::the_dive_turns_it_on_and_off_it_offers_to_take_it_back", the_dive_turns_it_on_and_off_it_offers_to_take_it_back_now);
+}
+
+async fn the_dive_turns_it_on_and_off_it_offers_to_take_it_back_now() {
     session(ALL_OFF);
     let (shared, note) = off("a11y-round");
     turn(&shared, true).await;
@@ -57,8 +61,12 @@ async fn the_dive_turns_it_on_and_off_it_offers_to_take_it_back() {
     assert_eq!((NOW.get(), told(&shared).await, note.exists()), (Some(ALL_OFF), None, false));
 }
 
-#[tokio::test]
-async fn what_was_on_before_is_left_alone_and_nothing_is_offered() {
+#[test]
+fn what_was_on_before_is_left_alone_and_nothing_is_offered() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::what_was_on_before_is_left_alone_and_nothing_is_offered", what_was_on_before_is_left_alone_and_nothing_is_offered_now);
+}
+
+async fn what_was_on_before_is_left_alone_and_nothing_is_offered_now() {
     for (name, was) in [("on", ALL_ON), ("setting", State { enabled: false, ..ALL_ON }), ("session", State { enabled: true, ..ALL_OFF })] {
         session(was);
         let (shared, note) = off(&format!("a11y-was-{name}"));
@@ -74,8 +82,12 @@ async fn what_was_on_before_is_left_alone_and_nothing_is_offered() {
     }
 }
 
-#[tokio::test]
-async fn after_a_crash_it_still_knows_what_it_was_like() {
+#[test]
+fn after_a_crash_it_still_knows_what_it_was_like() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::after_a_crash_it_still_knows_what_it_was_like", after_a_crash_it_still_knows_what_it_was_like_now);
+}
+
+async fn after_a_crash_it_still_knows_what_it_was_like_now() {
     session(ALL_OFF);
     let (shared, note) = off("a11y-crash");
     turn(&shared, true).await;
@@ -103,8 +115,12 @@ async fn after_a_crash_it_still_knows_what_it_was_like() {
     assert_eq!((NOW.get(), note.exists()), (Some(ALL_OFF), false));
 }
 
-#[tokio::test]
-async fn without_a_note_the_dive_works_and_the_user_is_told_what_is_lost() {
+#[test]
+fn without_a_note_the_dive_works_and_the_user_is_told_what_is_lost() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::without_a_note_the_dive_works_and_the_user_is_told_what_is_lost", without_a_note_the_dive_works_and_the_user_is_told_what_is_lost_now);
+}
+
+async fn without_a_note_the_dive_works_and_the_user_is_told_what_is_lost_now() {
     session(ALL_OFF);
     let (shared, note) = off("a11y-no-note");
     // the place of the file that it writes first is taken by a folder
@@ -126,8 +142,12 @@ async fn without_a_note_the_dive_works_and_the_user_is_told_what_is_lost() {
     assert_eq!(noted(&note)["enabled"], false);
 }
 
-#[tokio::test]
-async fn a_screen_reader_keeps_it_on() {
+#[test]
+fn a_screen_reader_keeps_it_on() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::a_screen_reader_keeps_it_on", a_screen_reader_keeps_it_on_now);
+}
+
+async fn a_screen_reader_keeps_it_on_now() {
     session(ALL_OFF);
     let (shared, note) = off("a11y-reader");
     turn(&shared, true).await;
@@ -152,8 +172,12 @@ async fn a_screen_reader_keeps_it_on() {
     assert!(note.exists(), "and it may be offered another day");
 }
 
-#[tokio::test]
-async fn it_is_not_said_to_be_off_while_it_is_on() {
+#[test]
+fn it_is_not_said_to_be_off_while_it_is_on() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::it_is_not_said_to_be_off_while_it_is_on", it_is_not_said_to_be_off_while_it_is_on_now);
+}
+
+async fn it_is_not_said_to_be_off_while_it_is_on_now() {
     session(ALL_OFF);
     let (shared, note) = off("a11y-stuck");
     turn(&shared, true).await;
@@ -193,8 +217,12 @@ async fn session_starts(name: &str, on: bool, note: Option<&str>) -> (Arc<Mutex<
 }
 
 /// R-INSTALA, M1: Chrome asks once only, as it opens, and the settings of the desktop may take long to answer.
-#[tokio::test]
-async fn at_a_login_it_is_turned_on_with_nothing_read_before() {
+#[test]
+fn at_a_login_it_is_turned_on_with_nothing_read_before() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::at_a_login_it_is_turned_on_with_nothing_read_before", at_a_login_it_is_turned_on_with_nothing_read_before_now);
+}
+
+async fn at_a_login_it_is_turned_on_with_nothing_read_before_now() {
     const OURS: &str = r#"{"enabled": false, "setting": false}"#;
     const THEIRS: &str = r#"{"enabled": false, "setting": true}"#;
     for (name, note) in [("ours", OURS), ("theirs", THEIRS)] {
@@ -232,8 +260,12 @@ async fn at_a_login_it_is_turned_on_with_nothing_read_before() {
 }
 
 /// A note that says nothing, or a state that nobody could read: whose it is nobody knows, and the user is told.
-#[tokio::test]
-async fn what_cannot_be_read_offers_nothing_and_is_not_kept_quiet() {
+#[test]
+fn what_cannot_be_read_offers_nothing_and_is_not_kept_quiet() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::what_cannot_be_read_offers_nothing_and_is_not_kept_quiet", what_cannot_be_read_offers_nothing_and_is_not_kept_quiet_now);
+}
+
+async fn what_cannot_be_read_offers_nothing_and_is_not_kept_quiet_now() {
     for text in ["", "{", r#"{"enabled": "no"}"#, r#"{"enabled": false, "setting": null}"#] {
         session(ALL_ON);
         let (shared, note) = off("a11y-garbage");
@@ -255,8 +287,12 @@ async fn what_cannot_be_read_offers_nothing_and_is_not_kept_quiet() {
 }
 
 /// The user sees that it goes off, and it has an end.
-#[tokio::test]
-async fn giving_it_back_shows_that_it_works_and_does_not_take_for_ever() {
+#[test]
+fn giving_it_back_shows_that_it_works_and_does_not_take_for_ever() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::giving_it_back_shows_that_it_works_and_does_not_take_for_ever", giving_it_back_shows_that_it_works_and_does_not_take_for_ever_now);
+}
+
+async fn giving_it_back_shows_that_it_works_and_does_not_take_for_ever_now() {
     session(ALL_OFF);
     let (shared, _) = off("a11y-slow");
     turn(&shared, true).await;
@@ -278,8 +314,12 @@ async fn giving_it_back_shows_that_it_works_and_does_not_take_for_ever() {
 }
 
 /// R-INSTALA, A-M1: the settings of the desktop fail or take too long. That is no "off".
-#[tokio::test]
-async fn settings_that_do_not_answer_are_not_off() {
+#[test]
+fn settings_that_do_not_answer_are_not_off() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::settings_that_do_not_answer_are_not_off", settings_that_do_not_answer_are_not_off_now);
+}
+
+async fn settings_that_do_not_answer_are_not_off_now() {
     const SILENT: State = State { enabled: false, setting: None };
     const OURS: &str = r#"{"enabled": false, "setting": false}"#;
     const THEIRS: &str = r#"{"enabled": false, "setting": true}"#;
@@ -311,8 +351,12 @@ async fn settings_that_do_not_answer_are_not_off() {
 }
 
 /// Gestor 8: a Chrome that opens with the session stays blind when it comes half a second before the Dive.
-#[tokio::test]
-async fn accessibility_is_asked_for_before_the_daemon_does_anything_else() {
+#[test]
+fn accessibility_is_asked_for_before_the_daemon_does_anything_else() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::accessibility_is_asked_for_before_the_daemon_does_anything_else", accessibility_is_asked_for_before_the_daemon_does_anything_else_now);
+}
+
+async fn accessibility_is_asked_for_before_the_daemon_does_anything_else_now() {
     for on in [true, false] {
         session(ALL_OFF);
         let name = format!("a11y-first-{on}");
@@ -333,8 +377,12 @@ async fn accessibility_is_asked_for_before_the_daemon_does_anything_else() {
 }
 
 /// A bus that did not take the first word is asked again.
-#[tokio::test]
-async fn a_first_word_that_failed_is_said_again() {
+#[test]
+fn a_first_word_that_failed_is_said_again() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::a_first_word_that_failed_is_said_again", a_first_word_that_failed_is_said_again_now);
+}
+
+async fn a_first_word_that_failed_is_said_again_now() {
     session(ALL_OFF);
     let (shared, _) = off("a11y-first-fails");
     let mut asked = a11y::Asked::new();
@@ -372,8 +420,12 @@ async fn looks_and_ends(shared: &Arc<Mutex<SharedState>>) -> String {
     st.status.last_message.clone().unwrap()
 }
 
-#[tokio::test]
-async fn a_browser_that_opened_before_the_dive_is_told_once_and_only_when_opening_it_again_helps() {
+#[test]
+fn a_browser_that_opened_before_the_dive_is_told_once_and_only_when_opening_it_again_helps() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::a_browser_that_opened_before_the_dive_is_told_once_and_only_when_opening_it_again_helps", a_browser_that_opened_before_the_dive_is_told_once_and_only_when_opening_it_again_helps_now);
+}
+
+async fn a_browser_that_opened_before_the_dive_is_told_once_and_only_when_opening_it_again_helps_now() {
     let no_tree = |w: &WmWindow| {
         let mut scene = Scene::empty(1, Some(w), "'x' exposes no accessibility tree");
         scene.no_tree = true;
@@ -433,8 +485,12 @@ fn with_an_empty_one(w: &WmWindow) -> Scene {
 }
 
 /// It opened after the Dive, and only its own command tells what is missing.
-#[tokio::test]
-async fn a_browser_without_the_option_is_told_the_line_and_the_file() {
+#[test]
+fn a_browser_without_the_option_is_told_the_line_and_the_file() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::a_browser_without_the_option_is_told_the_line_and_the_file", a_browser_without_the_option_is_told_the_line_and_the_file_now);
+}
+
+async fn a_browser_without_the_option_is_told_the_line_and_the_file_now() {
     const SAID: &str = "Pronto.\nNão consigo ler as páginas do Chrome, porque ele abriu sem a opção que me mostra os botões. Acrescente a linha --force-renderer-accessibility=basic ao arquivo ~/.config/chrome-flags.conf. Depois encerre o Chrome por completo (menu do Chrome > Sair) e abra de novo.";
     DESCRIBES.set(Some(Some(false)));
     for (name, says) in [("none", without_a_tree as fn(&WmWindow) -> Scene), ("empty", with_an_empty_one)] {
@@ -475,8 +531,12 @@ async fn a_browser_without_the_option_is_told_the_line_and_the_file() {
 }
 
 /// It has a page, or it is only slow: whoever reads that something is missing would look for it in vain.
-#[tokio::test]
-async fn a_browser_that_says_anything_is_not_told_to_be_without_the_option() {
+#[test]
+fn a_browser_that_says_anything_is_not_told_to_be_without_the_option() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::a_browser_that_says_anything_is_not_told_to_be_without_the_option", a_browser_that_says_anything_is_not_told_to_be_without_the_option_now);
+}
+
+async fn a_browser_that_says_anything_is_not_told_to_be_without_the_option_now() {
     DESCRIBES.set(Some(Some(false)));
     opened(CHROME, "--x");
     let drawing = |w: &WmWindow| {
@@ -506,8 +566,12 @@ async fn a_browser_that_says_anything_is_not_told_to_be_without_the_option() {
 }
 
 /// No click goes by a guess, whichever way it says nothing, nor from one to the other, and the user reads what is missing.
-#[tokio::test]
-async fn a_click_by_a_guess_stays_in_where_the_browser_says_nothing() {
+#[test]
+fn a_click_by_a_guess_stays_in_where_the_browser_says_nothing() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::accessibility::a_click_by_a_guess_stays_in_where_the_browser_says_nothing", a_click_by_a_guess_stays_in_where_the_browser_says_nothing_now);
+}
+
+async fn a_click_by_a_guess_stays_in_where_the_browser_says_nothing_now() {
     DESCRIBES.set(Some(Some(false)));
     opened(CHROME, "--x");
     for (name, first, then) in [

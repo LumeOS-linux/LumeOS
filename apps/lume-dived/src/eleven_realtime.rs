@@ -1350,8 +1350,12 @@ mod tests {
         assert!(line.ends_with("Linha 2, coluna 3: 4"));
     }
 
-    #[tokio::test]
-    async fn a_test_never_calls_the_voice_service() {
+    #[test]
+    fn a_test_never_calls_the_voice_service() {
+        crate::daemon::tests::stack::stays_within("eleven_realtime::a_test_never_calls_the_voice_service", a_test_never_calls_the_voice_service_now);
+    }
+
+    async fn a_test_never_calls_the_voice_service_now() {
         assert_eq!(mint("key", "model").await, Err("no voice service in tests".into()));
         assert_eq!(connect("model", "secret").await.err().as_deref(), Some("no voice service in tests"));
     }

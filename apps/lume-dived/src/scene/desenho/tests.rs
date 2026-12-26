@@ -232,8 +232,12 @@ async fn drag(shared: &Arc<Mutex<SharedState>>, from: (f64, f64), to: (f64, f64)
 }
 
 /// Everything that a pointer does, on the page of a remote screen in a common tab.
-#[tokio::test]
-async fn a_click_on_a_drawing_is_always_asked_about() {
+#[test]
+fn a_click_on_a_drawing_is_always_asked_about() {
+    crate::daemon::tests::stack::stays_within("scene::desenho::tests::a_click_on_a_drawing_is_always_asked_about", a_click_on_a_drawing_is_always_asked_about_now);
+}
+
+async fn a_click_on_a_drawing_is_always_asked_about_now() {
     for asked in ["clica no botão de reiniciar", DRAWS] {
         let shared = one(asked, "https://sessao.remota.net/", remote()).await;
         for (button, count) in [(DiveMouseButton::Left, 1), (DiveMouseButton::Left, 2), (DiveMouseButton::Middle, 1), (DiveMouseButton::Right, 1)] {
@@ -248,8 +252,12 @@ async fn a_click_on_a_drawing_is_always_asked_about() {
 }
 
 /// Where a common page opens its menu it goes as ever.
-#[tokio::test]
-async fn the_right_button_goes_where_the_page_tells_what_is_there() {
+#[test]
+fn the_right_button_goes_where_the_page_tells_what_is_there() {
+    crate::daemon::tests::stack::stays_within("scene::desenho::tests::the_right_button_goes_where_the_page_tells_what_is_there", the_right_button_goes_where_the_page_tells_what_is_there_now);
+}
+
+async fn the_right_button_goes_where_the_page_tells_what_is_there_now() {
     let shared = browser("", "Loja", vec![page("/page", "https://a.com/", WHOLE), thing("/page/l", LINK, "Ofertas", (0, 100, 300, 40)), thing("/page/p", PARAGRAPH, "Bom dia", (0, 200, 300, 40))]).await;
     for at in [(20.0, 110.0), (20.0, 210.0)] {
         assert_eq!(click(&shared, at, DiveMouseButton::Right, 1).await, None, "{at:?}");
@@ -257,8 +265,12 @@ async fn the_right_button_goes_where_the_page_tells_what_is_there() {
     assert!(click(&shared, (700.0, 500.0), DiveMouseButton::Right, 1).await.is_some(), "nobody tells what is there");
 }
 
-#[tokio::test]
-async fn a_drag_is_asked_about_when_it_begins_or_ends_on_a_drawing() {
+#[test]
+fn a_drag_is_asked_about_when_it_begins_or_ends_on_a_drawing() {
+    crate::daemon::tests::stack::stays_within("scene::desenho::tests::a_drag_is_asked_about_when_it_begins_or_ends_on_a_drawing", a_drag_is_asked_about_when_it_begins_or_ends_on_a_drawing_now);
+}
+
+async fn a_drag_is_asked_about_when_it_begins_or_ends_on_a_drawing_now() {
     let half = || vec![page("/page", "https://a.com/", WHOLE), thing("/page/tela", CANVAS, "", (0, 80, 400, 520)), thing("/page/p", PARAGRAPH, "Bom dia", (400, 80, 400, 520))];
     let shared = browser("", "Sessão", half()).await;
     let (on, off, beside) = ((200.0, 300.0), (500.0, 300.0), (600.0, 300.0));
@@ -271,8 +283,12 @@ async fn a_drag_is_asked_about_when_it_begins_or_ends_on_a_drawing() {
 }
 
 /// The board itself, and the request to draw: only with both nobody is asked.
-#[tokio::test]
-async fn the_drawing_site_takes_a_drawing_that_the_user_asked_for() {
+#[test]
+fn the_drawing_site_takes_a_drawing_that_the_user_asked_for() {
+    crate::daemon::tests::stack::stays_within("scene::desenho::tests::the_drawing_site_takes_a_drawing_that_the_user_asked_for", the_drawing_site_takes_a_drawing_that_the_user_asked_for_now);
+}
+
+async fn the_drawing_site_takes_a_drawing_that_the_user_asked_for_now() {
     let shared = one(DRAWS, BOARD, focused(remote())).await;
     assert_eq!((left(&shared, ON).await, drag(&shared, ON, (500.0, 400.0)).await), (None, None));
     assert_eq!((press(&shared, &["r"]).await, press(&shared, &["enter"]).await, text(&shared, "gato").await), (None, None, Ok(None)));
@@ -286,8 +302,12 @@ async fn the_drawing_site_takes_a_drawing_that_the_user_asked_for() {
 }
 
 /// By the address, and never by the title.
-#[tokio::test]
-async fn another_address_is_not_the_drawing_site() {
+#[test]
+fn another_address_is_not_the_drawing_site() {
+    crate::daemon::tests::stack::stays_within("scene::desenho::tests::another_address_is_not_the_drawing_site", another_address_is_not_the_drawing_site_now);
+}
+
+async fn another_address_is_not_the_drawing_site_now() {
     for address in ["https://excalidraw.com.outro.net/", "https://outro.net/excalidraw.com", "http://excalidraw.com/", "https://www.excalidraw.com/", "https://excalidraw.com:8443/", "https://ana@excalidraw.com/", "https://sessao.remota.net/"] {
         let shared = browser(DRAWS, "Excalidraw Whiteboard - Chromium", vec![page("/page", address, WHOLE), focused(remote())]).await;
         assert!(left(&shared, ON).await.is_some() && text(&shared, "gato").await.unwrap().is_some(), "{address}");
@@ -298,8 +318,12 @@ async fn another_address_is_not_the_drawing_site() {
 }
 
 /// What counts is the page under the pointer, and the board only as the outer one.
-#[tokio::test]
-async fn a_page_in_a_page_is_judged_by_what_is_under_the_pointer() {
+#[test]
+fn a_page_in_a_page_is_judged_by_what_is_under_the_pointer() {
+    crate::daemon::tests::stack::stays_within("scene::desenho::tests::a_page_in_a_page_is_judged_by_what_is_under_the_pointer", a_page_in_a_page_is_judged_by_what_is_under_the_pointer_now);
+}
+
+async fn a_page_in_a_page_is_judged_by_what_is_under_the_pointer_now() {
     for (outer, inner) in [("https://outro.net/", BOARD), (BOARD, "https://outro.net/"), (BOARD, BOARD)] {
         let things = vec![page("/page", outer, WHOLE), thing("/page/f", FRAMED, "", WHOLE), page("/page/f/in", inner, WHOLE), focused(thing("/page/f/in/tela", CANVAS, "", WHOLE))];
         let shared = browser(DRAWS, "Excalidraw", things).await;
@@ -312,8 +336,12 @@ async fn a_page_in_a_page_is_judged_by_what_is_under_the_pointer() {
 }
 
 /// The same image twice: in a link it is the link, and alone it is a drawing.
-#[tokio::test]
-async fn an_image_counts_as_the_link_or_the_button_that_it_is_in() {
+#[test]
+fn an_image_counts_as_the_link_or_the_button_that_it_is_in() {
+    crate::daemon::tests::stack::stays_within("scene::desenho::tests::an_image_counts_as_the_link_or_the_button_that_it_is_in", an_image_counts_as_the_link_or_the_button_that_it_is_in_now);
+}
+
+async fn an_image_counts_as_the_link_or_the_button_that_it_is_in_now() {
     let with = |role, around: u32, name: &str| vec![page("/page", "https://a.com/", WHOLE), thing("/page/l", around, name, WHOLE), thing("/page/l/i", role, "Praia", WHOLE)];
     for role in [IMAGE, VIDEO] {
         assert_eq!(left(&browser("", "Fotos", with(role, LINK, "Praia do norte")).await, ON).await, None, "{role} in a link");
@@ -326,8 +354,12 @@ async fn an_image_counts_as_the_link_or_the_button_that_it_is_in() {
 }
 
 /// With the keyboard on a drawing, or nobody knows where on a page that has one.
-#[tokio::test]
-async fn keys_and_texts_for_a_drawing_are_asked_about_and_the_text_is_all_there() {
+#[test]
+fn keys_and_texts_for_a_drawing_are_asked_about_and_the_text_is_all_there() {
+    crate::daemon::tests::stack::stays_within("scene::desenho::tests::keys_and_texts_for_a_drawing_are_asked_about_and_the_text_is_all_there", keys_and_texts_for_a_drawing_are_asked_about_and_the_text_is_all_there_now);
+}
+
+async fn keys_and_texts_for_a_drawing_are_asked_about_and_the_text_is_all_there_now() {
     for (what, tela) in [("it has it", focused(remote())), ("nobody has it", remote()), ("a small one has it", focused(thing("/page/tela", CANVAS, "", (0, 80, 60, 40))))] {
         let shared = one("", "https://sessao.remota.net/", tela).await;
         for keys in [&["a"][..], &["escape"], &["down"], &["pgdn"], &["f5"], &["ctrl", "a"], &["ctrl", "v"], &["ctrl", "w"], &["enter"], &["delete"]] {
@@ -346,8 +378,12 @@ async fn keys_and_texts_for_a_drawing_are_asked_about_and_the_text_is_all_there(
 }
 
 /// Pages like those of WhatsApp, Teams, Gmail and Movidesk: images around the field, and a letter below it.
-#[tokio::test]
-async fn the_field_of_a_message_is_a_field() {
+#[test]
+fn the_field_of_a_message_is_a_field() {
+    crate::daemon::tests::stack::stays_within("scene::desenho::tests::the_field_of_a_message_is_a_field", the_field_of_a_message_is_a_field_now);
+}
+
+async fn the_field_of_a_message_is_a_field_now() {
     let field = |name: &str, at| focused(thing("/page/campo", ENTRY, name, at));
     let image = |path: &str, at| thing(path, IMAGE, "Foto", at);
     for (site, things) in [
@@ -365,8 +401,12 @@ async fn the_field_of_a_message_is_a_field() {
 }
 
 /// And the other way round: a remote screen takes the keys in a field that nobody is meant to see.
-#[tokio::test]
-async fn a_field_laid_over_a_drawing_is_the_drawing() {
+#[test]
+fn a_field_laid_over_a_drawing_is_the_drawing() {
+    crate::daemon::tests::stack::stays_within("scene::desenho::tests::a_field_laid_over_a_drawing_is_the_drawing", a_field_laid_over_a_drawing_is_the_drawing_now);
+}
+
+async fn a_field_laid_over_a_drawing_is_the_drawing_now() {
     for (what, name, at) in [("all over it", "", WHOLE), ("with a name", "Entrada", (300, 300, 200, 40)), ("a point of it", "", (400, 300, 1, 1)), ("in a corner", "Teclado", (0, 80, 2, 2)), ("out of the page", "", (-900, 80, 100, 30))] {
         let shared = browser("", "Sessão", vec![page("/page", "https://sessao.remota.net/", WHOLE), remote(), focused(thing("/page/campo", ENTRY, name, at))]).await;
         assert!(text(&shared, "ls").await.unwrap().is_some() && press(&shared, &["enter"]).await.is_some(), "{what}");
@@ -380,8 +420,12 @@ async fn a_field_laid_over_a_drawing_is_the_drawing() {
     assert_eq!(text(&search, "padaria").await, Ok(None));
 }
 
-#[tokio::test]
-async fn a_wheel_is_asked_about_only_with_a_key_down_over_a_drawing() {
+#[test]
+fn a_wheel_is_asked_about_only_with_a_key_down_over_a_drawing() {
+    crate::daemon::tests::stack::stays_within("scene::desenho::tests::a_wheel_is_asked_about_only_with_a_key_down_over_a_drawing", a_wheel_is_asked_about_only_with_a_key_down_over_a_drawing_now);
+}
+
+async fn a_wheel_is_asked_about_only_with_a_key_down_over_a_drawing_now() {
     let shared = one("", "https://sessao.remota.net/", remote()).await;
     let plain = one("", "https://a.com/", thing("/page/p", PARAGRAPH, "Bom dia", WHOLE)).await;
     let turn = |key: Option<&str>| {
@@ -399,8 +443,12 @@ async fn a_wheel_is_asked_about_only_with_a_key_down_over_a_drawing() {
 }
 
 /// Where every part has to be asked for by itself, the same comes of it.
-#[tokio::test]
-async fn an_app_that_does_not_search_is_read_part_by_part() {
+#[test]
+fn an_app_that_does_not_search_is_read_part_by_part() {
+    crate::daemon::tests::stack::stays_within("scene::desenho::tests::an_app_that_does_not_search_is_read_part_by_part", an_app_that_does_not_search_is_read_part_by_part_now);
+}
+
+async fn an_app_that_does_not_search_is_read_part_by_part_now() {
     let of = |name, at, over: Vec<Thing>| [vec![page("/page", "https://a.com/", WHOLE), focused(thing("/page/campo", ENTRY, name, at))], over].concat();
     let talk = app("", "Conversa", of("Digite uma mensagem", (320, 540, 400, 40), vec![thing("/page/a", IMAGE, "Foto", (300, 100, 400, 380))]), false).await;
     assert_eq!(text(&talk, "bom dia, Ana").await, Ok(None));
@@ -409,8 +457,12 @@ async fn an_app_that_does_not_search_is_read_part_by_part() {
 }
 
 /// An app that says nothing of itself may show anything, and nobody knows where the keyboard is in it.
-#[tokio::test]
-async fn an_app_that_tells_nothing_is_asked_about_as_a_drawing_is() {
+#[test]
+fn an_app_that_tells_nothing_is_asked_about_as_a_drawing_is() {
+    crate::daemon::tests::stack::stays_within("scene::desenho::tests::an_app_that_tells_nothing_is_asked_about_as_a_drawing_is", an_app_that_tells_nothing_is_asked_about_as_a_drawing_is_now);
+}
+
+async fn an_app_that_tells_nothing_is_asked_about_as_a_drawing_is_now() {
     let shared = one("", "https://a.com/", thing("/page/p", PARAGRAPH, "Bom dia", WHOLE)).await;
     assert_eq!(press(&shared, &["escape"]).await, None);
     // Nothing on the bus is this window.

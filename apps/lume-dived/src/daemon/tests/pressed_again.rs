@@ -131,8 +131,12 @@ fn point(x: f64, y: f64) -> Value {
 }
 
 /// M1: a page that describes itself tells its buttons apart, also the ones without a name.
-#[tokio::test]
-async fn two_seats_in_one_row_are_two_seats() {
+#[test]
+fn two_seats_in_one_row_are_two_seats() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::two_seats_in_one_row_are_two_seats", two_seats_in_one_row_are_two_seats_now);
+}
+
+async fn two_seats_in_one_row_are_two_seats_now() {
     let room = || ("Sessão das 20h", vec![("button", "Voltar", 20.0, 20.0)]);
     let (pressed, said) = clicks("seats", "reserva os lugares F5 e F6", vec![room()], &[point(200.0, 300.0), point(240.0, 300.0)]).await;
     assert_eq!(pressed, [(200.0, 300.0), (240.0, 300.0)], "{said}");
@@ -142,16 +146,24 @@ async fn two_seats_in_one_row_are_two_seats() {
 }
 
 /// M1: a click by its place on a button that is known.
-#[tokio::test]
-async fn a_known_button_beside_another_is_another_one() {
+#[test]
+fn a_known_button_beside_another_is_another_one() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::a_known_button_beside_another_is_another_one", a_known_button_beside_another_is_another_one_now);
+}
+
+async fn a_known_button_beside_another_is_another_one_now() {
     let photo = ("Foto", vec![("button", "Curtir", 200.0, 290.0), ("button", "Compartilhar", 250.0, 290.0)]);
     let (pressed, said) = clicks("photo", "curte e compartilha a foto", vec![photo], &[point(220.0, 300.0), point(270.0, 300.0)]).await;
     assert_eq!(pressed, [(220.0, 300.0), (270.0, 300.0)], "{said}");
 }
 
 /// M3: back on the list, the button that opens the next one is pressed, and so is a link of the menu on every page.
-#[tokio::test]
-async fn what_only_opens_is_pressed_again_after_another_page() {
+#[test]
+fn what_only_opens_is_pressed_again_after_another_page() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::what_only_opens_is_pressed_again_after_another_page", what_only_opens_is_pressed_again_after_another_page_now);
+}
+
+async fn what_only_opens_is_pressed_again_after_another_page_now() {
     let list = || ("Produtos", vec![("button", "Editar", 200.0, 100.0), ("button", "Editar", 200.0, 200.0), ("link", "Produtos", 20.0, 20.0)]);
     let one = |title| (title, vec![("button", "Fechar", 200.0, 400.0), ("link", "Produtos", 20.0, 20.0)]);
     let steps = [point(220.0, 110.0), target("Fechar"), point(220.0, 210.0), target("Fechar")];
@@ -164,8 +176,12 @@ async fn what_only_opens_is_pressed_again_after_another_page() {
 }
 
 /// What sends, buys, confirms or erases is pressed once, whatever page is there, and be it a link.
-#[tokio::test]
-async fn what_may_send_is_pressed_once_on_every_page() {
+#[test]
+fn what_may_send_is_pressed_once_on_every_page() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::what_may_send_is_pressed_once_on_every_page", what_may_send_is_pressed_once_on_every_page_now);
+}
+
+async fn what_may_send_is_pressed_once_on_every_page_now() {
     for (i, name) in ["Enviar", "Pagar", "Confirmar", "Excluir", "OK", "Continuar"].into_iter().enumerate() {
         for role in ["button", "link"] {
             let page = |title| (title, vec![(role, name, 200.0, 300.0)]);
@@ -177,8 +193,12 @@ async fn what_may_send_is_pressed_once_on_every_page() {
 
 /// Both rules at once, in a browser: what the user asked for goes out, and the next page does not make it another one. What
 /// they did not ask for does not go out at all.
-#[tokio::test]
-async fn what_buys_is_pressed_once_and_only_for_who_asked() {
+#[test]
+fn what_buys_is_pressed_once_and_only_for_who_asked() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::what_buys_is_pressed_once_and_only_for_who_asked", what_buys_is_pressed_once_and_only_for_who_asked_now);
+}
+
+async fn what_buys_is_pressed_once_and_only_for_who_asked_now() {
     let page = |title| (title, vec![("button", "Comprar", 200.0, 300.0)]);
     APP.set("firefox");
     // it can be asked which site it is, and nobody is at the HUD
@@ -192,8 +212,12 @@ async fn what_buys_is_pressed_once_and_only_for_who_asked() {
 }
 
 /// M4: asked for by its name, as what is below the fold has to be, or by its place.
-#[tokio::test]
-async fn next_is_pressed_on_the_next_page_however_it_is_asked_for() {
+#[test]
+fn next_is_pressed_on_the_next_page_however_it_is_asked_for() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::next_is_pressed_on_the_next_page_however_it_is_asked_for", next_is_pressed_on_the_next_page_however_it_is_asked_for_now);
+}
+
+async fn next_is_pressed_on_the_next_page_however_it_is_asked_for_now() {
     let page = |title| (title, vec![("button", "Próximo", 200.0, 500.0)]);
     let pages = || vec![page("Etapa 1"), page("Etapa 2"), page("Etapa 3"), page("Etapa 4")];
     for (name, step) in [("next-name", target("Próximo")), ("next-place", point(220.0, 510.0))] {
@@ -204,8 +228,12 @@ async fn next_is_pressed_on_the_next_page_however_it_is_asked_for() {
 
 /// Most assistants keep the title of their window. The next page has other things to fill in; the same one with a notice, a
 /// clock or another advertisement is still the same.
-#[tokio::test]
-async fn next_is_pressed_on_the_next_page_of_the_same_title() {
+#[test]
+fn next_is_pressed_on_the_next_page_of_the_same_title() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::next_is_pressed_on_the_next_page_of_the_same_title", next_is_pressed_on_the_next_page_of_the_same_title_now);
+}
+
+async fn next_is_pressed_on_the_next_page_of_the_same_title_now() {
     type Parts = Vec<(&'static str, &'static str)>;
     let page = |button: &'static str, parts: Parts| {
         let rest = parts.into_iter().zip(0u8..).map(|((role, name), i)| (role, name, 200.0, 100.0 + 50.0 * f64::from(i)));
@@ -230,8 +258,12 @@ async fn next_is_pressed_on_the_next_page_of_the_same_title() {
 }
 
 /// M5: the title says that it was added, and the button is still there. A model that insists adds nothing more.
-#[tokio::test]
-async fn one_thing_goes_into_the_cart_once() {
+#[test]
+fn one_thing_goes_into_the_cart_once() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::one_thing_goes_into_the_cart_once", one_thing_goes_into_the_cart_once_now);
+}
+
+async fn one_thing_goes_into_the_cart_once_now() {
     let page = |title| (title, vec![("button", "Adicionar ao carrinho", 200.0, 300.0)]);
     let listed = json!({ "type": "click", "element": 1, "name": "Adicionar ao carrinho" });
     for (name, step) in [("cart-name", target("Adicionar ao carrinho")), ("cart-place", point(220.0, 310.0)), ("cart-listed", listed)] {
@@ -241,8 +273,12 @@ async fn one_thing_goes_into_the_cart_once() {
 }
 
 /// Two things, each on its own page.
-#[tokio::test]
-async fn another_thing_goes_into_the_cart_too() {
+#[test]
+fn another_thing_goes_into_the_cart_too() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::another_thing_goes_into_the_cart_too", another_thing_goes_into_the_cart_too_now);
+}
+
+async fn another_thing_goes_into_the_cart_too_now() {
     let page = |title| (title, vec![("button", "Adicionar ao carrinho", 200.0, 300.0), ("link", "Arroz integral", 200.0, 400.0)]);
     let add = || target("Adicionar ao carrinho");
     let pages = vec![page("Arroz"), page("Arroz adicionado ao carrinho"), page("Arroz integral")];
@@ -251,8 +287,12 @@ async fn another_thing_goes_into_the_cart_too() {
 }
 
 /// N1: a link of whatever name may do something, and the title that says so makes it no new one.
-#[tokio::test]
-async fn a_link_that_does_something_does_it_once() {
+#[test]
+fn a_link_that_does_something_does_it_once() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::a_link_that_does_something_does_it_once", a_link_that_does_something_does_it_once_now);
+}
+
+async fn a_link_that_does_something_does_it_once_now() {
     for (i, name) in ["Reenviar convite", "Candidatar-se", "Votar", "Adicionar Feijão ao carrinho"].into_iter().enumerate() {
         let page = |title| (title, vec![("link", name, 200.0, 300.0)]);
         let step = json!({ "type": "click", "element": 1, "name": name });
@@ -262,8 +302,12 @@ async fn a_link_that_does_something_does_it_once() {
 }
 
 /// N2: a step in the middle that was done already goes back to the model, which plans what is left.
-#[tokio::test]
-async fn what_was_done_already_ends_no_request() {
+#[test]
+fn what_was_done_already_ends_no_request() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::what_was_done_already_ends_no_request", what_was_done_already_ends_no_request_now);
+}
+
+async fn what_was_done_already_ends_no_request_now() {
     let page = |title| (title, vec![("button", "Adicionar ao carrinho", 200.0, 300.0), ("button", "1 kg", 200.0, 200.0), ("button", "Fechar", 200.0, 400.0)]);
     let steps = [target("Adicionar ao carrinho"), json!([target("1 kg"), target("Adicionar ao carrinho"), target("Fechar")]), target("Fechar")];
     let (pressed, said) = clicks("half-done", "põe 1 kg de feijão no carrinho e fecha", vec![page("Feijão"), page("Feijão adicionado")], &steps).await;
@@ -271,8 +315,12 @@ async fn what_was_done_already_ends_no_request() {
 }
 
 /// N3: put away one, go back, open the next, put away that one.
-#[tokio::test]
-async fn each_mail_is_put_away() {
+#[test]
+fn each_mail_is_put_away() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::each_mail_is_put_away", each_mail_is_put_away_now);
+}
+
+async fn each_mail_is_put_away_now() {
     let list = || ("Entrada", vec![("link", "Boleto", 200.0, 100.0), ("link", "Convite", 200.0, 200.0)]);
     let mail = |title| (title, vec![("button", "Arquivar", 200.0, 300.0)]);
     let pages = vec![list(), mail("Boleto"), list(), mail("Convite"), list()];
@@ -283,8 +331,12 @@ async fn each_mail_is_put_away() {
 }
 
 /// The same words on two sites, and in two fields of one name. In one field they go once.
-#[tokio::test]
-async fn the_same_words_go_wherever_they_were_asked_for() {
+#[test]
+fn the_same_words_go_wherever_they_were_asked_for() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::the_same_words_go_wherever_they_were_asked_for", the_same_words_go_wherever_they_were_asked_for_now);
+}
+
+async fn the_same_words_go_wherever_they_were_asked_for_now() {
     let types = |id: u32, submit: bool| json!({ "type": "type_text", "element": id, "text": "tinta azul", "submit": submit });
     // a click gives the field the keyboard, and turns no page
     let site = |title| (title, vec![("entry", "Buscar", 200.0, 100.0), ("link", "Loja B", 200.0, 300.0)]);
@@ -298,8 +350,12 @@ async fn the_same_words_go_wherever_they_were_asked_for() {
 }
 
 /// B1: a conversation that gets an address of its own with the first message. What sent the text was another step.
-#[tokio::test]
-async fn a_text_that_was_sent_by_a_key_or_a_button_is_not_sent_again() {
+#[test]
+fn a_text_that_was_sent_by_a_key_or_a_button_is_not_sent_again() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::a_text_that_was_sent_by_a_key_or_a_button_is_not_sent_again", a_text_that_was_sent_by_a_key_or_a_button_is_not_sent_again_now);
+}
+
+async fn a_text_that_was_sent_by_a_key_or_a_button_is_not_sent_again_now() {
     let chat = |title| (title, vec![("entry", "Mensagem", 200.0, 100.0), ("button", "Enviar", 300.0, 100.0)]);
     let write = |submit: bool| json!({ "type": "type_text", "element": 1, "text": "oi, tudo bem?", "submit": submit });
     for (name, sends) in [("sent-key", json!({ "type": "key", "key": "Return" })), ("sent-button", target("Enviar"))] {
@@ -311,8 +367,12 @@ async fn a_text_that_was_sent_by_a_key_or_a_button_is_not_sent_again() {
 }
 
 /// B2: the keyboard was in another field when the plan was made. What was typed is known by the field it went to.
-#[tokio::test]
-async fn a_text_belongs_to_the_field_it_was_typed_in() {
+#[test]
+fn a_text_belongs_to_the_field_it_was_typed_in() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::a_text_belongs_to_the_field_it_was_typed_in", a_text_belongs_to_the_field_it_was_typed_in_now);
+}
+
+async fn a_text_belongs_to_the_field_it_was_typed_in_now() {
     let page = |search, message| ("Conversa", vec![(search, "Buscar", 200.0, 100.0), (message, "Mensagem", 200.0, 200.0)]);
     let write = json!({ "type": "type_text", "text": "bom dia" });
     let steps = [json!([target("Mensagem"), write]), json!({ "type": "type_text", "element": 2, "text": "bom dia" })];
@@ -324,8 +384,12 @@ async fn a_text_belongs_to_the_field_it_was_typed_in() {
 
 /// The app is busy: right after the click it still says that the search has the keyboard, and the text was taken for one of the
 /// search. The next one, for the message, was then another one, and the message went out twice.
-#[tokio::test]
-async fn a_text_after_a_click_is_for_that_field_also_in_a_slow_app() {
+#[test]
+fn a_text_after_a_click_is_for_that_field_also_in_a_slow_app() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::a_text_after_a_click_is_for_that_field_also_in_a_slow_app", a_text_after_a_click_is_for_that_field_also_in_a_slow_app_now);
+}
+
+async fn a_text_after_a_click_is_for_that_field_also_in_a_slow_app_now() {
     let page = |search, message, more: &[(&'static str, &'static str, f64, f64)]| ("Conversa", [&[(search, "Buscar", 200.0, 100.0), (message, "Mensagem", 200.0, 200.0)][..], more].concat());
     let sent = [("button", "Apagar mensagem", 300.0, 300.0)];
     let place = |x: f64| json!({ "type": "type_text", "x": x, "y": 210.0, "text": "bom dia", "submit": true });
@@ -347,8 +411,12 @@ async fn a_text_after_a_click_is_for_that_field_also_in_a_slow_app() {
 
 /// C1: the page gives the keyboard back to its search once the message is sent. The same batch again is for the field that
 /// it clicks, and not for the one that has the keyboard when it is planned.
-#[tokio::test]
-async fn a_text_after_a_click_is_for_the_field_of_that_click() {
+#[test]
+fn a_text_after_a_click_is_for_the_field_of_that_click() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::a_text_after_a_click_is_for_the_field_of_that_click", a_text_after_a_click_is_for_the_field_of_that_click_now);
+}
+
+async fn a_text_after_a_click_is_for_the_field_of_that_click_now() {
     let page = |search, message, more: &[(&'static str, &'static str, f64, f64)]| ("Conversa", [&[(search, "Buscar", 200.0, 100.0), (message, "Mensagem", 200.0, 200.0)][..], more].concat());
     let sent = [("button", "Apagar mensagem", 300.0, 300.0)];
     let write = |submit: bool| json!({ "type": "type_text", "text": "bom dia", "submit": submit });
@@ -389,8 +457,12 @@ async fn a_text_after_a_click_is_for_the_field_of_that_click() {
 }
 
 /// C3: the button that added is called otherwise by now, and adds one more. D1: so does the same page under another address.
-#[tokio::test]
-async fn a_button_that_added_is_not_another_one_for_its_new_name() {
+#[test]
+fn a_button_that_added_is_not_another_one_for_its_new_name() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::a_button_that_added_is_not_another_one_for_its_new_name", a_button_that_added_is_not_another_one_for_its_new_name_now);
+}
+
+async fn a_button_that_added_is_not_another_one_for_its_new_name_now() {
     let page = |title, name| (title, vec![("button", name, 200.0, 300.0)]);
     let listed = |name: &str| json!({ "type": "click", "element": 1, "name": name });
     for (i, name) in ["Adicionar mais um", "Adicionado", "Adicionado ao carrinho", "Added", "✓ Adicionado"].into_iter().enumerate() {
@@ -415,8 +487,12 @@ async fn a_button_that_added_is_not_another_one_for_its_new_name() {
 
 /// D2: a form in steps has the next button where the last one was. At another address it is another one, unless its name
 /// says that it does the same once more.
-#[tokio::test]
-async fn the_next_step_of_a_form_has_a_button_of_its_own() {
+#[test]
+fn the_next_step_of_a_form_has_a_button_of_its_own() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::the_next_step_of_a_form_has_a_button_of_its_own", the_next_step_of_a_form_has_a_button_of_its_own_now);
+}
+
+async fn the_next_step_of_a_form_has_a_button_of_its_own_now() {
     let form = |title, name| (title, vec![("button", name, 200.0, 300.0)]);
     for (i, (first, then, title, times)) in [
         ("Continuar", "Finalizar", "Revisão", 2), ("Continuar", "Finalizar", "Dados enviado", 1), ("Enviar", "Enviar de novo", "Pronto", 1), ("Enviar", "Reenviar", "Pronto", 1),
@@ -428,8 +504,12 @@ async fn the_next_step_of_a_form_has_a_button_of_its_own() {
 }
 
 /// M1: nobody knows what became of the text, so the request did not end well, whatever worked after it.
-#[tokio::test]
-async fn a_text_that_is_gone_is_told_at_the_end() {
+#[test]
+fn a_text_that_is_gone_is_told_at_the_end() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::a_text_that_is_gone_is_told_at_the_end", a_text_that_is_gone_is_told_at_the_end_now);
+}
+
+async fn a_text_that_is_gone_is_told_at_the_end_now() {
     let chat = |title, more: &[(&'static str, &'static str, f64, f64)]| (title, [&[("entry", "Mensagem", 200.0, 100.0), ("button", "Ver detalhes", 300.0, 300.0)][..], more].concat());
     let write = json!({ "type": "type_text", "element": 1, "text": "bom dia", "submit": true });
     for (name, steps) in [("gone-end", vec![write.clone()]), ("gone-click", vec![write, target("Ver detalhes")])] {
@@ -441,8 +521,12 @@ async fn a_text_that_is_gone_is_told_at_the_end() {
 }
 
 /// What the VM showed: the page that a link opened has its button where the link was.
-#[tokio::test]
-async fn another_button_in_the_same_place_is_another_one() {
+#[test]
+fn another_button_in_the_same_place_is_another_one() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::another_button_in_the_same_place_is_another_one", another_button_in_the_same_place_is_another_one_now);
+}
+
+async fn another_button_in_the_same_place_is_another_one_now() {
     let list = || ("Entrada", vec![("link", "Boleto", 200.0, 100.0)]);
     let mail = |name| ("Boleto", vec![("button", name, 200.0, 100.0)]);
     let (pressed, said) = clicks("same-place", "arquiva o boleto", vec![list(), mail("Arquivar")], &[target("Boleto"), target("Arquivar")]).await;
@@ -560,8 +644,12 @@ fn led_by(wm: &WmState, id: Option<&str>) -> WmState {
 
 /// B1: a window that is dragged is the same one, with the button that was pressed: in another size when it is let go at the edge,
 /// under another title, after however long, and with one like it beside it. That one has a button of its own.
-#[tokio::test]
-async fn a_window_that_was_dragged_has_the_same_buttons() {
+#[test]
+fn a_window_that_was_dragged_has_the_same_buttons() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::a_window_that_was_dragged_has_the_same_buttons", a_window_that_was_dragged_has_the_same_buttons_now);
+}
+
+async fn a_window_that_was_dragged_has_the_same_buttons_now() {
     let at = |rect: (i32, i32, i32, i32), title: &str| WmState {
         windows: vec![WmWindow { floating: true, title: title.into(), ..window("held", "gimp", rect, true) }, window("behind", "firefox", PLACE, false)],
         focused_window: Some("held".into()),
@@ -592,8 +680,12 @@ async fn a_window_that_was_dragged_has_the_same_buttons() {
 }
 
 /// An assistant with a window for each page, which is there before the Dive looks: what goes on does, and what buys does not.
-#[tokio::test]
-async fn next_is_pressed_in_the_next_window_that_comes_at_once() {
+#[test]
+fn next_is_pressed_in_the_next_window_that_comes_at_once() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::next_is_pressed_in_the_next_window_that_comes_at_once", next_is_pressed_in_the_next_window_that_comes_at_once_now);
+}
+
+async fn next_is_pressed_in_the_next_window_that_comes_at_once_now() {
     for (name, prompt, button, times) in [("window-next", "avança até o fim", "Avançar", 2), ("window-buys", "compra o livro", "Comprar", 1)] {
         let [mut held, _, mut dropped] = dragged("behind");
         (held.windows[0].title, dropped.windows[0].title) = ("Passo".into(), "Pagamento".into());
@@ -640,8 +732,12 @@ async fn next_is_pressed_in_the_next_window_that_comes_at_once() {
 
 /// B2: a box closes, its program is in front, and another one like it opens, also in one go. Its id
 /// tells it from a window that was dragged.
-#[tokio::test]
-async fn the_button_of_the_next_box_is_another_one() {
+#[test]
+fn the_button_of_the_next_box_is_another_one() {
+    crate::daemon::tests::stack::stays_within("daemon::tests::pressed_again::the_button_of_the_next_box_is_another_one", the_button_of_the_next_box_is_another_one_now);
+}
+
+async fn the_button_of_the_next_box_is_another_one_now() {
     let mut portal = start(Path::new("/usr/bin/cat"), &[]);
     for (name, prompt, button, of_portal, between, times) in [
         ("box-save", "salva os dois gráficos", "Salvar", false, true, 2),

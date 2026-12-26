@@ -125,8 +125,12 @@ mod tests {
 
     const KEY: &str = "invented-key-0123456789";
 
-    #[tokio::test]
-    async fn a_tunnel_that_starts_again_is_waited_for_and_one_that_is_out_is_not() {
+    #[test]
+    fn a_tunnel_that_starts_again_is_waited_for_and_one_that_is_out_is_not() {
+        crate::daemon::tests::stack::stays_within("keyper::a_tunnel_that_starts_again_is_waited_for_and_one_that_is_out_is_not", a_tunnel_that_starts_again_is_waited_for_and_one_that_is_out_is_not_now);
+    }
+
+    async fn a_tunnel_that_starts_again_is_waited_for_and_one_that_is_out_is_not_now() {
         let missed = |times: usize| session::KEYPER_MISSES.with(|left| left.set(times));
         let began = Instant::now();
         assert_eq!(is_there().await, Ok(()));
