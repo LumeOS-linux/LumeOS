@@ -76,6 +76,17 @@ pub fn origin_of(peer: &SocketAddr) -> &'static str {
     if loopback { "usb" } else { "wifi" }
 }
 
+/// `dir` for this user alone, made or already there: lume-comp puts `sidecar.sock` in it and
+/// refuses one that others may look into, whoever of us made it first.
+fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    if std::fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 fn write(list: &[Session]) {
     let Some(path) = sessions_path() else {
         return;
@@ -88,7 +99,7 @@ fn write(list: &[Session]) {
     };
     let result = (|| -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            private_dir(dir)?;
         }
         // Per process: a second `lume-sidecar` never renames this one's half.
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
@@ -176,6 +187,15 @@ mod tests {
 
         reset(4785);
         assert_eq!(read().sessions, vec![]);
+        let mode = || {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(dir.join("lume-sidecar")).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(mode(), 0o700, "lume-comp takes no other");
+        // Made open by another program before.
+        std::fs::set_permissions(dir.join("lume-sidecar"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        reset(4785);
+        assert_eq!(mode(), 0o700);
         assert_eq!(read().port, 4785);
         assert_eq!(read().pid, std::process::id());
         let usb: SocketAddr = "127.0.0.1:50000".parse().unwrap();
