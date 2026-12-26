@@ -634,10 +634,12 @@ impl ChooserState {
         };
 
         for (i, filter) in self.req.filters.iter().enumerate() {
-            items.push(make_row(filter.name.clone(), self.active_filter == Some(i), Some(i)));
+            let it_is = self.active_filter == Some(i);
+            items.push(lume_ui::told::ticked(it_is, make_row(filter.name.clone(), it_is, Some(i))));
         }
         if self.has_all_files_fallback {
-            items.push(make_row("All Files".to_string(), self.active_filter.is_none(), None));
+            let it_is = self.active_filter.is_none();
+            items.push(lume_ui::told::ticked(it_is, make_row("All Files".to_string(), it_is, None)));
         }
 
         let card = widget::container(widget::column::with_children(items).spacing(2))

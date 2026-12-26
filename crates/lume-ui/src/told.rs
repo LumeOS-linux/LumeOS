@@ -16,7 +16,7 @@ pub fn called<'a, M: 'a>(_name: impl Into<Cow<'a, str>>, content: impl Into<Elem
 /// would say. Nothing of it changes on the screen.
 #[cfg(feature = "a11y")]
 pub fn called<'a, M: 'a>(name: impl Into<Cow<'a, str>>, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
-    Element::new(called::Called { content: content.into(), name: name.into(), key: None })
+    told(content, Said { name: Some(name.into()), ..Said::default() })
 }
 
 /// The same, where the name has to be put together: only when it is of use.
@@ -35,28 +35,56 @@ pub fn one_of<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
 ) -> Element<'a, M> {
     #[cfg(feature = "a11y")]
-    return Element::new(called::Called { content: content.into(), name: _name().into(), key: Some(_key()) });
+    return told(content, Said { name: Some(_name().into()), key: Some(_key()), ..Said::default() });
     #[cfg(not(feature = "a11y"))]
     content.into()
 }
 
+/// `content`, a control that is ticked or not, and only drawn so.
+pub fn ticked<'a, M: 'a>(_on: bool, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    #[cfg(feature = "a11y")]
+    return told(content, Said { ticked: Some(_on), ..Said::default() });
+    #[cfg(not(feature = "a11y"))]
+    content.into()
+}
+
+/// `content`, a control that is one of a few of which one is chosen.
+pub fn chosen<'a, M: 'a>(_it_is: bool, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    #[cfg(feature = "a11y")]
+    return told(content, Said { chosen: Some(_it_is), ..Said::default() });
+    #[cfg(not(feature = "a11y"))]
+    content.into()
+}
+
+/// What is said of a control besides what it says itself.
+#[cfg(feature = "a11y")]
+#[derive(Default)]
+struct Said<'a> {
+    name: Option<Cow<'a, str>>,
+    key: Option<String>,
+    ticked: Option<bool>,
+    chosen: Option<bool>,
+}
+
+#[cfg(feature = "a11y")]
+fn told<'a, M: 'a>(content: impl Into<Element<'a, M>>, said: Said<'a>) -> Element<'a, M> {
+    Element::new(called::Called { content: content.into(), said })
+}
+
 #[cfg(feature = "a11y")]
 mod called {
-    use std::borrow::Cow;
-
     use cosmic::Element;
     use cosmic::iced::advanced::clipboard::DndDestinationRectangles;
     use cosmic::iced::advanced::layout::{self, Layout};
     use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
     use cosmic::iced::advanced::{Clipboard, Shell, mouse, overlay, renderer};
     use cosmic::iced::{Event, Length, Rectangle, Size, Vector};
-    use cosmic::iced_accessibility::accesskit::Action;
+    use cosmic::iced_accessibility::accesskit::{Action, Node, Role};
     use cosmic::iced_accessibility::{A11yTree, Over};
 
     pub struct Called<'a, M> {
         pub content: Element<'a, M>,
-        pub name: Cow<'a, str>,
-        pub key: Option<String>,
+        pub said: super::Said<'a>,
     }
 
     /// Its state is its content's: it is there or not without a difference.
@@ -156,10 +184,21 @@ mod called {
 
         fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> A11yTree {
             let mut inside = self.content.as_widget().a11y_nodes(layout, tree, cursor);
-            for n in inside.root_mut().iter_mut().filter(|n| n.node().supports_action(Action::Click)) {
-                n.node_mut().set_label(self.name.as_ref());
-                if let Some(key) = &self.key {
-                    n.node_mut().set_author_id(key.as_str());
+            let is_used = |n: &Node| n.supports_action(Action::Click) || n.supports_action(Action::Focus);
+            for n in inside.root_mut().iter_mut().filter(|n| is_used(n.node())) {
+                let (n, said) = (n.node_mut(), &self.said);
+                if let Some(name) = &said.name {
+                    n.set_label(name.as_ref());
+                }
+                if let Some(key) = &said.key {
+                    n.set_author_id(key.as_str());
+                }
+                if let Some(on) = said.ticked {
+                    n.set_role(Role::CheckBox);
+                    n.set_toggled(on.into());
+                }
+                if let Some(it_is) = said.chosen {
+                    n.set_selected(it_is);
                 }
             }
             inside

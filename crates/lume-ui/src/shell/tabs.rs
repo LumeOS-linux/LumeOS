@@ -266,12 +266,12 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
     }
     let ring = focus::ring(relief(pill, lift, radius), radius, &p).in_bar();
     // Out of it, it would be over the tab beside.
-    let pill: Element<'a, M> = if place == In::Track { ring.inside().into() } else { ring.into() };
+    let pill = crate::told::chosen(active, if place == In::Track { ring.inside() } else { ring });
     if !closable {
         return pill;
     }
     let ink = if place == In::Track && !active { p.fg } else { look.ink };
-    let close = close(set, &p, ink, "Close Tab".into(), item.on_close);
+    let close = crate::told::called_by(|| format!("Close {}", item.label), close(set, &p, ink, "Close Tab".into(), item.on_close));
     let around = (t.close_button - t.close) / 2.0;
     if !shared {
         return Element::new(Grown { parts: [pill, close], active, room, edge: t.pad_x - around, height });

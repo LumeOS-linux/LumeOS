@@ -374,6 +374,20 @@ where
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
+        // lume: what is asked of it by who reads the window.
+        #[cfg(feature = "a11y")]
+        if let Event::A11y(id, asked) = event
+            && crate::core::id::IdEq::eq(&self.id, id)
+        {
+            if let (iced_accessibility::accesskit::Action::Click, Some(f)) =
+                (asked.action, &self.on_toggle)
+            {
+                shell.publish(f(!self.is_checked));
+            }
+            shell.capture_event();
+            return;
+        }
+
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
             | Event::Touch(touch::Event::FingerPressed { .. }) => {
@@ -552,9 +566,14 @@ where
             (y + height) as f64,
         );
 
+        // lume: it never has the keyboard; what is off cannot be clicked, and
+        // it says whether it is checked.
         let mut node = Node::new(Role::CheckBox);
-        node.add_action(Action::Focus);
-        node.add_action(Action::Click);
+        if self.on_toggle.is_some() {
+            node.add_action(Action::Click);
+        } else {
+            node.set_disabled();
+        }
         node.set_bounds(bounds);
         if let Some(name) = self.name.as_ref() {
             node.set_label(name.clone());
@@ -573,12 +592,11 @@ where
             }
             None => {}
         }
-        node.set_selected(self.is_checked);
+        node.set_toggled(self.is_checked.into());
         // TODO hover
         // if is_hovered {
         //     node.set_hovered();
         // }
-        node.add_action(Action::Click);
         let mut label_node = Node::new(Role::Label);
         if let Some(label) = self.label.as_ref() {
             label_node.set_label(label.clone());

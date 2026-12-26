@@ -482,13 +482,13 @@ impl<'a, M: Clone + 'static> HeaderTab<'a, M> {
                 Some(dark) => translucent_flat_class(dark, 0.0, SLOT / 2.0),
                 None => flat_class(0.0, SLOT / 2.0),
             };
-            widget::button::custom(widget::icon::from_name("window-close-symbolic").size(tokens::header::TAB_CLOSE_ICON))
+            let button = widget::button::custom(widget::icon::from_name("window-close-symbolic").size(tokens::header::TAB_CLOSE_ICON))
                 .width(SLOT)
                 .height(SLOT)
                 .padding(tokens::header::TAB_CLOSE_PAD)
                 .class(close_class)
-                .on_press(on_close)
-                .into()
+                .on_press(on_close);
+            told::called_by(|| format!("Close {}", self.label), button)
         };
         let text = crate::text::body(self.label)
             .wrapping(Wrapping::None)
@@ -526,8 +526,9 @@ impl<'a, M: Clone + 'static> HeaderTab<'a, M> {
                 pressed: Box::new(move |_, t| pill_style(rest_hover + tokens::header::TAB_PRESS_STEP)(t)),
             })
             .on_press(self.on_select);
+        let pill = told::chosen(active, pill);
         let tab: Element<'a, M> = if !closable {
-            pill.into()
+            pill
         } else {
             // The close button over a hovered tab, in the slot kept for it.
             let top = widget::row::with_children(vec![widget::Space::new().width(Length::Fill).into(), close(self.on_close)])

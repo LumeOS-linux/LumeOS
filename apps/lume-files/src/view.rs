@@ -791,7 +791,7 @@ fn rename_input<'a>(rename: &'a Rename) -> Element<'a, Message> {
         .on_input(Message::RenameInput)
         .on_submit(|_| Message::RenameSubmit)
         .width(Length::Fill);
-    let input = look::field(input).padding([RENAME_PAD, 6.0]);
+    let input = lume_ui::told::called("New name", look::field(input).padding([RENAME_PAD, 6.0]));
     if look::nevoa() {
         // The field has its own ring.
         let p = rename.opening(std::time::Instant::now()).clamp(0.0, 1.0);

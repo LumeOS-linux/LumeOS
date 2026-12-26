@@ -87,7 +87,7 @@ impl<'a, M: Clone + 'static> Checkbox<'a, M> {
                 pressed: Box::new(move |focused, _| style(focused)),
             })
             .on_press_maybe(self.on_toggle);
-        let button = Space(focus::called(button, self.name).into());
+        let button = Space(crate::told::ticked(self.checked, focus::called(button, self.name)));
         focus::ring(Element::new(button), t.radius, &p).into()
     }
 }

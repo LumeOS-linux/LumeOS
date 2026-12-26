@@ -1024,6 +1024,57 @@ where
 
             top_overlay
         }
+
+        /// lume: what is on top while it is drawn, over what is always there.
+        #[cfg(feature = "a11y")]
+        fn a11y_nodes(
+            &self,
+            layout: Layout<'_>,
+            tree: &Tree,
+            cursor: mouse::Cursor,
+        ) -> iced_accessibility::A11yTree {
+            let vo = layout.virtual_offset();
+            let is_top_drawn = cursor.is_over(layout.bounds())
+                || self.is_top_focused
+                || self.is_top_overlay_active;
+            let parts = [&self.base, &self.top]
+                .into_iter()
+                .zip(&tree.children)
+                .zip(layout.children())
+                .take(if is_top_drawn { 2 } else { 1 })
+                .enumerate();
+            iced_accessibility::A11yTree::layers(parts.map(
+                |(i, ((part, tree), layout))| {
+                    let (part, layout) =
+                        (part.as_widget(), layout.with_virtual_offset(vo));
+                    let mut covers = Vec::new();
+                    if i > 0 {
+                        part.a11y_covers(layout, tree, &mut covers);
+                    }
+                    (part.a11y_nodes(layout, tree, cursor), covers)
+                },
+            ))
+        }
+
+        /// lume: of what is on top nothing is said, that comes and goes with
+        /// the pointer: it is over what is always there.
+        #[cfg(feature = "a11y")]
+        fn a11y_covers(
+            &self,
+            layout: Layout<'_>,
+            tree: &Tree,
+            out: &mut Vec<iced_accessibility::Over>,
+        ) {
+            if let Some((base, tree)) =
+                layout.children().next().zip(tree.children.first())
+            {
+                self.base.as_widget().a11y_covers(
+                    base.with_virtual_offset(layout.virtual_offset()),
+                    tree,
+                    out,
+                );
+            }
+        }
     }
 
     Element::new(Hover {

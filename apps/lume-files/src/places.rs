@@ -697,7 +697,7 @@ fn row<'a>(
             .on_input(Message::BookmarkRenameInput)
             .on_submit(|_| Message::BookmarkRenameSubmit)
             .width(Length::Fill);
-        let input = look::field_on_glass(input, false).padding([2, 6]);
+        let input = lume_ui::told::called("New name", look::field_on_glass(input, false).padding([2, 6]));
         let content = widget::row::with_capacity(2)
             .push(symbol(place.symbol, active))
             .push(input)
