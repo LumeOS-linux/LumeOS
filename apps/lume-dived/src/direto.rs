@@ -440,6 +440,8 @@ struct Hands {
     at: Option<(f64, f64)>,
     /// The button that is down, and the window that it went down in: no other gets the way or the release.
     button: Option<(DiveMouseButton, String)>,
+    /// Where it went down.
+    began: Option<(f64, f64)>,
     keys: Vec<String>,
     /// The last line that came while something was held.
     since: Option<Instant>,
@@ -493,6 +495,27 @@ impl Hands {
         self.button.iter().map(|_| "the mouse button".to_string()).chain(self.keys.iter().cloned()).collect::<Vec<_>>().join(", ")
     }
 
+    /// The button goes up where the pointer is. A place that may take what is dragged there away, or send it, needs the word of the user, and
+    /// nobody can answer with the button down: then it goes up where it went down, and nothing was dragged. An `Err` with the button still
+    /// down says that it did not go up.
+    async fn drops(&mut self, shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+        let Some((button, window)) = self.button.clone() else { return Ok(()) };
+        let mut may = Ok(());
+        if let (Some(at), Some(from)) = (self.at, self.began)
+            && at != from
+        {
+            may = crate::pergunta::solta(shared, at, &window).await;
+            if may.is_err() {
+                send_to(shared, vec![DiveInputOp::PointerMoveAbs { x: from.0, y: from.1 }], vec![window.clone()], De::Ia).await?;
+                self.at = Some(from);
+                tokio::time::sleep(FRAME * 3).await;
+            }
+        }
+        send_to(shared, vec![DiveInputOp::PointerButton { button, pressed: false }], vec![window], De::Ia).await?;
+        (self.button, self.began) = (None, None);
+        may
+    }
+
     /// Lets go of all that a line left down. What lume-comp does not take is let go with the lease, for it keeps nothing of a
     /// connection that closed. What it was, when there was something.
     async fn let_go(&mut self, shared: &Arc<Mutex<SharedState>>) -> Option<String> {
@@ -501,9 +524,9 @@ impl Hands {
         }
         let was = self.names();
         let mut up = true;
-        if let Some((button, window)) = self.button.take() {
-            up &= send_to(shared, vec![DiveInputOp::PointerButton { button, pressed: false }], vec![window], De::Ia).await.is_ok();
-        }
+        // It may have been turned down, and be up all the same.
+        let _ = self.drops(shared).await;
+        up &= self.button.take().is_none();
         for keysym in std::mem::take(&mut self.keys) {
             up &= send(shared, vec![DiveInputOp::KeySym { keysym, pressed: false }], None).await.is_ok();
         }
@@ -1864,18 +1887,16 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             let window = send_to(shared, vec![DiveInputOp::PointerMoveAbs { x: at.0, y: at.1 }], windows, De::Ia).await?;
             hands.on_a_leash(shared).await?;
             // Noted before it goes: what may be down is let go of.
-            hands.button = Some((mouse(*button), window.clone()));
+            (hands.button, hands.began) = (Some((mouse(*button), window.clone())), Some(at));
             send_to(shared, vec![DiveInputOp::PointerButton { button: mouse(*button), pressed: true }], vec![window], De::Ia).await?;
             tokio::time::sleep(FRAME * 3).await;
             Ok(())
         }
         Act::ReleaseMouse { .. } => {
-            if let Some((button, window)) = hands.button.clone() {
+            if hands.button.is_some() {
                 tokio::time::sleep(FRAME * 3).await;
-                send_to(shared, vec![DiveInputOp::PointerButton { button, pressed: false }], vec![window], De::Ia).await?;
-                hands.button = None;
             }
-            Ok(())
+            hands.drops(shared).await
         }
         Act::ReleaseAll => {
             hands.let_go(shared).await;
@@ -2902,6 +2923,36 @@ pub(crate) mod tests {
         assert!(!ok && summary.contains("demorou demais"), "{summary}");
         assert_eq!(read.iter().filter(|line| *line == ASKS_AGAIN).count(), 1);
         assert_eq!(daemon::tests::inputs(&seen), 0);
+    }
+
+    /// A drag by steps ends in the trash with a line that fails as well as with the one that lets go.
+    #[tokio::test]
+    async fn what_is_dragged_by_steps_is_not_dropped_where_that_needs_a_yes() {
+        use crate::scene::tests::element;
+        let ends_with = |last: &'static str| async move {
+            let name = format!("drops-{}", last.len());
+            let reply = format!("move 60 55\nhold mouse\nmove 60 105\n{last}\n");
+            let (cli, mind) = direct::tests::writes(&name, &[&[reply.as_str()], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "arrasta a foto", mind).await;
+            shared.lock().await.config.asks = lume_dive_core::config::Asks::Always;
+            let mut there = Scene::empty(1, None, "");
+            there.window_id = "1".into();
+            there.elements = vec![crate::scene::Element { role: "item", ..element("Foto", 100.0, 100.0, false) }, crate::scene::Element { role: "item", ..element("Lixeira", 100.0, 200.0, false) }, crate::scene::Element { role: "item", ..element("Mesa", 100.0, 300.0, false) }];
+            crate::actions::tests::describe_screen(Some(there));
+            let (_, _, summary) = ends(&shared, task).await;
+            crate::actions::tests::describe_screen(None);
+            let ops: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap_or_default()).collect();
+            let up = ops.iter().rposition(|op| op["type"] == "pointer_button" && op["pressed"] == false).unwrap_or_else(|| panic!("{last}: {summary}: {ops:?}"));
+            let at = ops[..up].iter().rev().find(|op| op["type"] == "pointer_move_abs").unwrap()["y"].as_f64().unwrap();
+            (at, std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap())
+        };
+        let (at, asked) = ends_with("release mouse").await;
+        assert!((at - 110.0).abs() < 1.0 && asked.contains("needs the user's yes"), "{at}: {asked}");
+        let (at, _) = ends_with("click 9000 9000").await;
+        assert!((at - 110.0).abs() < 1.0, "{at}: after a line that fails");
+        // On a place that takes nothing away it is dropped where it was brought.
+        let (at, asked) = ends_with("move 60 155\nrelease mouse").await;
+        assert!((at - 310.0).abs() < 1.0 && !asked.contains("needs the user's yes"), "{at}: {asked}");
     }
 
     #[test]
