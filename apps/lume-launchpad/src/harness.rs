@@ -1228,7 +1228,8 @@ fn enter_opens_what_the_arrows_chose_however_late_the_launcher_answers() {
         b.settle();
         b.tab();
         let _ = b.app.update(Message::SearchInput("photos".into()));
-        b.settle();
+        // The caret blinks from here on: it never goes quiet.
+        b.frame(16);
         let found = b.app.search_rows.clone();
         assert!(found.len() > 8, "enough to go through: {}", found.len());
 
