@@ -1,6 +1,6 @@
 //! Widget and Window IDs.
 
-use std::borrow::{self, Cow};
+use std::borrow;
 use std::collections::BTreeMap;
 use std::hash::Hash;
 use std::sync::atomic::{self, AtomicU64};
