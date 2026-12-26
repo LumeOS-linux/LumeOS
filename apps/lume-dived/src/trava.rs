@@ -1691,7 +1691,7 @@ pub(crate) mod tests {
             let mut cards = confirm::tests::cards(&*shared.lock().await);
             let keys = [DiveInputOp::KeyCombo { keys: vec!["Return".into()] }];
             let presas = Presas::default();
-            let vai = if writes { Vai::Texto { tudo: if is_drawn { "oi" } else { "oi\ntudo bem?" }, presas: &presas, janela: "1" } } else { Vai::Entrada { ops: &keys, presas: &presas, janela: "1" } };
+            let vai = if writes { Vai::Texto { tudo: if is_drawn { "oi" } else { "oi\ntudo" }, presas: &presas, janela: "1" } } else { Vai::Entrada { ops: &keys, presas: &presas, janela: "1" } };
             let asked = std::cell::Cell::new(0);
             let answers = async {
                 while let Some((_, says)) = cards.recv().await {

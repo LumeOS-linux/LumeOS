@@ -492,6 +492,7 @@ mod tests {
         let name = format!("escrito-{name}");
         let (_cli, mind) = direct::tests::writes(&name, &[&[reply], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"]], false);
         let (shared, seen, task) = direct::tests::turn_of(&name, "manda isso", mind).await;
+        direct::tests::to_chrome(&shared).await;
         let mut cards = {
             let mut st = shared.lock().await;
             st.config.asks = lume_dive_core::config::Asks::Always;
@@ -501,7 +502,7 @@ mod tests {
         let field = move || Element { id: 1, role: "entry", states: 1 << crate::scene::STATE_EDITABLE | 1 << crate::scene::STATE_FOCUSED | lines, page: Some(1.0), ..element("Mensagem", 100.0, 100.0, false) };
         actions::tests::describe_app(move || {
             let mut cena = Scene::empty(1, None, "");
-            (cena.window_id, cena.app_id, cena.elements) = ("1".into(), "firefox".into(), vec![field()]);
+            (cena.window_id, cena.app_id, cena.elements) = ("1".into(), "google-chrome".into(), vec![field()]);
             cena
         });
         let (yes, read) = (std::rc::Rc::new(std::cell::Cell::new(false)), std::rc::Rc::new(std::cell::Cell::new(None::<Instant>)));

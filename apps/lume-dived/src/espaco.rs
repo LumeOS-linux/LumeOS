@@ -31,6 +31,9 @@ const TERMINALS: bool = false;
 /// And for a window of a browser without a bar for the address, as one of an installed page: there is one place less for the keyboard to go.
 const WITHOUT_A_BAR: bool = true;
 
+/// Firefox and what is made of it: none of them takes a space, also in the bar for the address. Empty this and they are as any other browser.
+const NOT_IN: &[&str] = &["firefox", "librewolf", "zen"];
+
 /// The layer of the launcher, see `lume-launcher-ui`.
 const NAMESPACE: &str = "lume_launcher_rs";
 /// How long the launcher may take to come up.
@@ -41,7 +44,7 @@ const TOLD_IN: Duration = Duration::from_millis(100);
 const BAR_IN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5000 });
 
 const NO_SPACE: &str = "não foi feito: in this app a space may press a button that comes up under the text, so a text with a space does not go there, in whole or in parts, and no key space into a field. Nothing was typed. \
-     If the same service has a page, open that in the browser with open. If not, tell the user so with say, and stop. The app:";
+     If the same service has a page, open that in Chrome: sys abrir \"Google Chrome\" and its address. If not, tell the user so with say, and stop. The app:";
 /// The same for a window of a browser that tells of no page: its own box, or one that was open before it could tell.
 const NO_PAGE: &str = "não foi feito: this window of the browser tells the Dive of no page and of no address bar, so a text with a space does not go there, in whole or in parts, and no key space into a field. Nothing was typed. \
      In a box to open, save or print the user has to write the name. A browser that was open for long has to be closed and opened again. Tell the user so with say, and stop";
@@ -74,7 +77,7 @@ pub(crate) fn says(why: &str) -> Option<String> {
         return Some(SAYS_NO_CARET.into());
     }
     let (_, app) = why.split_once(NO_SPACE)?;
-    Some(format!("Não escrevi nada em {}: ali um espaço pode apertar um botão que abra a meio. Escrevo frases no navegador, no Editor e no lançador; se houver o mesmo serviço numa página, peça para abri-la no navegador.", app.trim()))
+    Some(format!("Não escrevi nada em {}: ali um espaço pode apertar um botão que abra a meio. Escrevo frases no Chrome, no Editor e no lançador; se houver o mesmo serviço numa página, peça para abri-la no Chrome.", app.trim()))
 }
 
 /// To call before anything is asked about `vai`: no yes makes it right.
@@ -108,7 +111,8 @@ pub(crate) async fn confere(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> 
     if takes(window) || runs_commands(window) && when == When::AlwaysNeverTerminal {
         return Ok(());
     }
-    if actions::is_browser(&window.app_id) && browses(&client, window, &wm).await {
+    let is_browser = actions::is_browser(&window.app_id) && !is_of_firefox(window);
+    if is_browser && browses(&client, window, &wm).await {
         // A key by itself is asked about as such.
         return if is_a_key || cursor::tells(&client, window, &wm).await { Ok(()) } else { Err(NO_CARET.into()) };
     }
@@ -116,7 +120,7 @@ pub(crate) async fn confere(shared: &Arc<Mutex<SharedState>>, vai: &Vai<'_>) -> 
         // It is told of no field, so this is a key like any other, and asked about as ever.
         return Ok(());
     }
-    Err(if actions::is_browser(&window.app_id) { NO_PAGE.into() } else { format!("{NO_SPACE} «{}»", called(window)) })
+    Err(if is_browser { NO_PAGE.into() } else { format!("{NO_SPACE} «{}»", called(window)) })
 }
 
 /// The key that `names` write, alone or with Shift.
@@ -137,6 +141,12 @@ fn lumeos(w: &WmWindow) -> Option<&'static str> {
         return Some(name);
     }
     app_of_lumeos(w)
+}
+
+fn is_of_firefox(w: &WmWindow) -> bool {
+    let id = w.app_id.to_lowercase();
+    // A page that Chrome installed has its address in the name.
+    !actions::is_chromium(w) && NOT_IN.iter().any(|name| id.contains(name))
 }
 
 /// As the user knows it. Never the title, which may be of what is open.
@@ -275,7 +285,8 @@ pub(crate) mod tests {
             ("key", "org.gnome.Notes", "press space\n", true, "", 0, true),
             ("held", "org.gnome.Notes", "press shift+space\n", true, "", 0, true),
             ("editor", "test:lume-edit", "type \"bom dia\"\n", false, "bom dia", 0, false),
-            ("browser", "firefox", "type \"bom dia\"\n", true, "bom dia", 0, false),
+            ("browser", "google-chrome", "type \"bom dia\"\n", true, "bom dia", 0, false),
+            ("firefox", "org.mozilla.firefox", "type \"bom dia\"\n", true, "", 0, true),
             // It was open before it could tell, or it is a box of its own.
             ("untold-browser", "google-chrome", "type \"bom dia\"\n", false, "", 0, true),
             ("word", "org.gnome.Notes", "type \"oi\"\n", true, "oi", 0, false),
@@ -299,7 +310,7 @@ pub(crate) mod tests {
             };
             let mut there = crate::scene::Scene::empty(1, None, "");
             (there.window_id, there.app_id) = ("1".into(), app.into());
-            let its = crate::scene::Element { states: campo().states | 1 << crate::scene::STATE_FOCUSED, page: (app == "firefox").then_some(1.0), ..campo() };
+            let its = crate::scene::Element { states: campo().states | 1 << crate::scene::STATE_FOCUSED, page: actions::is_browser(app).then_some(1.0), ..campo() };
             if field {
                 there.elements = vec![its.clone()];
             }
@@ -354,10 +365,14 @@ pub(crate) mod tests {
         let free = crate::porta::Presas::default();
         // Which window shows a page, and which one has a bar. "2" is a browser with both, behind the one that has the keyboard.
         for (name, app, page_in, bar_in, goes) in [
-            ("page", "firefox", "1", "1", true),
+            ("page", "google-chrome", "1", "1", true),
+            ("page-of-firefox", "firefox", "1", "1", false),
+            ("page-of-librewolf", "librewolf", "1", "1", false),
+            ("page-of-zen", "zen", "1", "1", false),
             // One that says nothing: its bar takes letters, and what goes into the page is for `muda` to turn down.
-            ("silent-page", "firefox", "none", "1", true),
+            ("silent-page", "google-chrome", "none", "1", true),
             ("installed", "chrome-outlook.office.com__-Default", "1", "none", true),
+            ("installed-by-name", "chrome-ajuda.zendesk.com__-Default", "1", "none", true),
             ("silent-installed", "chrome-web.whatsapp.com__-Default", "none", "none", false),
             ("box", "google-chrome", "2", "2", false),
             ("box-of-firefox", "firefox", "2", "2", false),
@@ -372,7 +387,7 @@ pub(crate) mod tests {
             let text = |tudo| Vai::Texto { tudo, presas: &free, janela: "1" };
             let went = confere(&shared, &text("minha ata.pdf")).await;
             assert_eq!(went.is_ok(), goes, "{name}: {went:?}");
-            let why = if actions::is_browser(app) { NO_PAGE } else { NO_SPACE };
+            let why = if app.contains("chrom") { NO_PAGE } else { NO_SPACE };
             assert!(goes || went.is_err_and(|went| went.contains(why)), "{name}");
             assert_eq!(confere(&shared, &text("ata.pdf")).await, Ok(()), "{name}: without a space it is as ever");
         }

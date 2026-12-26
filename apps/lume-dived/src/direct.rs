@@ -1795,7 +1795,8 @@ pub(crate) mod tests {
         let cli = crate::model_cli::tests::FakeCli::saying("lines-pace", &script);
         let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
         let began = Instant::now();
-        let (_shared, seen, task) = turn_of("lines-pace", "desenha", Mind::Lines { config }).await;
+        let (shared, seen, task) = turn_of("lines-pace", "desenha", Mind::Lines { config }).await;
+        to_chrome(&shared).await;
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
         let letters: Vec<String> = sent(&seen).iter().filter_map(typed).collect();
         assert!(letters.iter().all(|letter| letter.chars().count() == 1), "one at a time");
@@ -2049,6 +2050,7 @@ pub(crate) mod tests {
         let words: Vec<&'static str> = TEXT.split(' ').collect();
         let (sock, seen) = daemon::tests::fake_comp("direct-race", "ok");
         let shared = daemon::tests::acting(&sock);
+        to_chrome(&shared).await;
         let mut field = crate::scene::tests::element("race", 0.0, 0.0, false);
         field.states = 1 << crate::scene::STATE_EDITABLE | 1 << 12;
         let mut screen = crate::scene::Scene::empty(1, None, "");
@@ -2126,6 +2128,17 @@ pub(crate) mod tests {
         let (_, seen, task) = turn_of("direct-blind", "traz a janela para a frente", script(vec![acts(vec![click()]), acts(vec![click()]), end])).await;
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("it ends").unwrap();
         assert_eq!(sent(&seen).len(), 1, "only the second one");
+    }
+
+    /// The same windows, with Chrome for Firefox: no text with a space goes there.
+    pub(crate) fn in_chrome(mut wm: WmState) -> WmState {
+        wm.windows.iter_mut().filter(|w| w.app_id == "firefox").for_each(|w| w.app_id = "google-chrome".into());
+        wm
+    }
+
+    pub(crate) async fn to_chrome(shared: &Arc<Mutex<SharedState>>) {
+        let mut st = shared.lock().await;
+        st.wm_state = in_chrome(std::mem::take(&mut st.wm_state));
     }
 
     /// A text with a space goes into few apps, see `espaco.rs`.
