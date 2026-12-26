@@ -184,7 +184,7 @@ impl Ficou {
 }
 
 /// Whether `request` is about what the one before left half done. `wrote`: a text went somewhere else, and one to send may well be about that.
-pub(crate) fn goes_on(request: &str, wrote: bool) -> bool {
+fn goes_on(request: &str, wrote: bool) -> bool {
     const THE_SAME: &[&str] = &["continu", "prosseg"];
     const GOES_ON: &[&str] = &["continu", "acab", "termin", "complet", "finaliz", "prosseg", "segue", "envi", "mand", "send", "finish"];
     let names = if wrote { THE_SAME } else { GOES_ON };
