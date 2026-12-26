@@ -155,6 +155,7 @@ where
         _cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
         // lume: it did not say, which is not that there is nothing.
+        eprintln!("CALADO {}", std::any::type_name::<Self>());
         iced_accessibility::A11yTree::unsaid()
     }
 
