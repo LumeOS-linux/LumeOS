@@ -3098,6 +3098,13 @@ async fn carry_out_in_sight(req: ClientRequest, shared: &Arc<Mutex<SharedState>>
     reply
 }
 
+/// What `made` gives, on the heap from the start. Without optimizations a future lies on the stack of whoever makes it and waits for it,
+/// each one in its own place and for as long as that one runs. Here only this function has it there, and it is over at once.
+#[inline(never)]
+pub(crate) fn on_the_heap<F: Future>(made: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(made())
+}
+
 /// [`carry_out`] on the heap. It is as large as the largest of all requests, and a function of its own makes it: without
 /// optimizations it would lie on the stack of whoever waits for it, a few times over, for as long as it runs.
 #[inline(never)]
@@ -11303,7 +11310,12 @@ pub(crate) mod tests {
 
     /// The same, with what is on the screen from each answer on. The last one of what it gives back is where the
     /// input went.
-    async fn interrupted_by(name: &str, plans: &[&str], first: Vec<Option<WmState>>, shows: Vec<WmState>) -> (bool, String, usize, Vec<Value>) {
+    #[inline(never)]
+    fn interrupted_by(name: &str, plans: &[&str], first: Vec<Option<WmState>>, shows: Vec<WmState>) -> Pin<Box<impl Future<Output = (bool, String, usize, Vec<Value>)>>> {
+        Box::pin(interrupted_by_now(name, plans, first, shows))
+    }
+
+    async fn interrupted_by_now(name: &str, plans: &[&str], first: Vec<Option<WmState>>, shows: Vec<WmState>) -> (bool, String, usize, Vec<Value>) {
         let (sock, seen) = fake_comp_showing(name, "ok", first);
         let shared = acting(&sock);
         let claude = answers_in_order(name, plans);
@@ -11347,7 +11359,7 @@ pub(crate) mod tests {
             (st.worker_pool.clone(), st.screen_cache.clone(), st.config.clone())
         };
         let (_keep, cancel) = watch::channel(false);
-        let round = run_claude_skydive_loop(Arc::clone(&shared), pool, cache, &config, DiveMode::Act, "fecha", turn, cancel);
+        let round = on_the_heap(|| run_claude_skydive_loop(Arc::clone(&shared), pool, cache, &config, DiveMode::Act, "fecha", turn, cancel));
         let climb = tokio::time::timeout(Duration::from_secs(40), as_task(&shared, round)).await.expect("it ends");
         moves.abort();
         // The slower model is asked next, and it is told why.

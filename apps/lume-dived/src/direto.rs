@@ -25,7 +25,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use crate::arrival::{self, Not};
 use crate::capture::{CapturedFrame, capture_screen};
 use crate::cena::{Cena, NoScene};
-use crate::daemon::{self, SharedState, refresh_windows};
+use crate::daemon::{self, SharedState, on_the_heap, refresh_windows};
 use crate::direct::{self, Allowed, Ended, Scale, takers, drag, open_eyed, send, send_to, windows_of};
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
@@ -1886,7 +1886,7 @@ async fn does(shared: &Arc<Mutex<SharedState>>, read: Read, this: &mut Round, ha
     let before = shared.lock().await.sent();
     let tugs = hands.leash.as_ref().and_then(Leash::tugs);
     let went = {
-        let mut goes = Box::pin(one(shared, &line.act, hands, scale, scene, this, epoch));
+        let mut goes = on_the_heap(|| one(shared, &line.act, hands, scale, scene, this, epoch));
         loop {
             // A long line is no hang.
             let _ = tugs.as_ref().map(|tugs| tugs.send(()));
@@ -2015,39 +2015,55 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         this.holds_back(shared, act).await?;
     }
     match act {
-        Act::Move { x, y } => hands.go(shared, place(*x, *y)?).await,
-        Act::Click { x, y, button, count } => hands.click(shared, place(*x, *y)?, mouse(*button), (*count).clamp(1, 3)).await,
-        Act::PressItem { item: n } | Act::FocusItem { item: n } => hands.click(shared, item(*n).await?, DiveMouseButton::Left, 1).await,
-        Act::Drag { x1, y1, x2, y2 } => hands.drag(shared, &[place(*x1, *y1)?, place(*x2, *y2)?]).await,
-        Act::Path { points } => hands.drag(shared, &points.iter().map(|&(x, y)| place(x, y)).collect::<Result<Vec<_>, _>>()?).await,
+        Act::Move { x, y } => {
+            let at = place(*x, *y)?;
+            on_the_heap(|| hands.go(shared, at)).await
+        }
+        Act::Click { x, y, button, count } => {
+            let at = place(*x, *y)?;
+            on_the_heap(|| hands.click(shared, at, mouse(*button), (*count).clamp(1, 3))).await
+        }
+        Act::PressItem { item: n } | Act::FocusItem { item: n } => {
+            let at = on_the_heap(|| item(*n)).await?;
+            on_the_heap(|| hands.click(shared, at, DiveMouseButton::Left, 1)).await
+        }
+        Act::Drag { x1, y1, x2, y2 } => {
+            let points = [place(*x1, *y1)?, place(*x2, *y2)?];
+            on_the_heap(|| hands.drag(shared, &points)).await
+        }
+        Act::Path { points } => {
+            let points = points.iter().map(|&(x, y)| place(x, y)).collect::<Result<Vec<_>, _>>()?;
+            on_the_heap(|| hands.drag(shared, &points)).await
+        }
         Act::Scroll { x, y, dx, dy } => {
             let at = place(*x, *y)?;
             let scroll = DiveInputOp::PointerScroll { dx: *dx as f64, dy: *dy as f64 };
-            send(shared, vec![DiveInputOp::PointerMoveAbs { x: at.0, y: at.1 }, scroll], Some(at)).await?;
+            on_the_heap(|| send(shared, vec![DiveInputOp::PointerMoveAbs { x: at.0, y: at.1 }, scroll], Some(at))).await?;
             hands.at = Some(at);
             Ok(())
         }
-        Act::Type { text, wpm } => Box::pin(direct::write(shared, text, *wpm, false)).await,
+        Act::Type { text, wpm } => on_the_heap(|| direct::write(shared, text, *wpm, false)).await,
         Act::TypeItem { item: n, text, wpm } => {
-            hands.click(shared, item(*n).await?, DiveMouseButton::Left, 1).await?;
+            let at = on_the_heap(|| item(*n)).await?;
+            on_the_heap(|| hands.click(shared, at, DiveMouseButton::Left, 1)).await?;
             tokio::time::sleep(Duration::from_millis(80)).await;
-            Box::pin(direct::write(shared, text, *wpm, false)).await
+            on_the_heap(|| direct::write(shared, text, *wpm, false)).await
         }
-        Act::Press { keys } => send(shared, combo(keys.clone()), None).await,
+        Act::Press { keys } => on_the_heap(|| send(shared, combo(keys.clone()), None)).await,
         Act::Hold { key } => {
             let key = held_key(key)?;
             if !hands.keys.contains(&key) {
                 hands.on_a_leash(shared).await?;
                 // Noted before it goes: what may be down is let go of.
                 hands.keys.push(key.clone());
-                send(shared, vec![DiveInputOp::KeySym { keysym: key, pressed: true }], None).await?;
+                on_the_heap(|| send(shared, vec![DiveInputOp::KeySym { keysym: key, pressed: true }], None)).await?;
             }
             Ok(())
         }
         Act::Release { key } => {
             let key = held_key(key)?;
             if let Some(at) = hands.keys.iter().position(|held| *held == key) {
-                send(shared, vec![DiveInputOp::KeySym { keysym: key, pressed: false }], None).await?;
+                on_the_heap(|| send(shared, vec![DiveInputOp::KeySym { keysym: key, pressed: false }], None)).await?;
                 hands.keys.remove(at);
             }
             Ok(())
@@ -2060,11 +2076,11 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             // First only the pointer, which tells the window. Then the press, for that one alone.
             refresh_windows(shared).await;
             let windows = takers(&mut *shared.lock().await, &[], Some(at))?;
-            let window = send_to(shared, vec![DiveInputOp::PointerMoveAbs { x: at.0, y: at.1 }], windows, De::Ia).await?;
+            let window = on_the_heap(|| send_to(shared, vec![DiveInputOp::PointerMoveAbs { x: at.0, y: at.1 }], windows, De::Ia)).await?;
             hands.on_a_leash(shared).await?;
             // Noted before it goes: what may be down is let go of.
             (hands.button, hands.began) = (Some((mouse(*button), window.clone())), Some(at));
-            send_to(shared, vec![DiveInputOp::PointerButton { button: mouse(*button), pressed: true }], vec![window], De::Ia).await?;
+            on_the_heap(|| send_to(shared, vec![DiveInputOp::PointerButton { button: mouse(*button), pressed: true }], vec![window], De::Ia)).await?;
             tokio::time::sleep(FRAME * 3).await;
             Ok(())
         }
@@ -2072,10 +2088,10 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             if hands.button.is_some() {
                 tokio::time::sleep(FRAME * 3).await;
             }
-            hands.drops(shared).await
+            on_the_heap(|| hands.drops(shared)).await
         }
         Act::ReleaseAll => {
-            hands.let_go(shared).await;
+            on_the_heap(|| hands.let_go(shared)).await;
             Ok(())
         }
         Act::Wait { ms } => {
@@ -2084,21 +2100,21 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
             Ok(())
         }
         Act::Open { what } => {
-            hands.let_go(shared).await;
+            on_the_heap(|| hands.let_go(shared)).await;
             let url = address(what);
             let app = if url.is_some() { None } else { Some(what.trim().to_string()) };
-            let (before, at) = (before_it(shared, url.is_some()).await, Instant::now());
-            daemon::open_direct(shared, url, app).await?;
-            this.waits_for(shared, before, at).await;
+            let (before, at) = (on_the_heap(|| before_it(shared, url.is_some())).await, Instant::now());
+            on_the_heap(|| daemon::open_direct(shared, url, app)).await?;
+            on_the_heap(|| this.waits_for(shared, before, at)).await;
             Ok(())
         }
         Act::Sys { name, fields } => {
-            hands.let_go(shared).await;
+            on_the_heap(|| hands.let_go(shared)).await;
             let ato = sistema::Ato::of(name, fields)?;
-            let (before, at) = (before_it(shared, ato.opens()).await, Instant::now());
-            this.of_the_system.push(Box::pin(sistema::faz(shared, epoch, &ato)).await?);
+            let (before, at) = (on_the_heap(|| before_it(shared, ato.opens())).await, Instant::now());
+            this.of_the_system.push(on_the_heap(|| sistema::faz(shared, epoch, &ato)).await?);
             // It says whether any window came, and not whether that one is of the app and in front.
-            this.waits_for(shared, before, at).await;
+            on_the_heap(|| this.waits_for(shared, before, at)).await;
             Ok(())
         }
         Act::Say { .. } | Act::Note { .. } | Act::Done { .. } | Act::Draw(_) => Ok(()),
