@@ -1771,6 +1771,59 @@ mod told {
         buttons(&update, &["The disc", "Connect"], "the other places");
     }
 
+    /// What a click asked of the one called `name` sends.
+    fn asked_of(sim: &mut Sim, name: &str, what: &str) -> Vec<Message> {
+        let update = window(sim, what);
+        let mut of = clicked(&update).into_iter().filter(|(_, n)| n.label() == Some(name));
+        let id = of.next().unwrap_or_else(|| panic!("{what}: no {name}")).0;
+        assert!(of.next().is_none(), "{what}: two {name}");
+        let request = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: id, data: None };
+        sim.asked(Event::A11y(Id::from(id.0), request))
+    }
+
+    /// It is in the place's row, which is itself one to be clicked: only the
+    /// device is let go, and nobody goes to it.
+    #[test]
+    fn a_device_is_ejected_by_its_own_button_alone() {
+        use cosmic_files::mounter::{MounterItem, MounterKey};
+        let _still = anim::still();
+        let mut sim = Sim::new(View::List, false);
+        let device = |name: &str| places::Place {
+            name: name.into(),
+            symbol: places::sf("externaldrive"),
+            target: places::Target::Go(Location::Path(format!("/run/{name}").into())),
+            eject: Some((MounterKey("a test"), MounterItem::None)),
+            usage: None,
+            bookmark: None,
+        };
+        sim.app.sections = vec![places::Section { title: "Locations", places: vec![device("One"), device("Other")] }];
+        for name in ["Eject One", "Eject Other"] {
+            let said = asked_of(&mut sim, name, "the devices");
+            assert!(matches!(said[..], [Message::Unmount(MounterKey("a test"), _)]), "{name}: {said:?}");
+        }
+    }
+
+    /// Each operation has a button of its own, and each of them ends that one.
+    #[test]
+    fn what_goes_on_is_told_and_each_is_cancelled_by_its_own_button() {
+        use cosmic_files::operation::{Controller, Operation};
+        let _still = anim::still();
+        let mut sim = Sim::new(View::List, false);
+        for (id, name) in [(1, "one"), (2, "other")] {
+            let copy = Operation::Copy { paths: vec![format!("/tmp/{name}").into()], to: "/tmp/there".into() };
+            sim.app.ops.insert_test_op(id, copy, Controller::default(), 0.4);
+        }
+        sim.app.ops.show_persistent_error("It did not work".into());
+        // Come in, which takes a moment with the animations off too.
+        std::thread::sleep(Duration::from_millis(400));
+        for id in [1, 2] {
+            let said = asked_of(&mut sim, &format!("Cancel operation {id}"), "what goes on");
+            assert!(matches!(said[..], [Message::Op(ops::Event::Cancel(of))] if of == id), "{id}: {said:?}");
+        }
+        let said = asked_of(&mut sim, "Dismiss: It did not work", "what went wrong");
+        assert!(matches!(said[..], [Message::Op(ops::Event::DismissError(_))]), "{said:?}");
+    }
+
     #[test]
     fn what_open_and_save_ask_is_told_and_by_name() {
         let _still = anim::still();

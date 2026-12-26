@@ -89,7 +89,7 @@ pub fn trash_has_items() -> bool {
 
 /// An SF Symbol by name (all of the sidebar's are in F12's map; a missing
 /// one is a folder rather than a panic).
-fn sf(name: &str) -> Symbol {
+pub fn sf(name: &str) -> Symbol {
     Symbol::named(name).or_else(|| Symbol::named("folder")).expect("folder is in the SF Symbols map")
 }
 
