@@ -367,3 +367,31 @@ async fn the_request_after_one_that_ended_with_a_key_down_writes() {
     }
     crate::actions::tests::describe_screen(None);
 }
+
+/// The user stops it while the model still writes: what it writes then is of no request, and the next one has its own answer.
+#[tokio::test]
+async fn what_a_stopped_request_was_still_told_does_nothing_in_the_next_one() {
+    use crate::direct::tests::{Does, does};
+    stands_in();
+    let (sock, seen) = fake_comp("turn-stop-answer", "ok");
+    let shared = acting(&sock);
+    let keys = || -> Vec<String> { seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().cloned().unwrap()).filter_map(|op| op["keys"][0].as_str().map(String::from)).collect() };
+    let first = does("stop-answer", &[&[Does::Says("press a\n"), Does::Waits(300), Does::Says("press z\n"), Does::Ends]]).0;
+    let next = does("stop-answer-next", &[&[Does::Says("press b\n"), Does::Waits(600), Does::Ends], &[Does::Says("done \"Fim.\"\n"), Does::Ends]]).0;
+    shared.lock().await.config.claude_bin = Some(first.bin.clone());
+    assert!(start_prompt_turn(&shared, "aperta a".into(), None, None).await.ok);
+    let pressed = async {
+        while keys().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), pressed).await.expect("it presses the first one");
+    let mut events = {
+        let mut st = shared.lock().await;
+        st.config.claude_bin = Some(next.bin.clone());
+        st.cancel_turn_and_drop_lease(DivePhase::Idle, None);
+        st.events_tx.subscribe()
+    };
+    assert!(start_prompt_turn(&shared, "aperta b".into(), None, None).await.ok);
+    assert_eq!((finished(&mut events).await, keys()), ((true, "Fim.".to_string()), vec!["a".to_string(), "b".into()]));
+}

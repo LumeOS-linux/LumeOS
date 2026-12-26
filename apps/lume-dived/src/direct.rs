@@ -1475,6 +1475,42 @@ pub(crate) mod tests {
         (shared, seen, task)
     }
 
+    /// What a `claude` does for one question.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Does {
+        Says(&'static str),
+        /// A message of it begins, and is over.
+        Begins,
+        Stops,
+        /// The answer is over.
+        Ends,
+        Waits(u32),
+        /// Nothing more comes.
+        Hangs,
+    }
+
+    /// One that does just that for each question, in one process.
+    pub(crate) fn does(name: &str, answers: &[&[Does]]) -> (crate::model_cli::tests::FakeCli, Mind) {
+        let mut script = String::new();
+        for answer in answers {
+            script.push_str("read -r l\nprintf '%s\\n' \"$l\" >> \"$0.asked\"\n");
+            for one in *answer {
+                let event = |event: serde_json::Value| format!("printf '%s\\n' '{}'\n", json!({ "type": "stream_event", "event": event }));
+                script.push_str(&match one {
+                    Does::Says(text) => event(json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": text } })),
+                    Does::Begins => event(json!({ "type": "message_start" })),
+                    Does::Stops => event(json!({ "type": "message_stop" })),
+                    Does::Ends => "printf '%s\\n' '{\"type\":\"result\",\"result\":\"\"}'\n".into(),
+                    Does::Waits(ms) => format!("sleep {}.{:03}\n", ms / 1000, ms % 1000),
+                    Does::Hangs => "exec sleep 60\n".into(),
+                });
+            }
+        }
+        let cli = crate::model_cli::tests::FakeCli::saying(name, &script);
+        let config = DiveConfig { enabled: true, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        (cli, Mind::Lines { config })
+    }
+
     /// A `claude` that writes each of `replies` to one question, in parts, and says that it is over. The last one never ends when it
     /// `hangs`.
     pub(crate) fn writes(name: &str, replies: &[&[&str]], hangs: bool) -> (crate::model_cli::tests::FakeCli, Mind) {

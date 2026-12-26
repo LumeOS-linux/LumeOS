@@ -72,6 +72,11 @@ const MUTE: Duration = if cfg!(test) { Duration::from_millis(1500) } else { Dura
 /// The other one gets longer: after it there is nobody else to ask.
 const MUTE_AGAIN: Duration = MUTE.saturating_mul(2);
 /// One that said that it thinks may do so without another sign.
+/// How long an answer may take to end after its `done`. Nothing in it is carried out any more.
+const ENDS_IN: Duration = if cfg!(test) { Duration::from_millis(1000) } else { Duration::from_secs(3) };
+/// The end of an answer came where none can be. Nobody knows any more which question the next words are for.
+pub(crate) const OUT_OF_ORDER: &str = "a resposta da IA veio fora de ordem";
+pub(crate) const REST_LEFT: &str = "Desenhei, mas não fiz o resto do pedido: a resposta da IA não acabou.";
 const THINKS: Duration = if cfg!(test) { Duration::from_millis(2500) } else { Duration::from_secs(25) };
 /// Nobody takes calls at the port of Keyper.
 const CUT_OFF: &str = "Sem ligação com a IA";
@@ -327,6 +332,8 @@ impl Talk {
         let _ = self.stdin.flush().await;
         spent.sent();
         let (mut wrote, mut whole) = (false, true);
+        // An end counts for this question only once something came for it, and not in the middle of a message.
+        let (mut began, mut is_inside) = (false, false);
         loop {
             let next = tokio::time::timeout(SILENT, self.lines.next_line()).await.map_err(|_| NO_ANSWER.to_string())?;
             let Some(raw) = next.map_err(|err| format!("Claude stream read error: {err}"))? else {
@@ -337,6 +344,12 @@ impl Talk {
             spent.read(&said);
             if let Some(why) = said["event"]["delta"]["stop_reason"].as_str().or(said["message"]["stop_reason"].as_str()) {
                 whole = ["end_turn", "stop_sequence"].contains(&why);
+            }
+            began |= matches!(said["type"].as_str(), Some("stream_event" | "assistant")) && said["event"]["type"] != "ping";
+            match said["event"]["type"].as_str() {
+                Some("message_start") => is_inside = true,
+                Some("message_stop") => is_inside = false,
+                _ => {}
             }
             match said["type"].as_str() {
                 Some("stream_event") => {
@@ -362,7 +375,7 @@ impl Talk {
                         trip.told[name] = said["usage"][of].clone();
                     }
                     if said["is_error"] != true {
-                        return Ok(whole);
+                        return if began && !is_inside { Ok(whole) } else { Err(OUT_OF_ORDER.into()) };
                     }
                     let why = said["result"].as_str().unwrap_or_default().trim();
                     return Err(if why.is_empty() { "Claude returned error".into() } else { why.into() });
@@ -1595,6 +1608,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             }
             doing::waits(shared, doing::FOR_THE_MODEL).await;
         }
+        // Whether the answer came to its end. One that did not is still to come, and the next question would get it.
+        let mut has_ended = true;
         let answer = loop {
             let fresh = now.pictures == 0;
             let text = question(fresh);
@@ -1688,6 +1703,12 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 };
                 continue;
             }
+            if answer.is_none() && !is_mute && cena.as_ref().is_some_and(Cena::began) {
+                // The one way to go on after a `done`: the model may be asked for what is missing in the drawing, or for the rest of the task.
+                let began = Instant::now();
+                has_ended = matches!(tokio::time::timeout(ENDS_IN, &mut ask).await, Ok(Ok(_)));
+                trace::emit("direct.rest", json!({ "ended": has_ended, "ms": began.elapsed().as_millis() as u64 }));
+            }
             // Of an answer that broke off the last line may be a half of one.
             let whole = matches!(answer, Some(Ok(true)));
             for read in reader.end(if whole { Ending::Whole } else { Ending::Cut }) {
@@ -1744,12 +1765,16 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
                 (Err(why), _) => (false, stops(&why)),
                 (Ok(_), Some(why)) => (false, stops(&daemon::long_failure(&why, true))),
                 (Ok(None), None) => cena.says(this.done.as_deref()),
+                (Ok(Some(_)), None) if !has_ended => cena.says(this.done.as_deref()),
                 (Ok(Some(missing)), None) => {
                     (told, seen, talk) = (missing, Some(look.frame), Some(now));
                     continue;
                 }
             };
             cena.leaves(shared).await;
+            if end.0 && this.skipped > 0 && !has_ended {
+                return ended(false, REST_LEFT);
+            }
             if end.0 && (this.done.is_none() || this.skipped > 0) {
                 // The task has more to do than the drawing.
                 told = format!(

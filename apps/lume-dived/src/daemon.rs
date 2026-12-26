@@ -5960,6 +5960,9 @@ fn why_no_answer(error: &str) -> String {
     if error == crate::engine::NO_ANSWER {
         return in_plain_words(error).into();
     }
+    if error == crate::direto::OUT_OF_ORDER {
+        return error.into();
+    }
     crate::refusal::of_the_account(error).unwrap_or_else(|| CLAUDE_FAILED.into())
 }
 

@@ -1955,6 +1955,52 @@ pub(crate) mod tests {
         assert!(ok && says == "Agora sim.", "{says}");
     }
 
+    /// An answer is for the question that asked for it. Its end may come late, twice or never, and with more words before it: nothing goes out by
+    /// what is left of another one, and nothing goes out twice.
+    #[tokio::test]
+    async fn no_act_comes_of_the_answer_to_another_question() {
+        use crate::direct::tests::Does::{self, Begins, Ends, Hangs, Says, Stops, Waits};
+        const DRAWS: Does = Says("scene ilustracao\nfree red4 100 200 200 200 200 300 100 300\nline brown5 500 550 700 600\narrow 300 450 600 450 \"vai\"\ntitle \"Um lugar\"\n");
+        const ODD: Does = Says("fig xyzzy 700 100 100 100 red\n");
+        // What came with the drawing did not run, and the model is asked for it.
+        const MORE: Does = Says("end\npress a\ndone \"x\"\n");
+        const DONE: Does = Says("end\ndone \"Desenhei.\"\n");
+        const AGAIN: &[Does] = &[Says("scene ilustracao\nfree red4 700 100 800 100 750 200\nend\ndone \"Agora sim.\"\n"), Ends];
+        const OTHER: Does = Says("press z\n");
+        const SENDS: Does = Says("type \"oi\"\npress enter\n");
+        const B: &[Does] = &[Says("press b\n"), Ends];
+        const C: &[Does] = &[Says("press c\n"), Ends];
+        const FIM: &[Does] = &[Says("done \"Fim.\"\n"), Ends];
+        type Case = (&'static str, &'static [&'static [Does]], &'static [&'static str], bool, &'static str);
+        let cases: &[Case] = &[
+            ("drawn", &[&[DRAWS, MORE, Ends], B, FIM], &["b"], true, "Fim."),
+            ("drawn-late", &[&[DRAWS, MORE, Waits(300), Ends], B, FIM], &["b"], true, "Fim."),
+            ("drawn-late-words", &[&[DRAWS, MORE, Waits(300), OTHER, Ends], B, FIM], &["b"], true, "Fim."),
+            ("drawn-never", &[&[DRAWS, MORE, Hangs], B, FIM], &[], false, crate::direto::REST_LEFT),
+            ("drawn-twice", &[&[DRAWS, MORE, Ends, Ends], B, FIM], &[], false, "fora de ordem"),
+            ("missing-late", &[&[DRAWS, ODD, DONE, Waits(300), Ends], AGAIN], &[], true, "Agora sim."),
+            ("missing-never", &[&[DRAWS, ODD, DONE, Hangs], AGAIN], &[], false, "faltou xyzzy"),
+            ("late", &[&[Says("press b\n"), Waits(300), Ends], C, FIM], &["b", "c"], true, "Fim."),
+            ("twice", &[&[Says("press b\n"), Ends, Ends], C, FIM], &["b"], false, "fora de ordem"),
+            // The next question is out by then.
+            ("twice-later", &[&[Says("press b\n"), Ends, Waits(700), Ends], C, FIM], &["b"], false, "fora de ordem"),
+            ("twice-in-the-middle", &[B, &[Begins, Says("press c\n"), Ends, OTHER, Stops, Ends], FIM], &["b", "c"], false, "fora de ordem"),
+            ("sent-never", &[&[SENDS, Hangs], C, FIM], &["Return"], false, "Parte do pedido pode já ter sido feita"),
+            ("sent-twice", &[&[SENDS, Ends, Ends], &[SENDS, Ends], FIM], &["Return"], false, "Parte do pedido pode já ter sido feita"),
+        ];
+        for (name, answers, keys, goes, says) in cases {
+            let name = format!("answers-{name}");
+            let (cli, mind) = crate::direct::tests::does(&name, answers);
+            let (shared, seen, task) = crate::direct::tests::turn_of(&name, "desenha", mind).await;
+            FAKE.set(Some(Fake::new(&[])));
+            THERE.take();
+            let (_, ok, summary) = crate::direto::tests::ends(&shared, task).await;
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap().lines().count();
+            let went: Vec<String> = crate::direct::tests::sent(&seen).iter().filter_map(|op| op["keys"][0].as_str().map(String::from)).collect();
+            assert!((went.iter().map(String::as_str).eq(keys.iter().copied()), ok) == (true, *goes) && summary.contains(says), "{name}: {went:?} {ok} {summary}, asked {asked} times");
+        }
+    }
+
     #[tokio::test]
     async fn half_a_drawing_is_never_called_done() {
         let (ok, says, _, _) = drawn("scene-half", &[&[PLACE, THINGS, "done \"Pronto.\"\n"]], &[]).await;
