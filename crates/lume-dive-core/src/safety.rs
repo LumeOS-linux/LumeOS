@@ -152,6 +152,8 @@ pub fn commands_agents(name: &str) -> bool {
         || name.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
         // The whole name: sites of the same company are windows of a browser, and each site that Firefox keeps as an app has a number.
         || matches!(name.as_str(), "vfr-app" | "ffpwa-01maj4embdz12a0r9vhnpacj4c" | "virt-manager" | "org.virt-manager.virt-manager" | "virt-viewer" | "remote-viewer")
+        // They show another system in a window.
+        || matches!(name.as_str(), "qemu" | "qemu-system-x86_64" | "reims-vgpu" | "xpra")
 }
 
 #[cfg(test)]
@@ -233,12 +235,13 @@ mod tests {
             "org.kde.kate", "org.gnome.Builder", "emacs", "gvim", "nvim-qt", "geany", "rstudio", "spyder", "org.qt-project.qtcreator",
             "sublime_text", "lm-studio", "com.t3tools.T3Code", "t3code", "T3-Code.AppImage", "herdr-app", "vfr-app", "FFPWA-01MAJ4EMBDZ12A0R9VHNPACJ4C",
             "anydesk", "vncviewer", "org.virt-manager.virt-manager", "virt-manager", "virt-viewer", "remote-viewer",
+            "qemu", "Qemu-system-x86_64", "qemu-system-x86_64", "reims-vgpu", "xpra",
         ] {
             assert!(commands_agents(name), "{name}");
         }
         for name in ["", "firefox", "google-chrome", "asterly-graphee", "lume-files", "lume-edit", "steam", "org.gnome.TextEditor", "zoom", "app.drey.Warp"]
             .into_iter()
-            .chain(["chrome-kb.vfr.com.br__-Default", "chrome-helpdesklite.vfr.com.br__-Default", "chrome-omni.vfr.com.br__-Default", "Obsidian", "gridcraft", "com.exemplo.T3Player", "FFPWA-01MAJ4EMBDZ12A0R9VHNPACJ4D", "desk", "vncnotas", "virtualbox-notas", "photo-viewer"])
+            .chain(["chrome-kb.vfr.com.br__-Default", "chrome-helpdesklite.vfr.com.br__-Default", "chrome-omni.vfr.com.br__-Default", "Obsidian", "gridcraft", "com.exemplo.T3Player", "FFPWA-01MAJ4EMBDZ12A0R9VHNPACJ4D", "desk", "vncnotas", "virtualbox-notas", "photo-viewer", "qemu-notas", "notas.qemu", "aqemu", "xpra-notas", "reims"])
         {
             assert!(!commands_agents(name), "{name}");
         }
