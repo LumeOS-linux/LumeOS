@@ -310,6 +310,18 @@ impl Focus {
     }
 }
 
+/// What a field is. `of_browser`: it is the browser's own and in no page, and whether it is known to be the bar for an address or the one
+/// that finds in the page.
+fn of_field(target: &Target, of_browser: Option<bool>) -> Focus {
+    let looks_up = of_browser.unwrap_or_else(|| target.one_line && risk::is_search(target) && !risk::speaks_of_commands(target.name));
+    match () {
+        () if target.role == "password" => Focus::Line,
+        () if looks_up => Focus::Search,
+        () if target.one_line => Focus::Line,
+        () => Focus::Lines,
+    }
+}
+
 /// What a key asks for, before anything of the question is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Weight {
@@ -454,13 +466,10 @@ impl Seen {
         }
         let in_page = self.client.in_page(element).await;
         let target = Target { in_page, ..actions::as_target(element, in_page) };
-        let address = !in_page && actions::is_browser(&scene.app_id);
-        match () {
-            () if element.is_password() => Focus::Line,
-            () if address || target.one_line && risk::is_search(&target) => Focus::Search,
-            () if target.one_line => Focus::Line,
-            () => Focus::Lines,
-        }
+        let of_browser = !in_page && actions::is_browser(&scene.app_id);
+        // A page may have the browser open a box with a field, and the browser has boxes of its own.
+        let in_a_bar = of_browser && risk::is_bar_of_browser(&target) && self.client.text_around(element).await.is_some_and(|text| !text.dialog);
+        of_field(&target, of_browser.then_some(in_a_bar))
     }
 
     /// The question about the window itself, or `what` of it, in words of its own.
@@ -892,6 +901,36 @@ mod tests {
                 assert_ne!(weight(&[with, enter], Focus::Search), Weight::Goes, "{with}+{enter}");
             }
         }
+    }
+
+    /// Outside of a page a browser has more than its bars, and a page may have it ask for a word.
+    #[test]
+    fn only_the_bars_of_a_browser_take_enter_without_a_question() {
+        let field = |name, role, one_line| Target { name, role, editable: true, one_line, ..Target::default() };
+        let enter = |focus| weight(&["enter"], focus);
+        // As it was: whatever is outside of the page.
+        for name in ["Digite EXCLUIR para confirmar", "Nome de usuário", "Procurar: digite EXCLUIR", "Pasta", ""] {
+            let target = field(name, "entry", true);
+            assert!(!risk::is_bar_of_browser(&target), "{name}");
+            assert_eq!((of_field(&target, Some(false)), enter(of_field(&target, Some(false)))), (Focus::Line, Weight::Asks(Kind::Send)), "{name}");
+        }
+        // The right name in a box is not enough.
+        assert_eq!(of_field(&field("Address and search bar", "entry", true), Some(false)), Focus::Line);
+        for name in [
+            "Address and search bar", "Barra de endereço e de pesquisa", "Search with Google or enter address", "Search or enter address", "Pesquise com Google ou digite um endereço", "Pesquisar ou digitar endereço", "Find in page",
+            "Localizar na página", "Find", "Localizar",
+        ] {
+            let target = field(name, "entry", false);
+            assert!(risk::is_bar_of_browser(&target), "{name}");
+            assert_eq!(enter(of_field(&target, Some(true))), Weight::Goes, "{name}");
+            assert!(!risk::is_bar_of_browser(&Target { in_page: true, ..target }), "{name}, in a page");
+        }
+        assert_eq!(of_field(&field("Address and search bar", "password", true), Some(true)), Focus::Line);
+        // Of a page, or of another program.
+        assert_eq!(of_field(&field("Pesquisar", "entry", true), None), Focus::Search);
+        assert_eq!(of_field(&field("Pesquise ou digite um comando", "entry", true), None), Focus::Line, "it may run it");
+        assert_eq!(of_field(&field("Nome", "entry", true), None), Focus::Line);
+        assert_eq!(of_field(&field("Mensagem", "entry", false), None), Focus::Lines);
     }
 
     #[test]

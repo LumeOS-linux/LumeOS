@@ -2018,6 +2018,24 @@ pub fn is_search(target: &Target) -> bool {
     target.editable && target.role != "password" && has(&name, SEARCHES) && !has(&name, NO_SEARCH)
 }
 
+/// Whether a field of the browser itself is called as its bar for addresses or the one that finds in the page. Another field, or a language
+/// that is not listed, is none.
+pub fn is_bar_of_browser(target: &Target) -> bool {
+    const ADDRESS: [&str; 5] = ["address and search bar", "barra de endereco e de pesquisa", "barra de enderecos e de pesquisa", "barra de endereco e pesquisa", "search or enter address"];
+    const FIND: [&str; 8] = ["find", "find in page", "localizar", "localizar na pagina", "encontrar", "encontrar na pagina", "procurar na pagina", "pesquisar na pagina"];
+    // The name of who searches stands between.
+    const ENDS: [&str; 5] = [" or enter address", " ou digite um endereco", " ou digite o endereco", " ou digitar endereco", " ou insira o endereco"];
+    let name = plain(target.name);
+    let name = name.trim();
+    let looks_up = || ["search ", "pesquis"].iter().any(|start| name.starts_with(start)) && ENDS.iter().any(|end| name.ends_with(end));
+    target.editable && !target.in_page && target.role != "password" && (ADDRESS.contains(&name) || FIND.contains(&name) || looks_up())
+}
+
+/// Whether a field says that it takes commands, also when it searches too.
+pub fn speaks_of_commands(name: &str) -> bool {
+    has(&plain(name), &["comando", "comandos", "command", "commands"])
+}
+
 fn is_address_bar(target: &Target, around: &Around) -> bool {
     target.editable && !target.in_page && crate::actions::is_browser(around.app_id)
 }
