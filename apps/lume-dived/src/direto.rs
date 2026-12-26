@@ -1117,14 +1117,14 @@ impl Opened {
         self.app.is_its(w) && daemon::in_front(&self.before).is_none_or(|front| front.id != w.id)
     }
 
-    /// Whether that window came of this opening, and is not another one of the same name. A new one is of a process that began since, or of one that
-    /// had a window already, as where a program hands over to the one that runs; and it is the only new one. One that was there is the only one of
-    /// the app.
+    /// Whether that window came of this opening, and is not another one of the same name. A new one is the only new one, of a process that began since:
+    /// what a program that ran before opens may be anything of it, also a private window, and is seen first. One that was there is the only one of the
+    /// app.
     fn brought(&self, w: &WmWindow, now: &WmState) -> bool {
         let was = |w: &WmWindow| self.before.windows.iter().any(|was| was.id == w.id);
         let is_new = !was(w);
         let is_alone = !now.windows.iter().any(|other| other.id != w.id && self.app.is_its(other) && !(is_new && was(other)));
-        is_alone && (terminals::began_within(w.pid, self.at.elapsed()) == Some(true) || self.before.windows.iter().any(|was| was.pid == w.pid && w.pid != 0))
+        is_alone && if is_new { terminals::began_within(w.pid, self.at.elapsed()) == Some(true) } else { w.pid != 0 }
     }
 
     /// To open an app only starts it, and what the model writes next is for its window. So that waits until the app is in front, in a new
@@ -2684,6 +2684,8 @@ pub(crate) mod tests {
         use crate::scene::tests::{OLHAR, campo, mostra};
         const FIRST: &str = "type \"abcdefghi\"\npress enter\n";
         const ENTER: &str = "press enter\n";
+        const DONE: &str = "done \"Enviei.\"\n";
+        const HIDDEN: &str = "Uma janela de \u{201c}prova\u{201d} tem no título um nome da sua lista de janelas privadas. Minimize-a e peça de novo.";
         const ALL: usize = 5;
         /// Whose the window of the app is.
         #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2692,6 +2694,10 @@ pub(crate) mod tests {
             Its,
             /// One that had a window already.
             Before,
+            /// The first, with no field that has the keyboard.
+            Bare,
+            /// The first, which opens a terminal.
+            Terminal,
             /// One that began since.
             Since,
             /// Another, that ran before and had none.
@@ -2704,6 +2710,9 @@ pub(crate) mod tests {
         const APP: (&str, &str) = ("2", "prova");
         const MORE: (&str, &str) = ("3", "prova");
         const NOTICE: (&str, &str) = ("9", "estranho");
+        // Its title is on the list of the user.
+        const PRIVATE: (&str, &str) = ("7", "prova");
+        const TERMINAL: (&str, &str) = ("8", "foot");
         const OLD: Windows = &[BROWSER];
         const CAME: Windows = &[APP, BROWSER];
         // What is there before and once it was opened, whose window it is, how many letters go out in twos before the model looks again, what is there
@@ -2711,16 +2720,25 @@ pub(crate) mod tests {
         // what the user reads.
         for (name, before, came, of, first, then, next, (letters, enters), reads) in [
             ("its", OLD, CAME, Of::Its, ALL, Some(CAME), ENTER, (ALL, 1), "Enviei."),
-            ("hands-over", OLD, CAME, Of::Before, ALL, Some(CAME), ENTER, (ALL, 1), "Enviei."),
+            // What a program that ran before opens is seen first.
+            ("hands-over", &[BROWSER, APP][..], &[MORE, APP, BROWSER][..], Of::Before, 0, Some(&[MORE, APP, BROWSER][..]), FIRST, (ALL, 1), "Enviei."),
+            ("hands-over-first", OLD, CAME, Of::Before, 0, Some(CAME), FIRST, (ALL, 1), "Enviei."),
             ("began-since", OLD, CAME, Of::Since, ALL, Some(CAME), ENTER, (ALL, 1), "Enviei."),
             ("raised", &[BROWSER, APP][..], CAME, Of::Before, ALL, Some(CAME), ENTER, (ALL, 1), "Enviei."),
             // Another of its name, two that came, and one of two that were there.
             ("another", OLD, CAME, Of::Another, 0, Some(CAME), FIRST, (ALL, 1), "Enviei."),
             ("two", OLD, &[APP, MORE, BROWSER][..], Of::Its, 0, Some(&[APP, MORE, BROWSER][..]), FIRST, (ALL, 1), "Enviei."),
             ("one-of-two", &[BROWSER, APP, MORE][..], &[APP, BROWSER, MORE][..], Of::Before, 0, Some(&[APP, BROWSER, MORE][..]), FIRST, (ALL, 1), "Enviei."),
+            // Nothing says that a field has the keyboard, and it is a terminal, with those turned down.
+            ("bare", OLD, CAME, Of::Bare, 0, Some(CAME), DONE, (0, 0), "Enviei."),
+            ("terminal", OLD, &[TERMINAL, BROWSER][..], Of::Terminal, 0, Some(&[TERMINAL, BROWSER][..]), DONE, (0, 0), "Enviei."),
+            // A private window gets nothing, and there is no picture of it: one of a program that ran, and one of a program that begins with it.
+            ("private", &[BROWSER, APP][..], &[PRIVATE, APP, BROWSER][..], Of::Before, 0, Some(&[PRIVATE, APP, BROWSER][..]), FIRST, (0, 0), HIDDEN),
+            ("private-its", OLD, &[PRIVATE, BROWSER][..], Of::Its, 0, Some(&[PRIVATE, BROWSER][..]), FIRST, (0, 0), HIDDEN),
             // The user goes elsewhere, a window comes up, the app closes, opens a box or says nothing any more: under the text, and before the Enter.
             ("goes", OLD, CAME, Of::Its, 3, Some(&[BROWSER, APP][..]), ENTER, (3, 0), BOX_CAME),
             ("goes-at-enter", OLD, CAME, Of::Its, ALL, Some(&[BROWSER, APP][..]), ENTER, (ALL, 0), BOX_CAME),
+            ("one-more", OLD, CAME, Of::Its, 3, Some(&[MORE, APP, BROWSER][..]), ENTER, (3, 0), BOX_CAME),
             ("goes-to-one-more", OLD, CAME, Of::Its, ALL, Some(&[MORE, APP, BROWSER][..]), ENTER, (ALL, 0), BOX_CAME),
             ("window", OLD, CAME, Of::Its, 3, Some(&[NOTICE, APP, BROWSER][..]), ENTER, (3, 0), BOX_CAME),
             ("window-at-enter", OLD, CAME, Of::Its, ALL, Some(&[NOTICE, APP, BROWSER][..]), ENTER, (ALL, 0), BOX_CAME),
@@ -2737,15 +2755,23 @@ pub(crate) mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let (bin, ran, opens) = (dir.join("prova"), dir.join("ran"), dir.join("opens"));
             crate::model_cli::tests::script_at(&bin, &format!("#!/bin/sh\necho $$ > {0}.new\nmv {0}.new {0}\nexec sleep 20\n", ran.display()));
-            let done: &[&str] = &["done \"Enviei.\"\n"];
+            let done: &[&str] = &[DONE];
             let (cli, mind) = direct::tests::writes(&name, &[&["sys abrir \"prova\"\n", FIRST], &[next], done, done], false);
             let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
             shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "prova".into(), command: bin.to_string_lossy().into_owned() }];
+            shared.lock().await.config.blocked_app_ids.push("diario".into());
+            if of == Of::Terminal {
+                shared.lock().await.config.asks = lume_dive_core::config::Asks::AlwaysNeverTerminal;
+            }
             let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
             let shows = move |all: Windows, pid: u32| {
                 let window = |(i, &(id, app)): (usize, &(&str, &str))| {
                     let it = daemon::tests::window(id, app, (0, 0, 800, 600), i == 0);
-                    if id == "2" { WmWindow { pid, ..it } } else { it }
+                    match id {
+                        "2" | "8" => WmWindow { pid, ..it },
+                        "7" => WmWindow { pid, title: "Meu Diario".into(), ..it },
+                        _ => it,
+                    }
                 };
                 let windows: Vec<_> = all.iter().enumerate().map(window).collect();
                 WmState { focused_window: windows.first().map(|w| w.id.clone()), windows, ..WmState::default() }
@@ -2763,7 +2789,7 @@ pub(crate) mod tests {
                 let script = format!("while ! [ -e {} ]; do sleep 0.02; done; exec cat /dev/ptmx", waits.display());
                 let own = matches!(of, Of::Since | Of::Opens).then(|| daemon::tests::start(std::path::Path::new("/bin/sh"), &[std::path::Path::new("-c"), std::path::Path::new(&script)]));
                 let pid = match of {
-                    Of::Its => began,
+                    Of::Its | Of::Bare | Of::Terminal => began,
                     Of::Before => daemon::tests::installed_app(),
                     Of::Another => std::process::id(),
                     Of::Since | Of::Opens => own.as_ref().unwrap().id(),
@@ -2791,7 +2817,7 @@ pub(crate) mod tests {
             OLHAR.set(Some(Box::new(move |id| {
                 let is_then = first > 0 && daemon::tests::inputs(&sent) >= first;
                 let is_box = is_then && then.is_some_and(<[_]>::is_empty);
-                (!is_then || then.is_some()).then(|| mostra(id, (id == "1").then_some(NEWS), Some(&campo()), if is_box { &["/caixa"] } else { &[] }))
+                (!is_then || then.is_some()).then(|| mostra(id, (id == "1").then_some(NEWS), (of != Of::Bare).then(campo).as_ref(), if is_box { &["/caixa"] } else { &[] }))
             })));
             let (_, ok, summary) = ends(&shared, task).await;
             OLHAR.take();
@@ -2801,18 +2827,20 @@ pub(crate) mod tests {
             }
             let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
             let to: Vec<String> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").map(|r| r["target_window_id"].as_str().unwrap_or_default().into()).collect();
-            assert!(to.iter().all(|to| to == "2"), "{name}: {to:?}");
+            assert!(to.iter().all(|to| to == came[0].0), "{name}: {to:?}");
             let typed: String = direct::tests::sent(&seen).iter().filter_map(direct::tests::typed).collect();
             assert_eq!(typed, "abcdefghi"[..(2 * letters).min(9)], "{name}, once: {summary}: {asked}");
             assert_eq!(to.len(), letters + enters, "{name}: {summary}: {asked}");
             if of == Of::Opens {
                 assert!(asked.lines().nth(2).is_some_and(|heard| heard.contains("press enter")), "{name}: it was turned down: {asked}");
             } else {
-                assert_eq!((ok, summary.as_str()), (enters == 1, reads), "{name}: {asked}");
+                assert_eq!((ok, summary.as_str()), (reads == "Enviei.", reads), "{name}: {asked}");
             }
             // How much of it ran is what the model hears, and nothing of it went out before it looked, or all.
             if let Some(heard) = asked.lines().nth(1) {
-                assert_eq!(heard.contains("may be in another window than the one in front"), first == 0, "{name}: {heard}");
+                assert_eq!(heard.contains("may be in another window than the one in front"), first == 0 && !matches!(of, Of::Bare | Of::Terminal), "{name}: {heard}");
+                assert_eq!(heard.contains("does not tell that one of its fields has the keyboard"), of == Of::Bare, "{name}: {heard}");
+                assert_eq!(heard.contains(lume_dive_core::safety::TERMINALS_OFF), of == Of::Terminal, "{name}: {heard}");
             }
         }
     }
@@ -2902,7 +2930,7 @@ pub(crate) mod tests {
         let mut wrong = Vec::new();
         for (name, program, before, then, reply, next) in cases {
             let name = format!("held-{name}");
-            let dir = sistema::tests::system(&name, &[(program, "touch ran\nexec sleep 20")]);
+            let dir = sistema::tests::system(&name, &[(program, "echo $$ > ran.new\nmv ran.new ran\nexec sleep 20")]);
             let address = if program == "navegador" { LIA } else { "" };
             std::fs::write(dir.join("apps/novo.desktop"), format!("[Desktop Entry]\nType=Application\nName=Novo\nExec={}/bin/{program} {address}\n", dir.display())).unwrap();
             let done: &[&str] = &["done \"Feito.\"\n"];
@@ -2922,6 +2950,10 @@ pub(crate) mod tests {
                 let opens = if is_late { format!("sleep {takes}; exec cat /dev/ptmx") } else { "exec cat /dev/ptmx".into() };
                 let own = own.then(|| daemon::tests::start(std::path::Path::new("/bin/sh"), &[std::path::Path::new("-c"), std::path::Path::new(&opens)]));
                 let mut now = showing(then);
+                if program == "foot" {
+                    // The window is of what was started.
+                    now.windows[0].pid = std::fs::read_to_string(&ran).unwrap().trim().parse().unwrap();
+                }
                 if let Some(own) = &own {
                     now.windows[0].pid = own.id();
                     while !is_late && terminals::has_one(own.id()).await != Some(true) {
@@ -3237,12 +3269,13 @@ pub(crate) mod tests {
             let dir = std::env::temp_dir().join(format!("lume-dived-opens-{}-{name}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let (bin, ran) = (dir.join("prova"), dir.join("ran"));
-            crate::model_cli::tests::script_at(&bin, &format!("#!/bin/sh\ntouch {}\nexec sleep 20\n", ran.display()));
+            crate::model_cli::tests::script_at(&bin, &format!("#!/bin/sh\necho $$ > {0}.new\nmv {0}.new {0}\nexec sleep 20\n", ran.display()));
             let (cli, mind) = direct::tests::writes(&name, &[&[&format!("{opens} \"prova\"\n"), reply], &["done \"Feito.\"\n"], &["done \"Feito.\"\n"]], false);
             let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
             shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "prova".into(), command: bin.to_string_lossy().into_owned() }];
             let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
             daemon::tests::after_inputs(&sock, 0, shows(&before));
+            let had: Vec<&str> = before.iter().map(|(id, _)| *id).collect();
             let then = then.map(|then| shows(&then));
             let titled = name.contains("titled").then(|| {
                 let mut titled = shows(&before);
@@ -3258,7 +3291,10 @@ pub(crate) mod tests {
                     daemon::tests::after_inputs(&sock, 0, titled);
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                if let Some(then) = then {
+                if let Some(mut then) = then {
+                    // A new window with its name is of what was started.
+                    let own = std::fs::read_to_string(&ran).unwrap().trim().parse().unwrap();
+                    then.windows.iter_mut().filter(|w| w.app_id == "prova" && !had.contains(&w.id.as_str())).for_each(|w| w.pid = own);
                     daemon::tests::after_inputs(&sock, 0, then);
                 }
             });

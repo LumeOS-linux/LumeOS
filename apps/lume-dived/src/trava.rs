@@ -12,6 +12,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lume_dive_core::config::DiveConfig;
 use lume_wm::DiveInputOp;
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -264,12 +265,20 @@ impl Visto {
 }
 
 /// The page or the app that this reply opened is in front, and nobody saw it: from here on it is the screen that a text is for. Whether one of
-/// its fields has the keyboard. Nothing but a text goes out then, see `Round::holds_back`.
+/// its fields has the keyboard. Nothing but a text goes out then, see `Round::holds_back`, and nothing
+/// into a private window: only the next picture is turned down for one.
 pub(crate) async fn abriu(shared: &Arc<Mutex<SharedState>>) -> bool {
     let antes = Antes::le(shared).await;
     let has_field = antes.olhar.as_ref().is_some_and(Olhar::tem_campo);
+    let is_private = {
+        let st = shared.lock().await;
+        let front = st.wm_state.windows.iter().find(|w| antes.janela.as_ref() == Some(&w.id));
+        // By the list of the user, as for the picture, and by the one that it came with.
+        crate::direto::private_of(&crate::direto::of_the_user(&st.config), front.into_iter()).is_some()
+            || front.is_some_and(|w| crate::onde::is_private_window(w, &DiveConfig { shows_all: false, ..st.config.clone() }))
+    };
     Visto::de(shared, antes, None, None).await;
-    has_field
+    has_field && !is_private
 }
 
 /// What [`abriu`] saw, as long as that is the page of `address` in the window `id`: right before that it was found to be the one that the Dive
