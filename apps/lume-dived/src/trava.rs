@@ -187,6 +187,11 @@ impl Antes {
         }
     }
 
+    /// The same, where the text was for this page and the Dive had just opened it: also when the page there cannot be told, or is in another window.
+    pub(crate) fn takes_letters_opened(&self, now: &Self, broke: bool, fell: bool) -> Option<Caiu> {
+        if broke && (now.olhar.is_none() || self.janela != now.janela) { Some(Caiu::Nela) } else { self.takes_letters(now, broke, fell) }
+    }
+
     pub(crate) fn searches(&self) -> bool {
         self.olhar.as_ref().is_some_and(Olhar::searches)
     }
@@ -265,6 +270,15 @@ pub(crate) async fn abriu(shared: &Arc<Mutex<SharedState>>) -> bool {
     let has_field = antes.olhar.as_ref().is_some_and(Olhar::tem_campo);
     Visto::de(shared, antes, None, None).await;
     has_field
+}
+
+/// What [`abriu`] saw, as long as that is the page of `address` in the window `id`: right before that it was found to be the one that the Dive
+/// opened, and another may have come up since.
+pub(crate) async fn aberta(shared: &Arc<Mutex<SharedState>>, id: &str, address: &str) -> Option<Antes> {
+    let st = shared.lock().await;
+    let visto = st.visto.as_ref().filter(|visto| visto.turn == st.turns && visto.janela.as_deref() == Some(id))?;
+    let olhar = visto.olhar.clone().filter(|olhar| olhar.address() == Some(address))?;
+    Some(Antes { janela: visto.janela.clone(), olhar: Some(olhar) })
 }
 
 /// A drawing is for the board of the picture. What the same reply clicked or pressed before it may have put another one there.

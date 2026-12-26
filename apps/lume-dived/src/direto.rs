@@ -1073,6 +1073,8 @@ struct Opened {
     at: Instant,
     /// The window and the address that a text of this reply went to.
     took: Option<(String, String)>,
+    /// What it showed right before the first letter.
+    page: Option<trava::Antes>,
 }
 
 /// Asked right before an app opens, which is the first act of a reply as much as a click is.
@@ -1182,7 +1184,14 @@ impl Opened {
         if self.took.is_none() && !trava::abriu(shared).await {
             return Err("não foi feito: the page that you opened does not tell any more which field has the keyboard, so this did not go out. Look at the new picture first".into());
         }
-        self.took = Some((id, there.unwrap_or_default()));
+        let there = there.unwrap_or_default();
+        if self.took.is_none() {
+            self.page = trava::aberta(shared, &id, &there).await;
+            if self.page.is_none() {
+                return Err(format!("não foi feito: the page that you opened {}, so this did not go out. {ELSEWHERE}", Not::Moved.says(None, None)));
+            }
+        }
+        self.took = Some((id, there));
         Ok(())
     }
 
@@ -1337,6 +1346,8 @@ struct Round {
     keyed: bool,
     /// A text was the last of all that did, whole or in part.
     wrote_last: bool,
+    /// The page that this reply opened by its address, and that its texts are for.
+    page: Option<trava::Antes>,
     /// What was opened last, when the Dive knows that it is no terminal.
     known: Option<daemon::Opening>,
     /// When each window that is on no picture was first in front of an act.
@@ -1385,7 +1396,7 @@ impl Round {
         if let Some(app) = shared.lock().await.opened_since(at) {
             self.held = self.held.or(if app.page().is_some() { Some(Held::Page) } else { Some(if app.is_a_terminal() { Held::Terminal } else { Held::App }) });
             self.known = Some(app.clone()).filter(daemon::Opening::is_known);
-            self.opened = Some(Opened { app, before, pages, at, took: None });
+            self.opened = Some(Opened { app, before, pages, at, took: None, page: None });
         }
     }
 
@@ -1488,8 +1499,8 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
     // The lines of a scene: of the one that is under way, and of the one that is there as a whole.
     let (mut of_scene, mut drawn): (Vec<String>, HashSet<String>) = (Vec::new(), HashSet::new());
     let mut by_hand = ByHand::default();
-    // The window of the last picture, and whether the last thing that went out was a text.
-    let (mut wrote_in, mut wrote_last, mut broke): (Option<trava::Antes>, bool, bool) = (None, false, false);
+    // The screen of the last picture, or the page that the Dive opened after it, and whether the last thing that went out was a text.
+    let (mut wrote_in, mut opened_in, mut wrote_last, mut broke): (Option<trava::Antes>, Option<trava::Antes>, bool, bool) = (None, None, false, false);
     for round in 1usize.. {
         // Before each picture, and so before each input: the mark may be gone.
         if Allowed::here().is_none() {
@@ -1570,9 +1581,14 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
         }
         trava::Visto::de(shared, look.antes.clone(), look.scene.clone(), Some(look.frame.clone())).await;
         trava::Visto::com_listas(shared, look.listou.take(), listed_now).await;
-        if let Some(was) = wrote_in.replace(look.antes.clone()).filter(|_| wrote_last)
-            && let Some(fell) = was.takes_letters(&look.antes, broke, shared.lock().await.entrou.map_or(broke, |all| !all))
-        {
+        let (was, opened) = (wrote_in.replace(look.antes.clone()), opened_in.take());
+        let fell = shared.lock().await.entrou.map_or(broke, |all| !all);
+        let fell = match (opened, was) {
+            _ if !wrote_last => None,
+            (Some(page), _) => page.takes_letters_opened(&look.antes, broke, fell),
+            (None, was) => was.and_then(|was| was.takes_letters(&look.antes, broke, fell)),
+        };
+        if let Some(fell) = fell {
             return ended(false, match fell {
                 trava::Caiu::Nela => BOX_CAME,
                 trava::Caiu::Endereco => PAGE_CHANGED,
@@ -1752,7 +1768,7 @@ pub(crate) async fn run(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, r
             break answer;
         };
         in_doubt |= this.in_doubt;
-        (wrote_last, broke) = (this.wrote_last, this.broken.is_some());
+        (wrote_last, broke, opened_in) = (this.wrote_last, this.broken.is_some(), this.page.take());
         moved |= this.moved;
         acted |= this.in_doubt || this.did || cena.as_ref().is_some_and(Cena::began);
         // Whatever way it ended: nothing is held while the model thinks.
@@ -2154,6 +2170,7 @@ async fn one(shared: &Arc<Mutex<SharedState>>, act: &Act, hands: &mut Hands, sca
         let is_next = !this.wrote || matches!(act, Act::Type { .. });
         if let Some(mut opened) = this.opened.take_if(|_| is_next) {
             opened.comes(shared).await?;
+            this.page = opened.page.clone();
             this.opened = Some(opened).filter(|opened| opened.app.page().is_some());
         }
         this.holds_back(shared, act).await?;
@@ -2453,7 +2470,7 @@ pub(crate) mod tests {
             daemon::tests::after_inputs(&sock, 0, showing(turns[0]));
             let pages = told(turns[0]);
             let (before, tells) = before_it(&shared, true).await;
-            let mut this = Round { opened: Some(Opened { app: daemon::Opening::of("xdg-open", Some(LIA)), before, pages: tells, at: Instant::now(), took: None }), ..Round::default() };
+            let mut this = Round { opened: Some(Opened { app: daemon::Opening::of("xdg-open", Some(LIA)), before, pages: tells, at: Instant::now(), took: None, page: None }), ..Round::default() };
             let (mut hands, mut cena) = (Hands::default(), None);
             let scale = Scale::of(&CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
             tokio::spawn(async move {
@@ -2522,6 +2539,163 @@ pub(crate) mod tests {
             let heard = asked.lines().nth(1).unwrap();
             assert_eq!(heard.contains("não foi feito"), hears.is_some(), "{name}: {heard}");
             assert!(hears.is_none_or(|hears| heard.contains(hears)), "{name}: {heard}");
+        }
+    }
+
+    /// To open a page, write and press Enter are three lines of one reply, with another page there before. The text is for the one that was
+    /// opened, and the Enter waits for a picture of it. Whatever else is there by then ends the request, as it would without an open.
+    #[tokio::test]
+    async fn a_text_for_the_page_that_the_dive_opened_is_followed_by_its_enter() {
+        use crate::scene::tests::{OLHAR, PAGE, campo, mostra};
+        const OTHER: &str = "https://chat.com/c/3";
+        const FIRST: &str = "type \"abcdefghi\"\npress enter\n";
+        const ALL: usize = 5;
+        #[derive(Clone, Copy, PartialEq)]
+        enum Then {
+            Page(&'static str),
+            Box,
+            /// The browser says nothing.
+            Silent,
+            /// Not when it is asked first, and then it does.
+            Blinks,
+            /// Another window, with the same page.
+            Window,
+        }
+        // What the page is at first and for how long, what comes after so many inputs, what the model writes next, how many letters go to the first page
+        // in twos, how many keys go out, and what the user reads.
+        for (name, first, (from, then), next, letters, enters, reads) in [
+            ("goes", (LIA, 0), (0, Then::Page(LIA)), "press enter\n", ALL, 1, "Enviei."),
+            ("slow", (NEWS, 1000), (0, Then::Page(LIA)), "press enter\n", ALL, 1, "Enviei."),
+            // The site sends the browser on before it shows anything to write in.
+            ("sent-on", ("https://login.chat.com/", 400), (0, Then::Page("https://www.chat.com/entrada")), "press enter\n", ALL, 1, "Enviei."),
+            // It adds a path or an end of its own.
+            ("same-host", (LIA, 0), (0, Then::Page("https://chat.com/c/2/inicio?de=1")), "press enter\n", ALL, 1, "Enviei."),
+            // From a page that differs by the end of its address, and from one where the user searched.
+            ("from-talk", (LIA, 0), (0, Then::Page(LIA)), "press enter\n", ALL, 1, "Enviei."),
+            ("from-search", (LIA, 0), (0, Then::Page(LIA)), "press enter\n", ALL, 1, "Enviei."),
+            // To a site of another name nothing is written before the model has seen it. The request goes on.
+            ("another-name", ("https://mail.outro.com/", 0), (0, Then::Page("https://mail.outro.com/")), FIRST, ALL, 1, "Enviei."),
+            // It changes under the text, or before the Enter: to another page, to the one that was there before, or by the end of the address alone.
+            ("changes", (LIA, 0), (3, Then::Page(OTHER)), "press enter\n", 3, 0, BOX_CAME),
+            ("goes-back", (LIA, 0), (3, Then::Page(NEWS)), "press enter\n", 3, 0, BOX_CAME),
+            ("changes-at-enter", (LIA, 0), (ALL, Then::Page(OTHER)), "press enter\n", ALL, 0, BOX_CAME),
+            ("goes-back-at-enter", (LIA, 0), (ALL, Then::Page(NEWS)), "press enter\n", ALL, 0, BOX_CAME),
+            ("talk-at-enter", (LIA, 0), (ALL, Then::Page("https://chat.com/c/2?chat=3")), "press enter\n", ALL, 0, PAGE_CHANGED),
+            // Where one searches the end of the address is what is searched for.
+            ("searches-at-enter", (LIA, 0), (ALL, Then::Page("https://chat.com/c/2?q=oi")), "press enter\n", ALL, 1, "Enviei."),
+            ("box", (LIA, 0), (3, Then::Box), "press enter\n", 3, 0, BOX_CAME),
+            ("box-at-enter", (LIA, 0), (ALL, Then::Box), "press enter\n", ALL, 0, BOX_CAME),
+            ("silent-at-enter", (LIA, 0), (ALL, Then::Silent), "press enter\n", ALL, 0, BOX_CAME),
+            ("blinks-at-enter", (LIA, 0), (ALL, Then::Blinks), "press enter\n", ALL, 1, "Enviei."),
+            ("window-at-enter", (LIA, 0), (ALL, Then::Window), "press enter\n", ALL, 0, BOX_CAME),
+        ] {
+            let was = if name == "from-talk" { "https://chat.com/c/2?chat=1" } else { NEWS };
+            let searches = move |page: &str| name == "from-search" && page == was || name == "searches-at-enter" && page != was;
+            let name = format!("opened-{name}");
+            let dir = std::env::temp_dir().join(format!("lume-dived-shows-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (bin, ran) = (dir.join("prova"), dir.join("ran"));
+            crate::model_cli::tests::script_at(&bin, &format!("#!/bin/sh\ntouch {}\nexec sleep 20\n", ran.display()));
+            let done: &[&str] = &["done \"Enviei.\"\n"];
+            let (cli, mind) = direct::tests::writes(&name, &[&[&format!("sys abrir \"prova\" \"{LIA}\"\n"), FIRST], &[next], done, done], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "prova".into(), command: bin.to_string_lossy().into_owned() }];
+            let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id())).join("lume-comp.sock");
+            daemon::tests::after_inputs(&sock, 0, showing(&[("1", "Jornal", NEWS, false)]));
+            if then == Then::Window {
+                daemon::tests::after_inputs(&sock, from, showing(&[("2", "Chat", LIA, false), ("1", "Chat", LIA, false)]));
+            }
+            let (sent, began) = (Arc::clone(&seen), Arc::new(std::sync::Mutex::new(None::<Instant>)));
+            let since = Arc::clone(&began);
+            tokio::spawn(async move {
+                while !ran.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                *began.lock().unwrap() = Some(Instant::now());
+            });
+            let shows = std::rc::Rc::new(move || -> (Option<&'static str>, bool) {
+                let (page, lasts) = first;
+                match *since.lock().unwrap() {
+                    // The page that was there stays for a moment.
+                    None => (Some(was), false),
+                    Some(at) if at.elapsed() < Duration::from_millis(100) => (Some(was), false),
+                    Some(at) if at.elapsed() < Duration::from_millis(100 + lasts) => (Some(page), false),
+                    Some(_) if daemon::tests::inputs(&sent) < from => (Some(page), false),
+                    Some(_) => match then {
+                        Then::Page(page) => (Some(page), false),
+                        Then::Box => (Some(page), true),
+                        Then::Silent => (None, false),
+                        Then::Blinks | Then::Window => (Some(page), false),
+                    },
+                }
+            });
+            let pages = std::rc::Rc::clone(&shows);
+            PAGE.set(Some(Box::new(move |_| pages().0.map(|address| PageNow { address: address.into(), field: Field::Here }))));
+            let (sent, asked) = (Arc::clone(&seen), std::cell::Cell::new(0));
+            OLHAR.set(Some(Box::new(move |id| {
+                let (page, is_box) = shows();
+                if then == Then::Blinks && daemon::tests::inputs(&sent) == from {
+                    asked.set(asked.get() + 1);
+                    if asked.get() == 1 {
+                        return None;
+                    }
+                }
+                let field = if searches(page?) { crate::scene::Element { name: "Pesquisar".into(), ..campo() } } else { campo() };
+                Some(mostra(id, page, Some(&field), if is_box { &["/caixa"] } else { &[] }))
+            })));
+            let (_, ok, summary) = ends(&shared, task).await;
+            (OLHAR.take(), PAGE.take());
+            let ops = direct::tests::sent(&seen);
+            let typed: String = ops.iter().filter_map(direct::tests::typed).collect();
+            let asked = std::fs::read_to_string(format!("{}.asked", cli.bin)).unwrap();
+            assert_eq!(typed, "abcdefghi"[..(2 * letters).min(9)], "{name}, once: {summary}: {asked}");
+            let keys = ops.iter().filter(|op| op["type"] == "key_combo").count();
+            assert_eq!((keys, daemon::tests::inputs(&seen)), (enters, letters + enters), "{name}: {summary}");
+            assert_eq!((ok, summary.as_str()), (enters == 1, reads), "{name}");
+            // The Enter never goes out in the reply that opens the page, and the model hears which part ran.
+            assert_eq!(asked.lines().nth(1).is_some_and(|heard| heard.contains("não foi feito")), ok, "{name}: {asked}");
+        }
+    }
+
+    /// Right after the page was found to be the one that was opened, another one is there: nothing is written into it.
+    #[tokio::test]
+    async fn a_page_that_comes_right_before_the_first_letter_gets_none() {
+        use crate::scene::tests::{OLHAR, campo, mostra};
+        for (name, page, goes) in [("same", Some(LIA), 1), ("another", Some(ANA), 0), ("untold", None, 0)] {
+            let (sock, seen) = daemon::tests::fake_comp(&format!("swapped-{name}"), "ok");
+            let shared = daemon::tests::acting(&sock);
+            let chat: Shown = &[("1", "Chat", LIA, false)];
+            shared.lock().await.wm_state = showing(chat);
+            daemon::tests::after_inputs(&sock, 0, showing(chat));
+            let _pages = told(chat);
+            OLHAR.set(Some(Box::new(move |id| Some(mostra(id, page, Some(&campo()), &[])))));
+            let was = HashMap::from([("1".to_string(), NEWS.to_string())]);
+            let before = showing(&[("1", "Jornal", NEWS, false)]);
+            let mut this = Round { held: Some(Held::Page), opened: Some(Opened { app: daemon::Opening::of("xdg-open", Some(LIA)), before, pages: was, at: Instant::now(), took: None, page: None }), ..Round::default() };
+            let (mut hands, mut cena) = (Hands::default(), None);
+            let scale = Scale::of(&CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
+            let line = Read::Act(lume_dive_lines::Line { act: Act::Type { text: "oi".into(), wpm: None }, said: "a line".into(), index: 0 });
+            daemon::as_task(&shared, carry_out(&shared, line, &mut this, &mut hands, &mut cena, scale, None, 0, Instant::now())).await;
+            OLHAR.take();
+            assert_eq!(daemon::tests::inputs(&seen), goes, "{name}: {:?}", this.broken);
+            assert_eq!((this.broken.is_none(), this.page.is_some(), this.in_doubt), (goes == 1, goes == 1, false), "{name}: {:?}", this.broken);
+        }
+    }
+
+    /// A page that comes by a key or a click is seen before anything is written there, and the request goes on.
+    #[tokio::test]
+    async fn after_a_click_or_a_key_that_leads_elsewhere_the_text_waits_for_the_picture() {
+        use crate::scene::tests::{OLHAR, campo, mostra};
+        for (name, act) in [("button", "click 100 50\n"), ("address", "press ctrl+l\n")] {
+            let name = format!("leads-{name}");
+            let (_cli, mind) = direct::tests::writes(&name, &[&[act, "type \"abcd\"\npress enter\n"], &["type \"abcd\"\npress enter\n"], &["done \"Enviei.\"\n"], &["done \"Enviei.\"\n"]], false);
+            let (shared, seen, task) = direct::tests::turn_of(&name, "escreve", mind).await;
+            let sent = Arc::clone(&seen);
+            OLHAR.set(Some(Box::new(move |id| Some(mostra(id, Some(if daemon::tests::inputs(&sent) == 0 { NEWS } else { LIA }), Some(&campo()), &[])))));
+            let (_, ok, summary) = ends(&shared, task).await;
+            OLHAR.take();
+            let typed: String = direct::tests::sent(&seen).iter().filter_map(direct::tests::typed).collect();
+            assert_eq!((ok, summary.as_str(), typed.as_str(), daemon::tests::inputs(&seen)), (true, "Enviei.", "abcd", 1 + 2 + 1), "{name}");
         }
     }
 
@@ -2640,7 +2814,7 @@ pub(crate) mod tests {
             let pages = told(chat);
             let before = showing(paper);
             let was = HashMap::from([("1".to_string(), NEWS.to_string())]);
-            let mut this = Round { held: Some(Held::Page), opened: Some(Opened { app: daemon::Opening::of("xdg-open", Some(LIA)), before, pages: was, at: Instant::now(), took: None }), ..Round::default() };
+            let mut this = Round { held: Some(Held::Page), opened: Some(Opened { app: daemon::Opening::of("xdg-open", Some(LIA)), before, pages: was, at: Instant::now(), took: None, page: None }), ..Round::default() };
             let (mut hands, mut cena) = (Hands::default(), None);
             let scale = Scale::of(&CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
             for text in ["oi", "ai"] {
@@ -2673,7 +2847,7 @@ pub(crate) mod tests {
                 Some(crate::scene::tests::mostra("1", Some(LIA), Some(&crate::scene::tests::campo()), boxes))
             })));
             let was = HashMap::from([("1".to_string(), NEWS.to_string())]);
-            let mut this = Round { held: Some(Held::Page), opened: Some(Opened { app: daemon::Opening::of("xdg-open", Some(LIA)), before: showing(paper), pages: was, at: Instant::now(), took: None }), ..Round::default() };
+            let mut this = Round { held: Some(Held::Page), opened: Some(Opened { app: daemon::Opening::of("xdg-open", Some(LIA)), before: showing(paper), pages: was, at: Instant::now(), took: None, page: None }), ..Round::default() };
             let (mut hands, mut cena) = (Hands::default(), None);
             let scale = Scale::of(&CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() });
             for text in ["oi", "ai"] {

@@ -1465,7 +1465,8 @@ impl SceneClient {
         }
         #[cfg(test)]
         if !self.has_app().await {
-            return Some(tests::mostra(&win.id, None, Some(&tests::campo()), &[]));
+            let page = if tests::PAGE.with_borrow(Option::is_some) { tests::page(win).map(|page| page.address) } else { None };
+            return Some(tests::mostra(&win.id, page.as_deref(), Some(&tests::campo()), &[]));
         }
         let look = async {
             let conn = self.connection().await.ok()?;
