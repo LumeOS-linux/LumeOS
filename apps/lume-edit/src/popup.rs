@@ -406,7 +406,7 @@ fn row_view<'a>(row: Row, g: &PopupGlass) -> Element<'a, Message> {
             ])
             .spacing(24)
             .align_y(Alignment::Center);
-            let item = widget::button::custom(content)
+            widget::button::custom(content)
                 .width(Length::Fill)
                 .height(ROW_H)
                 .padding([0, 12])
@@ -423,7 +423,7 @@ fn row_view<'a>(row: Row, g: &PopupGlass) -> Element<'a, Message> {
             let content = widget::row::with_children(vec![label(text, g.fg).width(Length::Fill).into(), mark])
                 .spacing(24)
                 .align_y(Alignment::Center);
-            widget::button::custom(content)
+            let item = widget::button::custom(content)
                 .width(Length::Fill)
                 .height(ROW_H)
                 .padding([0, 12])
