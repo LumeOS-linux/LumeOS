@@ -5680,7 +5680,7 @@ impl Application for App {
             let window = Size::new(self.window_w, self.window_h);
             let card = float::panel(ql.view(window, self.scale), lume_ui::tokens::RADIUS_DIALOG, None);
             layers.push(
-                widget::container(widget::mouse_area(card).on_press(Message::None).on_right_press(Message::None))
+                widget::container(float::holds(card))
                     .center(Length::Fill)
                     .into(),
             );

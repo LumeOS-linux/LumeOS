@@ -1036,6 +1036,27 @@ fn a_press_on_the_paths_offered_is_of_nothing_under_them() {
     }
 }
 
+/// Quick Look's card lies over the folder: a press on it is of none of the
+/// files behind it.
+#[test]
+fn a_press_on_quick_look_is_of_nothing_under_it() {
+    let _still = anim::still();
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, false);
+        let (name, at) = sim.middle();
+        sim.press(at);
+        sim.event(button(false));
+        sim.send(Message::QuickLook);
+        assert!(sim.app.quick_look.is_some());
+        sim.frame();
+        // In the picture and by the card's sides, clear of its buttons.
+        let points: Vec<_> = [200.0, 350.0, 500.0, 650.0, 800.0].iter().flat_map(|&x| [300.0, 420.0, 500.0, 620.0, 800.0].map(|y| Point::new(x, y))).collect();
+        let heard = heard_under(&mut sim, &points, is_of_the_pointer);
+        assert!(heard.is_empty(), "{view:?}: {heard:#?}");
+        assert_eq!(sim.selected(), [name], "{view:?}");
+    }
+}
+
 /// A click the app hears late is of the file it was made on, not of the one
 /// the pointer is on by then: in the window, and in Open and Save.
 #[test]
