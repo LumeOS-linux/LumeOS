@@ -986,6 +986,32 @@ fn a_press_on_what_says_the_selection_is_of_nothing_under_it() {
     }
 }
 
+/// The same of a card over the folder, on its edge as in its middle.
+#[test]
+fn a_press_on_a_card_is_of_nothing_under_it() {
+    let _still = anim::still();
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, false);
+        let (name, at) = sim.middle();
+        sim.press(at);
+        sim.event(button(false));
+        sim.send(Message::QuickLook);
+        assert!(sim.app.quick_look.is_some());
+        // In the picture, and on the card's edge, clear of its buttons.
+        for on_it in [Point::new(500.0, 500.0), Point::new(500.0, 800.0)] {
+            for which in [mouse::Button::Left, mouse::Button::Right, mouse::Button::Middle] {
+                sim.app.last_click = None;
+                sim.point(on_it);
+                let down = sim.asked(Event::Mouse(mouse::Event::ButtonPressed(which)));
+                let up = sim.asked(Event::Mouse(mouse::Event::ButtonReleased(which)));
+                let heard: Vec<_> = down.into_iter().chain(up).filter(|m| !matches!(m, Message::None)).collect();
+                assert!(heard.is_empty(), "{view:?}, {which:?} at {on_it:?}: {heard:?}");
+            }
+        }
+        assert_eq!(sim.selected(), [name]);
+    }
+}
+
 /// A click the app hears late is of the file it was made on, not of the one
 /// the pointer is on by then: in the window, and in Open and Save.
 #[test]

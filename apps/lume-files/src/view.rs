@@ -2478,13 +2478,7 @@ pub fn selection_bar<'a>(tab: &'a Tab, content_w: f32) -> Option<Element<'a, Mes
     } else {
         bar.into()
     };
-    // What is under it is not seen: a click there is of nothing. The wheel goes
-    // through to the list.
-    let bar = widget::mouse_area(bar)
-        .only_covers()
-        .on_press(Message::None)
-        .on_right_press(Message::None)
-        .on_middle_press(Message::None);
+    let bar = crate::float::holds(bar);
     Some(
         widget::container(bar)
             .width(Length::Fill)

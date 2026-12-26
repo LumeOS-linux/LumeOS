@@ -153,6 +153,14 @@ pub fn menu<'a>(
     }
 }
 
+/// What lies over the folder: a press on it, of whichever button, is not of what
+/// is under it, which is not seen there. The wheel goes through.
+pub fn holds<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    // iced's area keeps no press of the right button for itself.
+    let others = cosmic_files::mouse_area::MouseArea::new(content).on_right_press(|_| Message::None).on_middle_press(|_| Message::None);
+    widget::mouse_area(others).only_covers().on_press(Message::None).into()
+}
+
 /// A closing card drawn while it fades: every message it would send is dropped.
 pub fn deaf<'a>(el: Element<'a, Message>) -> Element<'a, Message> {
     el.map(|_| Message::None)

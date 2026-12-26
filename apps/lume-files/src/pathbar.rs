@@ -302,8 +302,7 @@ impl PathEdit {
             })
             .collect::<Vec<Element<'_, Message>>>();
         let card = lume_ui::popover_card(widget::column::with_children(rows)).width(Length::Fill);
-        // A press on its edge is not of the folder under it.
-        Some(widget::mouse_area(card).only_covers().on_press(Message::None).on_right_press(Message::None).on_middle_press(Message::None).into())
+        Some(crate::float::holds(card))
     }
 }
 
